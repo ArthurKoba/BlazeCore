@@ -3,18 +3,18 @@
 /// Test Architecture:
 /// ==================
 /// These tests send command-2 VLESS UDP requests to sing-box and verify that its
-/// command-3 XUDP outbound interoperates with Shoes.
+/// command-3 XUDP outbound interoperates with BlazeCore.
 ///
 /// Test Scenario:
 /// ==============
 /// Test Client (VLESS UDP)
 ///   -> sing-box VLESS inbound (non-vision, empty packet_encoding)
-///      -> shoes VLESS+VISION+XUDP Server
+///      -> blazecore VLESS+VISION+XUDP Server
 ///         -> UDP Echo Server (modifies packets)
 ///
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{start_blazecore_server, start_singbox_server};
 use common::test_servers::{
     TestServer, TlsVersion, start_tls_stream_echo_server, start_udp_echo_server,
     start_udp_echo_server_with_suffix,
@@ -60,16 +60,16 @@ async fn start_reality_decoy() -> std::io::Result<(TestServer, String)> {
 
 /// Test UDP through VLESS VISION XUDP with manual VLESS encoding
 #[tokio::test]
-async fn test_shoes_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
     // Allocate random ports
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
 
     eprintln!(
-        "[TEST] Using ports: shoes VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_vless_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_vless_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
@@ -77,8 +77,8 @@ async fn test_shoes_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::erro
     // Generate test certificate
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    // shoes VLESS+VISION server with XUDP enabled
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server with XUDP enabled
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -93,8 +93,8 @@ async fn test_shoes_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::erro
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
         TEST_UUID
@@ -102,7 +102,7 @@ async fn test_shoes_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::erro
 
     // sing-box VLESS inbound (non-vision) -> VLESS outbound (vision + xudp)
     // The inbound accepts our manual VLESS UDP requests (command 0x02)
-    // The outbound connects to shoes with VISION flow and xudp encoding
+    // The outbound connects to blazecore with VISION flow and xudp encoding
     // sing-box will automatically use CommandXudp (0x03) for xudp with vision
     let singbox_config = format!(
         r#"{{
@@ -145,13 +145,13 @@ async fn test_shoes_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::erro
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         TEST_UUID
     );
 
-    // Start shoes VLESS server
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    // Start blazecore VLESS server
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box proxy
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
@@ -186,20 +186,20 @@ async fn test_shoes_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::erro
 #[tokio::test]
 async fn test_vless_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
 
     eprintln!(
-        "[TEST] Using ports: shoes VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_vless_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_vless_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -214,8 +214,8 @@ async fn test_vless_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Er
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
         TEST_UUID
@@ -262,12 +262,12 @@ async fn test_vless_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Er
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         TEST_UUID
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -301,20 +301,20 @@ async fn test_vless_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Er
 #[tokio::test]
 async fn test_vless_xudp_large_payloads() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
 
     eprintln!(
-        "[TEST] Using ports: shoes VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_vless_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_vless_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server_with_suffix(&udp_echo_ip, udp_echo_port, b"").await?;
 
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -329,8 +329,8 @@ async fn test_vless_xudp_large_payloads() -> Result<(), Box<dyn std::error::Erro
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
         TEST_UUID
@@ -377,12 +377,12 @@ async fn test_vless_xudp_large_payloads() -> Result<(), Box<dyn std::error::Erro
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         TEST_UUID
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -421,20 +421,20 @@ async fn test_vless_xudp_large_payloads() -> Result<(), Box<dyn std::error::Erro
 #[tokio::test]
 async fn test_vless_xudp_concurrent_connections() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
 
     eprintln!(
-        "[TEST] Using ports: shoes VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_vless_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_vless_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -449,8 +449,8 @@ async fn test_vless_xudp_concurrent_connections() -> Result<(), Box<dyn std::err
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
         TEST_UUID
@@ -497,12 +497,12 @@ async fn test_vless_xudp_concurrent_connections() -> Result<(), Box<dyn std::err
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         TEST_UUID
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -571,20 +571,20 @@ async fn test_vless_xudp_concurrent_connections() -> Result<(), Box<dyn std::err
 #[tokio::test]
 async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
 
     eprintln!(
-        "[TEST] Using ports: shoes VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_vless_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_vless_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -599,8 +599,8 @@ async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>>
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
         TEST_UUID
@@ -647,12 +647,12 @@ async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>>
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         TEST_UUID
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -700,7 +700,7 @@ async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>>
 #[tokio::test]
 async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
 
     // Start 3 different UDP echo servers on different ports
@@ -709,8 +709,8 @@ async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::erro
     let (udp_echo_ip_3, udp_echo_port_3) = port_helper.get_port(); // UDP server - don't track
 
     eprintln!(
-        "[TEST] Using ports: shoes VLESS={}, sing-box VLESS inbound={}, UDP Echos={},{},{}",
-        shoes_vless_port, singbox_vless_port, udp_echo_port_1, udp_echo_port_2, udp_echo_port_3
+        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echos={},{},{}",
+        blazecore_vless_port, singbox_vless_port, udp_echo_port_1, udp_echo_port_2, udp_echo_port_3
     );
 
     let _echo_server_1 =
@@ -722,7 +722,7 @@ async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::erro
 
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -737,8 +737,8 @@ async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::erro
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
         TEST_UUID
@@ -785,12 +785,12 @@ async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::erro
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         TEST_UUID
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -847,21 +847,21 @@ async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::erro
 #[tokio::test]
 async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
 
     eprintln!(
-        "[TEST] Using ports: shoes VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_vless_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_vless_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    // shoes VLESS server with TLS but NO VISION requirement for XUDP
-    let shoes_config = format!(
+    // blazecore VLESS server with TLS but NO VISION requirement for XUDP
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -876,8 +876,8 @@ async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
         TEST_UUID
@@ -925,12 +925,12 @@ async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_vless_ip,
-        shoes_vless_port,
+        blazecore_vless_ip,
+        blazecore_vless_port,
         TEST_UUID
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -990,18 +990,18 @@ fn generate_reality_keypair() -> (String, String) {
 }
 
 /// Test REALITY + Vision + XUDP basic UDP echo
-/// Chain: manual VLESS UDP -> sing-box VLESS inbound -> shoes REALITY+Vision+XUDP server -> UDP echo
+/// Chain: manual VLESS UDP -> sing-box VLESS inbound -> blazecore REALITY+Vision+XUDP server -> UDP echo
 #[tokio::test]
 async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
     let (_decoy, reality_destination) = start_reality_decoy().await?;
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
+    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_reality_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
@@ -1011,8 +1011,8 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
     let short_id = "0123456789abcdef";
     let server_name = "test.local";
 
-    // shoes REALITY+Vision server with XUDP enabled
-    let shoes_config = format!(
+    // blazecore REALITY+Vision server with XUDP enabled
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   dns:
@@ -1032,8 +1032,8 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         server_name,
         private_key,
         short_id,
@@ -1091,16 +1091,16 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         TEST_UUID,
         server_name,
         public_key,
         short_id
     );
 
-    // Start shoes REALITY server
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    // Start blazecore REALITY server
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box proxy
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
@@ -1133,13 +1133,13 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
 async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
     let (_decoy, reality_destination) = start_reality_decoy().await?;
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
+    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_reality_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
@@ -1148,7 +1148,7 @@ async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::
     let short_id = "0123456789abcdef";
     let server_name = "test.local";
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   dns:
@@ -1168,8 +1168,8 @@ async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         server_name,
         private_key,
         short_id,
@@ -1226,15 +1226,15 @@ async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         TEST_UUID,
         server_name,
         public_key,
         short_id
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
     port_helper.wait_for_all_ports().await?;
@@ -1266,13 +1266,13 @@ async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::
 async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::error::Error>> {
     let (_decoy, reality_destination) = start_reality_decoy().await?;
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
+    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_reality_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server_with_suffix(&udp_echo_ip, udp_echo_port, b"").await?;
@@ -1281,7 +1281,7 @@ async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::er
     let short_id = "0123456789abcdef";
     let server_name = "test.local";
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   dns:
@@ -1301,8 +1301,8 @@ async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::er
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         server_name,
         private_key,
         short_id,
@@ -1359,15 +1359,15 @@ async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::er
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         TEST_UUID,
         server_name,
         public_key,
         short_id
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
     port_helper.wait_for_all_ports().await?;
@@ -1400,13 +1400,13 @@ async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::er
 async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>> {
     let (_decoy, reality_destination) = start_reality_decoy().await?;
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
+    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_reality_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
@@ -1415,7 +1415,7 @@ async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error
     let short_id = "0123456789abcdef";
     let server_name = "test.local";
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   dns:
@@ -1435,8 +1435,8 @@ async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         server_name,
         private_key,
         short_id,
@@ -1493,15 +1493,15 @@ async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         TEST_UUID,
         server_name,
         public_key,
         short_id
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
     port_helper.wait_for_all_ports().await?;
@@ -1550,13 +1550,13 @@ async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error
 async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::error::Error>> {
     let (_decoy, reality_destination) = start_reality_decoy().await?;
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
+    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_reality_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
@@ -1565,7 +1565,7 @@ async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::
     let short_id = "0123456789abcdef";
     let server_name = "test.local";
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   dns:
@@ -1585,8 +1585,8 @@ async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         server_name,
         private_key,
         short_id,
@@ -1643,15 +1643,15 @@ async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         TEST_UUID,
         server_name,
         public_key,
         short_id
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
     port_helper.wait_for_all_ports().await?;
@@ -1683,19 +1683,19 @@ async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::
 }
 
 /// Test REALITY + Vision + XUDP with concurrent connections
-/// This test verifies the shoes server can handle concurrent REALITY connections correctly.
+/// This test verifies the blazecore server can handle concurrent REALITY connections correctly.
 #[tokio::test]
 async fn test_reality_vision_xudp_concurrent_connections() -> Result<(), Box<dyn std::error::Error>>
 {
     let (_decoy, reality_destination) = start_reality_decoy().await?;
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
+    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
+        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
+        blazecore_reality_port, singbox_vless_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
@@ -1704,7 +1704,7 @@ async fn test_reality_vision_xudp_concurrent_connections() -> Result<(), Box<dyn
     let short_id = "0123456789abcdef";
     let server_name = "test.local";
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   dns:
@@ -1724,8 +1724,8 @@ async fn test_reality_vision_xudp_concurrent_connections() -> Result<(), Box<dyn
           user_id: "{}"
           udp_enabled: true
 "#,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         server_name,
         private_key,
         short_id,
@@ -1782,15 +1782,15 @@ async fn test_reality_vision_xudp_concurrent_connections() -> Result<(), Box<dyn
         singbox_vless_ip,
         singbox_vless_port,
         TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
+        blazecore_reality_ip,
+        blazecore_reality_port,
         TEST_UUID,
         server_name,
         public_key,
         short_id
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
     port_helper.wait_for_all_ports().await?;

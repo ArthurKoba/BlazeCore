@@ -1,6 +1,6 @@
 ---
 title: "命名组"
-description: "shoes 命名组配置。"
+description: "blazecore 命名组配置。"
 ---
 
 <a id="client-group"></a>

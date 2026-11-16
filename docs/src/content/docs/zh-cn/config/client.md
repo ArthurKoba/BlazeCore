@@ -1,6 +1,6 @@
 ---
 title: "客户端配置"
-description: "shoes 客户端配置参考。"
+description: "blazecore 客户端配置参考。"
 ---
 
 客户端配置用于在规则中指定上游代理。
@@ -12,7 +12,7 @@ address: string                # Proxy server address (e.g., "proxy.example.com:
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
 transport: tcp | quic          # Default: tcp; WireGuard only: udp (default, required)
-bind_interface: string         # Optional, Linux/Android/Fuchsia only
+bind_interface: string         # Optional, Linux/Android/Fuchsia/Windows
 
 tcp_settings:
   no_delay: true
@@ -28,5 +28,7 @@ quic_settings:
 ```
 
 WireGuard 客户端使用 `address` 作为其对等端点，并拒绝 TCP/QUIC 套接字设置。有关其协议字段，请参阅 [WireGuard](/zh-cn/protocols/wireguard/)。
+
+在 Windows 上，`bind_interface` 使用 `Get-NetIPInterface` 显示的网络接口别名（例如 `Wi-Fi`），用于选择客户端套接字的出站接口。
 
 对于 QUIC，如果省略 `sni_hostname`，当 `address` 为主机名时会发送该主机名作为 SNI；显式设置为 `null` 则不发送 SNI。即使不发送 SNI，证书验证仍使用代理地址，包括 IPv4 和 IPv6 字面地址。显式设置的主机名覆盖值同时用于 SNI 和证书验证。

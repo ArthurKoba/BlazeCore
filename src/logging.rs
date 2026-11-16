@@ -219,7 +219,7 @@ pub fn parse_log_level(s: &str) -> Option<LevelFilter> {
 }
 
 /// Parses a RUST_LOG-style directive string.
-/// Examples: "info", "shoes=info", "warn,shoes=debug,quinn=error"
+/// Examples: "info", "blazecore=info", "warn,blazecore=debug,quinn=error"
 fn parse_directives(spec: &str) -> Vec<Directive> {
     let mut directives = Vec::new();
     for part in spec.split(',') {
@@ -248,7 +248,7 @@ fn parse_directives(spec: &str) -> Vec<Directive> {
 }
 
 /// Determines filter directives from (in priority order):
-/// 1. `.shoes-trace` / `.shoes-debug` marker files next to the binary
+/// 1. `.blazecore-trace` / `.blazecore-debug` marker files next to the binary
 /// 2. `RUST_LOG` environment variable (supports `target=level` syntax)
 /// 3. Default: error only (matches env_logger)
 pub fn resolve_directives() -> Vec<Directive> {
@@ -256,15 +256,15 @@ pub fn resolve_directives() -> Vec<Directive> {
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
     {
-        if dir.join(".shoes-trace").exists() {
-            eprintln!("Found marker file .shoes-trace, setting log level to TRACE");
+        if dir.join(".blazecore-trace").exists() {
+            eprintln!("Found marker file .blazecore-trace, setting log level to TRACE");
             return vec![Directive {
                 name: None,
                 level: LevelFilter::Trace,
             }];
         }
-        if dir.join(".shoes-debug").exists() {
-            eprintln!("Found marker file .shoes-debug, setting log level to DEBUG");
+        if dir.join(".blazecore-debug").exists() {
+            eprintln!("Found marker file .blazecore-debug, setting log level to DEBUG");
             return vec![Directive {
                 name: None,
                 level: LevelFilter::Debug,
@@ -396,24 +396,24 @@ mod tests {
 
     #[test]
     fn parse_directives_single_target() {
-        let dirs = parse_directives("shoes=debug");
+        let dirs = parse_directives("blazecore=debug");
         assert_eq!(dirs.len(), 1);
-        assert_eq!(dirs[0].name.as_deref(), Some("shoes"));
+        assert_eq!(dirs[0].name.as_deref(), Some("blazecore"));
         assert_eq!(dirs[0].level, LevelFilter::Debug);
     }
 
     #[test]
     fn parse_directives_mixed() {
-        let dirs = parse_directives("warn,shoes=info,quinn=error");
+        let dirs = parse_directives("warn,blazecore=info,quinn=error");
         assert_eq!(dirs.len(), 3);
         // Should contain a blanket warn and two targeted directives
         let blanket = dirs.iter().find(|d| d.name.is_none()).unwrap();
         assert_eq!(blanket.level, LevelFilter::Warn);
-        let shoes = dirs
+        let blazecore = dirs
             .iter()
-            .find(|d| d.name.as_deref() == Some("shoes"))
+            .find(|d| d.name.as_deref() == Some("blazecore"))
             .unwrap();
-        assert_eq!(shoes.level, LevelFilter::Info);
+        assert_eq!(blazecore.level, LevelFilter::Info);
         let quinn = dirs
             .iter()
             .find(|d| d.name.as_deref() == Some("quinn"))
@@ -431,8 +431,8 @@ mod tests {
 
     #[test]
     fn parse_directives_invalid_level_skipped() {
-        let dirs = parse_directives("shoes=bogus,info");
-        // "shoes=bogus" is skipped, "info" is kept
+        let dirs = parse_directives("blazecore=bogus,info");
+        // "blazecore=bogus" is skipped, "info" is kept
         assert_eq!(dirs.len(), 1);
         assert!(dirs[0].name.is_none());
         assert_eq!(dirs[0].level, LevelFilter::Info);
@@ -444,9 +444,9 @@ mod tests {
             name: None,
             level: LevelFilter::Error,
         }]);
-        assert!(logger.matches(Level::Error, "shoes::tcp"));
-        assert!(!logger.matches(Level::Warn, "shoes::tcp"));
-        assert!(!logger.matches(Level::Info, "shoes::tcp"));
+        assert!(logger.matches(Level::Error, "blazecore::tcp"));
+        assert!(!logger.matches(Level::Warn, "blazecore::tcp"));
+        assert!(!logger.matches(Level::Info, "blazecore::tcp"));
         assert!(logger.matches(Level::Error, "quinn::connection"));
     }
 
@@ -456,31 +456,31 @@ mod tests {
             name: None,
             level: LevelFilter::Info,
         }]);
-        assert!(logger.matches(Level::Error, "shoes"));
+        assert!(logger.matches(Level::Error, "blazecore"));
         assert!(logger.matches(Level::Warn, "quinn"));
-        assert!(logger.matches(Level::Info, "shoes::tcp"));
-        assert!(!logger.matches(Level::Debug, "shoes::tcp"));
+        assert!(logger.matches(Level::Info, "blazecore::tcp"));
+        assert!(!logger.matches(Level::Debug, "blazecore::tcp"));
     }
 
     #[test]
     fn matches_targeted_only() {
-        // shoes=info with no blanket → only shoes passes, others filtered out
+        // blazecore=info with no blanket → only blazecore passes, others filtered out
         let logger = logger_from(vec![Directive {
-            name: Some("shoes".into()),
+            name: Some("blazecore".into()),
             level: LevelFilter::Info,
         }]);
-        assert!(logger.matches(Level::Info, "shoes::tcp"));
-        assert!(logger.matches(Level::Error, "shoes"));
+        assert!(logger.matches(Level::Info, "blazecore::tcp"));
+        assert!(logger.matches(Level::Error, "blazecore"));
         assert!(!logger.matches(Level::Info, "quinn::connection"));
         assert!(!logger.matches(Level::Error, "rustls"));
     }
 
     #[test]
     fn matches_blanket_plus_override() {
-        // warn,shoes=debug → shoes gets debug, everything else gets warn
-        let logger = logger_from(parse_directives("warn,shoes=debug"));
-        assert!(logger.matches(Level::Debug, "shoes::tcp"));
-        assert!(logger.matches(Level::Info, "shoes"));
+        // warn,blazecore=debug → blazecore gets debug, everything else gets warn
+        let logger = logger_from(parse_directives("warn,blazecore=debug"));
+        assert!(logger.matches(Level::Debug, "blazecore::tcp"));
+        assert!(logger.matches(Level::Info, "blazecore"));
         assert!(logger.matches(Level::Warn, "quinn"));
         assert!(!logger.matches(Level::Info, "quinn"));
         assert!(!logger.matches(Level::Debug, "rustls"));
@@ -489,13 +489,13 @@ mod tests {
 
     #[test]
     fn matches_longest_prefix_wins() {
-        // shoes=warn,shoes::tcp=debug → shoes::tcp gets debug, shoes gets warn
-        let logger = logger_from(parse_directives("shoes=warn,shoes::tcp=debug"));
-        assert!(logger.matches(Level::Debug, "shoes::tcp"));
-        assert!(logger.matches(Level::Debug, "shoes::tcp::handler"));
-        assert!(!logger.matches(Level::Debug, "shoes::config"));
-        assert!(logger.matches(Level::Warn, "shoes::config"));
-        assert!(!logger.matches(Level::Info, "shoes::config"));
+        // blazecore=warn,blazecore::tcp=debug → blazecore::tcp gets debug, blazecore gets warn
+        let logger = logger_from(parse_directives("blazecore=warn,blazecore::tcp=debug"));
+        assert!(logger.matches(Level::Debug, "blazecore::tcp"));
+        assert!(logger.matches(Level::Debug, "blazecore::tcp::handler"));
+        assert!(!logger.matches(Level::Debug, "blazecore::config"));
+        assert!(logger.matches(Level::Warn, "blazecore::config"));
+        assert!(!logger.matches(Level::Info, "blazecore::config"));
     }
 
     #[test]
@@ -504,14 +504,14 @@ mod tests {
             name: None,
             level: LevelFilter::Off,
         }]);
-        assert!(!logger.matches(Level::Error, "shoes"));
+        assert!(!logger.matches(Level::Error, "blazecore"));
         assert!(!logger.matches(Level::Error, "anything"));
     }
 
     #[test]
     fn matches_no_directives() {
         let logger = logger_from(vec![]);
-        assert!(!logger.matches(Level::Error, "shoes"));
+        assert!(!logger.matches(Level::Error, "blazecore"));
     }
 }
 #[cfg(test)]

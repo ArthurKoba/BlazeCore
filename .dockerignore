@@ -4,6 +4,9 @@
 !build.rs
 !src/
 !src/**
+!vendor/
+!vendor/awgtun/
+!vendor/awgtun/**
 !tests/support/
 !tests/support/**
 !LICENSE

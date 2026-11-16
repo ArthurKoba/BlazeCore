@@ -1,6 +1,6 @@
 ---
 title: "HTTP"
-description: "shoes http 配置。"
+description: "blazecore http 配置。"
 ---
 
 **完整示例：** [http_proxy_basic.yaml](/zh-cn/examples/http_proxy_basic/)。在部署之前调整地址和机密。

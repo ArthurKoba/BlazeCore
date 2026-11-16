@@ -10,7 +10,7 @@
 //! TCP-based protocols (tcp://, tls://, https://) support routing through
 //! proxy chains via the ProxyRuntimeProvider.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod bootstrap;
 mod builder;
 mod composite_resolver;
@@ -31,7 +31,7 @@ mod system;
 )]
 mod tendns_resolver;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use bootstrap::controlled as controlled_bootstrap;
 pub(crate) use builder::check_interception;
 pub use context::{DnsContext, FakeDnsResolver};
@@ -81,5 +81,5 @@ pub use builder::{
     build_dns_registry_reusing, build_dns_registry_with_limits,
 };
 pub use parsed::{IpStrategy, ParsedDnsUrl};
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use proxy_runtime::ProxyRuntimeProvider;

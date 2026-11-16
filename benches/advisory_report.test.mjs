@@ -250,7 +250,7 @@ test('CLI emits invalid status and no metrics for missing artifacts', t => {
 test('collector retains failed processes and raw diagnostics instead of dropping runs', t => {
   const { directory } = fixture(t);
   const output = path.join(directory, 'failed-collection');
-  // Node is deliberately not a Rust test executable or a Shoes server.
+  // Node is deliberately not a Rust test executable or a BlazeCore server.
   const result = spawnSync(process.execPath,
     ['benches/run_advisory.mjs', process.execPath, process.execPath, output], {
       encoding: 'utf8', timeout: 15000,

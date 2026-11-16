@@ -53,7 +53,7 @@ async fn command(path: &Path, args: &[&str]) -> std::process::Output {
     let path = path.to_owned();
     let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
     tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_shoes"))
+        Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["-t", "1"])
             .args(args)
             .arg(path)
@@ -133,7 +133,7 @@ async fn memory_sources_bootstrap_once_reuse_on_reload_and_require_network_after
     std::fs::remove_dir(dir.path().join("cache")).unwrap();
     let path = dir.path().join("config.yaml");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -191,7 +191,7 @@ async fn memory_refresh_replaces_rules_and_retains_them_on_unchanged_or_invalid_
     std::fs::remove_dir(dir.path().join("cache")).unwrap();
     let path = dir.path().join("config.yaml");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -228,7 +228,7 @@ async fn memory_refresh_survives_activation_failure_and_recovers_without_downloa
     std::fs::remove_dir(dir.path().join("cache")).unwrap();
     let path = dir.path().join("config.yaml");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -315,7 +315,7 @@ async fn cache_save_failures_do_not_block_startup_refresh_or_reload() {
         let dir = directory();
         let path = dir.path().join("config.yaml");
         let cache = dir.path().join("cache/rules.json");
-        let stage = dir.path().join("cache/rules.json.shoes-update.tmp");
+        let stage = dir.path().join("cache/rules.json.blazecore-update.tmp");
         let trap = dir.path().join("untouched");
         std::fs::write(&trap, b"untouched").unwrap();
         std::os::unix::fs::symlink(&trap, &stage).unwrap();
@@ -323,9 +323,10 @@ async fn cache_save_failures_do_not_block_startup_refresh_or_reload() {
             cached(&cache, MISS);
         }
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
-            .await
-            .unwrap();
+        let echo =
+            blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+                .await
+                .unwrap();
         let address = available_address();
         write_config(
             &path,
@@ -384,9 +385,10 @@ async fn lost_cache_lease_does_not_block_memory_updates_or_touch_replacement_fil
         let cache = root.join("rules.json");
         cached(&cache, MISS);
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
-            .await
-            .unwrap();
+        let echo =
+            blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+                .await
+                .unwrap();
         let address = available_address();
         write_config(
             &path,
@@ -414,7 +416,7 @@ async fn lost_cache_lease_does_not_block_memory_updates_or_touch_replacement_fil
         child.wait_for("Servers ready").await;
         blocked(address).await;
         assert_eq!(std::fs::read(&cache).unwrap(), b"replacement namespace");
-        assert!(!root.join("rules.json.shoes-update.tmp").exists());
+        assert!(!root.join("rules.json.blazecore-update.tmp").exists());
         child.signal(libc::SIGTERM);
         assert!(child.exit().await.success());
     }
@@ -442,7 +444,7 @@ async fn offline_checks_never_download_and_runtime_refetches_invalid_caches() {
     let output = command(&path, &["--dry-run"]).await;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("offline checks never download"));
-    let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["check", "-t", "1"])
         .arg(&path)
         .output()
@@ -493,7 +495,7 @@ async fn config_edits_during_bootstrap_survive_watch_rebuilds() {
     let dir = directory();
     let path = dir.path().join("config.yaml");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -536,7 +538,7 @@ async fn startup_creates_nested_caches_before_listeners_and_holds_the_lease() {
     value[1]["rules"][0]["path"] = serde_json::json!("missing/nested/cache/rules.json");
     std::fs::write(&path, value.to_string()).unwrap();
     let dry_run = command(&path, &["--dry-run"]).await;
-    let check = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let check = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["check", "-t", "1"])
         .arg(&path)
         .output()
@@ -584,7 +586,7 @@ async fn restrictive_umasks_require_explicit_cache_directory_setup() {
             "7d",
         );
         let start = || {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_shoes"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_blazecore"));
             command
                 .args(["-t", "1", "--no-reload"])
                 .arg(&path)
@@ -791,7 +793,7 @@ async fn reload_bootstrap_failure_retains_active_traffic_and_success_activates_o
     let dir = directory();
     let path = dir.path().join("config.yaml");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -857,9 +859,10 @@ async fn refresh_owns_reload_and_retains_noops_failures_and_existing_flows() {
         let cache = dir.path().join("cache/rules.json");
         cached(&cache, MISS);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
-            .await
-            .unwrap();
+        let echo =
+            blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+                .await
+                .unwrap();
         let address = available_address();
         write_config(
             &path,
@@ -893,7 +896,7 @@ async fn refresh_owns_reload_and_retains_noops_failures_and_existing_flows() {
         drop(pending);
         assert!(
             !dir.path()
-                .join("cache/rules.json.shoes-update.tmp")
+                .join("cache/rules.json.blazecore-update.tmp")
                 .exists()
         );
         let mut restarted = Process::start(&path, &["--no-reload"]);
@@ -910,7 +913,7 @@ async fn cache_edits_do_not_replace_retained_rules_but_yaml_remains_watched() {
     let path = dir.path().join("config.yaml");
     let cache = dir.path().join("cache/rules.json");
     cached(&cache, MISS);
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -968,7 +971,7 @@ async fn config_edits_cancel_inflight_refresh_without_publishing() {
     assert_eq!(std::fs::read(&cache).unwrap(), MISS);
     assert!(
         !dir.path()
-            .join("cache/rules.json.shoes-update.tmp")
+            .join("cache/rules.json.blazecore-update.tmp")
             .exists()
     );
     blocked(address).await;
@@ -996,7 +999,7 @@ async fn cancelled_bootstrap_releases_lease_and_recovers_staging() {
         let _ = first.exit().await;
         drop(pending);
         assert!(!dir.path().join("cache/rules.json").exists());
-        let stage = dir.path().join("cache/rules.json.shoes-update.tmp");
+        let stage = dir.path().join("cache/rules.json.blazecore-update.tmp");
         cached(&stage, b"abandoned stage");
         assert!(stage.exists());
         let mut recovered = Process::start(&path, &["--no-reload"]);
@@ -1051,9 +1054,10 @@ async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache()
         let path = dir.path().join("config.yaml");
         let mut cache = dir.path().join("cache/rules.json");
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
-            .await
-            .unwrap();
+        let echo =
+            blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+                .await
+                .unwrap();
         let (reservation, address) = crate::reserve_address();
         let mut value = write_config(
             &path,
@@ -1098,7 +1102,7 @@ async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache()
         assert_eq!(std::fs::read(&cache).unwrap(), BLOCK);
         assert!(
             !dir.path()
-                .join("cache/rules.json.shoes-update.tmp")
+                .join("cache/rules.json.blazecore-update.tmp")
                 .exists()
         );
         let installed = std::fs::metadata(&cache).unwrap();
@@ -1135,9 +1139,10 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
         let dir = directory();
         let path = dir.path().join("config.yaml");
         let cache = dir.path().join("cache/rules.json");
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
-            .await
-            .unwrap();
+        let echo =
+            blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+                .await
+                .unwrap();
         let (hit_reservation, hit) = crate::reserve_address();
         let (miss_reservation, miss) = crate::reserve_address();
         let mut value = vec![serde_json::json!({"global_settings": {"rule_cache_dir": "./cache"}})];
@@ -1173,7 +1178,7 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
         assert_eq!(std::fs::metadata(&cache).unwrap().mode() & 0o777, 0o600);
         assert!(
             !dir.path()
-                .join("cache/rules.json.shoes-update.tmp")
+                .join("cache/rules.json.blazecore-update.tmp")
                 .exists()
         );
         roundtrip(&mut TcpStream::connect(hit).await.unwrap()).await;

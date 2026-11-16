@@ -13,7 +13,7 @@ import time
 from build_version import check_version
 
 ROOT = Path(__file__).resolve().parents[1]
-PAYLOAD = b"shoes container smoke test\n"
+PAYLOAD = b"blazecore container smoke test\n"
 
 
 def docker(*args):
@@ -40,7 +40,7 @@ def check_notices(container):
     for path in notice_paths:
         relative = path.relative_to(ROOT)
         assert docker(
-            "exec", container, "cat", f"/usr/share/doc/shoes/{relative}"
+            "exec", container, "cat", f"/usr/share/doc/blazecore/{relative}"
         ) == path.read_bytes(), f"Incorrect notice: {relative}"
 
 
@@ -68,14 +68,14 @@ def smoke(image):
     check_version(["docker", "run", "--rm", image])
     tmp_root = Path.home() / "tmp"
     tmp_root.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="shoes-docker-", dir=tmp_root) as tmp:
+    with tempfile.TemporaryDirectory(prefix="blazecore-docker-", dir=tmp_root) as tmp:
         config_dir = Path(tmp)
         config_dir.chmod(0o755)
         config = config_dir / "config.yaml"
         config.write_text('- address: "0.0.0.0:1080"\n  protocol:\n    type: http\n')
         config.chmod(0o644)
-        mount = f"{config_dir}:/etc/shoes:ro"
-        docker("run", "--rm", "--volume", mount, image, "check", "/etc/shoes/config.yaml")
+        mount = f"{config_dir}:/etc/blazecore:ro"
+        docker("run", "--rm", "--volume", mount, image, "check", "/etc/blazecore/config.yaml")
 
         with http.server.ThreadingHTTPServer(("0.0.0.0", 0), Origin) as origin:
             origin_thread = threading.Thread(target=origin.serve_forever, daemon=True)

@@ -232,7 +232,7 @@ async fn serve(
         let resolver = resolver.clone();
         connections.spawn(async move {
             let _permit = permit;
-            let _ = crate::tun::handle_tcp_connection(
+            let _ = crate::routing::packet_tcp::handle_tcp_connection(
                 stream,
                 crate::address::NetLocation::from_ip_addr(target.ip(), target.port()),
                 selector,
@@ -288,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_accept_recovers_after_descriptor_exhaustion() -> io::Result<()> {
-        const CHILD: &str = "SHOES_REDIRECT_EXHAUSTION";
+        const CHILD: &str = "BLAZECORE_REDIRECT_EXHAUSTION";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "desktop::linux::ingress::tests::redirect_accept_recovers_after_descriptor_exhaustion", "--nocapture"])

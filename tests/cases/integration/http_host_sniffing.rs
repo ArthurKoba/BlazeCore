@@ -1,5 +1,5 @@
+use blazecore_test_support::{port_helper::PortHelper, test_fixture::start_blazecore_server};
 use serde_json::json;
-use shoes_test_support::{port_helper::PortHelper, test_fixture::start_shoes_server};
 use std::{io, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,8 +25,8 @@ async fn naive_tls_h2_wire_ingress_sniffs_http() -> io::Result<()> {
 }
 
 async fn wire_ingress_sniffs_http(protocol: &str) -> io::Result<()> {
-    use shoes_test_support::certs::generate_test_cert_files;
-    use shoes_test_support::process::start_singbox_server;
+    use blazecore_test_support::certs::generate_test_cert_files;
+    use blazecore_test_support::process::start_singbox_server;
 
     timeout(Duration::from_secs(30), async {
         const UUID: &str = "0d47df7e-d210-4b76-a03d-6d0f3c8ba3d9";
@@ -60,9 +60,9 @@ async fn wire_ingress_sniffs_http(protocol: &str) -> io::Result<()> {
                 json!({"type": "tuic", "uuid": UUID, "password": "pass"})
             };
         }
-        let (_server, _server_config) = start_shoes_server(&json!([server]).to_string())?;
+        let (_server, _server_config) = start_blazecore_server(&json!([server]).to_string())?;
         let (_client, _client_config) = if protocol == "naiveproxy" {
-            start_shoes_server(&json!([
+            start_blazecore_server(&json!([
                 {"client_group": "upstream", "client_chains": [{
                     "address": format!("127.0.0.1:{server_port}"),
                     "protocol": {"type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
@@ -132,7 +132,7 @@ async fn late_host_after_timeout_keeps_the_fallback_route() -> io::Result<()> {
                     {"mask": "192.0.2.9", "action": "allow", "override_address": format!("127.0.0.1:{}", fallback.local_addr()?.port())},
                 ],
             }]);
-            let (_process, _config) = start_shoes_server(&config.to_string())?;
+            let (_process, _config) = start_blazecore_server(&config.to_string())?;
             ports.wait_for_all_ports().await?;
             let partial = b"GET / HTTP/1.1\r\n";
             let tail = b"Host: late.invalid\r\n\r\nGET /later HTTP/1.1\r\nHost: late.invalid\r\n\r\n";
@@ -184,7 +184,7 @@ async fn http_upgrade_keeps_its_route_and_replays_opaque_traffic() -> io::Result
                     {"mask": "b.invalid", "action": "allow", "override_address": format!("127.0.0.1:{}", second.local_addr()?.port())},
                 ],
             }]);
-            let (_process, _config) = start_shoes_server(&config.to_string())?;
+            let (_process, _config) = start_blazecore_server(&config.to_string())?;
             ports.wait_for_all_ports().await?;
             let head = b"GET / HTTP/1.1\r\nHost: a.invalid\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n";
             let switching = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n";
@@ -251,7 +251,7 @@ async fn host_changes_stay_on_one_route_but_new_connections_are_rejudged() -> io
                 "sniff": true,
                 "rules": rules,
             }]);
-            let (_process, _config) = start_shoes_server(&config.to_string())?;
+            let (_process, _config) = start_blazecore_server(&config.to_string())?;
             ports.wait_for_all_ports().await?;
             for pipelined in [false, true] {
                 let first = request("a.invalid");
@@ -353,7 +353,7 @@ async fn forward_proxy_sniffs_rewritten_origin_form_without_changing_the_target(
             "sniff": true,
             "rules": [{"mask": "sniff.invalid", "action": "allow"}],
         }]);
-        let (_process, _config) = start_shoes_server(&config.to_string())?;
+        let (_process, _config) = start_blazecore_server(&config.to_string())?;
         ports.wait_for_all_ports().await?;
         let upstream = async {
             let (mut stream, _) = target.accept().await?;

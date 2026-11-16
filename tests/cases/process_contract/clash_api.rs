@@ -33,7 +33,7 @@ async fn controller_accept_recovers_after_descriptor_exhaustion() {
         .unwrap(),
     )
     .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_shoes"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blazecore"));
     command
         .args(["-t", "1", "--no-reload"])
         .arg(&config)
@@ -234,7 +234,7 @@ async fn egress(marker: u8) -> (SocketAddr, AbortOnDropHandle<()>) {
 
 async fn flow(entry: SocketAddr, marker: u8) -> TcpStream {
     let mut stream =
-        shoes_test_support::wireguard::connect(entry.port(), "192.0.2.100:80".parse().unwrap())
+        blazecore_test_support::wireguard::connect(entry.port(), "192.0.2.100:80".parse().unwrap())
             .await
             .unwrap();
     check_flow(&mut stream, marker).await;
@@ -383,7 +383,7 @@ async fn url_test_routes_without_controller_and_can_be_removed_on_reload() {
     let mut process = fixture.start().await;
     timeout(Duration::from_secs(5), async {
         loop {
-            let result = shoes_test_support::wireguard::connect(
+            let result = blazecore_test_support::wireguard::connect(
                 fixture.entry.port(),
                 "192.0.2.100:80".parse().unwrap(),
             )
@@ -416,7 +416,7 @@ async fn failed_activation_restores_control_generation_and_selection() {
     let mut process = fixture.start().await;
     let mut old = flow(fixture.entry, b'E').await;
     let generation = api(fixture.api, "GET", "/connections", Value::Null).await.1["connections"][0]
-        ["shoesGeneration"]
+        ["blazecoreGeneration"]
         .clone();
     let live = fixture.config.clone();
     fixture.outbound_mut()["default"] = json!("west");
@@ -439,7 +439,7 @@ async fn failed_activation_restores_control_generation_and_selection() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|flow| flow["shoesGeneration"] == generation)
+            .all(|flow| flow["blazecoreGeneration"] == generation)
     );
     drop(std::net::TcpListener::bind(partial).unwrap());
     fixture.select("west").await;
@@ -534,8 +534,8 @@ async fn selectors_change_real_traffic_and_restore_after_restart() {
         .find(|entry| entry["id"] == before_reload["id"])
         .unwrap();
     assert_eq!(
-        retained["shoesGeneration"],
-        before_reload["shoesGeneration"]
+        retained["blazecoreGeneration"],
+        before_reload["blazecoreGeneration"]
     );
     let reopened_port = reopened.local_addr().unwrap().port().to_string();
     let after_reload = connections
@@ -543,8 +543,8 @@ async fn selectors_change_real_traffic_and_restore_after_restart() {
         .find(|entry| entry["metadata"]["sourcePort"] == reopened_port)
         .unwrap();
     assert!(
-        after_reload["shoesGeneration"].as_u64().unwrap()
-            > before_reload["shoesGeneration"].as_u64().unwrap()
+        after_reload["blazecoreGeneration"].as_u64().unwrap()
+            > before_reload["blazecoreGeneration"].as_u64().unwrap()
     );
     let retained_id = before_reload["id"].as_str().unwrap();
     assert_eq!(
@@ -664,7 +664,7 @@ async fn chain_choices_route_probe_and_restore_as_whole_paths() {
         .iter()
         .find(|connection| connection["metadata"]["sourcePort"] == retained_port)
         .unwrap();
-    let generation = before["shoesGeneration"].as_u64().unwrap();
+    let generation = before["blazecoreGeneration"].as_u64().unwrap();
     let live = fixture.config.clone();
     fixture.outbound_mut()["client_chains"][1]["name"] = json!("via-west-candidate");
     let partial = available_address();
@@ -690,7 +690,10 @@ async fn chain_choices_route_probe_and_restore_as_whole_paths() {
             .iter()
             .find(|connection| connection["metadata"]["sourcePort"] == port)
             .unwrap();
-        assert_eq!(connection["shoesGeneration"].as_u64().unwrap(), generation);
+        assert_eq!(
+            connection["blazecoreGeneration"].as_u64().unwrap(),
+            generation
+        );
         assert_eq!(
             connection["chains"],
             json!(["west", "prefix-client", "prefix", "outbound"])
@@ -729,7 +732,7 @@ async fn chain_choices_route_probe_and_restore_as_whole_paths() {
     process.wait_for("Servers ready").await;
     let mut failed = timeout(
         Duration::from_secs(3),
-        shoes_test_support::wireguard::connect(
+        blazecore_test_support::wireguard::connect(
             fixture.entry.port(),
             "192.0.2.100:80".parse().unwrap(),
         ),
@@ -772,7 +775,7 @@ async fn chain_choices_route_probe_and_restore_as_whole_paths() {
 
 #[tokio::test]
 async fn rule_level_chains_rotate_udp_payloads_over_only_eligible_paths() {
-    use shoes_test_support::{
+    use blazecore_test_support::{
         socks5::Socks5UdpAssociation, test_servers::start_udp_echo_server_with_suffix,
     };
     timeout(Duration::from_secs(30), async {
@@ -844,7 +847,7 @@ async fn rule_level_chains_rotate_udp_payloads_over_only_eligible_paths() {
 
 #[tokio::test]
 async fn variable_length_udp_choices_pin_associations_and_fail_closed() {
-    use shoes_test_support::{
+    use blazecore_test_support::{
         socks5::Socks5UdpAssociation, test_servers::start_udp_response_server,
     };
     use std::sync::{Arc, Mutex};
@@ -924,7 +927,7 @@ async fn variable_length_udp_choices_pin_associations_and_fail_closed() {
     assert!(
         rejected
             .send_to_with_timeout(
-                shoes_test_support::socks5::SocksDestination::Ip(target),
+                blazecore_test_support::socks5::SocksDestination::Ip(target),
                 b"fail-closed",
                 Duration::from_millis(300),
             )
@@ -1339,7 +1342,7 @@ async fn defaults_follow_config_without_cache_writes_and_controller_changes_reje
 
 #[tokio::test]
 async fn udp_payload_totals_and_destination_cancellation_are_isolated() {
-    use shoes_test_support::{
+    use blazecore_test_support::{
         socks5::Socks5UdpAssociation, test_servers::start_udp_echo_server_with_suffix,
     };
     let mut fixture = Fixture::new().await;
@@ -1612,12 +1615,12 @@ async fn failed_save_keeps_routing_and_streams_real_logs_in_both_formats() {
 
 #[tokio::test]
 async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream() {
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
     let destination = SocketAddr::from(([127, 0, 0, 1], echo.local_addr().port()));
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let vless = json!({"type":"vless", "user_id":shoes_test_support::test_fixture::TEST_UUID});
+    let vless = json!({"type":"vless", "user_id":blazecore_test_support::test_fixture::TEST_UUID});
     let mut mux = vless.clone();
     mux["h2mux"] = json!({});
     struct ProtocolCase {
@@ -1766,7 +1769,7 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         for _ in 0..2 {
             let mut stream = timeout(
                 Duration::from_secs(5),
-                shoes_test_support::wireguard::connect(entry.port(), destination),
+                blazecore_test_support::wireguard::connect(entry.port(), destination),
             )
             .await
             .unwrap()
@@ -1864,13 +1867,13 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             .await
             .unwrap();
             let baseline = api(controller, "GET", "/connections", Value::Null).await.1;
-            let udp_peer = shoes_test_support::test_servers::start_udp_echo_server_with_suffix(
+            let udp_peer = blazecore_test_support::test_servers::start_udp_echo_server_with_suffix(
                 "0.0.0.0", 0, b"",
             )
             .await
             .unwrap();
             let destination = SocketAddr::from(([127, 0, 0, 1], udp_peer.local_addr().port()));
-            let udp = shoes_test_support::socks5::Socks5UdpAssociation::connect(
+            let udp = blazecore_test_support::socks5::Socks5UdpAssociation::connect(
                 "127.0.0.1",
                 entry.port(),
             )

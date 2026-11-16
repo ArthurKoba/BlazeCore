@@ -56,7 +56,7 @@ rules below still apply.
 All runtime remote sources use compiled rules retained in memory, including when
 disk caching is enabled. Reloads reuse sources whose URL and decoding options
 are unchanged; runtime compilation never falls back to cache files.
-Omit `global_settings.rule_cache_dir` to disable persistence. shoes downloads required sources
+Omit `global_settings.rule_cache_dir` to disable persistence. blazecore downloads required sources
 before starting listeners. Periodic refresh still applies;
 failed downloads or rejected candidates leave the active rules unchanged. No
 cache, lock, staging, or temporary files are created. Download buffers are released
@@ -73,23 +73,23 @@ older cached rules or require network access.
 Use persistent caching on routers that must restart while the origin is unavailable.
 Its value is relative to the declaring file and fixed for the process lifetime:
 adding, changing, or removing it requires a restart, even without remote sources.
-Remote `path` is optional: when omitted, shoes generates a stable filename from
+Remote `path` is optional: when omitted, blazecore generates a stable filename from
 the URL and decoding options. Explicit remote paths require `rule_cache_dir` and
 must be direct children of that directory. Configuration, local
 rule sources (including aliases), PEMs, sockets, and other state must be outside
 it. ACME state directories cannot contain or be contained by the cache directory.
-On Linux, `/run/shoes` is reserved for managed-TUN ownership and recovery files;
-use a separate cache directory, such as `/run/shoes/rule-cache`, instead.
+On Linux, `/run/blazecore` is reserved for managed-TUN ownership and recovery files;
+use a separate cache directory, such as `/run/blazecore/rule-cache`, instead.
 The directory need not be owned by the running user: read, write, and search access
 may come from owner permissions, group permissions, or ACLs. World-writable cache
 directories are rejected. Trust the directory owner and anyone able to write to
 it or its parents: they can remove or replace entries, including rolling back
-previously saved rules. Use a separate cache directory for each Shoes user account.
+previously saved rules. Use a separate cache directory for each BlazeCore user account.
 Cache files and sidecars must still belong to the running user. Cache files must
 be regular, singly linked, not group- or world-writable, and have no setuid, setgid,
 or sticky mode bits. Lease acquisition and cache I/O reject symlinks in any path
-component and `..` traversal. `owner.lock`, `.shoes-update.lock`, and
-`.shoes-update.tmp` sidecars are reserved. The daemon holds an exclusive directory
+component and `..` traversal. `owner.lock`, `.blazecore-update.lock`, and
+`.blazecore-update.tmp` sidecars are reserved. The daemon holds an exclusive directory
 lease; another daemon cannot use the same directory concurrently.
 Replacing the directory or `owner.lock` invalidates the lease; subsequent runtime
 cache reads and writes are rejected until restart, without acquiring a replacement
@@ -156,7 +156,7 @@ Earlier completed saves remain if a later download, configuration check, or acti
 per-file repair, not a multi-file disk transaction or a promise of activation.
 
 The process refreshes due sources serially, with 10% jitter and capped exponential
-failure backoff. Downloaded sources pass shoes' actual decoders, compilation budgets,
+failure backoff. Downloaded sources pass blazecore' actual decoders, compilation budgets,
 and validation against the active configuration snapshot before replacing retained
 rules. Persistent and nonpersistent sources use this same validation path.
 The initial due time is based on a restored cache's mtime or the initial download

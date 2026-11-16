@@ -1,5 +1,4 @@
 use base64::engine::{Engine as _, general_purpose::STANDARD};
-use common::test_fixture::{ProxyTestFixture, ShadowsocksCipher};
 /// Integration tests for Shadowsocks protocol
 ///
 /// Tests Shadowsocks server/client with different ciphers:
@@ -7,7 +6,8 @@ use common::test_fixture::{ProxyTestFixture, ShadowsocksCipher};
 /// - 2022 ciphers: 2022-blake3-aes-256-gcm, 2022-blake3-aes-128-gcm, 2022-blake3-chacha20-poly1305
 ///
 /// Tests interoperability with sing-box
-use shoes_test_support as common;
+use blazecore_test_support as common;
+use common::test_fixture::{ProxyTestFixture, ShadowsocksCipher};
 
 const TEST_PASSWORD: &str = "test-shadowsocks-password-1234";
 
@@ -17,33 +17,33 @@ fn generate_2022_key(cipher: &ShadowsocksCipher) -> String {
     STANDARD.encode(&key_bytes)
 }
 
-// Shadowsocks Server Tests (shoes as server, sing-box as client)
+// Shadowsocks Server Tests (blazecore as server, sing-box as client)
 
 // AEAD Ciphers
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_server_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_server_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .test_local_http_hostname(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_server_aes128gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_server_aes128gcm() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_server_chacha20() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_server_chacha20() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .test_local_http(1024)
         .await
 }
@@ -51,64 +51,67 @@ async fn test_shoes_shadowsocks_server_chacha20() -> Result<(), Box<dyn std::err
 // 2022 BLAKE3 Ciphers
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_server_2022_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_server_2022_aes256gcm() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3Aes256Gcm;
     let key = generate_2022_key(&cipher);
     ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_server_2022_aes128gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_server_2022_aes128gcm() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3Aes128Gcm;
     let key = generate_2022_key(&cipher);
     ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_server_2022_chacha20() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_server_2022_chacha20() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3ChaCha20Poly1305;
     let key = generate_2022_key(&cipher);
     ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .test_local_http(1024)
         .await
 }
 
-// Shadowsocks Client Tests (shoes as client, sing-box as server)
+// Shadowsocks Client Tests (blazecore as client, sing-box as server)
 
 // AEAD Ciphers
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_client_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_client_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_singbox_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .test_local_http_hostname(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_client_aes128gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_client_aes128gcm() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_client(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
         .with_singbox_shadowsocks_server(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_client_chacha20() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_client_chacha20() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .with_singbox_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .test_local_http(1024)
         .await
@@ -117,68 +120,71 @@ async fn test_shoes_shadowsocks_client_chacha20() -> Result<(), Box<dyn std::err
 // 2022 BLAKE3 Ciphers
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_client_2022_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_client_2022_aes256gcm() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3Aes256Gcm;
     let key = generate_2022_key(&cipher);
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(cipher.clone(), &key)
+        .with_blazecore_shadowsocks_client(cipher.clone(), &key)
         .with_singbox_shadowsocks_server(cipher, &key)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_client_2022_aes128gcm() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_client_2022_aes128gcm() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3Aes128Gcm;
     let key = generate_2022_key(&cipher);
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(cipher.clone(), &key)
+        .with_blazecore_shadowsocks_client(cipher.clone(), &key)
         .with_singbox_shadowsocks_server(cipher, &key)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_client_2022_chacha20() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_client_2022_chacha20() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3ChaCha20Poly1305;
     let key = generate_2022_key(&cipher);
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(cipher.clone(), &key)
+        .with_blazecore_shadowsocks_client(cipher.clone(), &key)
         .with_singbox_shadowsocks_server(cipher, &key)
         .test_local_http(1024)
         .await
 }
 
-// Shadowsocks to Shadowsocks Tests (shoes client -> shoes server)
+// Shadowsocks to Shadowsocks Tests (blazecore client -> blazecore server)
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_to_shadowsocks_aes256gcm() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_shadowsocks_to_shadowsocks_aes256gcm()
+-> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_to_shadowsocks_chacha20() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_shadowsocks_to_shadowsocks_chacha20()
+-> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .test_local_http(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_to_shadowsocks_2022_aes256gcm()
+async fn test_blazecore_shadowsocks_to_shadowsocks_2022_aes256gcm()
 -> Result<(), Box<dyn std::error::Error>> {
     let cipher = ShadowsocksCipher::Blake3Aes256Gcm;
     let key = generate_2022_key(&cipher);
     ProxyTestFixture::new()
-        .with_shoes_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_client(cipher.clone(), &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .test_local_http(1024)
         .await
 }
@@ -186,10 +192,10 @@ async fn test_shoes_shadowsocks_to_shadowsocks_2022_aes256gcm()
 // Shadowsocks with Local Servers
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_with_local_http() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_with_local_http() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .with_local_http_server()
         .build()
         .await?;
@@ -200,10 +206,10 @@ async fn test_shoes_shadowsocks_with_local_http() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test]
-async fn test_shoes_shadowsocks_with_local_https() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_with_local_https() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -223,10 +229,10 @@ async fn test_shoes_shadowsocks_with_local_https() -> Result<(), Box<dyn std::er
 
 /// Test with minimal payload (1 byte) - tests edge case handling
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_http_1_byte() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_local_http_1_byte() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_http_server()
         .build()
         .await?;
@@ -238,10 +244,10 @@ async fn test_shoes_shadowsocks_local_http_1_byte() -> Result<(), Box<dyn std::e
 
 /// Test with large payload (100KB) over HTTP
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_http_100kb() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_local_http_100kb() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_http_server()
         .build()
         .await?;
@@ -253,10 +259,10 @@ async fn test_shoes_shadowsocks_local_http_100kb() -> Result<(), Box<dyn std::er
 
 /// Test with large payload (200KB) over HTTP - beyond typical buffer sizes
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_http_200kb() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_local_http_200kb() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .with_local_http_server()
         .build()
         .await?;
@@ -268,11 +274,11 @@ async fn test_shoes_shadowsocks_local_http_200kb() -> Result<(), Box<dyn std::er
 
 /// Test with minimal payload (1 byte) over HTTPS/TLS 1.3
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_https_tls13_1_byte() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_shadowsocks_local_https_tls13_1_byte()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -284,11 +290,11 @@ async fn test_shoes_shadowsocks_local_https_tls13_1_byte() -> Result<(), Box<dyn
 
 /// Test with large payload (100KB) over HTTPS/TLS 1.3
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_https_tls13_100kb() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_shadowsocks_local_https_tls13_100kb()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -300,11 +306,11 @@ async fn test_shoes_shadowsocks_local_https_tls13_100kb() -> Result<(), Box<dyn 
 
 /// Test with large payload (200KB) over HTTPS/TLS 1.3
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_https_tls13_200kb() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_shadowsocks_local_https_tls13_200kb()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -316,11 +322,11 @@ async fn test_shoes_shadowsocks_local_https_tls13_200kb() -> Result<(), Box<dyn 
 
 /// Test with HTTPS/TLS 1.2 - different TLS version handling
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_https_tls12_small() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_shadowsocks_local_https_tls12_small()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_https_tls12_server()
         .build()
         .await?;
@@ -332,11 +338,11 @@ async fn test_shoes_shadowsocks_local_https_tls12_small() -> Result<(), Box<dyn 
 
 /// Test with HTTPS/TLS 1.2 large payload
 #[tokio::test]
-async fn test_shoes_shadowsocks_local_https_tls12_large() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_shadowsocks_local_https_tls12_large()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_https_tls12_server()
         .build()
         .await?;
@@ -350,12 +356,12 @@ async fn test_shoes_shadowsocks_local_https_tls12_large() -> Result<(), Box<dyn 
 
 /// Test 2022-blake3-aes-256-gcm with 1 byte payload
 #[tokio::test]
-async fn test_shoes_shadowsocks_2022_aes256_1_byte() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_2022_aes256_1_byte() -> Result<(), Box<dyn std::error::Error>> {
     let cipher = ShadowsocksCipher::Blake3Aes256Gcm;
     let key = generate_2022_key(&cipher);
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .with_local_http_server()
         .build()
         .await?;
@@ -367,12 +373,12 @@ async fn test_shoes_shadowsocks_2022_aes256_1_byte() -> Result<(), Box<dyn std::
 
 /// Test 2022-blake3-aes-256-gcm with 200KB payload
 #[tokio::test]
-async fn test_shoes_shadowsocks_2022_aes256_200kb() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_2022_aes256_200kb() -> Result<(), Box<dyn std::error::Error>> {
     let cipher = ShadowsocksCipher::Blake3Aes256Gcm;
     let key = generate_2022_key(&cipher);
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .with_local_http_server()
         .build()
         .await?;
@@ -384,12 +390,13 @@ async fn test_shoes_shadowsocks_2022_aes256_200kb() -> Result<(), Box<dyn std::e
 
 /// Test 2022-blake3-chacha20-poly1305 with 1 byte payload
 #[tokio::test]
-async fn test_shoes_shadowsocks_2022_chacha20_1_byte() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_2022_chacha20_1_byte() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3ChaCha20Poly1305;
     let key = generate_2022_key(&cipher);
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .with_local_http_server()
         .build()
         .await?;
@@ -401,12 +408,13 @@ async fn test_shoes_shadowsocks_2022_chacha20_1_byte() -> Result<(), Box<dyn std
 
 /// Test 2022-blake3-chacha20-poly1305 with 200KB payload
 #[tokio::test]
-async fn test_shoes_shadowsocks_2022_chacha20_200kb() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_2022_chacha20_200kb() -> Result<(), Box<dyn std::error::Error>>
+{
     let cipher = ShadowsocksCipher::Blake3ChaCha20Poly1305;
     let key = generate_2022_key(&cipher);
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(cipher.clone(), &key)
-        .with_shoes_shadowsocks_server(cipher, &key)
+        .with_blazecore_shadowsocks_server(cipher, &key)
         .with_local_http_server()
         .build()
         .await?;
@@ -420,10 +428,10 @@ async fn test_shoes_shadowsocks_2022_chacha20_200kb() -> Result<(), Box<dyn std:
 
 /// Test various power-of-2 sizes over HTTP
 #[tokio::test]
-async fn test_shoes_shadowsocks_power_of_2_sizes() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_power_of_2_sizes() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_http_server()
         .build()
         .await?;
@@ -442,10 +450,11 @@ async fn test_shoes_shadowsocks_power_of_2_sizes() -> Result<(), Box<dyn std::er
 
 /// Test sizes around common buffer boundaries (e.g., 16KB block size)
 #[tokio::test]
-async fn test_shoes_shadowsocks_buffer_boundary_sizes() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowsocks_buffer_boundary_sizes() -> Result<(), Box<dyn std::error::Error>>
+{
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowsocks_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
-        .with_shoes_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_shadowsocks_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .with_local_http_server()
         .build()
         .await?;

@@ -1,5 +1,5 @@
 [build.env]
-passthrough = ["SHOES_RELEASE_TAG", "SHOES_BUILD_REVISION"]
+passthrough = ["BLAZECORE_RELEASE_TAG", "BLAZECORE_BUILD_REVISION"]
 
 # cross 0.2.5 images, shared by compilation and packaged-binary smoke tests.
 [target.x86_64-unknown-linux-musl]

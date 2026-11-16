@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use blazecore_test_support::certs::generate_test_cert_files;
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::socks5::{Socks5UdpAssociation, SocksDestination, encode_udp_datagram};
+use blazecore_test_support::test_fixture::{start_blazecore_server, start_singbox_server};
+use blazecore_test_support::test_servers::start_udp_echo_server_with_suffix;
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use serde_json::json;
-use shoes_test_support::certs::generate_test_cert_files;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::socks5::{Socks5UdpAssociation, SocksDestination, encode_udp_datagram};
-use shoes_test_support::test_fixture::{start_shoes_server, start_singbox_server};
-use shoes_test_support::test_servers::start_udp_echo_server_with_suffix;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
@@ -120,7 +120,7 @@ async fn udp_case(protocol: &str) -> Result<()> {
         {"address":format!("0.0.0.0:{shared_port}"), "protocol":{"type":"socks"},
          "dns":{"servers":"shared"}, "rules":rules}
     ]);
-    let (_shoes, _config) = start_shoes_server(&config.to_string())?;
+    let (_blazecore, _config) = start_blazecore_server(&config.to_string())?;
     let mut client_port = ingress_port;
     let mut client_guard = None;
     if protocol != "native" {
@@ -329,7 +329,7 @@ async fn port_53_interception_does_not_probe_or_forward_non_dns() -> Result<()> 
                     {"mask":"0.0.0.0/0", "action":"allow", "override_address":format!("127.0.0.1:{echo_port}")}
                 ]
             }]);
-            let (_process, _config) = start_shoes_server(&config.to_string())?;
+            let (_process, _config) = start_blazecore_server(&config.to_string())?;
             ports.wait_for_all_ports().await?;
             let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
             super::plain_tcp_relay::request_to(&mut tcp, "socks", "127.0.0.1:53".parse()?, &payload).await?;

@@ -185,7 +185,12 @@ class ReleaseNoticesTests(unittest.TestCase):
                 (NOTICES.ROOT / "licenses" / bundled).read_bytes(),
             )
         bundle = (NOTICES.ROOT / "licenses/dependencies.txt").read_text()
+        self.assertEqual(
+            (NOTICES.ROOT / "vendor/awgtun/LICENSE.md").read_bytes(),
+            (NOTICES.ROOT / "licenses/awgtun-BSD-3-Clause.txt").read_bytes(),
+        )
         original_notices = {
+            "awgtun": ["LICENSE.md"],
             "curve25519-dalek": ["LICENSE"], "x25519-dalek": ["LICENSE"],
             "ip_network": ["LICENSE"], "ip_network_table": ["LICENSE"],
             "aws-lc-sys": ["LICENSE"], "aws-lc-rs": ["LICENSE"],
@@ -206,6 +211,12 @@ class ReleaseNoticesTests(unittest.TestCase):
                 self.assertTrue(entry in bundle, f"Missing {entry.strip()}")
             for notice in original_notices.get(package["name"], []):
                 source_license = Path(package["manifest_path"]).parent / notice
+                if package["name"] == "curve25519-dalek" and package["version"] == "4.1.3":
+                    self.assertEqual(
+                        source_license.read_bytes(),
+                        (NOTICES.ROOT / "licenses/curve25519-dalek-4.1.3-BSD-3-Clause.txt").read_bytes(),
+                    )
+                    continue
                 self.assertTrue(
                     source_license.read_text().strip() in bundle,
                     f"Missing original {notice} for {package['name']}",
@@ -215,6 +226,8 @@ class ReleaseNoticesTests(unittest.TestCase):
         expected = NOTICES.expected_notices()
         self.assertTrue({
             "LICENSE", "licenses/musl-1.2.5.txt",
+            "licenses/awgtun-BSD-3-Clause.txt",
+            "licenses/curve25519-dalek-4.1.3-BSD-3-Clause.txt",
             "licenses/rust-1.99.1-COPYRIGHT-library.html",
             "licenses/rust-1.99.1-compiler-builtins.txt",
             "licenses/rust-1.99.1-sysroot-supplement.txt",

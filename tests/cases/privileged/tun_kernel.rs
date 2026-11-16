@@ -7,10 +7,10 @@ mod offload_failure;
 #[path = "tun_kernel/clash_api.rs"]
 mod clash_api;
 
-use shoes_test_support::test_fixture::{
-    ProcessGuard, RouteGuard, add_route_via_device, start_shoes_server_with_sudo,
+use blazecore_test_support::test_fixture::{
+    ProcessGuard, RouteGuard, add_route_via_device, start_blazecore_server_with_sudo,
 };
-use shoes_test_support::test_servers::{
+use blazecore_test_support::test_servers::{
     start_tcp_stream_echo_server, start_udp_echo_server_with_suffix,
 };
 use std::io;
@@ -59,8 +59,8 @@ impl KernelTun {
         Self::start_with(ipv6, Some(offload), 1500, 4096, |config| {
             let file = tempfile::NamedTempFile::new()?;
             std::fs::write(file.path(), config)?;
-            let process = shoes_test_support::process::spawn_privileged_process(
-                std::path::Path::new(env!("CARGO_BIN_EXE_shoes")),
+            let process = blazecore_test_support::process::spawn_privileged_process(
+                std::path::Path::new(env!("CARGO_BIN_EXE_blazecore")),
                 "reloadable-tun",
                 |command| {
                     command.args(["-t", "2"]).arg(file.path());
@@ -82,7 +82,7 @@ impl KernelTun {
             offload,
             mtu,
             tcp_buffer_size,
-            start_shoes_server_with_sudo,
+            start_blazecore_server_with_sudo,
         )
         .await
     }

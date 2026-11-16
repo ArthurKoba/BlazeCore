@@ -2,19 +2,19 @@
 //!
 //! Source and resolved records are distinct despite sharing their settings layout.
 //! ```compile_fail
-//! use shoes::config::{ClientConfig, resolved::ResolvedClientConfig};
+//! use blazecore::config::{ClientConfig, resolved::ResolvedClientConfig};
 //! let source: ClientConfig = ResolvedClientConfig::default();
 //! ```
 //!
 //! Resolved output cannot be parsed as configuration.
 //! ```compile_fail
-//! use shoes::config::resolved::ResolvedClientConfig;
+//! use blazecore::config::resolved::ResolvedClientConfig;
 //! let _: ResolvedClientConfig = serde_yaml::from_str("{}").unwrap();
 //! ```
 //!
 //! Carrier routes cannot reintroduce source syntax through a resolved client.
 //! ```compile_fail
-//! use shoes::config::{ClientChain, resolved::ResolvedWireguardClientConfig};
+//! use blazecore::config::{ClientChain, resolved::ResolvedWireguardClientConfig};
 //! fn replace_carrier(client: &mut ResolvedWireguardClientConfig, source: ClientChain) {
 //!     client.peer_client_chain = Some(source);
 //! }
@@ -22,7 +22,7 @@
 
 //! Source routes cannot contain resolved choices.
 //! ```compile_fail
-//! use shoes::config::{ClientChainHop, resolved::ResolvedClientChoice};
+//! use blazecore::config::{ClientChainHop, resolved::ResolvedClientChoice};
 //! fn source(choice: ResolvedClientChoice) -> ClientChainHop {
 //!     ClientChainHop::Choice(Box::new(choice))
 //! }
@@ -30,7 +30,7 @@
 //!
 //! Executable routes cannot contain source chains.
 //! ```compile_fail
-//! use shoes::config::{ClientChain, resolved::ResolvedClientChain};
+//! use blazecore::config::{ClientChain, resolved::ResolvedClientChain};
 //! fn execute(_: ResolvedClientChain) {}
 //! execute(ClientChain::default());
 //! ```
@@ -38,8 +38,8 @@
 //! Valid counterparts verify imports and field access independently of the
 //! rejection tests, which cannot match diagnostic codes on stable Rust.
 //! ```no_run
-//! use shoes::config::{ClientChain, ClientChainHop, ClientConfig, ConfigSelection};
-//! use shoes::config::resolved::{
+//! use blazecore::config::{ClientChain, ClientChainHop, ClientConfig, ConfigSelection};
+//! use blazecore::config::resolved::{
 //!     ResolvedClientChain, ResolvedClientChoice, ResolvedClientConfig,
 //!     ResolvedClientHop, ResolvedWireguardClientConfig,
 //! };

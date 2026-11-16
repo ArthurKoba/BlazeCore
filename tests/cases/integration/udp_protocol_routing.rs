@@ -1,10 +1,10 @@
-use serde_json::json;
-use shoes_test_support::certs::generate_test_cert_files;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::socks5::{
+use blazecore_test_support::certs::generate_test_cert_files;
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::socks5::{
     Socks5UdpAssociation, SocksDestination, decode_udp_datagram, encode_udp_datagram,
 };
-use shoes_test_support::test_fixture::{start_shoes_server, start_singbox_server};
+use blazecore_test_support::test_fixture::{start_blazecore_server, start_singbox_server};
+use serde_json::json;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -66,7 +66,7 @@ async fn exchange(
 async fn check_protocol_routes(carrier: Carrier, fixed: bool) -> TestResult {
     timeout(Duration::from_secs(30), async {
         let mut ports = PortHelper::new();
-        let (_, shoes_port) = ports.get_localhost_listener_port();
+        let (_, blazecore_port) = ports.get_localhost_listener_port();
         let (_, socks_port) = ports.get_localhost_listener_port();
         let requested = UdpSocket::bind("0.0.0.0:0").await?;
         let routed = UdpSocket::bind("0.0.0.0:0").await?;
@@ -85,8 +85,8 @@ async fn check_protocol_routes(carrier: Carrier, fixed: bool) -> TestResult {
                 }),
             ),
         };
-        let shoes_config = json!([{
-            "address": format!("0.0.0.0:{shoes_port}"),
+        let blazecore_config = json!([{
+            "address": format!("0.0.0.0:{blazecore_port}"),
             "protocol": {
                 "type": "tls",
                 "tls_targets": {"test.local": {
@@ -106,7 +106,7 @@ async fn check_protocol_routes(carrier: Carrier, fixed: bool) -> TestResult {
         }]);
         outbound["tag"] = json!("proxy");
         outbound["server"] = json!("127.0.0.1");
-        outbound["server_port"] = json!(shoes_port);
+        outbound["server_port"] = json!(blazecore_port);
         outbound["tls"] = json!({"enabled": true, "insecure": true, "server_name": "test.local"});
         let singbox_config = json!({
             "log": {"level": "warn"},
@@ -115,7 +115,7 @@ async fn check_protocol_routes(carrier: Carrier, fixed: bool) -> TestResult {
             // udp_connect selects fixed-target UoT/h2mux rather than packet-address mode.
             "route": {"rules": [{"action": "route", "outbound": "proxy", "udp_connect": fixed}]}
         });
-        let (_shoes, _shoes_config) = start_shoes_server(&shoes_config.to_string())?;
+        let (_blazecore, _blazecore_config) = start_blazecore_server(&blazecore_config.to_string())?;
         let (_singbox, _singbox_config) = start_singbox_server(&singbox_config.to_string())?;
         ports.wait_for_all_ports().await?;
 

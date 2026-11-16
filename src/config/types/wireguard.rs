@@ -2,14 +2,14 @@ use crate::config::resolved::{
     ResolvedClientChain, ResolvedDnsConfig, ResolvedRuleConfig, ResolvedServerConfig,
     ResolvedWireguardClientConfig, ResolvedWireguardServerConfig,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::HashSet;
 use std::{fmt, io, net::SocketAddr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
-use super::{ClientChain, tun::TunResourceLimits};
+use super::{ClientChain, amnezia::AmneziaConfig, tun::TunResourceLimits};
 use crate::option_util::NoneOrSome;
 
 #[derive(Clone)]
@@ -84,6 +84,8 @@ pub struct WireguardDeviceConfig {
     pub inbound: Option<WireguardInbound>,
     #[serde(default)]
     pub resource_limits: TunResourceLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amnezia: Option<AmneziaConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -107,6 +109,12 @@ pub struct WireguardClientRecord<C> {
     pub resource_limits: TunResourceLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_client_chain: Option<C>,
+    #[serde(
+        default,
+        deserialize_with = "super::amnezia::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amnezia: Option<AmneziaConfig>,
 }
 
 pub type WireguardClientConfig = WireguardClientRecord<ClientChain>;
@@ -130,6 +138,12 @@ pub struct WireguardServerRecord<C> {
     pub bind_interface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_client_chain: Option<C>,
+    #[serde(
+        default,
+        deserialize_with = "super::amnezia::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amnezia: Option<AmneziaConfig>,
 }
 
 pub type WireguardServerConfig = WireguardServerRecord<ClientChain>;
@@ -180,12 +194,13 @@ impl ResolvedWireguardClientConfig {
             mtu: self.mtu,
             inbound: None,
             resource_limits: self.resource_limits.clone(),
+            amnezia: self.amnezia.clone(),
         }
     }
 }
 
 impl<C> WireguardServerRecord<C> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn server_id(&self) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -251,7 +266,8 @@ impl<C> WireguardServerRecord<C> {
             resource_limits: &self.resource_limits,
             empty_rules: rules_empty,
         }
-        .validate()
+        .validate()?;
+        super::amnezia::validate_optional(self.amnezia.as_ref(), self.mtu)
     }
 }
 
@@ -277,6 +293,7 @@ impl ResolvedWireguardServerConfig {
                 dns: server.dns.clone(),
             }),
             resource_limits: self.resource_limits.clone(),
+            amnezia: self.amnezia.clone(),
         })
     }
 }
@@ -290,7 +307,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 impl WireguardDeviceConfig {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn can_reach_endpoint(&self, endpoint: SocketAddr) -> bool {
         can_reach_endpoint(self.listen, endpoint)
     }
@@ -314,7 +331,8 @@ impl WireguardDeviceConfig {
                 .as_ref()
                 .is_some_and(|inbound| inbound.rules.is_empty()),
         }
-        .validate()
+        .validate()?;
+        super::amnezia::validate_optional(self.amnezia.as_ref(), self.mtu)
     }
 }
 
@@ -332,10 +350,10 @@ struct DeviceValidation<'a> {
 
 impl DeviceValidation<'_> {
     fn validate(&self) -> io::Result<()> {
-        if !cfg!(unix) {
+        if !cfg!(any(unix, windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "WireGuard requires Unix",
+                "WireGuard requires Unix or Windows",
             ));
         }
         if self.peers.is_empty() || self.addresses.is_empty() {
@@ -360,13 +378,18 @@ impl DeviceValidation<'_> {
         if self.empty_rules {
             return Err(invalid("WireGuard server requires nonempty explicit rules"));
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "fuchsia"
+        )))]
         if self.bind_interface.is_some() {
             return Err(invalid(
                 "WireGuard bind_interface is unsupported on this platform",
             ));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             use gotatun::x25519::{PublicKey, StaticSecret};
             use ipnetwork::IpNetwork;
@@ -441,7 +464,7 @@ impl DeviceValidation<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool {
     listen.is_none_or(|listen| {
         let listen_ip = listen.ip().to_canonical();
@@ -486,7 +509,8 @@ impl<C> WireguardClientRecord<C> {
             resource_limits: &self.resource_limits,
             empty_rules: false,
         }
-        .validate()
+        .validate()?;
+        super::amnezia::validate_optional(self.amnezia.as_ref(), self.mtu)
     }
 }
 

@@ -28,7 +28,7 @@ async fn blocked(address: std::net::SocketAddr) {
 
 fn check_config(path: &Path, error: Option<&str>) {
     for mode in ["check", "--dry-run"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args([mode, "-t", "1"])
             .arg(path)
             .output()
@@ -45,7 +45,7 @@ fn check_config(path: &Path, error: Option<&str>) {
 async fn conditions_preserve_routing_order_and_reject_ambiguous_reloads() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.yaml");
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
     let (reservation, address) = reserve_address();
@@ -93,7 +93,7 @@ async fn conditions_preserve_routing_order_and_reject_ambiguous_reloads() {
 
 #[tokio::test]
 async fn binary_sources_route_inline_and_named_and_reject_corrupt_reloads() {
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
     for (format, bytes, hit, miss) in [
@@ -172,7 +172,7 @@ async fn binary_sources_route_inline_and_named_and_reject_corrupt_reloads() {
 
 #[tokio::test]
 async fn source_groups_route_socks_udp_names_ips_and_ports_without_dns() {
-    use shoes_test_support::socks5::{Socks5UdpAssociation, SocksDestination};
+    use blazecore_test_support::socks5::{Socks5UdpAssociation, SocksDestination};
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -186,7 +186,7 @@ async fn source_groups_route_socks_udp_names_ips_and_ports_without_dns() {
     )
     .unwrap();
     let echo =
-        shoes_test_support::test_servers::start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
+        blazecore_test_support::test_servers::start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
             .await
             .unwrap();
     let dns = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -254,7 +254,7 @@ async fn rule_only_reload_rejects_invalid_sources_and_recovers_missing_candidate
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.yaml");
     let list = dir.path().join("list.json");
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -305,7 +305,7 @@ async fn rule_sources_follow_symlink_retargeting_and_atomic_replacement() {
     source(&allowed, false);
     source(&denied, true);
     std::os::unix::fs::symlink(&allowed, &link).unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -350,7 +350,7 @@ async fn cyclic_source_recovers(with_remote: bool) {
     let other = candidate_dir.path().join("other");
     std::os::unix::fs::symlink(&other, &loop_path).unwrap();
     std::os::unix::fs::symlink(&loop_path, &other).unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -405,7 +405,7 @@ async fn inline_sources_reload_and_missing_nested_sources_recover() {
     let config_path = dir.path().join("config.yaml");
     let list = dir.path().join("list.json");
     source(&list, false);
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
     let (listener, address) = reserve_address();

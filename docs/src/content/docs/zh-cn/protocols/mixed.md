@@ -1,6 +1,6 @@
 ---
 title: "混合（HTTP + SOCKS5）"
-description: "shoes混合（http + socks5）配置。"
+description: "blazecore混合（http + socks5）配置。"
 ---
 
 **完整示例：** [mixed.yaml](/zh-cn/examples/mixed/)。在部署之前调整地址和机密。

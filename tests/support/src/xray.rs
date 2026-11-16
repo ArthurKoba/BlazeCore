@@ -25,13 +25,13 @@ impl Peer {
 }
 
 pub fn binary() -> io::Result<PathBuf> {
-    let path = std::env::var_os("SHOES_TEST_XRAY_BIN")
+    let path = std::env::var_os("BLAZECORE_TEST_XRAY_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("xray"));
     let output = Command::new(&path).arg("version").output()?;
     if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains(VERSION) {
         return Err(io::Error::other(format!(
-            "XHTTP tests require Xray {VERSION}; set SHOES_TEST_XRAY_BIN"
+            "XHTTP tests require Xray {VERSION}; set BLAZECORE_TEST_XRAY_BIN"
         )));
     }
     Ok(path)

@@ -5,31 +5,24 @@
 //!
 //! # Android Usage
 //!
-//! Apps supply `com.shoesproxy.ShoesNative` declarations matching the JNI exports
-//! in `android.rs`. The `start` method takes YAML containing the TUN `device_fd`
-//! and a callback object exposing `protect(fd: Int): Boolean`.
+//! Apps supply `com.blazecore.BlazeCoreNative` declarations matching the JNI exports
+//! in `android.rs`. Use `startWithFd` with a descriptor from `VpnService` and a
+//! callback object exposing `protect(fd: Int): Boolean`. The core owns a duplicate.
 //!
 //! # iOS Usage
 //!
-//! ```swift
-//! // Initialize
-//! shoes_init("info")
-//!
-//! // Start VPN
-//! let handle = shoes_start(configYaml, protectCallback)
-//!
-//! // Stop VPN
-//! shoes_stop(handle)
-//! ```
+//! Use `blazecore_start_packet_flow` with `NEPacketTunnelFlow`.
+//! Submit batches of IP packets with `blazecore_submit_packets` and send
+//! outgoing packets to the flow from the write callback.
 //!
 //! # Thread Safety
 //!
-//! - `shoes_init` must be called once before any other function
-//! - `shoes_start` / Android `start` starts a background runtime for the TUN service
-//! - `shoes_stop` signals shutdown and waits for cleanup
+//! - `blazecore_init` must be called once before any other function
+//! - `blazecore_start` / Android `start` starts a background runtime for the TUN service
+//! - `blazecore_stop` signals shutdown and waits for cleanup
 
 // Common utilities shared between iOS and Android
-#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
+#[cfg(any(target_os = "android", target_os = "ios", all(test, feature = "ffi")))]
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 mod common;
 

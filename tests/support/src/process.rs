@@ -23,7 +23,7 @@ const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// When set, guards stop children with SIGTERM before SIGKILL on Linux, so instrumented
 /// binaries can write coverage profiles on exit.
-const GRACEFUL_STOP_ENV: &str = "SHOES_TEST_GRACEFUL_STOP";
+const GRACEFUL_STOP_ENV: &str = "BLAZECORE_TEST_GRACEFUL_STOP";
 
 #[cfg(target_os = "linux")]
 const PRIVILEGED_SESSION_SCRIPT: &str = r#"
@@ -222,7 +222,7 @@ pub fn spawn_privileged_process(
     command
         .args(["-n", "-E", "--", "setsid", "--wait", "sh", "-c"])
         .arg(PRIVILEGED_SESSION_SCRIPT)
-        .arg("shoes-test-session")
+        .arg("blazecore-test-session")
         .arg(&process_group_file)
         .arg(&acknowledgement_file)
         .arg(&ready_file)
@@ -528,8 +528,8 @@ pub fn find_singbox_naive_binary() -> io::Result<PathBuf> {
 
 pub fn find_singbox_binary_with(capability: SingBoxCapability) -> io::Result<PathBuf> {
     let override_name = match capability {
-        SingBoxCapability::Standard => "SHOES_TEST_SING_BOX_BIN",
-        SingBoxCapability::NaiveOutbound => "SHOES_TEST_SING_BOX_NAIVE_BIN",
+        SingBoxCapability::Standard => "BLAZECORE_TEST_SING_BOX_BIN",
+        SingBoxCapability::NaiveOutbound => "BLAZECORE_TEST_SING_BOX_NAIVE_BIN",
     };
 
     if let Some(path) = std::env::var_os(override_name) {
@@ -544,14 +544,14 @@ pub fn find_singbox_binary_with(capability: SingBoxCapability) -> io::Result<Pat
     }
 
     if capability == SingBoxCapability::NaiveOutbound
-        && let Some(path) = std::env::var_os("SHOES_TEST_SING_BOX_BIN")
+        && let Some(path) = std::env::var_os("BLAZECORE_TEST_SING_BOX_BIN")
     {
         let path = PathBuf::from(path);
         validate_singbox_binary(&path, capability).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
-                    "invalid SHOES_TEST_SING_BOX_BIN value {}: {error}",
+                    "invalid BLAZECORE_TEST_SING_BOX_BIN value {}: {error}",
                     path.display()
                 ),
             )
@@ -683,13 +683,13 @@ where
 }
 
 pub fn find_mihomo_binary() -> io::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SHOES_TEST_MIHOMO_BIN") {
+    if let Some(path) = std::env::var_os("BLAZECORE_TEST_MIHOMO_BIN") {
         let path = PathBuf::from(path);
         validate_mihomo_binary(&path).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
-                    "invalid SHOES_TEST_MIHOMO_BIN value {}: {error}",
+                    "invalid BLAZECORE_TEST_MIHOMO_BIN value {}: {error}",
                     path.display()
                 ),
             )
@@ -724,7 +724,7 @@ pub fn find_mihomo_binary() -> io::Result<PathBuf> {
 
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "could not find a working mihomo executable; set SHOES_TEST_MIHOMO_BIN",
+        "could not find a working mihomo executable; set BLAZECORE_TEST_MIHOMO_BIN",
     ))
 }
 
@@ -768,10 +768,10 @@ pub async fn start_mihomo_server_with_env(
         let mut quoted_path = OsString::from("\"");
         quoted_path.push(&ready_file);
         quoted_path.push("\"");
-        ("echo ready>%SHOES_TEST_MIHOMO_READY%", quoted_path)
+        ("echo ready>%BLAZECORE_TEST_MIHOMO_READY%", quoted_path)
     } else {
         (
-            "printf ready > \"$SHOES_TEST_MIHOMO_READY\"",
+            "printf ready > \"$BLAZECORE_TEST_MIHOMO_READY\"",
             ready_file.as_os_str().to_owned(),
         )
     };
@@ -781,7 +781,7 @@ pub async fn start_mihomo_server_with_env(
         .arg("-f")
         .arg(config_file.path())
         .args(["-post-up", post_up])
-        .env("SHOES_TEST_MIHOMO_READY", ready_path)
+        .env("BLAZECORE_TEST_MIHOMO_READY", ready_path)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;

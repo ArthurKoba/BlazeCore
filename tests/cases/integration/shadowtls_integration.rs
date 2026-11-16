@@ -1,9 +1,9 @@
 //! ShadowTLS v3 cases whose handshake servers are local, so no Internet access is needed.
 //!
 //! Chain: curl -> HTTP proxy (ShadowTLS client) -> ShadowTLS+VLESS server -> local HTTP(S)
-//! server, with shoes or sing-box on either ShadowTLS side. Cases against a public handshake
+//! server, with blazecore or sing-box on either ShadowTLS side. Cases against a public handshake
 //! server live in the `external_network` target.
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::test_fixture::ProxyTestFixture;
 use common::test_servers::TestServer;
@@ -14,8 +14,8 @@ async fn local_fixture(
     https_destination: bool,
 ) -> Result<common::test_fixture::BuiltFixture, Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_shadowtls_client(SHADOWTLS_PASSWORD, "test.local")
-        .with_shoes_shadowtls_local_server(SHADOWTLS_PASSWORD);
+        .with_blazecore_shadowtls_client(SHADOWTLS_PASSWORD, "test.local")
+        .with_blazecore_shadowtls_local_server(SHADOWTLS_PASSWORD);
     let fixture = if https_destination {
         fixture.with_local_https_tls13_server()
     } else {
@@ -25,7 +25,7 @@ async fn local_fixture(
 }
 
 #[tokio::test]
-async fn test_shoes_shadowtls_local_http_1byte() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowtls_local_http_1byte() -> Result<(), Box<dyn std::error::Error>> {
     let body = local_fixture(false)
         .await?
         .test_local_server("/bytes/1", false)
@@ -36,7 +36,7 @@ async fn test_shoes_shadowtls_local_http_1byte() -> Result<(), Box<dyn std::erro
 
 /// Exercises framing across many ShadowTLS application-data records.
 #[tokio::test]
-async fn test_shoes_shadowtls_local_http_200kb() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowtls_local_http_200kb() -> Result<(), Box<dyn std::error::Error>> {
     let body = local_fixture(false)
         .await?
         .test_local_server("/bytes/204800", false)
@@ -47,7 +47,7 @@ async fn test_shoes_shadowtls_local_http_200kb() -> Result<(), Box<dyn std::erro
 
 /// TLS 1.3 inside ShadowTLS.
 #[tokio::test]
-async fn test_shoes_shadowtls_local_https_tls13() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowtls_local_https_tls13() -> Result<(), Box<dyn std::error::Error>> {
     let body = local_fixture(true)
         .await?
         .test_local_server("/bytes/1", true)
@@ -75,12 +75,12 @@ async fn handshake_server() -> Result<(TestServer, tempfile::TempPath), Box<dyn 
 /// Relays the handshake to a separate local TLS 1.3 server, as deployments relay it to a
 /// real site.
 #[tokio::test]
-async fn test_shoes_shadowtls_remote_handshake_to_local_tls13_server()
+async fn test_blazecore_shadowtls_remote_handshake_to_local_tls13_server()
 -> Result<(), Box<dyn std::error::Error>> {
     let (handshake_server, _cert) = handshake_server().await?;
     let body = ProxyTestFixture::new()
-        .with_shoes_shadowtls_client(SHADOWTLS_PASSWORD, "test.local")
-        .with_shoes_shadowtls_remote_server_at(
+        .with_blazecore_shadowtls_client(SHADOWTLS_PASSWORD, "test.local")
+        .with_blazecore_shadowtls_remote_server_at(
             SHADOWTLS_PASSWORD,
             "test.local",
             &handshake_server.local_addr().to_string(),
@@ -95,10 +95,11 @@ async fn test_shoes_shadowtls_remote_handshake_to_local_tls13_server()
 }
 
 #[tokio::test]
-async fn test_singbox_shadowtls_server_shoes_client() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_singbox_shadowtls_server_blazecore_client() -> Result<(), Box<dyn std::error::Error>>
+{
     let (handshake_server, _cert) = handshake_server().await?;
     let fixture = ProxyTestFixture::new()
-        .with_shoes_shadowtls_client(SHADOWTLS_PASSWORD, "test.local")
+        .with_blazecore_shadowtls_client(SHADOWTLS_PASSWORD, "test.local")
         .with_singbox_shadowtls_server(
             SHADOWTLS_PASSWORD,
             "127.0.0.1",
@@ -114,11 +115,12 @@ async fn test_singbox_shadowtls_server_shoes_client() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
-async fn test_shoes_shadowtls_server_singbox_client() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_shadowtls_server_singbox_client() -> Result<(), Box<dyn std::error::Error>>
+{
     let (handshake_server, cert) = handshake_server().await?;
     let fixture = ProxyTestFixture::new()
         .with_singbox_shadowtls_client(SHADOWTLS_PASSWORD, "test.local", cert.as_ref())
-        .with_shoes_shadowtls_remote_server_at(
+        .with_blazecore_shadowtls_remote_server_at(
             SHADOWTLS_PASSWORD,
             "test.local",
             &handshake_server.local_addr().to_string(),

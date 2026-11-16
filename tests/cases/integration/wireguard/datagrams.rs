@@ -1,10 +1,10 @@
 use super::support::{Pair, exchange, target};
-use serde_json::json;
-use shoes_test_support::{
+use blazecore_test_support::{
     socks5::{Socks5UdpAssociation, SocksDestination},
     test_servers::{start_tcp_stream_echo_server, start_udp_response_server},
     wireguard::connect,
 };
+use serde_json::json;
 use std::{io, time::Duration};
 use tokio::time::timeout;
 

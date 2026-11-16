@@ -10,7 +10,7 @@
     bypass_domains: [corp.example]
     missing_family: forward
     https_records: forward
-    # state_file: /var/lib/shoes/fake-dns.json
+    # state_file: /var/lib/blazecore/fake-dns.json
 
 - address: "0.0.0.0:1080"
   protocol:

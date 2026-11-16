@@ -192,27 +192,18 @@ async fn bounded_queues_drop_offline_oversize_and_unknown_targets() {
         destinations: Arc::new(HashMap::from([(target, destination.clone())])),
         drops: drops.clone(),
     };
-    sender
-        .send_to(Packet::copy_from(b"offline"), target)
-        .unwrap();
+    sender.send_to(b"offline", target).unwrap();
     assert!(queue.try_recv().is_err());
     *destination.lock() = Some(outgoing);
-    sender
-        .send_to(Packet::copy_from(&[0; MAX_DATAGRAM + 1]), target)
-        .unwrap();
+    sender.send_to(&[0; MAX_DATAGRAM + 1], target).unwrap();
     for _ in 0..QUEUE_CAPACITY + 1 {
-        sender
-            .send_to(Packet::copy_from(b"packet"), target)
-            .unwrap();
+        sender.send_to(b"packet", target).unwrap();
     }
     assert_eq!(queue.len(), QUEUE_CAPACITY);
     assert_eq!(drops.load(Ordering::Relaxed), 3);
     assert!(
         sender
-            .send_to(
-                Packet::copy_from(b"unknown"),
-                "127.0.0.1:9".parse().unwrap()
-            )
+            .send_to(b"unknown", "127.0.0.1:9".parse().unwrap())
             .is_err()
     );
 }
@@ -227,15 +218,13 @@ fn disconnected_queue_cannot_receive_or_replay_packets() {
         destinations: Arc::new(HashMap::from([(target, destination.clone())])),
         drops: drops.clone(),
     };
-    sender.send_to(Packet::copy_from(b"old"), target).unwrap();
+    sender.send_to(b"old", target).unwrap();
     let mut slot = destination.lock();
     let (started, ready) = std::sync::mpsc::channel();
     let concurrent_sender = sender.clone();
     let send = std::thread::spawn(move || {
         started.send(()).unwrap();
-        concurrent_sender
-            .send_to(Packet::copy_from(b"offline"), target)
-            .unwrap();
+        concurrent_sender.send_to(b"offline", target).unwrap();
     });
     ready.recv().unwrap();
     slot.take();
@@ -249,7 +238,7 @@ fn disconnected_queue_cannot_receive_or_replay_packets() {
     ));
     let (fresh_sender, mut fresh_queue) = mpsc::channel(QUEUE_CAPACITY);
     *destination.lock() = Some(fresh_sender);
-    sender.send_to(Packet::copy_from(b"fresh"), target).unwrap();
+    sender.send_to(b"fresh", target).unwrap();
     assert_eq!(fresh_queue.try_recv().unwrap(), b"fresh");
     assert!(fresh_queue.try_recv().is_err());
 }
@@ -293,7 +282,7 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
             let (_, peer) = peers.get_mut(&target).unwrap();
             for length in [1, 148, 1408] {
                 let payload = vec![length as u8; length];
-                sender.send_to(Packet::copy_from(&payload), target).unwrap();
+                sender.send_to(&payload, target).unwrap();
                 assert_eq!(read(peer).await, payload);
                 write(peer, &payload).await;
                 let (packet, source) = receiver.recv_from(&mut pool).await.unwrap();
@@ -327,13 +316,9 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
         assert_eq!(index, 0); // The third association wraps the two-entry pool.
         peers.insert(target, (index, VlessMessageStream::new(stream)));
         for _ in 0..QUEUE_CAPACITY + 5 {
-            sender
-                .send_to(Packet::copy_from(&[7; MAX_DATAGRAM]), targets[1])
-                .unwrap();
+            sender.send_to(&[7; MAX_DATAGRAM], targets[1]).unwrap();
         }
-        sender
-            .send_to(Packet::copy_from(b"independent peer"), targets[0])
-            .unwrap();
+        sender.send_to(b"independent peer", targets[0]).unwrap();
         assert_eq!(
             read(&mut peers.get_mut(&targets[0]).unwrap().1).await,
             b"independent peer"
@@ -409,16 +394,14 @@ async fn stalled_write_reconnects_without_replaying_old_queue() {
     );
     let (_, _, _blocked) = connections.recv().await.unwrap();
     for _ in 0..3 {
-        sender
-            .send_to(Packet::copy_from(&[1; 1000]), target)
-            .unwrap();
+        sender.send_to(&[1; 1000], target).unwrap();
     }
     tokio::task::yield_now().await;
     tokio::time::advance(IO_TIMEOUT + MIN_BACKOFF).await;
     let (_, _, stream) = connections.recv().await.unwrap();
     let mut peer = VlessMessageStream::new(stream);
     assert_eq!(drops.load(Ordering::Relaxed), 3);
-    sender.send_to(Packet::copy_from(b"fresh"), target).unwrap();
+    sender.send_to(b"fresh", target).unwrap();
     assert_eq!(read(&mut peer).await, b"fresh");
     drop(receiver);
     released.await.unwrap();

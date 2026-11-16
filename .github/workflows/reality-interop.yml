@@ -8,6 +8,7 @@ on:
 
 jobs:
   xray:
+    if: github.repository == 'cfal/shoes'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     name: Xray v26.10.31

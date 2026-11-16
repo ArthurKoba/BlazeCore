@@ -20,8 +20,8 @@ wrapped-zero record whose unmasked header and ciphertext derive the next key.
 To regenerate from a checkout at the pinned Xray revision:
 
 ```sh
-GOMAXPROCS=1 go run -p 1 /path/to/shoes/tests/fixtures/vless_encryption/generate.go \
-  /path/to/shoes/tests/fixtures/vless_encryption/vectors.json
+GOMAXPROCS=1 go run -p 1 /path/to/blazecore/tests/fixtures/vless_encryption/generate.go \
+  /path/to/blazecore/tests/fixtures/vless_encryption/vectors.json
 ```
 
 ML-KEM encapsulation is randomized on regeneration. Other fields are deterministic.
@@ -29,30 +29,30 @@ Rust consumes the committed bytes in ordinary library tests; no Go toolchain is
 needed for those tests. To verify the opposite encapsulation direction:
 
 ```sh
-# In Shoes:
+# In BlazeCore:
 VLESS_RUST_VECTORS="$HOME/vless-rust-vectors.json" CARGO_BUILD_JOBS=1 \
   cargo test --locked --lib export_rust_encapsulations -- --ignored
 # In the pinned Xray checkout:
-GOMAXPROCS=1 go run -p 1 /path/to/shoes/tests/fixtures/vless_encryption/generate.go \
+GOMAXPROCS=1 go run -p 1 /path/to/blazecore/tests/fixtures/vless_encryption/generate.go \
   --verify-rust "$HOME/vless-rust-vectors.json"
 ```
 
-The peer suite uses `XRAY_BINARY`, `MIHOMO_BINARY`, `SHOES_TEST_SING_BOX_BIN`, and
-optionally `SHOES_TEST_SHOES_BIN`. CI pins Xray 26.10.31
+The peer suite uses `XRAY_BINARY`, `MIHOMO_BINARY`, `BLAZECORE_TEST_SING_BOX_BIN`, and
+optionally `BLAZECORE_TEST_BLAZECORE_BIN`. CI pins Xray 26.10.31
 (`a4a3dff5b20c2faae567b742c172c7b95e75c083`), including its Vision TLS-buffer
 compatibility fix. The committed vectors retain their original provenance above.
 Missing requested peers fail rather than skip. The wire tap distinguishes fresh
 from resumed handshakes and checks raw DIRECT lengths. Successful transfers plus
 secret-free debug diagnostics verify resumption inside opaque carriers.
 Xray's command-2 replies are limited to 8190 bytes; its XUDP writer limits
-payloads to 7526 bytes. Peer UDP tests use that intersection. Separate Shoes
+payloads to 7526 bytes. Peer UDP tests use that intersection. Separate BlazeCore
 tests cover larger XUDP frames and preservation of the existing empty-DATA
 and control-frame semantics. Sing-box has no native encryption support and is
 used only by the legacy TLS/REALITY regression suites.
 
 The enabled matrix covers:
 
-- Native TCP and UDP over TLS, WebSocket, WSS, REALITY, and Shoes raw QUIC.
+- Native TCP and UDP over TLS, WebSocket, WSS, REALITY, and BlazeCore raw QUIC.
 - Encrypted XHTTP with and without Vision: packet-up, stream-up, and stream-one
   over H1, H2C, H2, H3, and REALITY; auto mode over H2 and REALITY. Xray cannot
   initiate H2C, and Mihomo cannot serve H3; those directions are excluded.
@@ -76,7 +76,7 @@ The enabled matrix covers:
   Mihomo's REALITY server at `94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f`
   [implements `CloseWrite` as a full close](https://github.com/MetaCubeX/mihomo/blob/94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f/listener/reality/reality.go#L90-L115).
   Target EOF can therefore close the carrier while the upload reader is still
-  active. With inner TLS 1.2, delaying Shoes' outer TLS alert by 100 ms reproduced
+  active. With inner TLS 1.2, delaying BlazeCore' outer TLS alert by 100 ms reproduced
   a carrier reset and missing inner `close_notify`; changing only the experimental
   peer's closer to TLS `CloseWrite` made the same injected test pass. This isolates
   a peer half-close limitation, not a general leak-safe peer fix. The enabled
@@ -85,9 +85,9 @@ The enabled matrix covers:
   `mihomo_reality_tls12_half_close_preserves_reply` retains the strict early-close
   regression; run it explicitly with `--ignored` when evaluating a peer fix.
   The race is timing-dependent: an ordinary passing run does not demonstrate a
-  peer fix. Reliable reproduction requires delaying Shoes' outer close alert by
+  peer fix. Reliable reproduction requires delaying BlazeCore' outer close alert by
   about 100 ms, as in the diagnostic experiment above.
-  Other Mihomo roles and transports retain early half-close coverage. Shoes does
+  Other Mihomo roles and transports retain early half-close coverage. BlazeCore does
   not suppress TLS errors or patch the peer to pass this suite.
   All native-Vision peer cases close inner TLS gracefully without
   requiring transport-level half-close support: WebSocket and Mihomo's masked
@@ -109,11 +109,11 @@ IPv4 and domain cases always run without relying on dual-stack sockets.
 These tests also run without optional peer binaries.
 
 The ignored `legacy_baseline_matches_backpressure_and_half_close` test compares
-both Shoes roles against Xray over TLS, including slow reads and half-close
+both BlazeCore roles against Xray over TLS, including slow reads and half-close
 after DIRECT. It verifies payload integrity, observes remote EOF within five
-seconds, and checks both read and write DIRECT transitions in the Shoes logs.
-Both Shoes binaries must be debug builds; release builds omit the DIRECT logs.
-Set `SHOES_BASELINE_BINARY` to a debug binary built from
+seconds, and checks both read and write DIRECT transitions in the BlazeCore logs.
+Both BlazeCore binaries must be debug builds; release builds omit the DIRECT logs.
+Set `BLAZECORE_BASELINE_BINARY` to a debug binary built from
 `001495285ac16e2121a539682d1a1f6a7c07c5ed` and run that named test with `--ignored`.
 The pinned-peer CI job builds that baseline and runs the comparison explicitly.
 
@@ -126,7 +126,7 @@ exact cache accounting is covered by the session unit tests.
 Local performance samples are available as an explicitly ignored peer test:
 
 ```sh
-SHOES_BASELINE_BINARY=/path/to/baseline/shoes XRAY_BINARY=/path/to/xray \
+BLAZECORE_BASELINE_BINARY=/path/to/baseline/blazecore XRAY_BINARY=/path/to/xray \
   CARGO_BUILD_JOBS=1 cargo test --locked --features optional-peer-tests \
   --test vless_encryption_interop native_and_legacy_latency_throughput \
   -- --ignored --nocapture --test-threads=1
@@ -136,7 +136,7 @@ Use identically built binaries on an otherwise idle host. The test reports
 end-to-end TTFB, bulk round-trip rate, cumulative process CPU ticks and peak RSS;
 it is not a cryptographic microbenchmark or a substitute for production sizing.
 Those small exchanges are not sustained throughput. For that, run the ignored
-`native_sustained_download_without_injected_latency` test with release Shoes and
+`native_sustained_download_without_injected_latency` test with release BlazeCore and
 Xray binaries. It streams 2 GiB to curl's discard sink without per-chunk echoes,
 compares plain/native VLESS and native Vision, and calibrates the HTTP/HTTPS
 source directly. The existing `stress` target's `benchmarks::test_reality_`

@@ -11,6 +11,9 @@ use std::path::Path;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+#[cfg(windows)]
+mod windows;
+
 pub fn new_udp_socket(
     is_ipv6: bool,
     bind_interface: Option<String>,
@@ -24,14 +27,32 @@ pub fn new_udp_socket(
     into_tokio_udp_socket(socket)
 }
 
+pub(crate) fn new_udp_socket_for(
+    peer: SocketAddr,
+    bind_interface: Option<String>,
+) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = new_outbound_socket2_udp_socket_for(
+        peer.is_ipv6(),
+        bind_interface,
+        Some(get_unspecified_socket_addr(peer.is_ipv6())),
+        Some(peer),
+    )?;
+    into_tokio_udp_socket(socket)
+}
+
 pub fn new_hostname_udp_socket(
     bind_interface: Option<String>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
     let socket = prefer_ipv6_socket(|ipv6| {
-        new_socket2_udp_socket(ipv6, None, Some(get_unspecified_socket_addr(ipv6)), false)
+        new_udp_socket_inner(
+            ipv6,
+            bind_interface.clone(),
+            Some(get_unspecified_socket_addr(ipv6)),
+            false,
+            None,
+            Some(false),
+        )
     })?;
-    crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
-    bind_udp_interface(&socket, bind_interface.as_deref())?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
     crate::tun::protect_socket(socket.as_raw_fd())?;
     into_tokio_udp_socket(socket)
@@ -62,11 +83,29 @@ fn ipv6_unavailable(error: &std::io::Error) -> bool {
         .is_some_and(|code| codes.contains(&code))
 }
 
-fn bind_udp_interface(socket: &Socket, interface: Option<&str>) -> std::io::Result<()> {
+fn bind_udp_interface(
+    socket: &Socket,
+    ipv6: bool,
+    interface: Option<&str>,
+    egress: Option<bool>,
+) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    let _ = (ipv6, egress);
+    #[cfg(windows)]
+    if egress.is_some() || interface.is_some() {
+        return windows::bind_udp(socket, ipv6, interface, egress.unwrap_or(false));
+    }
     if let Some(interface) = interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         socket.bind_device(Some(interface.as_bytes()))?;
-        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+        #[cfg(windows)]
+        let _ = (socket, interface);
+        #[cfg(not(any(
+            windows,
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "linux"
+        )))]
         {
             let _ = (socket, interface);
             return Err(std::io::Error::new(
@@ -83,7 +122,27 @@ pub fn new_outbound_socket2_udp_socket(
     bind_interface: Option<String>,
     bind_address: Option<SocketAddr>,
 ) -> std::io::Result<Socket> {
-    let socket = new_socket2_udp_socket(is_ipv6, bind_interface, bind_address, false)?;
+    new_outbound_socket2_udp_socket_for(is_ipv6, bind_interface, bind_address, None)
+}
+
+pub(crate) fn new_outbound_socket2_udp_socket_for(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+) -> std::io::Result<Socket> {
+    let local = bind_address
+        .into_iter()
+        .chain(peer)
+        .any(|address| address.ip().to_canonical().is_loopback());
+    let socket = new_udp_socket_inner(
+        is_ipv6,
+        bind_interface,
+        bind_address,
+        false,
+        None,
+        Some(local),
+    )?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
     crate::tun::protect_socket(socket.as_raw_fd())?;
     Ok(socket)
@@ -97,6 +156,7 @@ fn get_unspecified_socket_addr(is_ipv6: bool) -> SocketAddr {
     }
 }
 
+#[cfg(test)]
 pub fn new_socket2_udp_socket(
     is_ipv6: bool,
     bind_interface: Option<String>,
@@ -112,6 +172,24 @@ pub fn new_socket2_udp_socket_with_buffer_size(
     bind_address: Option<SocketAddr>,
     reuse_port: bool,
     buffer_size: Option<usize>,
+) -> std::io::Result<socket2::Socket> {
+    new_udp_socket_inner(
+        is_ipv6,
+        bind_interface,
+        bind_address,
+        reuse_port,
+        buffer_size,
+        None,
+    )
+}
+
+fn new_udp_socket_inner(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    reuse_port: bool,
+    buffer_size: Option<usize>,
+    egress: Option<bool>,
 ) -> std::io::Result<socket2::Socket> {
     let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
@@ -138,7 +216,7 @@ pub fn new_socket2_udp_socket_with_buffer_size(
         ));
     }
 
-    bind_udp_interface(&socket, bind_interface.as_deref())?;
+    bind_udp_interface(&socket, is_ipv6, bind_interface.as_deref(), egress)?;
 
     if let Some(bind_address) = bind_address {
         socket.bind(&SockAddr::from(bind_address))?;
@@ -190,9 +268,29 @@ fn into_tokio_udp_socket(socket: socket2::Socket) -> std::io::Result<tokio::net:
     }
 }
 
+#[cfg(test)]
 pub fn new_tcp_socket(
     bind_interface: Option<String>,
     is_ipv6: bool,
+) -> std::io::Result<tokio::net::TcpSocket> {
+    new_tcp_socket_inner(bind_interface, is_ipv6, false)
+}
+
+pub(crate) fn new_tcp_socket_for(
+    bind_interface: Option<String>,
+    target: SocketAddr,
+) -> std::io::Result<tokio::net::TcpSocket> {
+    new_tcp_socket_inner(
+        bind_interface,
+        target.is_ipv6(),
+        target.ip().to_canonical().is_loopback(),
+    )
+}
+
+fn new_tcp_socket_inner(
+    bind_interface: Option<String>,
+    is_ipv6: bool,
+    local: bool,
 ) -> std::io::Result<tokio::net::TcpSocket> {
     let tcp_socket = if is_ipv6 {
         tokio::net::TcpSocket::new_v6()?
@@ -206,13 +304,23 @@ pub fn new_tcp_socket(
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
     crate::tun::protect_socket(tcp_socket.as_raw_fd())?;
 
-    if let Some(_b) = bind_interface {
+    #[cfg(windows)]
+    windows::bind_tcp(&tcp_socket, is_ipv6, bind_interface.as_deref(), local)?;
+    #[cfg(not(windows))]
+    let _ = local;
+    #[cfg(not(windows))]
+    if let Some(interface) = bind_interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-        tcp_socket.bind_device(Some(_b.as_bytes()))?;
+        tcp_socket.bind_device(Some(interface.as_bytes()))?;
 
         // This should be handled during config validation.
-        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
-        panic!("Could not bind to device, unsupported platform.")
+        #[cfg(not(any(
+            windows,
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "linux"
+        )))]
+        panic!("Could not bind to device {interface}, unsupported platform.")
     }
 
     Ok(tcp_socket)
@@ -418,7 +526,7 @@ mod tests {
             };
         let socket = new_hostname_udp_socket(None).unwrap();
         assert_eq!(socket.local_addr().unwrap().is_ipv6(), ipv6_available);
-        assert!(new_hostname_udp_socket(Some("shoes-missing-interface".into())).is_err());
+        assert!(new_hostname_udp_socket(Some("blazecore-missing-interface".into())).is_err());
     }
 
     #[tokio::test]

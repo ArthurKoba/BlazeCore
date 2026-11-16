@@ -1,6 +1,6 @@
 ---
 title: "VLESS"
-description: "shoes vless 配置。"
+description: "blazecore vless 配置。"
 ---
 
 **完整示例：** [vless_over_tls.yaml](/zh-cn/examples/vless_over_tls/)。在部署之前调整地址和机密。

@@ -62,7 +62,7 @@ async fn native_vision_rejects_h2mux_before_opening_a_stream() {
         tcp::tcp_handler::TcpServerHandler,
         vless::{encryption::ServerEncryption, vless_server_handler::VlessTcpServerHandler},
     };
-    use shoes_test_support::vless::{VlessDestination, encode_vless_udp_request, parse_uuid};
+    use blazecore_test_support::vless::{VlessDestination, encode_vless_udp_request, parse_uuid};
 
     let (encryption, decryption) = fixture_settings("random", true, &[32]);
     let handler = VlessTcpServerHandler::new(
@@ -111,7 +111,7 @@ async fn native_vision_rejects_h2mux_before_opening_a_stream() {
 #[tokio::test]
 async fn legacy_and_native_address_forms_and_empty_udp_responses() {
     use crate::async_stream::AsyncStream;
-    use shoes_test_support::{
+    use blazecore_test_support::{
         test_servers::{start_tcp_stream_echo_server, start_udp_response_server},
         vless::{
             VlessDestination, VlessUdpClient, XUDP_OPTION_DATA, XUDP_STATUS_NEW, XudpClient,
@@ -498,7 +498,7 @@ async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
 
 #[tokio::test]
 async fn encrypted_xudp_control_empty_and_multiple_sessions_and_udp_flow_rejection() {
-    use shoes_test_support::{
+    use blazecore_test_support::{
         test_servers::start_udp_echo_server_with_suffix,
         vless::{
             VlessDestination, XUDP_OPTION_DATA, XUDP_STATUS_END, XUDP_STATUS_KEEPALIVE,
@@ -535,7 +535,7 @@ async fn encrypted_xudp_control_empty_and_multiple_sessions_and_udp_flow_rejecti
                 .handshake(TcpStream::connect(("127.0.0.1", port)).await.unwrap())
                 .await
                 .unwrap();
-            let uuid = shoes_test_support::vless::parse_uuid(UUID).unwrap();
+            let uuid = blazecore_test_support::vless::parse_uuid(UUID).unwrap();
             let mut xudp = XudpClient::connect(stream, uuid).await.unwrap();
             for session_id in [1, 2, 3] {
                 for payload in [vec![], vec![42; 16384]] {

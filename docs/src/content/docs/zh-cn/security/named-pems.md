@@ -1,6 +1,6 @@
 ---
 title: "命名 PEM"
-description: "shoes 命名的 pems 配置。"
+description: "blazecore 命名的 pems 配置。"
 ---
 
 定义一次证书并在整个配置过程中引用。

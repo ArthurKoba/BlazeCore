@@ -1,4 +1,3 @@
-use common::test_fixture::{ProxyTestFixture, find_naive_binary};
 /// Integration tests for NaiveProxy interoperability with native binaries
 ///
 /// These tests require the native naiveproxy binaries to be installed:
@@ -20,7 +19,8 @@ use common::test_fixture::{ProxyTestFixture, find_naive_binary};
 ///   cd ~/naive && xcaddy build --with github.com/caddyserver/forwardproxy=github.com/klzgrad/forwardproxy@naive
 ///
 /// Run with: cargo test --test naiveproxy_interop -- --ignored
-use shoes_test_support as common;
+use blazecore_test_support as common;
+use common::test_fixture::{ProxyTestFixture, find_naive_binary};
 
 fn require_naive_client() -> std::io::Result<()> {
     find_naive_binary()
@@ -28,13 +28,13 @@ fn require_naive_client() -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "naive binary not found"))
 }
 
-// Shoes Client -> Native NaiveProxy Server (Caddy) Tests
+// BlazeCore Client -> Native NaiveProxy Server (Caddy) Tests
 //
 #[tokio::test]
 #[ignore = "Requires native naive Caddy binary; no root or system CA needed"]
-async fn test_shoes_client_to_naive_caddy_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_client_to_naive_caddy_server() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
+        .with_blazecore_naiveproxy_client()
         .with_naive_caddy_server()
         .with_local_http_server()
         .build()
@@ -47,9 +47,10 @@ async fn test_shoes_client_to_naive_caddy_server() -> Result<(), Box<dyn std::er
 
 #[tokio::test]
 #[ignore = "Requires native naive Caddy binary; no root or system CA needed"]
-async fn test_shoes_client_to_naive_caddy_server_large() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_client_to_naive_caddy_server_large()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
+        .with_blazecore_naiveproxy_client()
         .with_naive_caddy_server()
         .with_local_http_server()
         .build()
@@ -60,7 +61,7 @@ async fn test_shoes_client_to_naive_caddy_server_large() -> Result<(), Box<dyn s
     Ok(())
 }
 
-// Native NaiveProxy Client -> Shoes Server Tests
+// Native NaiveProxy Client -> BlazeCore Server Tests
 //
 // Note: Native naive client requires proper TLS certificates - it has no
 // insecure mode since it's built for production security.
@@ -69,12 +70,12 @@ async fn test_shoes_client_to_naive_caddy_server_large() -> Result<(), Box<dyn s
 
 #[tokio::test]
 #[ignore = "Requires native naive binary and sudo for CA installation"]
-async fn test_naive_client_to_shoes_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_naive_client_to_blazecore_server() -> Result<(), Box<dyn std::error::Error>> {
     require_naive_client()?;
 
     let fixture = ProxyTestFixture::new()
         .with_naive_client()
-        .with_shoes_naiveproxy_server_system_ca()
+        .with_blazecore_naiveproxy_server_system_ca()
         .with_local_http_server()
         .build()
         .await?;
@@ -86,12 +87,12 @@ async fn test_naive_client_to_shoes_server() -> Result<(), Box<dyn std::error::E
 
 #[tokio::test]
 #[ignore = "Requires native naive binary and sudo for CA installation"]
-async fn test_naive_client_to_shoes_server_large() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_naive_client_to_blazecore_server_large() -> Result<(), Box<dyn std::error::Error>> {
     require_naive_client()?;
 
     let fixture = ProxyTestFixture::new()
         .with_naive_client()
-        .with_shoes_naiveproxy_server_system_ca()
+        .with_blazecore_naiveproxy_server_system_ca()
         .with_local_http_server()
         .build()
         .await?;

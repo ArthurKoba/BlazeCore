@@ -11,7 +11,7 @@ base=$(git rev-parse --verify "${base}^{commit}")
 mkdir "$output"
 output=$(realpath "$output")
 export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never
-export SHOES_TEST_GRACEFUL_STOP=1
+export BLAZECORE_TEST_GRACEFUL_STOP=1
 # Each invocation owns fresh profiles. Never clean or reuse another run's profiles.
 CARGO_LLVM_COV_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/verification-coverage-$(basename "$output")"
 export CARGO_LLVM_COV_TARGET_DIR
@@ -44,8 +44,8 @@ run() {
     printf '\n' >> "$output/commands.txt"
     .github/require-tests.sh "$@" 2>&1 | tee "$output/$label.log"
 }
-run unit cargo llvm-cov test --locked --no-report -p shoes --lib "${unit_filter[@]}" -- --test-threads=1
-run process cargo llvm-cov test --locked --no-report -p shoes --test process_contract "${process_filter[@]}" -- --test-threads=1
+run unit cargo llvm-cov test --locked --no-report -p blazecore --lib "${unit_filter[@]}" -- --test-threads=1
+run process cargo llvm-cov test --locked --no-report -p blazecore --test process_contract "${process_filter[@]}" -- --test-threads=1
 cargo llvm-cov report --locked --lcov --output-path "$output/coverage.lcov" 2>&1 | tee "$output/report.log"
 node scripts/coverage-lines.mjs "$output/changes.diff" "$output/coverage.lcov" > "$output/changed-lines.json"
 find "$CARGO_LLVM_COV_TARGET_DIR" -maxdepth 1 -name '*.profraw' -type f -size +0c -print > "$output/profiles.txt"

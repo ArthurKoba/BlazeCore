@@ -1,14 +1,14 @@
 //! Requires kernel WireGuard, iproute2, wireguard-tools, util-linux and passwordless sudo.
-//! SHOES_TEST_WG_BIN may override the wg executable. Each test owns network/PID namespaces.
+//! BLAZECORE_TEST_WG_BIN may override the wg executable. Each test owns network/PID namespaces.
 
 use crate::wireguard_support as config;
-use serde_json::{Value, json};
-use shoes_test_support::{
+use blazecore_test_support::{
     port_helper::PortHelper,
     socks5::Socks5UdpAssociation,
-    test_fixture::start_shoes_server,
+    test_fixture::start_blazecore_server,
     wireguard::{ECHO_TCP_BYTES, EchoTargets, connect},
 };
+use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
     future::Future,
@@ -24,8 +24,8 @@ use tokio::{
 };
 
 const TCP_BYTES: usize = 512_007;
-const PARENT_NETNS: &str = "SHOES_TEST_WG_PARENT_NETNS";
-const PARENT_MOUNTNS: &str = "SHOES_TEST_WG_PARENT_MOUNTNS";
+const PARENT_NETNS: &str = "BLAZECORE_TEST_WG_PARENT_NETNS";
+const PARENT_MOUNTNS: &str = "BLAZECORE_TEST_WG_PARENT_MOUNTNS";
 
 #[path = "wireguard_kernel/network.rs"]
 mod network;
@@ -47,7 +47,7 @@ fn run(program: impl AsRef<OsStr>, args: &[&str]) -> io::Result<String> {
 
 fn wg(args: &[&str]) -> io::Result<String> {
     run(
-        std::env::var_os("SHOES_TEST_WG_BIN").unwrap_or_else(|| "wg".into()),
+        std::env::var_os("BLAZECORE_TEST_WG_BIN").unwrap_or_else(|| "wg".into()),
         args,
     )
 }
@@ -55,7 +55,7 @@ fn wg(args: &[&str]) -> io::Result<String> {
 fn wg_with_input(args: &[&str], input: &[u8]) -> io::Result<()> {
     // Uses wg-quick's pipe pattern without requiring access to temporary files.
     let mut child =
-        Command::new(std::env::var_os("SHOES_TEST_WG_BIN").unwrap_or_else(|| "wg".into()))
+        Command::new(std::env::var_os("BLAZECORE_TEST_WG_BIN").unwrap_or_else(|| "wg".into()))
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -90,7 +90,7 @@ fn isolated_test(name: &str, cases: impl Future<Output = io::Result<()>>) -> io:
             .block_on(async { timeout(Duration::from_secs(180), cases).await? });
     }
 
-    // PID namespace teardown also kills Shoes if the test aborts or exceeds the deadline.
+    // PID namespace teardown also kills BlazeCore if the test aborts or exceeds the deadline.
     let output = Command::new("sudo")
         .args(["-n", "-E", "--"])
         .args(["timeout", "--kill-after=5s", "210s"])
@@ -139,8 +139,8 @@ struct KernelConfig {
 }
 
 impl KernelPeer {
-    fn start(shoes_server: bool, mtu: u16, psk: bool, shoes_port: u16) -> io::Result<Self> {
-        let (local_key_seed, peer_key_seed, addresses, routes) = if shoes_server {
+    fn start(blazecore_server: bool, mtu: u16, psk: bool, blazecore_port: u16) -> io::Result<Self> {
+        let (local_key_seed, peer_key_seed, addresses, routes) = if blazecore_server {
             (
                 42,
                 41,
@@ -164,7 +164,8 @@ impl KernelPeer {
                 peer_key_seed,
                 addresses,
                 routes,
-                endpoint: shoes_server.then(|| SocketAddr::from(([127, 0, 0, 1], shoes_port))),
+                endpoint: blazecore_server
+                    .then(|| SocketAddr::from(([127, 0, 0, 1], blazecore_port))),
             },
         )
     }
@@ -313,17 +314,17 @@ async fn bulk_echo(mut stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-async fn run_cases(shoes_server: bool, detour: bool) -> io::Result<()> {
+async fn run_cases(blazecore_server: bool, detour: bool) -> io::Result<()> {
     for mtu in [1280, 1408] {
         for psk in [false, true] {
             for chain in [false, true] {
                 for ipv6 in [false, true] {
                     eprintln!(
-                        "kernel WireGuard: shoes_server={shoes_server} detour={detour} mtu={mtu} psk={psk} chain={chain} ipv6={ipv6}"
+                        "kernel WireGuard: blazecore_server={blazecore_server} detour={detour} mtu={mtu} psk={psk} chain={chain} ipv6={ipv6}"
                     );
                     timeout(
                         Duration::from_secs(20),
-                        run_case(shoes_server, mtu, psk, chain, ipv6, detour),
+                        run_case(blazecore_server, mtu, psk, chain, ipv6, detour),
                     )
                     .await??;
                 }
@@ -334,7 +335,7 @@ async fn run_cases(shoes_server: bool, detour: bool) -> io::Result<()> {
 }
 
 async fn run_case(
-    shoes_server: bool,
+    blazecore_server: bool,
     mtu: u16,
     psk: bool,
     chain: bool,
@@ -346,14 +347,14 @@ async fn run_case(
     let (_, socks_port) = ports.get_localhost_listener_port();
     let (_, vless_port) = ports.get_localhost_listener_port();
     let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    let shoes_port = reservation.local_addr()?.port();
-    let kernel = KernelPeer::start(shoes_server, mtu, psk, shoes_port)?;
-    let mut endpoint = if shoes_server {
-        config::server(shoes_port)
+    let blazecore_port = reservation.local_addr()?.port();
+    let kernel = KernelPeer::start(blazecore_server, mtu, psk, blazecore_port)?;
+    let mut endpoint = if blazecore_server {
+        config::server(blazecore_port)
     } else {
         config::client(kernel.port()?)
     };
-    if shoes_server {
+    if blazecore_server {
         endpoint["protocol"]["mtu"] = json!(mtu);
         if !psk {
             endpoint["protocol"]["peers"][0]
@@ -378,11 +379,11 @@ async fn run_case(
     let vless_protocol = config::vless_protocol();
     // The SOCKS listener also provides readiness for inbound-only exchanges.
     let mut socks = config::socks(socks_port);
-    if shoes_server {
+    if blazecore_server {
         socks["rules"] = json!("allow-all-direct");
     }
     if chain {
-        let proxy_ip = if shoes_server {
+        let proxy_ip = if blazecore_server {
             echo.tcp().ip()
         } else {
             kernel_server_ip
@@ -391,7 +392,7 @@ async fn run_case(
             "address": SocketAddr::new(proxy_ip, vless_port).to_string(),
             "protocol": vless_protocol,
         });
-        if shoes_server {
+        if blazecore_server {
             for rule in endpoint["rules"].as_array_mut().unwrap() {
                 rule["client_chain"] = json!([hop]);
                 rule["override_address"] = json!(SocketAddr::new(chained_target_ip, 0).to_string());
@@ -422,7 +423,7 @@ async fn run_case(
         let family = if ipv6 { "-6" } else { "-4" };
         assert!(run("ip", &[family, "route", "get", outer_ip]).is_err());
         let peer_address = SocketAddr::new(outer_ip.parse().unwrap(), kernel.port()?).to_string();
-        let protocol = if shoes_server {
+        let protocol = if blazecore_server {
             endpoint.as_object_mut().unwrap().remove("address");
             endpoint["protocol"]["peers"][0]["endpoint"] = json!(peer_address);
             endpoint["protocol"]["peers"][0]["persistent_keepalive"] = json!(1);
@@ -446,10 +447,10 @@ async fn run_case(
             "rules": [{"masks": format!("{outer_ip}/{prefix_length}"), "action": "allow", "override_address": outer_override}],
         }));
     }
-    let mut shoes_config = vec![endpoint, socks, vless_server];
-    shoes_config.extend(outer_servers);
+    let mut blazecore_config = vec![endpoint, socks, vless_server];
+    blazecore_config.extend(outer_servers);
     drop(reservation);
-    let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes_config).unwrap())?;
+    let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore_config).unwrap())?;
     ports.wait_for_all_ports().await?;
     if detour {
         // Inbound tests need the initiated association before the kernel sends its first flow.
@@ -457,7 +458,7 @@ async fn run_case(
     }
 
     let inbound_target_ip: IpAddr = if ipv6 { "fd88::1" } else { "10.88.0.1" }.parse().unwrap();
-    let target_ip = if shoes_server {
+    let target_ip = if blazecore_server {
         inbound_target_ip
     } else if chain {
         chained_target_ip
@@ -466,7 +467,7 @@ async fn run_case(
     };
     let tcp_target = SocketAddr::new(target_ip, echo.tcp().port());
     let before = kernel.counters()?;
-    let stream = if shoes_server {
+    let stream = if blazecore_server {
         let socket = if ipv6 {
             TcpSocket::new_v6()?
         } else {
@@ -483,7 +484,7 @@ async fn run_case(
     let before = kernel.counters()?;
     let mut udp_bytes = 0;
     let socket = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" }).await?;
-    let association = if shoes_server {
+    let association = if blazecore_server {
         None
     } else {
         Some(Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?)
@@ -497,7 +498,7 @@ async fn run_case(
             if !chain && sequence == 1 {
                 let error = association
                     .send_to_with_timeout(
-                        shoes_test_support::socks5::SocksDestination::Ip(udp_target),
+                        blazecore_test_support::socks5::SocksDestination::Ip(udp_target),
                         &vec![0xff; usize::from(mtu)],
                         Duration::from_millis(100),
                     )
@@ -520,9 +521,9 @@ async fn run_case(
 }
 
 #[test]
-fn kernel_client_to_shoes_server() -> io::Result<()> {
+fn kernel_client_to_blazecore_server() -> io::Result<()> {
     isolated_test(
-        "wireguard_kernel::kernel_client_to_shoes_server",
+        "wireguard_kernel::kernel_client_to_blazecore_server",
         run_cases(true, false),
     )
 }
@@ -546,8 +547,9 @@ fn kernel_reset_half_open_does_not_capture_the_next_connection() -> io::Result<(
                 let mut socks = config::socks(entry);
                 socks["rules"] = json!("allow-all-direct");
                 drop(reservation);
-                let _shoes =
-                    start_shoes_server(&serde_yaml::to_string(&json!([endpoint, socks])).unwrap())?;
+                let _blazecore = start_blazecore_server(
+                    &serde_yaml::to_string(&json!([endpoint, socks])).unwrap(),
+                )?;
                 ports.wait_for_all_ports().await?;
                 let source_port = {
                     let reservation = std::net::TcpListener::bind("10.77.0.2:0")?;
@@ -598,25 +600,25 @@ fn kernel_reset_half_open_does_not_capture_the_next_connection() -> io::Result<(
 }
 
 #[test]
-fn shoes_client_to_kernel_server() -> io::Result<()> {
+fn blazecore_client_to_kernel_server() -> io::Result<()> {
     isolated_test(
-        "wireguard_kernel::shoes_client_to_kernel_server",
+        "wireguard_kernel::blazecore_client_to_kernel_server",
         run_cases(false, false),
     )
 }
 
 #[test]
-fn shoes_client_through_outer_chain_to_kernel_server() -> io::Result<()> {
+fn blazecore_client_through_outer_chain_to_kernel_server() -> io::Result<()> {
     isolated_test(
-        "wireguard_kernel::shoes_client_through_outer_chain_to_kernel_server",
+        "wireguard_kernel::blazecore_client_through_outer_chain_to_kernel_server",
         run_cases(false, true),
     )
 }
 
 #[test]
-fn kernel_client_to_detoured_shoes_inbound() -> io::Result<()> {
+fn kernel_client_to_detoured_blazecore_inbound() -> io::Result<()> {
     isolated_test(
-        "wireguard_kernel::kernel_client_to_detoured_shoes_inbound",
+        "wireguard_kernel::kernel_client_to_detoured_blazecore_inbound",
         run_cases(true, true),
     )
 }
@@ -652,8 +654,8 @@ async fn run_recovery_case() -> io::Result<()> {
     // A reachable peer makes forbidden direct fallback observable during the outage.
     let (client_config, outer_config) =
         detoured_client_configs(&kernel, socks_port, outer_port, "127.0.0.1")?;
-    let outer = start_shoes_server(&outer_config)?;
-    let _shoes = start_shoes_server(&client_config)?;
+    let outer = start_blazecore_server(&outer_config)?;
+    let _blazecore = start_blazecore_server(&client_config)?;
     ports.wait_for_all_ports().await?;
     let tcp_target = SocketAddr::new("10.77.0.1".parse().unwrap(), echo.tcp().port());
     let mut stream = connect(socks_port, tcp_target).await?;
@@ -679,7 +681,7 @@ async fn run_recovery_case() -> io::Result<()> {
             .is_err()
         );
     }
-    let _outer = start_shoes_server(&outer_config)?;
+    let _outer = start_blazecore_server(&outer_config)?;
     let before = kernel.counters()?;
     // TCP retransmission and a fresh outer association recover the existing inner flow.
     timeout(Duration::from_secs(20), bulk_echo(stream)).await??;
@@ -707,8 +709,8 @@ async fn run_rekey_case() -> io::Result<()> {
     let (_, outer_port) = ports.get_localhost_listener_port();
     let (client_config, outer_config) =
         detoured_client_configs(&kernel, socks_port, outer_port, "192.0.2.200")?;
-    let _outer = start_shoes_server(&outer_config)?;
-    let _shoes = start_shoes_server(&client_config)?;
+    let _outer = start_blazecore_server(&outer_config)?;
+    let _blazecore = start_blazecore_server(&client_config)?;
     ports.wait_for_all_ports().await?;
     let target = SocketAddr::new("10.77.0.1".parse().unwrap(), echo.tcp().port());
     let mut stream = connect(socks_port, target).await?;
@@ -835,7 +837,8 @@ async fn run_multi_peer_case() -> io::Result<()> {
         "address": format!("0.0.0.0:{outer_port}"), "protocol": protocol,
         "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}],
     });
-    let _shoes = start_shoes_server(&serde_yaml::to_string(&json!([endpoint, outer])).unwrap())?;
+    let _blazecore =
+        start_blazecore_server(&serde_yaml::to_string(&json!([endpoint, outer])).unwrap())?;
     ports.wait_for_all_ports().await?;
     tokio::try_join!(first.wait_for_handshake(), second.wait_for_handshake())?;
     for ipv6 in [false, true] {
@@ -904,8 +907,8 @@ async fn run_psk_rejection_case() -> io::Result<()> {
     let (_, outer_port) = ports.get_localhost_listener_port();
     let (client_config, outer_config) =
         detoured_client_configs(&kernel, socks_port, outer_port, "192.0.2.200")?;
-    let _outer = start_shoes_server(&outer_config)?;
-    let _shoes = start_shoes_server(&client_config)?;
+    let _outer = start_blazecore_server(&outer_config)?;
+    let _blazecore = start_blazecore_server(&client_config)?;
     ports.wait_for_all_ports().await?;
     let target = SocketAddr::new("10.77.0.1".parse().unwrap(), protected.local_addr()?.port());
     let udp = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;

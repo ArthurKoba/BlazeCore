@@ -199,10 +199,10 @@ async fn route(
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
     };
     match (method, parts.as_slice()) {
-        (&Method::GET, []) => super::json(StatusCode::OK, &json!({"hello":"shoes"})),
+        (&Method::GET, []) => super::json(StatusCode::OK, &json!({"hello":"blazecore"})),
         (&Method::GET, ["version"]) => super::json(
             StatusCode::OK,
-            &json!({"version":concat!("shoes ",env!("CARGO_PKG_VERSION")),"meta":false}),
+            &json!({"version":concat!("blazecore ",env!("CARGO_PKG_VERSION")),"meta":false}),
         ),
         (&Method::GET, ["configs"]) => super::json(
             StatusCode::OK,
@@ -317,7 +317,7 @@ async fn route(
         }
         _ if excluded(method, &parts) => error(
             StatusCode::NOT_IMPLEMENTED,
-            "operation is not supported by Shoes",
+            "operation is not supported by BlazeCore",
         ),
         _ => error(StatusCode::NOT_FOUND, "Not found"),
     }

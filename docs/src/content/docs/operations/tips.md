@@ -1,24 +1,24 @@
 ---
 title: "Tips"
-description: shoes tips configuration.
+description: blazecore tips configuration.
 ---
 
 ### Generate Keys
 
 **Reality keypair:**
 ```bash
-shoes generate-reality-keypair
+blazecore generate-reality-keypair
 ```
 
 **Optional Reality post-quantum authentication keys:**
 ```bash
-shoes generate-reality-mldsa65-keypair
+blazecore generate-reality-mldsa65-keypair
 ```
 Keep `mldsa65_seed` on the server; distribute only `mldsa65_verify` to clients.
 
 **Shadowsocks 2022 password:**
 ```bash
-shoes generate-shadowsocks-2022-password 2022-blake3-aes-256-gcm
+blazecore generate-shadowsocks-2022-password 2022-blake3-aes-256-gcm
 ```
 
 **UUID:**

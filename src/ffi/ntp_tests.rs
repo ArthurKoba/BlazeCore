@@ -21,9 +21,9 @@ fn assert_system_clock() {
 
 #[tokio::test]
 async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
-    const CHILD: &str = "SHOES_FFI_NTP_CHILD";
+    const CHILD: &str = "BLAZECORE_FFI_NTP_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ffi::common::ntp_tests::ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock",
             CHILD,
             "1",

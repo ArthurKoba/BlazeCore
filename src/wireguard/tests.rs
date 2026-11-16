@@ -464,21 +464,21 @@ async fn wireguard_ipv6_outer_transport() {
     .unwrap();
 }
 
+#[derive(Debug)]
+struct DualStackResolver(Vec<SocketAddr>);
+
+impl Resolver for DualStackResolver {
+    fn resolve_location(
+        &self,
+        _: &NetLocation,
+    ) -> Pin<Box<dyn std::future::Future<Output = stdio::Result<Vec<SocketAddr>>> + Send>> {
+        let addresses = self.0.clone();
+        Box::pin(async move { Ok(addresses) })
+    }
+}
+
 #[tokio::test]
 async fn wireguard_dual_stack_connect_falls_back_without_waiting_for_blackholed_ipv6() {
-    #[derive(Debug)]
-    struct DualStackResolver(Vec<SocketAddr>);
-    impl Resolver for DualStackResolver {
-        fn resolve_location(
-            &self,
-            _: &NetLocation,
-        ) -> Pin<Box<dyn std::future::Future<Output = stdio::Result<Vec<SocketAddr>>> + Send>>
-        {
-            let addresses = self.0.clone();
-            Box::pin(async move { Ok(addresses) })
-        }
-    }
-
     tokio::time::timeout(Duration::from_secs(5), async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut configs = validate(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
@@ -514,14 +514,17 @@ async fn wireguard_dual_stack_connect_falls_back_without_waiting_for_blackholed_
 #[tokio::test]
 async fn wireguard_bind_selects_a_compatible_hostname_address() {
     let mut configs = validate(&pair_config(51820)).unwrap();
-    configs.wireguard_endpoints[CLIENT].peers[0].endpoint = Some("localhost:51820".into());
-    for listen in ["0.0.0.0:0", "[::1]:0"] {
-        let listen: SocketAddr = listen.parse().unwrap();
-        configs.wireguard_endpoints[CLIENT].listen = Some(listen);
-        let prepared = Prepared::new(&mut configs).await.unwrap();
-        for endpoint in &prepared.endpoints[CLIENT].peers[0].endpoints {
-            assert_eq!(endpoint.is_ipv4(), listen.is_ipv4(), "listen: {listen}");
-        }
+    let ipv4 = "127.0.0.1:51820".parse().unwrap();
+    let ipv6 = "[::1]:51820".parse().unwrap();
+    let resolver: Arc<dyn Resolver> = Arc::new(DualStackResolver(vec![ipv4, ipv6]));
+    let client = &mut configs.wireguard_endpoints[CLIENT];
+    client.peers[0].endpoint = Some("dual-stack.test:51820".into());
+    for (listen, expected) in [("0.0.0.0:0", ipv4), ("[::1]:0", ipv6)] {
+        client.listen = Some(listen.parse().unwrap());
+        let peer = PreparedPeer::resolve(client, &client.peers[0], &resolver)
+            .await
+            .unwrap();
+        assert_eq!(peer.endpoints, [expected], "listen: {listen}");
     }
 }
 
@@ -659,7 +662,7 @@ async fn wireguard_ipv4_fallback_selects_a_compatible_resolved_peer() {
     let mut configs = validate(&pair_config(51820)).unwrap();
     let mut prepared = Prepared::new(&mut configs).await.unwrap();
     let (udp, released, local) =
-        io::Factory::new(Some("0.0.0.0:0".parse().unwrap()), None).unwrap();
+        io::Factory::new(Some("0.0.0.0:0".parse().unwrap()), None, Arc::default()).unwrap();
     assert!(local.is_ipv4());
     let ipv6: SocketAddr = "[::1]:51820".parse().unwrap();
     let ipv4: SocketAddr = "127.0.0.1:51820".parse().unwrap();
@@ -1033,10 +1036,10 @@ async fn wireguard_outer_chain_requires_udp_before_starting() {
 async fn wireguard_nested_outer_chain_and_reload() {
     use serde_json::{Value, json};
     // Concurrent harness forks can retain even CLOEXEC sockets until exec completes.
-    if std::env::var_os("SHOES_WIREGUARD_NESTED_RELOAD_CHILD").is_none() {
-        shoes_test_support::isolated::run_isolated(
+    if std::env::var_os("BLAZECORE_WIREGUARD_NESTED_RELOAD_CHILD").is_none() {
+        blazecore_test_support::isolated::run_isolated(
             "wireguard::tests::wireguard_nested_outer_chain_and_reload",
-            "SHOES_WIREGUARD_NESTED_RELOAD_CHILD",
+            "BLAZECORE_WIREGUARD_NESTED_RELOAD_CHILD",
             "1",
         );
         return;
@@ -1310,13 +1313,17 @@ async fn wireguard_replay_corruption_and_authenticated_endpoint_roaming() {
     .unwrap();
 }
 
-#[cfg(feature = "ffi")]
+#[cfg(all(unix, feature = "ffi"))]
 #[tokio::test]
 async fn wireguard_outer_socket_protection_failure_prevents_binding() {
     const NAME: &str =
         "wireguard::tests::wireguard_outer_socket_protection_failure_prevents_binding";
-    if std::env::var_os("SHOES_WIREGUARD_PROTECTION_TEST").is_none() {
-        shoes_test_support::isolated::run_isolated(NAME, "SHOES_WIREGUARD_PROTECTION_TEST", "1");
+    if std::env::var_os("BLAZECORE_WIREGUARD_PROTECTION_TEST").is_none() {
+        blazecore_test_support::isolated::run_isolated(
+            NAME,
+            "BLAZECORE_WIREGUARD_PROTECTION_TEST",
+            "1",
+        );
         return;
     }
     crate::tun::set_global_socket_protector(Arc::new(crate::tun::FnSocketProtector::new(|_| {

@@ -249,7 +249,7 @@ impl ClientSessionState {
     fn create_initial_buffer(padding: &PaddingFactory) -> BytesMut {
         let mut settings = StringMap::new();
         settings.insert("v", "2");
-        settings.insert("client", "shoes-anytls/1.0");
+        settings.insert("client", "blazecore-anytls/1.0");
         settings.insert("padding-md5", padding.md5());
 
         let settings_frame =

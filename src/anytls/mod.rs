@@ -1,4 +1,4 @@
-//! AnyTLS protocol implementation for shoes
+//! AnyTLS protocol implementation for blazecore
 //!
 //! AnyTLS is a TLS-based proxy protocol with:
 //! - Session multiplexing: Multiple proxy streams over a single TLS connection

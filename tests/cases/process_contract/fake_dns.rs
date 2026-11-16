@@ -1,10 +1,10 @@
 use crate::{Process, available_address};
+use blazecore_test_support::socks5::Socks5UdpAssociation;
 use hickory_resolver::proto::{
     op::{Message, Query},
     rr::{Name, RData, RecordType},
 };
 use serde_json::json;
-use shoes_test_support::socks5::Socks5UdpAssociation;
 use std::{net::Ipv4Addr, os::unix::fs::PermissionsExt, process::Command, time::Duration};
 
 async fn query(port: u16, name: &str) -> Ipv4Addr {
@@ -40,7 +40,7 @@ async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
              "dns":{"servers":"shared"}}
         ]);
         std::fs::write(&path, config.to_string()).unwrap();
-        let checked = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let checked = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["check", "-t", "1"])
             .arg(&path)
             .output()

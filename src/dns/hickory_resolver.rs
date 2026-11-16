@@ -17,7 +17,7 @@ use crate::address::NetLocation;
 use crate::client_proxy_chain::ClientChainGroup;
 use crate::dns::parsed::IpStrategy;
 use crate::dns::proxy_runtime::ProxyRuntimeProvider;
-use crate::resolver::Resolver as ShoesResolver;
+use crate::resolver::Resolver as BlazeCoreResolver;
 
 /// Tuning options for hickory-backed resolvers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +69,7 @@ impl HickoryResolver {
     pub fn udp(
         addr: SocketAddr,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
     ) -> std::io::Result<Self> {
         let mut conn_config = ConnectionConfig::udp();
@@ -88,7 +88,7 @@ impl HickoryResolver {
     pub fn tcp(
         addr: SocketAddr,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
     ) -> std::io::Result<Self> {
         let mut conn_config = ConnectionConfig::tcp();
@@ -108,7 +108,7 @@ impl HickoryResolver {
         addr: SocketAddr,
         server_name: Arc<str>,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
     ) -> std::io::Result<Self> {
         let mut conn_config = ConnectionConfig::tls(server_name.clone());
@@ -129,7 +129,7 @@ impl HickoryResolver {
         server_name: Arc<str>,
         path: Arc<str>,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
     ) -> std::io::Result<Self> {
         let mut conn_config = ConnectionConfig::https(server_name.clone(), Some(path));
@@ -150,7 +150,7 @@ impl HickoryResolver {
         server_name: Arc<str>,
         path: Arc<str>,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
     ) -> std::io::Result<Self> {
         // Cloudflare has a broken GREASE implementation.
@@ -178,7 +178,7 @@ impl HickoryResolver {
     pub fn build_pooled(
         servers: Vec<(std::net::IpAddr, ConnectionConfig)>,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
         description: String,
     ) -> std::io::Result<Self> {
@@ -194,7 +194,7 @@ impl HickoryResolver {
         ip: std::net::IpAddr,
         conn_config: ConnectionConfig,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
         description: String,
     ) -> std::io::Result<Self> {
@@ -211,7 +211,7 @@ impl HickoryResolver {
     pub(super) fn build_with_ns_configs(
         ns_configs: Vec<NameServerConfig>,
         chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
         description: String,
     ) -> std::io::Result<Self> {
@@ -252,7 +252,7 @@ impl HickoryResolver {
     }
 }
 
-impl ShoesResolver for HickoryResolver {
+impl BlazeCoreResolver for HickoryResolver {
     fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
         let exchange = self.exchange.clone();
         Box::pin(async move { exchange.exchange(request).await })
@@ -362,7 +362,7 @@ mod tests {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-            let bootstrap: Arc<dyn ShoesResolver> =
+            let bootstrap: Arc<dyn BlazeCoreResolver> =
                 Arc::new(crate::resolver::NativeResolver::new());
             let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
                 bootstrap.clone(),
@@ -517,7 +517,7 @@ mod tests {
             let factory: ResolverFactory = Arc::new(move || {
                 let generation = factory_builds.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async move {
-                    let bootstrap: Arc<dyn ShoesResolver> =
+                    let bootstrap: Arc<dyn BlazeCoreResolver> =
                         Arc::new(crate::resolver::NativeResolver::new());
                     let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
                         bootstrap.clone(),
@@ -539,7 +539,7 @@ mod tests {
                     } else {
                         HickoryResolver::tcp(address, chain, bootstrap, options)?
                     };
-                    Ok(Arc::new(resolver) as Arc<dyn ShoesResolver>)
+                    Ok(Arc::new(resolver) as Arc<dyn BlazeCoreResolver>)
                 })
             });
             let resolver = RefreshingResolver::new(

@@ -1,3 +1,5 @@
+mod amnezia;
+mod backend;
 mod detour;
 mod io;
 #[cfg(test)]
@@ -7,11 +9,9 @@ pub(crate) mod test_support;
 mod tests;
 
 use async_trait::async_trait;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use gotatun::{
-    device::{DeviceBuilder, Peer},
-    x25519::{PublicKey, StaticSecret},
-};
+#[cfg(test)]
+use gotatun::x25519::StaticSecret;
+use gotatun::{device::Peer, x25519::PublicKey};
 use ipnetwork::IpNetwork;
 use parking_lot::Mutex;
 use std::{
@@ -41,6 +41,9 @@ fn canonical_socket_addr(mut address: SocketAddr) -> SocketAddr {
     address.set_ip(address.ip().to_canonical());
     address
 }
+
+// Applies to the AmneziaWG backend and the existing UDP detour carrier.
+pub(crate) const MAX_DATAGRAM: usize = 2048;
 
 struct Connector {
     name: String,
@@ -447,33 +450,31 @@ impl PreparedEndpoint {
             log::info!("WireGuard endpoint {} using peer_client_chain", config.id);
             (io::Factory::detour(sender, receiver), released, peers)
         } else {
-            let (udp, released, local) =
-                io::Factory::new(config.listen, config.bind_interface.clone())?;
+            let (udp, released, local) = io::Factory::new(
+                config.listen,
+                config.bind_interface.clone(),
+                stack.drops.clone(),
+            )?;
             let peers = self.peers_for_socket(Some(local))?;
             log::info!("WireGuard endpoint {} listening on {local}", config.id);
             (udp, released, peers)
         };
-        let mut device = DeviceBuilder::new()
-            .with_udp(udp)
-            .with_private_key(StaticSecret::from(config.private_key.0))
-            .with_peers(peers)
-            .with_ip_pair(
-                io::IpSink {
-                    sender: stack.input.clone(),
-                    wake: stack.handle.wake.clone(),
-                    mtu: config.mtu,
-                    drops: stack.drops.clone(),
-                },
-                io::IpSource {
-                    receiver: stack.output.take().unwrap(),
-                    mtu: config.mtu,
-                },
-            )
-            .build()
-            .await
-            .map_err(|error| {
-                stdio::Error::other(format!("WireGuard device startup failed: {error}"))
-            })?;
+        let mut device = backend::Backend::start(
+            config,
+            peers,
+            udp,
+            io::IpSink {
+                sender: stack.input.clone(),
+                wake: stack.handle.wake.clone(),
+                mtu: config.mtu,
+                drops: stack.drops.clone(),
+            },
+            io::IpSource {
+                receiver: stack.output.take().unwrap(),
+                mtu: config.mtu,
+            },
+        )
+        .await?;
         *self.connector.active.lock() = Some(ActiveEndpoint {
             handle: stack.handle.clone(),
             carrier: outer_chain,
@@ -506,15 +507,7 @@ impl PreparedEndpoint {
                             inbound_udp_count.as_ref().map_or(0, |count| count.snapshot().active),
                             stack.drops.load(Ordering::Relaxed),
                         );
-                        for peer in device.peers().await {
-                            log::info!(
-                                "WireGuard endpoint {name} peer={} handshake_age={:?} rx_bytes={} tx_bytes={}",
-                                STANDARD.encode(peer.peer.public_key.as_bytes()),
-                                peer.stats.last_handshake,
-                                peer.stats.rx_bytes,
-                                peer.stats.tx_bytes,
-                            );
-                        }
+                        device.report(&name).await;
                     }
                 }
             };
@@ -524,7 +517,7 @@ impl PreparedEndpoint {
             }
             tasks.shutdown().await;
             device.stop().await;
-            // GotaTun aborts buffered socket tasks during stop; their destruction releases the bind.
+            // Destruction of the transport workers releases the bind.
             let _ = released.await;
             log::info!(
                 "WireGuard endpoint {name} stopped; packet drops={}",
@@ -544,13 +537,13 @@ fn spawn_inbound(
     limits: crate::config::tun::TunResourceLimits,
 ) -> Arc<crate::resources::Budget> {
     let udp = stack.udp.take().unwrap();
-    let (reader, writer) = crate::tun::udp_handler::UdpHandler::new(
+    let (reader, writer) = crate::routing::packet_udp::UdpHandler::new(
         udp,
         stack.replies.clone(),
         stack.handle.wake.clone(),
     )
     .split();
-    let manager = crate::tun::udp_manager::TunUdpManager::new(
+    let manager = crate::routing::packet_udp::PacketUdpManager::new(
         reader,
         writer,
         selector.clone(),
@@ -568,7 +561,7 @@ fn spawn_inbound(
         let mut flows = JoinSet::new();
         loop {
             let connection = tokio::select! {
-                connection = tcp.recv() => match connection {
+                _received = tcp.recv() => match _received {
                     Some(connection) => connection,
                     None => break,
                 },
@@ -584,7 +577,7 @@ fn spawn_inbound(
                 );
                 let target =
                     NetLocation::from_ip_addr(connection.target.ip(), connection.target.port());
-                let _ = crate::tun::handle_tcp_connection(
+                let _ = crate::routing::packet_tcp::handle_tcp_connection(
                     connection.connection,
                     target,
                     selector,

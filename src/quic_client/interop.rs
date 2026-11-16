@@ -47,7 +47,7 @@ struct Peer {
     chain: ClientProxyChain,
     resolver: Arc<dyn Resolver>,
     relay: Option<relay::Relay>,
-    _process: shoes_test_support::process::ProcessGuard,
+    _process: blazecore_test_support::process::ProcessGuard,
     _config: tempfile::NamedTempFile,
 }
 
@@ -82,7 +82,7 @@ async fn peer_with_options(mut protocol: serde_json::Value, options: PeerOptions
         config["inbounds"][1]["obfs"] = obfs.clone();
     }
     let (process, file) =
-        shoes_test_support::process::start_singbox_server(&config.to_string()).unwrap();
+        blazecore_test_support::process::start_singbox_server(&config.to_string()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if TcpStream::connect(("127.0.0.1", ready_port)).await.is_ok() {

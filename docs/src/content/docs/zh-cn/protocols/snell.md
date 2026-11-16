@@ -1,6 +1,6 @@
 ---
 title: "Snell v3"
-description: "shoes snell v3 配置。"
+description: "blazecore snell v3 配置。"
 ---
 
 **完整示例：** [snell.yaml](/zh-cn/examples/snell/)。在部署之前调整地址和机密。

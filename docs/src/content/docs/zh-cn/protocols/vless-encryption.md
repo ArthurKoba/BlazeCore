@@ -6,9 +6,9 @@ description: "本机 VLESS 加密、Vision 组合和恢复限制。"
 生成匹配的客户端 `encryption` 和服务器 `decryption` 字符串：
 
 ```sh
-shoes generate-vless-encryption
-shoes generate-vless-encryption --auth x25519 --auth mlkem768 --mode random
-shoes generate-vless-encryption --auth x25519 --rtt 1rtt --lifetime 0s
+blazecore generate-vless-encryption
+blazecore generate-vless-encryption --auth x25519 --auth mlkem768 --mode random
+blazecore generate-vless-encryption --auth x25519 --rtt 1rtt --lifetime 0s
 ```
 
 默认使用 ML-KEM-768 身份验证、`native` 外观以及最长 600 秒票证生命周期的可恢复会话。重复的`--auth`选项形成有序的钥匙链；保持两端的顺序。私人凭证仅由生成器打印，应被视为密码。
@@ -21,4 +21,4 @@ shoes generate-vless-encryption --auth x25519 --rtt 1rtt --lifetime 0s
 
 服务器 `encryption_limits` 默认为 `max_sessions: 4096`、`max_replays: 262144` 和 `max_replays_per_session: 65536`。一切都必须是积极的。预期恢复率乘以最大票证生命周期加上 120 秒保留宽限期的大小重播限制。当会话/重播占用率达到 75% 时，新连接将收到零生命周期票证，并通过新的握手保持可用。在硬重放限制下，整个请求票证失效；恢复失败，下一个独立连接执行新的握手。仅当会话和重播占用率均低于 75% 时，才会发出新的可恢复票证。重复的恢复不会重复目标 I/O。票证状态在一个逻辑监听器的地址之间共享，而不是在不同的协议目标之间共享。重新加载重置票证状态；现有的流保留其加密状态。 TLS/REALITY/QUIC 恢复是独立的。
 
-回滚需要回滚配置以及二进制文件：较旧的 shoes 版本会默默地忽略本机加密字段。相反，之前忽略的没有本机加密的 VLESS 级 `vision: true` 现在会产生迁移错误，而不是静默禁用 Vision。
+回滚需要回滚配置以及二进制文件：较旧的 blazecore 版本会默默地忽略本机加密字段。相反，之前忽略的没有本机加密的 VLESS 级 `vision: true` 现在会产生迁移错误，而不是静默禁用 Vision。

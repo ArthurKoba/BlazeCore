@@ -381,9 +381,9 @@ mod tests {
 
     #[test]
     fn corrected_clock_reaches_encrypted_request_and_response_headers() {
-        const CHILD: &str = "SHOES_SS2022_CLOCK_CHILD";
+        const CHILD: &str = "BLAZECORE_SS2022_CLOCK_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "shadowsocks::shadowsocks_stream::tests::corrected_clock_reaches_encrypted_request_and_response_headers",
                 CHILD,
                 "1",

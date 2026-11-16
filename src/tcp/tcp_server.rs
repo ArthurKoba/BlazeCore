@@ -20,7 +20,7 @@ use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socket_util::{new_tcp_listener, set_tcp_keepalive};
 use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::tun::start_tun_server;
 use crate::util::write_all;
 
@@ -52,7 +52,7 @@ async fn run_tcp_server(
 
     loop {
         let accepted = tokio::select! {
-            result = listener.accept() => result,
+            _result = listener.accept() => _result,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let (stream, addr) = match accepted {
@@ -102,7 +102,7 @@ async fn run_unix_server(
 
     loop {
         let accepted = tokio::select! {
-            result = listener.accept() => result,
+            _result = listener.accept() => _result,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let (stream, addr) = match accepted {
@@ -439,7 +439,7 @@ pub async fn run_udp_copy<S: AsyncMessageStream, C: AsyncMessageStream>(
     copy_result
 }
 
-#[cfg(any(test, target_os = "android", target_os = "ios", feature = "ffi"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
 pub async fn start_servers(
     config: ResolvedConfig,
     resolver: Arc<dyn Resolver>,
@@ -561,7 +561,7 @@ pub(crate) async fn start_servers_with_listeners(
     listeners: &mut TcpListeners,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     match config {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         ResolvedConfig::TunServer(tun_config) => {
             let task = tokio_util::task::AbortOnDropHandle::new(
                 start_tun_server(tun_config, resolver).await?,
@@ -575,7 +575,7 @@ pub(crate) async fn start_servers_with_listeners(
                 }
             })])
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         ResolvedConfig::TunServer(_) => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "TUN server is not supported on this platform",

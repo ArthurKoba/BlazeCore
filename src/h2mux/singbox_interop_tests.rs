@@ -6,8 +6,8 @@ use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
 use crate::socks_handler::SocksTcpClientHandler;
 use crate::tcp::tcp_handler::TcpClientHandler;
 use crate::uuid_util::parse_uuid;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::test_fixture::{SingBoxCapability, start_singbox_server_with};
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::test_fixture::{SingBoxCapability, start_singbox_server_with};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -41,7 +41,7 @@ async fn finish(stream: &mut Box<dyn AsyncStream>) -> io::Result<()> {
     Ok(())
 }
 
-// The endpoint uses Shoes' mux codecs and stream handling but owns the h2 driver
+// The endpoint uses BlazeCore' mux codecs and stream handling but owns the h2 driver
 // so it can request graceful retirement without a production test hook.
 async fn serve_carrier(
     mut transport: TcpStream,

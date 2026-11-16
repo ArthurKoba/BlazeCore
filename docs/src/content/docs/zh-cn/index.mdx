@@ -1,14 +1,14 @@
 ---
-title: shoes
+title: BlazeCore
 description: 使用 Rust 编写的高性能多协议代理服务器。
 head:
   - tag: title
-    content: shoes 文档
+    content: BlazeCore 文档
 sidebar:
   label: 概览
 ---
 
-shoes 是使用 Rust 编写的高性能多协议代理服务器。它可以作为本地 HTTP 或 SOCKS5 代理、接收远程客户端连接，也可以通过一个或多个上游代理转发流量。YAML 配置将监听器、协议栈、路由规则和 DNS 设置组合在同一进程中。
+BlazeCore 是使用 Rust 编写的高性能多协议代理服务器。它可以作为本地 HTTP 或 SOCKS5 代理、接收远程客户端连接，也可以通过一个或多个上游代理转发流量。YAML 配置将监听器、协议栈、路由规则和 DNS 设置组合在同一进程中。
 
 ## 开始使用
 
@@ -19,7 +19,7 @@ shoes 是使用 Rust 编写的高性能多协议代理服务器。它可以作�
 - [协议](/zh-cn/protocols/socks5/)：按协议查看服务端与客户端设置。
 - [规则](/zh-cn/routing/rules/)、[DNS](/zh-cn/dns/configuration/)和 [TUN](/zh-cn/config/tun/)：处理流量。
 
-## shoes 的功能
+## blazecore 的功能
 
 - **连接不同代理协议。** 独立配置服务端和客户端协议，并在受支持的位置使用 TCP 或 QUIC 传输。
 - **路由与代理链。** 匹配 IP 地址、CIDR 或主机名，构建[多跳代理链](/zh-cn/routing/chains/)，并通过支持负载均衡或健康检查的[可复用配置组](/zh-cn/routing/groups/)选择上游。

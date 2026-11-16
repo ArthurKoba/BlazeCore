@@ -25,8 +25,8 @@ pub const YAML_PARSER_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 
 const MAX_INPUT: usize = 64 * 1024 * 1024;
 pub(crate) const CACHE_OWNER_LOCK: &str = "owner.lock";
-pub(crate) const CACHE_LOCK_SUFFIX: &str = ".shoes-update.lock";
-pub(crate) const CACHE_STAGE_SUFFIX: &str = ".shoes-update.tmp";
+pub(crate) const CACHE_LOCK_SUFFIX: &str = ".blazecore-update.lock";
+pub(crate) const CACHE_STAGE_SUFFIX: &str = ".blazecore-update.tmp";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]

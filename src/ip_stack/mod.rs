@@ -14,6 +14,7 @@ pub(crate) mod test_gate;
 #[cfg(test)]
 mod tests;
 pub(crate) mod udp;
+pub(crate) mod udp_packet;
 pub(crate) mod wake;
 
 // Matches Linux tcp_keepalive_time and shadowsocks-rust.
@@ -84,6 +85,15 @@ pub(crate) fn pump_tcp(
         control.wake_sender();
     }
 
+    pump_tcp_receive(handle, socket, control);
+    pump_tcp_send(handle, socket, control);
+}
+
+fn pump_tcp_receive(
+    handle: SocketHandle,
+    socket: &mut TcpSocket<'_>,
+    control: &TcpConnectionControl,
+) {
     let mut wake_receiver = false;
     while socket.can_recv() && !control.recv_buffer_full() {
         match socket.recv(|data| {
@@ -135,7 +145,9 @@ pub(crate) fn pump_tcp(
     if wake_receiver {
         control.wake_receiver();
     }
+}
 
+fn pump_tcp_send(handle: SocketHandle, socket: &mut TcpSocket<'_>, control: &TcpConnectionControl) {
     let mut wake_sender = false;
     while socket.can_send() && !control.send_buffer_empty() {
         match socket.send(|buf| {

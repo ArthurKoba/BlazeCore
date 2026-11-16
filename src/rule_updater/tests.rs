@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const STAGE_SUFFIX: &str = ".shoes-update.tmp";
+const STAGE_SUFFIX: &str = ".blazecore-update.tmp";
 const MAX_HEADERS: usize = 32 * 1024;
 
 fn stamp(m: &Metadata) -> (u64, u64, u64, i64, i64) {
@@ -228,7 +228,7 @@ async fn bootstrap_budget_counts_retained_cached_and_downloaded_sources_before_s
     assert!(
         error
             .to_string()
-            .contains("download failed Shoes rule validation"),
+            .contains("download failed BlazeCore rule validation"),
         "{error}"
     );
     assert_eq!(
@@ -241,7 +241,11 @@ async fn bootstrap_budget_counts_retained_cached_and_downloaded_sources_before_s
     );
     assert!(!second.path.exists());
     assert!(!stage_path(&second.path).exists());
-    assert!(!dir.path().join("second.yaml.shoes-update.lock").exists());
+    assert!(
+        !dir.path()
+            .join("second.yaml.blazecore-update.lock")
+            .exists()
+    );
 }
 
 fn retained_budget_source() -> (RuleSource, Arc<MemorySource>, usize) {
@@ -317,7 +321,7 @@ async fn remote_decode_scratch_counts_retained_sources_before_cache_or_memory_ch
         assert!(
             error
                 .to_string()
-                .contains("download failed Shoes rule validation"),
+                .contains("download failed BlazeCore rule validation"),
             "{mode}: {error}"
         );
         assert_eq!(
@@ -331,7 +335,7 @@ async fn remote_decode_scratch_counts_retained_sources_before_cache_or_memory_ch
             );
         }
         assert!(!stage_path(&remote.path).exists());
-        assert!(!dir.path().join("a.yaml.shoes-update.lock").exists());
+        assert!(!dir.path().join("a.yaml.blazecore-update.lock").exists());
     }
 }
 
@@ -610,9 +614,9 @@ async fn bootstrap_preflights_later_synthetic_endpoints_before_any_download() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bootstrap_preflights_managed_system_dns_before_any_download() {
-    const CHILD: &str = "SHOES_BOOTSTRAP_PREFLIGHT_TEST";
+    const CHILD: &str = "BLAZECORE_BOOTSTRAP_PREFLIGHT_TEST";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "rule_updater::tests::bootstrap_preflights_managed_system_dns_before_any_download",
             CHILD,
             "1",
@@ -976,7 +980,7 @@ async fn retained_sources_do_not_read_a_replaced_cache_namespace() {
     assert_eq!(std::fs::read(&second.path).unwrap(), VALID);
     // Offline checks remain independent of a daemon's runtime lease.
     crate::config::compile_configs(config).await.unwrap();
-    assert!(!moved.join("a.json.shoes-update.tmp").exists());
+    assert!(!moved.join("a.json.blazecore-update.tmp").exists());
 }
 
 #[tokio::test]
@@ -1433,7 +1437,10 @@ async fn empty_download_keeps_the_validation_error_and_last_good_file() {
         .unwrap_err();
     fixture.await.unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(error.to_string(), "download failed Shoes rule validation");
+    assert_eq!(
+        error.to_string(),
+        "download failed BlazeCore rule validation"
+    );
     assert_preserved(&path, &original);
 }
 
@@ -1499,7 +1506,7 @@ fn ownership_lock_stale_stage_and_unsafe_paths() {
     symlink(&path, stage_path(&path)).unwrap();
     assert!(Install::open(&path).is_err());
     std::fs::remove_file(stage_path(&path)).unwrap();
-    let lock = dir.path().join("rules.json.shoes-update.lock");
+    let lock = dir.path().join("rules.json.blazecore-update.lock");
     std::fs::remove_file(&lock).unwrap();
     symlink(&path, &lock).unwrap();
     assert!(Install::open(&path).is_err());
@@ -1534,7 +1541,7 @@ async fn cancelled_download_never_opens_a_stage_or_update_lock() {
             accepted = listener.accept() => {
                 let _stream = accepted.unwrap();
                 assert!(!stage_path(&path).exists());
-                assert!(!dir.path().join("rules.json.shoes-update.lock").exists());
+                assert!(!dir.path().join("rules.json.blazecore-update.lock").exists());
             }
         }
     }
@@ -1680,7 +1687,7 @@ fn replaced_sidecars_are_not_installed_or_removed_by_previous_owner() {
         let mut install = Install::open(&path).unwrap();
         install.file.write_all(VALID).unwrap();
         let replaced = if replace_lock {
-            dir.path().join("rules.json.shoes-update.lock")
+            dir.path().join("rules.json.blazecore-update.lock")
         } else {
             stage_path(&path)
         };
@@ -1974,7 +1981,7 @@ fn dangling_sidecar_aliases_and_symlink_cycles_are_rejected() {
     let dir = directory();
     let path = dir.path().join("cache.json");
     let source = source("https://example.invalid/rules.json", &path);
-    for suffix in [".shoes-update.lock", ".shoes-update.tmp"] {
+    for suffix in [".blazecore-update.lock", ".blazecore-update.tmp"] {
         let alias = dir.path().join(format!("alias{suffix}.json"));
         symlink(format!("cache.json{suffix}"), &alias).unwrap();
         let mut config = configs(&source);
@@ -3254,7 +3261,7 @@ async fn namespace_preflight_rejects_unresolved_parent_traversal_before_creating
 #[cfg(target_os = "linux")]
 fn managed_tun_state_cannot_be_used_as_a_rule_cache() {
     let dir = directory();
-    let root = Path::new("/run/shoes");
+    let root = Path::new("/run/blazecore");
     let alias = dir.path().join("managed-state");
     symlink(root, &alias).unwrap();
     let namespace = std::fs::metadata("/proc/self/ns/net").unwrap();
@@ -3333,10 +3340,10 @@ fn remote_declarations_require_one_root_and_direct_unreserved_children() {
         "owner.lock",
         "OWNER.LOCK",
         "Owner.Lock",
-        "rules.json.shoes-update.lock",
-        "rules.json.SHOES-UPDATE.LOCK",
-        "rules.json.shoes-update.tmp",
-        "rules.json.Shoes-Update.Tmp",
+        "rules.json.blazecore-update.lock",
+        "rules.json.BLAZECORE-UPDATE.LOCK",
+        "rules.json.blazecore-update.tmp",
+        "rules.json.BlazeCore-Update.Tmp",
     ] {
         let remote = source("https://example.com/rules.json", &root.join(name));
         let mut config = configs(&remote);

@@ -7,7 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 use tempfile::NamedTempFile;
 use tokio::time::sleep;
 
@@ -16,7 +16,7 @@ use common::process::ProcessGuard;
 use common::socks5::{
     Socks5UdpAssociation, SocksDestination, decode_udp_datagram, encode_udp_datagram,
 };
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{start_blazecore_server, start_singbox_server};
 use common::test_servers::{TestServer, start_udp_echo_server, start_udp_echo_server_with_suffix};
 
 const TEST_PASSWORD: &str = "test-shadowsocks-uot-edge-case-password";
@@ -28,8 +28,8 @@ struct UotFixture {
     association: Socks5UdpAssociation,
     destination: SocketAddr,
     _echo: TestServer,
-    _shoes: ProcessGuard,
-    _shoes_config: NamedTempFile,
+    _blazecore: ProcessGuard,
+    _blazecore_config: NamedTempFile,
     _singbox: ProcessGuard,
     _singbox_config: NamedTempFile,
 }
@@ -67,14 +67,14 @@ async fn start_uot_fixture(
     connect_mode: bool,
 ) -> TestResult<UotFixture> {
     let mut ports = PortHelper::new();
-    let (shoes_ip, shoes_port) = ports.get_listener_port();
+    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
     let (singbox_ip, singbox_port) = ports.get_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
     let destination = echo.local_addr();
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
-- address: "{shoes_ip}:{shoes_port}"
+- address: "{blazecore_ip}:{blazecore_port}"
   protocol:
     type: shadowsocks
     cipher: {method}
@@ -106,8 +106,8 @@ async fn start_uot_fixture(
   "outbounds": [{{
     "type": "shadowsocks",
     "tag": "ss-out",
-    "server": "{shoes_ip}",
-    "server_port": {shoes_port},
+    "server": "{blazecore_ip}",
+    "server_port": {blazecore_port},
     "method": "{method}",
     "password": "{TEST_PASSWORD}",
     "udp_over_tcp": {{ "enabled": true, "version": {version} }}
@@ -116,7 +116,7 @@ async fn start_uot_fixture(
 }}"#
     );
 
-    let (shoes, shoes_config) = start_shoes_server(&shoes_config)?;
+    let (blazecore, blazecore_config) = start_blazecore_server(&blazecore_config)?;
     let (singbox, singbox_config) = start_singbox_server(&singbox_config)?;
     ports.wait_for_all_ports().await?;
     let association = with_deadline(
@@ -129,8 +129,8 @@ async fn start_uot_fixture(
         association,
         destination,
         _echo: echo,
-        _shoes: shoes,
-        _shoes_config: shoes_config,
+        _blazecore: blazecore,
+        _blazecore_config: blazecore_config,
         _singbox: singbox,
         _singbox_config: singbox_config,
     })

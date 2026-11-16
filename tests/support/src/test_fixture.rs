@@ -13,21 +13,21 @@ pub use crate::process::{
     start_singbox_server, start_singbox_server_with, start_singbox_server_with_binary,
 };
 
-/// Helper to start a shoes proxy server
-pub fn start_shoes_server(
+/// Helper to start a blazecore proxy server
+pub fn start_blazecore_server(
     config: &str,
 ) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
-    start_shoes_server_internal(config, false)
+    start_blazecore_server_internal(config, false)
 }
 
-/// Helper to start a shoes proxy server with sudo (for TUN tests)
+/// Helper to start a blazecore proxy server with sudo (for TUN tests)
 ///
 /// This allows running `cargo test` directly without needing to run the
-/// entire test binary with sudo. Only the shoes process runs as root.
-pub fn start_shoes_server_with_sudo(
+/// entire test binary with sudo. Only the blazecore process runs as root.
+pub fn start_blazecore_server_with_sudo(
     config: &str,
 ) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
-    start_shoes_server_internal(config, true)
+    start_blazecore_server_internal(config, true)
 }
 
 #[must_use = "the route is removed when its guard is dropped"]
@@ -98,7 +98,7 @@ impl Drop for RouteGuard {
     }
 }
 
-fn start_shoes_server_internal(
+fn start_blazecore_server_internal(
     config: &str,
     use_sudo: bool,
 ) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
@@ -108,7 +108,7 @@ fn start_shoes_server_internal(
 
     // Debug: Print config if it contains TUN or other notable keywords
     if config.contains("device_name") || config.contains("reality") || config.contains("vless") {
-        eprintln!("========== SHOES CONFIG ==========");
+        eprintln!("========== BLAZECORE CONFIG ==========");
         eprintln!("{}", config);
         eprintln!("========== END CONFIG ==========");
     }
@@ -117,11 +117,11 @@ fn start_shoes_server_internal(
     config_file.flush()?;
     let config_path = config_file.path().to_owned();
 
-    let shoes_bin = find_shoes_binary()?;
+    let blazecore_bin = find_blazecore_binary()?;
 
     let rust_log = std::env::var("RUST_LOG").unwrap_or_else(|_| "debug".to_string());
     let guard = if use_sudo {
-        spawn_privileged_process(&shoes_bin, "sudo-shoes", |command| {
+        spawn_privileged_process(&blazecore_bin, "sudo-blazecore", |command| {
             command
                 .arg("-t")
                 .arg("2")
@@ -132,7 +132,7 @@ fn start_shoes_server_internal(
                 .stderr(Stdio::inherit());
         })?
     } else {
-        let child = Command::new(&shoes_bin)
+        let child = Command::new(&blazecore_bin)
             .arg("-t")
             .arg("2")
             .arg("--no-reload")
@@ -141,14 +141,14 @@ fn start_shoes_server_internal(
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()?;
-        ProcessGuard::new(child, "shoes")
+        ProcessGuard::new(child, "blazecore")
     };
 
     Ok((guard, config_file))
 }
 
-fn find_shoes_binary() -> std::io::Result<PathBuf> {
-    for variable in ["SHOES_TEST_SHOES_BIN", "CARGO_BIN_EXE_shoes"] {
+fn find_blazecore_binary() -> std::io::Result<PathBuf> {
+    for variable in ["BLAZECORE_TEST_BLAZECORE_BIN", "CARGO_BIN_EXE_blazecore"] {
         if let Some(path) = std::env::var_os(variable) {
             return Ok(path.into());
         }
@@ -159,14 +159,14 @@ fn find_shoes_binary() -> std::io::Result<PathBuf> {
     if path.ends_with("deps") {
         path.pop();
     }
-    path.push(format!("shoes{}", std::env::consts::EXE_SUFFIX));
+    path.push(format!("blazecore{}", std::env::consts::EXE_SUFFIX));
     if path.is_file() {
         return Ok(path);
     }
 
     Err(std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        "shoes test binary not found; set SHOES_TEST_SHOES_BIN",
+        "blazecore test binary not found; set BLAZECORE_TEST_BLAZECORE_BIN",
     ))
 }
 
@@ -205,7 +205,7 @@ pub fn find_naive_binary() -> Option<String> {
 
 /// Find caddy binary (with forwardproxy for NaiveProxy server) in common locations
 pub fn find_naive_caddy_binary() -> Option<String> {
-    if let Ok(binary) = std::env::var("SHOES_TEST_NAIVE_CADDY_BIN") {
+    if let Ok(binary) = std::env::var("BLAZECORE_TEST_NAIVE_CADDY_BIN") {
         return Some(binary);
     }
     let locations = vec![
@@ -405,67 +405,67 @@ pub struct RealityConfig {
 #[derive(Debug, Clone)]
 pub enum ProxyType {
     // VLESS
-    ShoesTlsVisionServer,
-    ShoesTlsVisionClient {
+    BlazeCoreTlsVisionServer,
+    BlazeCoreTlsVisionClient {
         upstream_ip: String,
         upstream_port: u16,
     },
-    ShoesVlessServer,
-    ShoesVlessClient {
+    BlazeCoreVlessServer,
+    BlazeCoreVlessClient {
         upstream_ip: String,
         upstream_port: u16,
     },
-    ShoesVlessTlsServer,
-    ShoesVlessTlsClient {
+    BlazeCoreVlessTlsServer,
+    BlazeCoreVlessTlsClient {
         upstream_ip: String,
         upstream_port: u16,
     },
 
     // REALITY
-    ShoesRealityServer {
+    BlazeCoreRealityServer {
         config: RealityConfig,
     },
-    ShoesRealityClient {
+    BlazeCoreRealityClient {
         upstream_ip: String,
         upstream_port: u16,
         config: RealityConfig,
     },
-    ShoesRealityVisionServer {
+    BlazeCoreRealityVisionServer {
         config: RealityConfig,
     },
-    ShoesRealityVisionClient {
+    BlazeCoreRealityVisionClient {
         upstream_ip: String,
         upstream_port: u16,
         config: RealityConfig,
     },
 
     // VMess
-    ShoesVmessServer {
+    BlazeCoreVmessServer {
         cipher: VmessCipher,
     },
-    ShoesVmessClient {
+    BlazeCoreVmessClient {
         upstream_ip: String,
         upstream_port: u16,
         cipher: VmessCipher,
     },
-    ShoesVmessTlsServer {
+    BlazeCoreVmessTlsServer {
         cipher: VmessCipher,
     },
-    ShoesVmessTlsClient {
+    BlazeCoreVmessTlsClient {
         upstream_ip: String,
         upstream_port: u16,
         cipher: VmessCipher,
     },
 
     // SOCKS
-    ShoesSocksServer,
-    ShoesSocksClient {
+    BlazeCoreSocksServer,
+    BlazeCoreSocksClient {
         upstream_ip: String,
         upstream_port: u16,
     },
 
     // HTTP
-    ShoesHttpProxy,
+    BlazeCoreHttpProxy,
 
     // Sing-box
     SingboxVisionServer,
@@ -534,15 +534,15 @@ pub enum ProxyType {
     },
 
     // ShadowTLS (wraps inner protocol - VLESS by default)
-    ShoesShadowTlsLocalServer {
+    BlazeCoreShadowTlsLocalServer {
         password: String,
     },
-    ShoesShadowTlsRemoteServer {
+    BlazeCoreShadowTlsRemoteServer {
         password: String,
         server_name: String,
         handshake_address: String,
     },
-    ShoesShadowTlsClient {
+    BlazeCoreShadowTlsClient {
         upstream_ip: String,
         upstream_port: u16,
         password: String,
@@ -563,11 +563,11 @@ pub enum ProxyType {
     },
 
     // Shadowsocks
-    ShoesShadowsocksServer {
+    BlazeCoreShadowsocksServer {
         cipher: ShadowsocksCipher,
         password: String,
     },
-    ShoesShadowsocksClient {
+    BlazeCoreShadowsocksClient {
         upstream_ip: String,
         upstream_port: u16,
         cipher: ShadowsocksCipher,
@@ -594,11 +594,11 @@ pub enum ProxyType {
     },
 
     // Snell (uses Shadowsocks ciphers but different key derivation)
-    ShoesSnellServer {
+    BlazeCoreSnellServer {
         cipher: ShadowsocksCipher,
         password: String,
     },
-    ShoesSnellClient {
+    BlazeCoreSnellClient {
         upstream_ip: String,
         upstream_port: u16,
         cipher: ShadowsocksCipher,
@@ -606,11 +606,11 @@ pub enum ProxyType {
     },
 
     // AnyTLS
-    ShoesAnyTlsServer {
+    BlazeCoreAnyTlsServer {
         password: String,
         sni: String,
     },
-    ShoesAnyTlsClient {
+    BlazeCoreAnyTlsClient {
         upstream_ip: String,
         upstream_port: u16,
         password: String,
@@ -627,7 +627,7 @@ pub enum ProxyType {
         sni: String,
     },
     // NaiveProxy
-    ShoesNaiveProxyServer {
+    BlazeCoreNaiveProxyServer {
         username: String,
         password: String,
         sni: String,
@@ -637,7 +637,7 @@ pub enum ProxyType {
         /// Optional fallback for probe resistance (file path for static serving)
         fallback: Option<String>,
     },
-    ShoesNaiveProxyClient {
+    BlazeCoreNaiveProxyClient {
         upstream_ip: String,
         upstream_port: u16,
         username: String,
@@ -672,7 +672,7 @@ pub enum ProxyType {
     },
 
     // Hysteria2 (QUIC-based)
-    ShoesHysteria2Server {
+    BlazeCoreHysteria2Server {
         password: String,
     },
     SingboxHysteria2Client {
@@ -685,7 +685,7 @@ pub enum ProxyType {
     },
 
     // TUIC v5 (QUIC-based)
-    ShoesTuicServer {
+    BlazeCoreTuicServer {
         password: String,
     },
     SingboxTuicClient {
@@ -709,12 +709,12 @@ pub enum ProxyType {
     },
 
     // H2MUX (HTTP/2 multiplexing over VLESS+TLS)
-    // Server side uses ShoesVlessTlsServer - h2mux is auto-detected
+    // Server side uses BlazeCoreVlessTlsServer - h2mux is auto-detected
     SingboxH2muxVlessClient {
         upstream_ip: String,
         upstream_port: u16,
     },
-    ShoesH2muxVlessClient {
+    BlazeCoreH2muxVlessClient {
         upstream_ip: String,
         upstream_port: u16,
     },
@@ -810,8 +810,8 @@ impl ProxyTestFixture {
         }
     }
 
-    /// Add a shoes VLESS+Vision server (TLS with vision flag on tls_targets)
-    pub fn with_shoes_vision_server(mut self) -> Self {
+    /// Add a blazecore VLESS+Vision server (TLS with vision flag on tls_targets)
+    pub fn with_blazecore_vision_server(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -820,15 +820,15 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesTlsVisionServer,
+            proxy_type: ProxyType::BlazeCoreTlsVisionServer,
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes VLESS+Vision client (connects to next proxy in chain automatically)
-    pub fn with_shoes_vision_client(mut self) -> Self {
+    /// Add a blazecore VLESS+Vision client (connects to next proxy in chain automatically)
+    pub fn with_blazecore_vision_client(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -837,7 +837,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesTlsVisionClient {
+            proxy_type: ProxyType::BlazeCoreTlsVisionClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
@@ -847,8 +847,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes VLESS server (no TLS, no Vision)
-    pub fn with_shoes_vless_server(mut self) -> Self {
+    /// Add a blazecore VLESS server (no TLS, no Vision)
+    pub fn with_blazecore_vless_server(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -857,15 +857,15 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesVlessServer,
+            proxy_type: ProxyType::BlazeCoreVlessServer,
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes VLESS client (no TLS, no Vision)
-    pub fn with_shoes_vless_client(mut self) -> Self {
+    /// Add a blazecore VLESS client (no TLS, no Vision)
+    pub fn with_blazecore_vless_client(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -874,7 +874,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesVlessClient {
+            proxy_type: ProxyType::BlazeCoreVlessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
@@ -921,8 +921,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes VLESS+TLS server (TLS with sni_targets, no Vision)
-    pub fn with_shoes_vless_tls_server(mut self) -> Self {
+    /// Add a blazecore VLESS+TLS server (TLS with sni_targets, no Vision)
+    pub fn with_blazecore_vless_tls_server(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -931,15 +931,15 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesVlessTlsServer,
+            proxy_type: ProxyType::BlazeCoreVlessTlsServer,
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes VLESS+TLS client (TLS with sni_hostname, no Vision)
-    pub fn with_shoes_vless_tls_client(mut self) -> Self {
+    /// Add a blazecore VLESS+TLS client (TLS with sni_hostname, no Vision)
+    pub fn with_blazecore_vless_tls_client(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -948,7 +948,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesVlessTlsClient {
+            proxy_type: ProxyType::BlazeCoreVlessTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
@@ -1015,8 +1015,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes VLESS+TLS client with h2mux multiplexing enabled
-    pub fn with_shoes_h2mux_vless_client(mut self) -> Self {
+    /// Add a blazecore VLESS+TLS client with h2mux multiplexing enabled
+    pub fn with_blazecore_h2mux_vless_client(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1025,7 +1025,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesH2muxVlessClient {
+            proxy_type: ProxyType::BlazeCoreH2muxVlessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
@@ -1035,8 +1035,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes VMess server (no TLS)
-    pub fn with_shoes_vmess_server(mut self, cipher: VmessCipher) -> Self {
+    /// Add a blazecore VMess server (no TLS)
+    pub fn with_blazecore_vmess_server(mut self, cipher: VmessCipher) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1045,15 +1045,15 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesVmessServer { cipher },
+            proxy_type: ProxyType::BlazeCoreVmessServer { cipher },
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes VMess+TLS server
-    pub fn with_shoes_vmess_tls_server(mut self, cipher: VmessCipher) -> Self {
+    /// Add a blazecore VMess+TLS server
+    pub fn with_blazecore_vmess_tls_server(mut self, cipher: VmessCipher) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1062,15 +1062,15 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesVmessTlsServer { cipher },
+            proxy_type: ProxyType::BlazeCoreVmessTlsServer { cipher },
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes VMess client (no TLS)
-    pub fn with_shoes_vmess_client(mut self, cipher: VmessCipher) -> Self {
+    /// Add a blazecore VMess client (no TLS)
+    pub fn with_blazecore_vmess_client(mut self, cipher: VmessCipher) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1079,28 +1079,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesVmessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-            },
-            port,
-            role,
-        });
-        self
-    }
-
-    /// Add a shoes VMess+TLS client
-    pub fn with_shoes_vmess_tls_client(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVmessTlsClient {
+            proxy_type: ProxyType::BlazeCoreVmessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
@@ -1111,8 +1090,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes SOCKS server
-    pub fn with_shoes_socks_server(mut self) -> Self {
+    /// Add a blazecore VMess+TLS client
+    pub fn with_blazecore_vmess_tls_client(mut self, cipher: VmessCipher) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1121,15 +1100,19 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesSocksServer,
+            proxy_type: ProxyType::BlazeCoreVmessTlsClient {
+                upstream_ip: String::new(),
+                upstream_port: 0,
+                cipher,
+            },
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes SOCKS client
-    pub fn with_shoes_socks_client(mut self) -> Self {
+    /// Add a blazecore SOCKS server
+    pub fn with_blazecore_socks_server(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1138,7 +1121,24 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesSocksClient {
+            proxy_type: ProxyType::BlazeCoreSocksServer,
+            port,
+            role,
+        });
+        self
+    }
+
+    /// Add a blazecore SOCKS client
+    pub fn with_blazecore_socks_client(mut self) -> Self {
+        let (ip, port) = self.ports.get_listener_port();
+        let role = if self.proxies.is_empty() {
+            ProxyRole::Entry
+        } else {
+            ProxyRole::Intermediate
+        };
+        self.proxies.push(ProxyConfig {
+            ip,
+            proxy_type: ProxyType::BlazeCoreSocksClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
@@ -1163,7 +1163,7 @@ impl ProxyTestFixture {
         static TUN_COUNTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
         let subnet_id = TUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        let tun_name = format!("shoes_tun{}", subnet_id);
+        let tun_name = format!("blazecore_tun{}", subnet_id);
         let tun_ip = format!("10.200.{}.1", subnet_id);
         let virtual_server_ip = format!("10.200.{}.2", subnet_id);
 
@@ -1193,8 +1193,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes HTTP proxy
-    pub fn with_shoes_http_proxy(mut self) -> Self {
+    /// Add a blazecore HTTP proxy
+    pub fn with_blazecore_http_proxy(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1203,15 +1203,15 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesHttpProxy,
+            proxy_type: ProxyType::BlazeCoreHttpProxy,
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes Shadowsocks server
-    pub fn with_shoes_shadowsocks_server(
+    /// Add a blazecore Shadowsocks server
+    pub fn with_blazecore_shadowsocks_server(
         mut self,
         cipher: ShadowsocksCipher,
         password: &str,
@@ -1224,7 +1224,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesShadowsocksServer {
+            proxy_type: ProxyType::BlazeCoreShadowsocksServer {
                 cipher,
                 password: password.to_string(),
             },
@@ -1234,8 +1234,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes Shadowsocks client
-    pub fn with_shoes_shadowsocks_client(
+    /// Add a blazecore Shadowsocks client
+    pub fn with_blazecore_shadowsocks_client(
         mut self,
         cipher: ShadowsocksCipher,
         password: &str,
@@ -1248,7 +1248,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesShadowsocksClient {
+            proxy_type: ProxyType::BlazeCoreShadowsocksClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
@@ -1338,8 +1338,12 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes Snell server
-    pub fn with_shoes_snell_server(mut self, cipher: ShadowsocksCipher, password: &str) -> Self {
+    /// Add a blazecore Snell server
+    pub fn with_blazecore_snell_server(
+        mut self,
+        cipher: ShadowsocksCipher,
+        password: &str,
+    ) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1348,7 +1352,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesSnellServer {
+            proxy_type: ProxyType::BlazeCoreSnellServer {
                 cipher,
                 password: password.to_string(),
             },
@@ -1358,8 +1362,12 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes Snell client
-    pub fn with_shoes_snell_client(mut self, cipher: ShadowsocksCipher, password: &str) -> Self {
+    /// Add a blazecore Snell client
+    pub fn with_blazecore_snell_client(
+        mut self,
+        cipher: ShadowsocksCipher,
+        password: &str,
+    ) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1368,7 +1376,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesSnellClient {
+            proxy_type: ProxyType::BlazeCoreSnellClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
@@ -1380,13 +1388,13 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes AnyTLS server
-    pub fn with_shoes_anytls_server(self) -> Self {
-        self.with_shoes_anytls_server_with_params("testpassword123", "test.anytls.local")
+    /// Add a blazecore AnyTLS server
+    pub fn with_blazecore_anytls_server(self) -> Self {
+        self.with_blazecore_anytls_server_with_params("testpassword123", "test.anytls.local")
     }
 
-    /// Add a shoes AnyTLS server with custom password and SNI
-    pub fn with_shoes_anytls_server_with_params(mut self, password: &str, sni: &str) -> Self {
+    /// Add a blazecore AnyTLS server with custom password and SNI
+    pub fn with_blazecore_anytls_server_with_params(mut self, password: &str, sni: &str) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1395,7 +1403,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesAnyTlsServer {
+            proxy_type: ProxyType::BlazeCoreAnyTlsServer {
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
@@ -1432,13 +1440,13 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes AnyTLS client (connects to next proxy in chain automatically)
-    pub fn with_shoes_anytls_client(self) -> Self {
-        self.with_shoes_anytls_client_with_params("testpassword123", "test.anytls.local")
+    /// Add a blazecore AnyTLS client (connects to next proxy in chain automatically)
+    pub fn with_blazecore_anytls_client(self) -> Self {
+        self.with_blazecore_anytls_client_with_params("testpassword123", "test.anytls.local")
     }
 
-    /// Add a shoes AnyTLS client with custom password and SNI
-    pub fn with_shoes_anytls_client_with_params(mut self, password: &str, sni: &str) -> Self {
+    /// Add a blazecore AnyTLS client with custom password and SNI
+    pub fn with_blazecore_anytls_client_with_params(mut self, password: &str, sni: &str) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -1447,7 +1455,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesAnyTlsClient {
+            proxy_type: ProxyType::BlazeCoreAnyTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
@@ -1459,7 +1467,7 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a sing-box AnyTLS server with default password/sni (matches with_shoes_anytls_client)
+    /// Add a sing-box AnyTLS server with default password/sni (matches with_blazecore_anytls_client)
     pub fn with_singbox_anytls_server(self) -> Self {
         self.with_singbox_anytls_server_with_params("testpassword123", "test.anytls.local")
     }
@@ -1488,17 +1496,17 @@ impl ProxyTestFixture {
     // NaiveProxy methods
     // ========================================================================
 
-    /// Add a shoes NaiveProxy server with default credentials
-    pub fn with_shoes_naiveproxy_server(self) -> Self {
-        self.with_shoes_naiveproxy_server_with_params(
+    /// Add a blazecore NaiveProxy server with default credentials
+    pub fn with_blazecore_naiveproxy_server(self) -> Self {
+        self.with_blazecore_naiveproxy_server_with_params(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
         )
     }
 
-    /// Add a shoes NaiveProxy server with custom credentials
-    pub fn with_shoes_naiveproxy_server_with_params(
+    /// Add a blazecore NaiveProxy server with custom credentials
+    pub fn with_blazecore_naiveproxy_server_with_params(
         mut self,
         username: &str,
         password: &str,
@@ -1512,7 +1520,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesNaiveProxyServer {
+            proxy_type: ProxyType::BlazeCoreNaiveProxyServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
@@ -1525,11 +1533,11 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes NaiveProxy server with fallback for probe resistance
+    /// Add a blazecore NaiveProxy server with fallback for probe resistance
     ///
     /// The fallback must be an absolute path like "/var/www/html" for static file serving.
     /// URL-based fallback (HTTP reverse proxy) is not supported.
-    pub fn with_shoes_naiveproxy_server_with_fallback(
+    pub fn with_blazecore_naiveproxy_server_with_fallback(
         mut self,
         username: &str,
         password: &str,
@@ -1544,7 +1552,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesNaiveProxyServer {
+            proxy_type: ProxyType::BlazeCoreNaiveProxyServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
@@ -1557,21 +1565,21 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes NaiveProxy server with system CA (for native naive client tests)
+    /// Add a blazecore NaiveProxy server with system CA (for native naive client tests)
     ///
     /// This uses a CA certificate installed to the system trust store, which is
     /// required for the native naive client that doesn't support insecure mode.
     /// Must be run with sudo for the CA installation.
-    pub fn with_shoes_naiveproxy_server_system_ca(self) -> Self {
-        self.with_shoes_naiveproxy_server_system_ca_with_params(
+    pub fn with_blazecore_naiveproxy_server_system_ca(self) -> Self {
+        self.with_blazecore_naiveproxy_server_system_ca_with_params(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
         )
     }
 
-    /// Add a shoes NaiveProxy server with system CA and custom credentials
-    pub fn with_shoes_naiveproxy_server_system_ca_with_params(
+    /// Add a blazecore NaiveProxy server with system CA and custom credentials
+    pub fn with_blazecore_naiveproxy_server_system_ca_with_params(
         mut self,
         username: &str,
         password: &str,
@@ -1585,7 +1593,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesNaiveProxyServer {
+            proxy_type: ProxyType::BlazeCoreNaiveProxyServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
@@ -1598,17 +1606,17 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes NaiveProxy client with default credentials
-    pub fn with_shoes_naiveproxy_client(self) -> Self {
-        self.with_shoes_naiveproxy_client_with_params(
+    /// Add a blazecore NaiveProxy client with default credentials
+    pub fn with_blazecore_naiveproxy_client(self) -> Self {
+        self.with_blazecore_naiveproxy_client_with_params(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
         )
     }
 
-    /// Add a shoes NaiveProxy client with custom credentials
-    pub fn with_shoes_naiveproxy_client_with_params(
+    /// Add a blazecore NaiveProxy client with custom credentials
+    pub fn with_blazecore_naiveproxy_client_with_params(
         mut self,
         username: &str,
         password: &str,
@@ -1622,7 +1630,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesNaiveProxyClient {
+            proxy_type: ProxyType::BlazeCoreNaiveProxyClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 username: username.to_string(),
@@ -1933,15 +1941,15 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes REALITY+VLESS server
-    pub fn with_shoes_reality_vless_server(self) -> Self {
-        self.with_shoes_reality_vless_server_for_dest(
+    /// Add a blazecore REALITY+VLESS server
+    pub fn with_blazecore_reality_vless_server(self) -> Self {
+        self.with_blazecore_reality_vless_server_for_dest(
             "www.cloudflare.com",
             "www.cloudflare.com:443",
         )
     }
 
-    pub fn with_shoes_reality_vless_server_for_dest(
+    pub fn with_blazecore_reality_vless_server_for_dest(
         mut self,
         server_name: &str,
         dest: &str,
@@ -1966,15 +1974,15 @@ impl ProxyTestFixture {
 
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesRealityServer { config },
+            proxy_type: ProxyType::BlazeCoreRealityServer { config },
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes REALITY+Trojan server
-    pub fn with_shoes_reality_trojan_server(mut self, password: &str) -> Self {
+    /// Add a blazecore REALITY+Trojan server
+    pub fn with_blazecore_reality_trojan_server(mut self, password: &str) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let (private_key, public_key) = generate_reality_keypair();
 
@@ -1997,7 +2005,7 @@ impl ProxyTestFixture {
 
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesRealityServer { config },
+            proxy_type: ProxyType::BlazeCoreRealityServer { config },
             port,
             role,
         });
@@ -2132,8 +2140,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes REALITY client (connects to next proxy in chain automatically)
-    pub fn with_shoes_reality_client(mut self) -> Self {
+    /// Add a blazecore REALITY client (connects to next proxy in chain automatically)
+    pub fn with_blazecore_reality_client(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
 
         let role = if self.proxies.is_empty() {
@@ -2154,7 +2162,7 @@ impl ProxyTestFixture {
 
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesRealityClient {
+            proxy_type: ProxyType::BlazeCoreRealityClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 config,
@@ -2165,8 +2173,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes REALITY+Vision server
-    pub fn with_shoes_reality_vision_server(mut self) -> Self {
+    /// Add a blazecore REALITY+Vision server
+    pub fn with_blazecore_reality_vision_server(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let (private_key, public_key) = generate_reality_keypair();
 
@@ -2187,15 +2195,15 @@ impl ProxyTestFixture {
 
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesRealityVisionServer { config },
+            proxy_type: ProxyType::BlazeCoreRealityVisionServer { config },
             port,
             role,
         });
         self
     }
 
-    /// Add a shoes REALITY+Vision client (connects to next proxy in chain automatically)
-    pub fn with_shoes_reality_vision_client(mut self) -> Self {
+    /// Add a blazecore REALITY+Vision client (connects to next proxy in chain automatically)
+    pub fn with_blazecore_reality_vision_client(mut self) -> Self {
         let (ip, port) = self.ports.get_listener_port();
 
         let role = if self.proxies.is_empty() {
@@ -2216,7 +2224,7 @@ impl ProxyTestFixture {
 
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesRealityVisionClient {
+            proxy_type: ProxyType::BlazeCoreRealityVisionClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 config,
@@ -2289,8 +2297,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes ShadowTLS server with local TLS handshake
-    pub fn with_shoes_shadowtls_local_server(mut self, password: &str) -> Self {
+    /// Add a blazecore ShadowTLS server with local TLS handshake
+    pub fn with_blazecore_shadowtls_local_server(mut self, password: &str) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -2299,7 +2307,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesShadowTlsLocalServer {
+            proxy_type: ProxyType::BlazeCoreShadowTlsLocalServer {
                 password: password.to_string(),
             },
             port,
@@ -2308,22 +2316,22 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes ShadowTLS server with remote TLS handshake
-    pub fn with_shoes_shadowtls_remote_server(
+    /// Add a blazecore ShadowTLS server with remote TLS handshake
+    pub fn with_blazecore_shadowtls_remote_server(
         self,
         password: &str,
         handshake_server: &str,
     ) -> Self {
-        self.with_shoes_shadowtls_remote_server_at(
+        self.with_blazecore_shadowtls_remote_server_at(
             password,
             handshake_server,
             &format!("{handshake_server}:443"),
         )
     }
 
-    /// Add a shoes ShadowTLS server for `server_name` that relays its handshake to
+    /// Add a blazecore ShadowTLS server for `server_name` that relays its handshake to
     /// `handshake_address`
-    pub fn with_shoes_shadowtls_remote_server_at(
+    pub fn with_blazecore_shadowtls_remote_server_at(
         mut self,
         password: &str,
         server_name: &str,
@@ -2337,7 +2345,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesShadowTlsRemoteServer {
+            proxy_type: ProxyType::BlazeCoreShadowTlsRemoteServer {
                 password: password.to_string(),
                 server_name: server_name.to_string(),
                 handshake_address: handshake_address.to_string(),
@@ -2348,8 +2356,8 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes ShadowTLS client
-    pub fn with_shoes_shadowtls_client(mut self, password: &str, sni: &str) -> Self {
+    /// Add a blazecore ShadowTLS client
+    pub fn with_blazecore_shadowtls_client(mut self, password: &str, sni: &str) -> Self {
         let (ip, port) = self.ports.get_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -2358,7 +2366,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesShadowTlsClient {
+            proxy_type: ProxyType::BlazeCoreShadowTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
@@ -2432,13 +2440,13 @@ impl ProxyTestFixture {
 
     // ==================== Hysteria2 (QUIC-based) ====================
 
-    /// Add a shoes Hysteria2 server with default password
-    pub fn with_shoes_hysteria2_server(self) -> Self {
-        self.with_shoes_hysteria2_server_with_password("test_hysteria2_password")
+    /// Add a blazecore Hysteria2 server with default password
+    pub fn with_blazecore_hysteria2_server(self) -> Self {
+        self.with_blazecore_hysteria2_server_with_password("test_hysteria2_password")
     }
 
-    /// Add a shoes Hysteria2 server with custom password
-    pub fn with_shoes_hysteria2_server_with_password(mut self, password: &str) -> Self {
+    /// Add a blazecore Hysteria2 server with custom password
+    pub fn with_blazecore_hysteria2_server_with_password(mut self, password: &str) -> Self {
         // Use get_quic_listener_port() for QUIC-based servers (UDP, not TCP)
         let (ip, port) = self.ports.get_quic_listener_port();
         let role = if self.proxies.is_empty() {
@@ -2448,7 +2456,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesHysteria2Server {
+            proxy_type: ProxyType::BlazeCoreHysteria2Server {
                 password: password.to_string(),
             },
             port,
@@ -2510,13 +2518,13 @@ impl ProxyTestFixture {
 
     // ==================== TUIC v5 (QUIC-based) ====================
 
-    /// Add a shoes TUIC v5 server with default password
-    pub fn with_shoes_tuic_server(self) -> Self {
-        self.with_shoes_tuic_server_with_password("test_tuic_password")
+    /// Add a blazecore TUIC v5 server with default password
+    pub fn with_blazecore_tuic_server(self) -> Self {
+        self.with_blazecore_tuic_server_with_password("test_tuic_password")
     }
 
-    /// Add a shoes TUIC v5 server with custom password
-    pub fn with_shoes_tuic_server_with_password(mut self, password: &str) -> Self {
+    /// Add a blazecore TUIC v5 server with custom password
+    pub fn with_blazecore_tuic_server_with_password(mut self, password: &str) -> Self {
         // Use get_quic_listener_port() for QUIC-based servers (UDP, not TCP)
         let (ip, port) = self.ports.get_quic_listener_port();
         let role = if self.proxies.is_empty() {
@@ -2526,7 +2534,7 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesTuicServer {
+            proxy_type: ProxyType::BlazeCoreTuicServer {
                 password: password.to_string(),
             },
             port,
@@ -2713,19 +2721,21 @@ impl ProxyTestFixture {
     fn wire_proxy_chain(&mut self) {
         for i in 0..self.proxies.len() {
             let needs_upstream = match &self.proxies[i].proxy_type {
-                ProxyType::ShoesTlsVisionClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesVlessClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesVlessTlsClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesRealityClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesRealityVisionClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesVmessClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesVmessTlsClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesSocksClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreTlsVisionClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreVlessClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreVlessTlsClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreRealityClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreRealityVisionClient { upstream_port, .. } => {
+                    *upstream_port == 0
+                }
+                ProxyType::BlazeCoreVmessClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreVmessTlsClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreSocksClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxVisionClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxVlessClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxVlessTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxH2muxVlessClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesH2muxVlessClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreH2muxVlessClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxRealityVlessClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxRealityVisionClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxRealityTrojanClient { upstream_port, .. } => *upstream_port == 0,
@@ -2733,15 +2743,15 @@ impl ProxyTestFixture {
                 ProxyType::SingboxVmessTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxSocksClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxHttpProxy { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesShadowTlsClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreShadowTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxShadowTlsClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesShadowsocksClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreShadowsocksClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxShadowsocksClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxShadowsocksUotClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxAnyTlsClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesAnyTlsClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesSnellClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::ShoesNaiveProxyClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreAnyTlsClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreSnellClient { upstream_port, .. } => *upstream_port == 0,
+                ProxyType::BlazeCoreNaiveProxyClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxNaiveClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::NaiveProxyClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxHysteria2Client { upstream_port, .. } => *upstream_port == 0,
@@ -2757,13 +2767,13 @@ impl ProxyTestFixture {
                 if let ProxyType::SingboxRealityVlessClient { .. }
                 | ProxyType::SingboxRealityVisionClient { .. }
                 | ProxyType::SingboxRealityTrojanClient { .. }
-                | ProxyType::ShoesRealityClient { .. }
-                | ProxyType::ShoesRealityVisionClient { .. } = &self.proxies[i].proxy_type
+                | ProxyType::BlazeCoreRealityClient { .. }
+                | ProxyType::BlazeCoreRealityVisionClient { .. } = &self.proxies[i].proxy_type
                 {
-                    // Check if next proxy is a REALITY server (either shoes or sing-box)
+                    // Check if next proxy is a REALITY server (either blazecore or sing-box)
                     let server_config = match &self.proxies[i + 1].proxy_type {
-                        ProxyType::ShoesRealityServer { config } => Some(config.clone()),
-                        ProxyType::ShoesRealityVisionServer { config } => Some(config.clone()),
+                        ProxyType::BlazeCoreRealityServer { config } => Some(config.clone()),
+                        ProxyType::BlazeCoreRealityVisionServer { config } => Some(config.clone()),
                         ProxyType::SingboxRealityVlessServer { config } => Some(config.clone()),
                         ProxyType::SingboxRealityVisionServer { config } => Some(config.clone()),
                         ProxyType::SingboxRealityTrojanServer { config } => Some(config.clone()),
@@ -2799,7 +2809,7 @@ impl ProxyTestFixture {
                                 *upstream_port = next_port;
                                 *config = server_config;
                             }
-                            ProxyType::ShoesRealityClient {
+                            ProxyType::BlazeCoreRealityClient {
                                 upstream_ip,
                                 upstream_port,
                                 config,
@@ -2808,7 +2818,7 @@ impl ProxyTestFixture {
                                 *upstream_port = next_port;
                                 *config = server_config;
                             }
-                            ProxyType::ShoesRealityVisionClient {
+                            ProxyType::BlazeCoreRealityVisionClient {
                                 upstream_ip,
                                 upstream_port,
                                 config,
@@ -2822,36 +2832,28 @@ impl ProxyTestFixture {
                     }
                 } else {
                     match &mut self.proxies[i].proxy_type {
-                        ProxyType::ShoesTlsVisionClient {
+                        ProxyType::BlazeCoreTlsVisionClient {
                             upstream_ip,
                             upstream_port,
                         } => {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesVlessClient {
+                        ProxyType::BlazeCoreVlessClient {
                             upstream_ip,
                             upstream_port,
                         } => {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesVlessTlsClient {
+                        ProxyType::BlazeCoreVlessTlsClient {
                             upstream_ip,
                             upstream_port,
                         } => {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesVmessClient {
-                            upstream_ip,
-                            upstream_port,
-                            ..
-                        } => {
-                            *upstream_ip = next_ip.clone();
-                            *upstream_port = next_port
-                        }
-                        ProxyType::ShoesVmessTlsClient {
+                        ProxyType::BlazeCoreVmessClient {
                             upstream_ip,
                             upstream_port,
                             ..
@@ -2859,7 +2861,15 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesSocksClient {
+                        ProxyType::BlazeCoreVmessTlsClient {
+                            upstream_ip,
+                            upstream_port,
+                            ..
+                        } => {
+                            *upstream_ip = next_ip.clone();
+                            *upstream_port = next_port
+                        }
+                        ProxyType::BlazeCoreSocksClient {
                             upstream_ip,
                             upstream_port,
                         } => {
@@ -2894,7 +2904,7 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesH2muxVlessClient {
+                        ProxyType::BlazeCoreH2muxVlessClient {
                             upstream_ip,
                             upstream_port,
                         } => {
@@ -2931,7 +2941,7 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesShadowTlsClient {
+                        ProxyType::BlazeCoreShadowTlsClient {
                             upstream_ip,
                             upstream_port,
                             ..
@@ -2947,7 +2957,7 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesShadowsocksClient {
+                        ProxyType::BlazeCoreShadowsocksClient {
                             upstream_ip,
                             upstream_port,
                             ..
@@ -2979,7 +2989,7 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesAnyTlsClient {
+                        ProxyType::BlazeCoreAnyTlsClient {
                             upstream_ip,
                             upstream_port,
                             ..
@@ -2987,7 +2997,7 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesSnellClient {
+                        ProxyType::BlazeCoreSnellClient {
                             upstream_ip,
                             upstream_port,
                             ..
@@ -2995,7 +3005,7 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::ShoesNaiveProxyClient {
+                        ProxyType::BlazeCoreNaiveProxyClient {
                             upstream_ip,
                             upstream_port,
                             ..
@@ -3096,7 +3106,7 @@ impl ProxyTestFixture {
         }
 
         // Set up TUN entry if configured (must be done before starting proxies)
-        // We start shoes with a TUN server config that handles the TUN device
+        // We start blazecore with a TUN server config that handles the TUN device
         if let Some(tun_proxy) = self.proxies.first()
             && let ProxyType::TunEntry {
                 tun_name,
@@ -3105,7 +3115,7 @@ impl ProxyTestFixture {
             } = &tun_proxy.proxy_type
         {
             eprintln!(
-                "[TUN] Setting up TUN via shoes: device={} ip={} vip={}",
+                "[TUN] Setting up TUN via blazecore: device={} ip={} vip={}",
                 tun_name, tun_ip, vip
             );
 
@@ -3117,7 +3127,7 @@ impl ProxyTestFixture {
                 .unwrap_or_else(|| "127.0.0.1".to_string());
             let local_server_port = self.local_server.as_ref().map(|s| s.port).unwrap_or(80);
 
-            // Generate TUN server config for shoes
+            // Generate TUN server config for blazecore
             // The TUN server will forward all traffic to the local HTTP server
             let tun_config = format!(
                 r#"
@@ -3140,10 +3150,10 @@ impl ProxyTestFixture {
                 tun_name, tun_ip, local_server_ip, local_server_port,
             );
 
-            eprintln!("[TUN] Starting shoes with TUN config:\n{}", tun_config);
+            eprintln!("[TUN] Starting blazecore with TUN config:\n{}", tun_config);
 
-            // Start shoes with sudo for TUN device creation
-            let (tun_guard, tun_config_file) = start_shoes_server_with_sudo(&tun_config)?;
+            // Start blazecore with sudo for TUN device creation
+            let (tun_guard, tun_config_file) = start_blazecore_server_with_sudo(&tun_config)?;
             guards.push(tun_guard);
             config_files.push(tun_config_file);
 
@@ -3158,20 +3168,20 @@ impl ProxyTestFixture {
             tun_interface = Some(tun_name.clone());
             tun_virtual_server_ip = Some(vip.clone());
 
-            // Give shoes TUN server time to fully initialize
+            // Give blazecore TUN server time to fully initialize
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
 
-        // Generate shoes configs - each shoes proxy gets its own process
-        let shoes_configs = self.generate_shoes_configs()?;
+        // Generate blazecore configs - each blazecore proxy gets its own process
+        let blazecore_configs = self.generate_blazecore_configs()?;
         let has_quic_servers = self.proxies.iter().any(|p| {
             matches!(
                 p.proxy_type,
-                ProxyType::ShoesHysteria2Server { .. } | ProxyType::ShoesTuicServer { .. }
+                ProxyType::BlazeCoreHysteria2Server { .. } | ProxyType::BlazeCoreTuicServer { .. }
             )
         });
-        for config in shoes_configs {
-            let (guard, config_file) = start_shoes_server(&config)?;
+        for config in blazecore_configs {
+            let (guard, config_file) = start_blazecore_server(&config)?;
             guards.push(guard);
             config_files.push(config_file);
         }
@@ -3250,13 +3260,13 @@ impl ProxyTestFixture {
         })
     }
 
-    /// Generate shoes config for all shoes proxies
-    fn generate_shoes_configs(&mut self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    /// Generate blazecore config for all blazecore proxies
+    fn generate_blazecore_configs(&mut self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let mut configs = Vec::new();
 
         for proxy in &self.proxies {
             let config = match &proxy.proxy_type {
-                ProxyType::ShoesTlsVisionServer => {
+                ProxyType::BlazeCoreTlsVisionServer => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
                         r#"- address: "{}:{}"
@@ -3280,7 +3290,7 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
-                ProxyType::ShoesTlsVisionClient {
+                ProxyType::BlazeCoreTlsVisionClient {
                     upstream_ip,
                     upstream_port,
                 } => {
@@ -3310,14 +3320,14 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
-                ProxyType::ShoesVlessServer => Some(format!(
+                ProxyType::BlazeCoreVlessServer => Some(format!(
                     r#"- address: "{}:{}"
   protocol:
     type: vless
     user_id: "{}""#,
                     proxy.ip, proxy.port, TEST_UUID
                 )),
-                ProxyType::ShoesVlessClient {
+                ProxyType::BlazeCoreVlessClient {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
@@ -3337,7 +3347,7 @@ impl ProxyTestFixture {
     client_proxy: default"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesVlessTlsServer => {
+                ProxyType::BlazeCoreVlessTlsServer => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
                         r#"- address: "{}:{}"
@@ -3359,7 +3369,7 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
-                ProxyType::ShoesVlessTlsClient {
+                ProxyType::BlazeCoreVlessTlsClient {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
@@ -3383,7 +3393,7 @@ impl ProxyTestFixture {
     client_proxy: default"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesH2muxVlessClient {
+                ProxyType::BlazeCoreH2muxVlessClient {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
@@ -3410,7 +3420,7 @@ impl ProxyTestFixture {
     client_proxy: default"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesVmessServer { cipher } => Some(format!(
+                ProxyType::BlazeCoreVmessServer { cipher } => Some(format!(
                     r#"- address: "{}:{}"
   protocol:
     type: vmess
@@ -3421,7 +3431,7 @@ impl ProxyTestFixture {
                     TEST_UUID,
                     cipher.as_str()
                 )),
-                ProxyType::ShoesVmessTlsServer { cipher } => {
+                ProxyType::BlazeCoreVmessTlsServer { cipher } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
                         r#"- address: "{}:{}"
@@ -3445,7 +3455,7 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
-                ProxyType::ShoesVmessClient {
+                ProxyType::BlazeCoreVmessClient {
                     upstream_ip,
                     upstream_port,
                     cipher,
@@ -3472,7 +3482,7 @@ impl ProxyTestFixture {
                     proxy.ip,
                     proxy.port
                 )),
-                ProxyType::ShoesVmessTlsClient {
+                ProxyType::BlazeCoreVmessTlsClient {
                     upstream_ip,
                     upstream_port,
                     cipher,
@@ -3503,13 +3513,13 @@ impl ProxyTestFixture {
                     proxy.ip,
                     proxy.port
                 )),
-                ProxyType::ShoesSocksServer => Some(format!(
+                ProxyType::BlazeCoreSocksServer => Some(format!(
                     r#"- address: "{}:{}"
   protocol:
     type: socks"#,
                     proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesSocksClient {
+                ProxyType::BlazeCoreSocksClient {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
@@ -3528,13 +3538,13 @@ impl ProxyTestFixture {
     client_proxy: default"#,
                     upstream_ip, upstream_port, proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesHttpProxy => Some(format!(
+                ProxyType::BlazeCoreHttpProxy => Some(format!(
                     r#"- address: "{}:{}"
   protocol:
     type: http"#,
                     proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesRealityServer { config } => {
+                ProxyType::BlazeCoreRealityServer { config } => {
                     let protocol_config = match &config.inner_protocol {
                         RealityInnerProtocol::Vless => format!(
                             r#"protocol:
@@ -3579,7 +3589,7 @@ impl ProxyTestFixture {
                         protocol_config
                     ))
                 }
-                ProxyType::ShoesRealityClient {
+                ProxyType::BlazeCoreRealityClient {
                     upstream_ip,
                     upstream_port,
                     config,
@@ -3632,7 +3642,7 @@ impl ProxyTestFixture {
                         proxy.port
                     ))
                 }
-                ProxyType::ShoesRealityVisionServer { config } => {
+                ProxyType::BlazeCoreRealityVisionServer { config } => {
                     // REALITY Vision server - always uses VlessVision
                     Some(format!(
                         r#"- address: "{}:{}"
@@ -3659,7 +3669,7 @@ impl ProxyTestFixture {
                         TEST_UUID
                     ))
                 }
-                ProxyType::ShoesRealityVisionClient {
+                ProxyType::BlazeCoreRealityVisionClient {
                     upstream_ip,
                     upstream_port,
                     config,
@@ -3696,7 +3706,7 @@ impl ProxyTestFixture {
                         proxy.port
                     ))
                 }
-                ProxyType::ShoesShadowTlsLocalServer { password } => {
+                ProxyType::BlazeCoreShadowTlsLocalServer { password } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
                         r#"- address: "{}:{}"
@@ -3722,7 +3732,7 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
-                ProxyType::ShoesShadowTlsRemoteServer {
+                ProxyType::BlazeCoreShadowTlsRemoteServer {
                     password,
                     server_name,
                     handshake_address,
@@ -3741,7 +3751,7 @@ impl ProxyTestFixture {
           udp_enabled: false"#,
                     proxy.ip, proxy.port, server_name, password, handshake_address, TEST_UUID
                 )),
-                ProxyType::ShoesShadowTlsClient {
+                ProxyType::BlazeCoreShadowTlsClient {
                     upstream_ip,
                     upstream_port,
                     password,
@@ -3767,7 +3777,7 @@ impl ProxyTestFixture {
     client_proxy: default"#,
                     upstream_ip, upstream_port, password, sni, TEST_UUID, proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesShadowsocksServer { cipher, password } => Some(format!(
+                ProxyType::BlazeCoreShadowsocksServer { cipher, password } => Some(format!(
                     r#"- address: "{}:{}"
   protocol:
     type: shadowsocks
@@ -3778,7 +3788,7 @@ impl ProxyTestFixture {
                     cipher.as_str(),
                     password
                 )),
-                ProxyType::ShoesShadowsocksClient {
+                ProxyType::BlazeCoreShadowsocksClient {
                     upstream_ip,
                     upstream_port,
                     cipher,
@@ -3806,7 +3816,7 @@ impl ProxyTestFixture {
                     proxy.ip,
                     proxy.port
                 )),
-                ProxyType::ShoesSnellServer { cipher, password } => Some(format!(
+                ProxyType::BlazeCoreSnellServer { cipher, password } => Some(format!(
                     r#"- address: "{}:{}"
   protocol:
     type: snell
@@ -3817,7 +3827,7 @@ impl ProxyTestFixture {
                     cipher.as_str(),
                     password
                 )),
-                ProxyType::ShoesSnellClient {
+                ProxyType::BlazeCoreSnellClient {
                     upstream_ip,
                     upstream_port,
                     cipher,
@@ -3845,7 +3855,7 @@ impl ProxyTestFixture {
                     proxy.ip,
                     proxy.port
                 )),
-                ProxyType::ShoesAnyTlsServer { password, sni } => {
+                ProxyType::BlazeCoreAnyTlsServer { password, sni } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
                         r#"- address: "{}:{}"
@@ -3870,7 +3880,7 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
-                ProxyType::ShoesAnyTlsClient {
+                ProxyType::BlazeCoreAnyTlsClient {
                     upstream_ip,
                     upstream_port,
                     password,
@@ -3896,7 +3906,7 @@ impl ProxyTestFixture {
     client_proxy: anytls-client"#,
                     upstream_ip, upstream_port, sni, password, proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesNaiveProxyServer {
+                ProxyType::BlazeCoreNaiveProxyServer {
                     username,
                     password,
                     sni,
@@ -3941,7 +3951,7 @@ impl ProxyTestFixture {
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
-                ProxyType::ShoesNaiveProxyClient {
+                ProxyType::BlazeCoreNaiveProxyClient {
                     upstream_ip,
                     upstream_port,
                     username,
@@ -3973,7 +3983,7 @@ impl ProxyTestFixture {
                 )),
 
                 // Hysteria2 server (QUIC-based)
-                ProxyType::ShoesHysteria2Server { password } => {
+                ProxyType::BlazeCoreHysteria2Server { password } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
                         r#"- address: "{}:{}"
@@ -4000,7 +4010,7 @@ impl ProxyTestFixture {
 
                 // TUIC v5 server (QUIC-based)
                 // Note: Using h3 ALPN to match sing-box client
-                ProxyType::ShoesTuicServer { password } => {
+                ProxyType::BlazeCoreTuicServer { password } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
                         r#"- address: "{}:{}"
@@ -5252,7 +5262,7 @@ impl ProxyTestFixture {
                 proxy.ip, proxy.port, upstream_ip, upstream_port, username, password, sni
             )),
 
-            // Hysteria2 client (sing-box connects to shoes Hysteria2 server)
+            // Hysteria2 client (sing-box connects to blazecore Hysteria2 server)
             ProxyType::SingboxHysteria2Client {
                 upstream_ip,
                 upstream_port,
@@ -5326,7 +5336,7 @@ impl ProxyTestFixture {
                 Some(cfg)
             }
 
-            // TUIC v5 client (sing-box connects to shoes TUIC server)
+            // TUIC v5 client (sing-box connects to blazecore TUIC server)
             ProxyType::SingboxTuicClient {
                 upstream_ip,
                 upstream_port,

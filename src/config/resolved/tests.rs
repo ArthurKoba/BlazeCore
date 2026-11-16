@@ -172,7 +172,7 @@ fn lowering_preserves_defined_validation_precedence() {
     assert!(error.to_string().contains("16384 nodes"), "{error}");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wireguard() -> Value {
     use base64::Engine;
     let public = gotatun::x25519::PublicKey::from(&gotatun::x25519::StaticSecret::from([41; 32]));
@@ -184,7 +184,7 @@ fn wireguard() -> Value {
     }})
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn catalog_only_carriers_obey_complete_client_node_and_depth_limits() {
     for depth_limit in [false, true] {
@@ -240,7 +240,7 @@ fn catalog_only_carriers_obey_complete_client_node_and_depth_limits() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leaves() {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -322,7 +322,7 @@ fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leave
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn invalid_wireguard_placement_and_settings_precede_hidden_references() {
     let client = wireguard();
@@ -369,7 +369,7 @@ fn invalid_wireguard_placement_and_settings_precede_hidden_references() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn carrier_identity_serialization_is_flat_complete_and_ignores_runtime_handles() {
     let mut source = wireguard();

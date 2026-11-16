@@ -11,11 +11,12 @@ function localRef() {
   }
 }
 
-const explicitRef = process.env.SHOES_DOCS_REF;
+const explicitRef = process.env.BLAZECORE_DOCS_REF;
 if (explicitRef !== undefined && !/^[0-9a-f]{40}$/.test(explicitRef)) {
-  throw new Error('SHOES_DOCS_REF must be a full lowercase commit SHA');
+  throw new Error('BLAZECORE_DOCS_REF must be a full lowercase commit SHA');
 }
 
 export const sourceRef = explicitRef ?? localRef();
 export const sourceRefKnown = /^[0-9a-f]{40}$/.test(sourceRef);
-export const docsLabel = process.env.SHOES_DOCS_LABEL || 'dev';
+export const docsLabel = process.env.BLAZECORE_DOCS_LABEL || 'dev';
+export const repositoryUrl = 'https://github.com/ArthurKoba/BlazeCore';

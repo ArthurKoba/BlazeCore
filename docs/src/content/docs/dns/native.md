@@ -1,6 +1,6 @@
 ---
 title: "Native DNS Freshness"
-description: shoes native dns freshness configuration.
+description: blazecore native dns freshness configuration.
 ---
 
 Without `global_settings.default_dns`, omitting a listener's `dns` uses native
@@ -39,7 +39,7 @@ freshness; `connect_timeout_secs` and `attempts` do not control native caching.
 
 This is a load/freshness trade-off, **not DNS TTL compliance**: the OS lookup API
 does not provide record TTLs. Shorter windows increase OS lookups; disabling the
-shoes cache cannot bypass caches in the OS, NSS modules, or upstream resolvers.
+blazecore cache cannot bypass caches in the OS, NSS modules, or upstream resolvers.
 Native hosts-file/NSS behavior is preserved. New flows can see updated answers
 after expiry; established flows retain their pinned destination. This setting
 controls native hostname lookup caching, not every DNS-related cache. Hickory

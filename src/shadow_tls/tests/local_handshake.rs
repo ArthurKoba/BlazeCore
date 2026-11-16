@@ -19,7 +19,7 @@ use crate::tcp::tcp_handler::{TcpClientHandler, TcpServerSetupResult};
 
 const PASSWORD: &str = "test-password";
 
-/// Runs the shoes ShadowTLS client against a local-handshake server, with SOCKS inside,
+/// Runs the blazecore ShadowTLS client against a local-handshake server, with SOCKS inside,
 /// over transports that send only on flush, so every handshake step must flush.
 #[tokio::test]
 async fn socks_inside_local_handshake_completes_over_flush_gated_transport() {

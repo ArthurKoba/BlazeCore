@@ -19,6 +19,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aead"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout 0.2.6",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -152,6 +162,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "awgtun"
+version = "0.12.0"
+dependencies = [
+ "aead 0.6.1",
+ "base64 0.23.1",
+ "blake2 0.11.0",
+ "chacha20 0.10.2",
+ "chacha20poly1305 0.11.0",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac 0.13.0",
+ "ip_network",
+ "ip_network_table",
+ "libc",
+ "nix",
+ "parking_lot",
+ "portable-atomic",
+ "ring",
+ "subtle",
+ "tracing",
+ "untrusted 0.9.0",
+ "x25519-dalek 3.0.0",
+]
+
+[[package]]
 name = "aws-lc-rs"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -266,6 +301,117 @@ dependencies = [
 ]
 
 [[package]]
+name = "blazecore"
+version = "0.3.7"
+dependencies = [
+ "aho-corasick",
+ "android_logger",
+ "anyhow",
+ "async-trait",
+ "awgtun",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "blake2 0.11.0",
+ "blake3",
+ "blazecore-test-support",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "digest 0.11.3",
+ "etherparse",
+ "flate2",
+ "futures",
+ "gotatun",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "hickory-resolver",
+ "http",
+ "http-body-util",
+ "httparse",
+ "httpdate",
+ "hyper",
+ "hyper-tungstenite",
+ "hyper-util",
+ "indexmap",
+ "instant-acme",
+ "ipnetwork",
+ "jni",
+ "libc",
+ "log",
+ "lru",
+ "md-5",
+ "memchr",
+ "memory-stats",
+ "mime_guess",
+ "ml-kem",
+ "ndk-sys",
+ "nftables",
+ "notify",
+ "parking_lot",
+ "percent-encoding",
+ "portable-atomic",
+ "prost",
+ "quinn",
+ "quinn-proto",
+ "rand 0.10.3",
+ "rand_core 0.10.1",
+ "rcgen",
+ "regex",
+ "regex-automata",
+ "rtnetlink",
+ "rust-argon2",
+ "rustc-hash",
+ "rustls",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "shake",
+ "smoltcp",
+ "sntpc",
+ "socket2",
+ "subtle",
+ "tempfile",
+ "tendns",
+ "tikv-jemallocator",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "tun",
+ "url",
+ "uuid",
+ "webpki-roots",
+ "windows-sys 0.61.2",
+ "wintun-bindings",
+ "x509-parser",
+ "yaml-rust2",
+ "zeroize",
+]
+
+[[package]]
+name = "blazecore-test-support"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rand 0.10.3",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -345,7 +491,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.4.4",
  "cpufeatures 0.2.17",
 ]
 
@@ -356,6 +502,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher 0.5.2",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
 ]
@@ -366,11 +513,23 @@ version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
 dependencies = [
- "aead",
+ "aead 0.5.2",
  "chacha20 0.9.1",
- "cipher",
- "poly1305",
+ "cipher 0.4.4",
+ "poly1305 0.8.0",
  "zeroize",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+dependencies = [
+ "aead 0.6.1",
+ "chacha20 0.10.2",
+ "cipher 0.5.2",
+ "poly1305 0.9.1",
 ]
 
 [[package]]
@@ -393,8 +552,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
- "inout",
+ "inout 0.1.4",
  "zeroize",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
+ "inout 0.2.6",
 ]
 
 [[package]]
@@ -543,6 +713,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.3",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -565,7 +736,22 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "curve25519-dalek-derive",
- "fiat-crypto",
+ "fiat-crypto 0.2.9",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "curve25519-dalek-derive",
+ "fiat-crypto 0.3.0",
  "rustc_version",
  "subtle",
  "zeroize",
@@ -803,6 +989,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
+name = "fiat-crypto"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -997,11 +1189,11 @@ name = "gotatun"
 version = "0.10.2"
 source = "git+https://github.com/mullvad/gotatun?rev=c06582e41022bcecbf33751631fd5a63d5794dc5#c06582e41022bcecbf33751631fd5a63d5794dc5"
 dependencies = [
- "aead",
+ "aead 0.5.2",
  "base64 0.22.1",
  "blake2 0.10.6",
  "bytes",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "constant_time_eq",
  "duplicate",
  "either",
@@ -1009,7 +1201,7 @@ dependencies = [
  "futures",
  "gotatun-crypto",
  "gotatun-packet",
- "hmac",
+ "hmac 0.12.1",
  "ip_network",
  "ip_network_table",
  "ipnetwork",
@@ -1027,7 +1219,7 @@ dependencies = [
  "tracing",
  "typed-builder",
  "windows-sys 0.61.2",
- "x25519-dalek",
+ "x25519-dalek 2.0.1",
  "zerocopy",
 ]
 
@@ -1037,7 +1229,7 @@ version = "0.1.0"
 source = "git+https://github.com/mullvad/gotatun?rev=c06582e41022bcecbf33751631fd5a63d5794dc5#c06582e41022bcecbf33751631fd5a63d5794dc5"
 dependencies = [
  "aws-lc-rs",
- "x25519-dalek",
+ "x25519-dalek 2.0.1",
 ]
 
 [[package]]
@@ -1148,6 +1340,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hickory-net"
 version = "0.26.3"
 source = "git+https://github.com/cfal/hickory-dns?rev=14df4ec4d6c501e23d7815cecd7f556b1cece4a1#14df4ec4d6c501e23d7815cecd7f556b1cece4a1"
@@ -1233,6 +1431,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -1537,6 +1744,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -2241,7 +2457,17 @@ checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
 dependencies = [
  "cpufeatures 0.2.17",
  "opaque-debug",
- "universal-hash",
+ "universal-hash 0.5.1",
+]
+
+[[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures 0.3.1",
+ "universal-hash 0.6.1",
 ]
 
 [[package]]
@@ -2912,114 +3138,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "shoes"
-version = "0.3.7"
-dependencies = [
- "aho-corasick",
- "android_logger",
- "anyhow",
- "async-trait",
- "aws-lc-rs",
- "base64 0.23.1",
- "blake2 0.11.0",
- "blake3",
- "bytes",
- "chrono",
- "dashmap",
- "digest 0.11.3",
- "etherparse",
- "flate2",
- "futures",
- "gotatun",
- "h2",
- "h3",
- "h3-quinn",
- "hickory-resolver",
- "http",
- "http-body-util",
- "httparse",
- "httpdate",
- "hyper",
- "hyper-tungstenite",
- "hyper-util",
- "indexmap",
- "instant-acme",
- "ipnetwork",
- "jni",
- "libc",
- "log",
- "lru",
- "md-5",
- "memchr",
- "memory-stats",
- "mime_guess",
- "ml-kem",
- "ndk-sys",
- "nftables",
- "notify",
- "parking_lot",
- "percent-encoding",
- "portable-atomic",
- "prost",
- "quinn",
- "quinn-proto",
- "rand 0.10.3",
- "rand_core 0.10.1",
- "rcgen",
- "regex",
- "regex-automata",
- "rtnetlink",
- "rust-argon2",
- "rustc-hash",
- "rustls",
- "ruzstd",
- "serde",
- "serde_json",
- "serde_yaml",
- "shake",
- "shoes-test-support",
- "smoltcp",
- "sntpc",
- "socket2",
- "subtle",
- "tempfile",
- "tendns",
- "tikv-jemallocator",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "tun",
- "url",
- "uuid",
- "webpki-roots",
- "x509-parser",
- "yaml-rust2",
- "zeroize",
-]
-
-[[package]]
-name = "shoes-test-support"
-version = "0.0.0"
-dependencies = [
- "aws-lc-rs",
- "base64 0.23.1",
- "bytes",
- "futures",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "rand 0.10.3",
- "rcgen",
- "rustls",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3550,6 +3668,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "universal-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+]
+
+[[package]]
 name = "unsafe-libyaml"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3916,9 +4044,21 @@ version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
 dependencies = [
- "curve25519-dalek",
+ "curve25519-dalek 4.1.3",
  "rand_core 0.6.4",
  "serde",
+ "zeroize",
+]
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek 5.0.0",
+ "getrandom 0.4.3",
+ "rand_core 0.10.1",
  "zeroize",
 ]
 

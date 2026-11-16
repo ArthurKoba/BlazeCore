@@ -1,6 +1,6 @@
 ---
 title: "TUIC v5"
-description: "shoes tuic v5 配置。"
+description: "blazecore tuic v5 配置。"
 ---
 
 **完整示例：** [tuic_v5.yaml](/zh-cn/examples/tuic_v5/)。在部署之前调整地址和机密。

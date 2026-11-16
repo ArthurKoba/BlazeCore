@@ -1,6 +1,6 @@
-//! shoes - A high-performance multi-protocol proxy server.
+//! BlazeCore - A high-performance multi-protocol proxy server.
 //!
-//! This library provides the core functionality for shoes, enabling it to be
+//! This library provides the core functionality for blazecore, enabling it to be
 //! embedded in mobile applications (Android/iOS) as a VPN backend.
 //!
 //! # Features
@@ -20,13 +20,13 @@
 //!
 //! ```swift
 //! // Initialize
-//! shoes_init("info")
+//! blazecore_init("info")
 //!
 //! // Start VPN with packet tunnel fd
-//! let handle = shoes_start(configYaml, protectCallback)
+//! let handle = blazecore_start(configYaml, protectCallback)
 //!
 //! // Stop VPN
-//! shoes_stop(handle)
+//! blazecore_stop(handle)
 //! ```
 //!
 //! # Platform Support
@@ -35,7 +35,7 @@
 //! - Android (arm64-v8a, armeabi-v7a, x86_64)
 //! - iOS (arm64)
 
-// This module tree backs both the shoes binary, through `cli`, and FFI/mobile
+// This module tree backs both the blazecore binary, through `cli`, and FFI/mobile
 // integration.
 mod address;
 mod anytls;
@@ -109,7 +109,7 @@ mod vmess;
 mod websocket;
 mod xudp;
 
-/// Command-line entry point of the `shoes` binary.
+/// Command-line entry point of the `blazecore` binary.
 pub mod cli;
 
 /// Configuration types.
@@ -121,10 +121,12 @@ pub mod logging;
 /// TUN device support for VPN mode.
 #[cfg(unix)]
 pub mod tun;
+#[cfg(windows)]
+pub(crate) mod tun;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod ip_stack;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod wireguard;
 
 /// FFI bindings for mobile platforms.

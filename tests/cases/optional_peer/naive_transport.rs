@@ -9,14 +9,14 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
-use shoes_test_support::{
+use blazecore_test_support::{
     certs::generate_test_cert_files,
     port_helper::PortHelper,
     process::start_singbox_server,
-    test_fixture::{start_naive_caddy_server, start_shoes_server},
+    test_fixture::{start_blazecore_server, start_naive_caddy_server},
     test_servers::start_tcp_stream_echo_server,
 };
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -91,7 +91,7 @@ async fn native_caddy_whole_path_prefixes_reuse_separate_sessions()
             observed.push((address, count));
         }
         let prefix = |index: usize| json!({"address":observed[index].0, "protocol":{"type":"socks"}});
-        let shoes = json!([
+        let blazecore = json!([
             {"client_group":"prefix", "client_chains":[
                 {"chain":[prefix(0)]}, {"chain":[prefix(0), prefix(1)]}
             ]},
@@ -105,7 +105,7 @@ async fn native_caddy_whole_path_prefixes_reuse_separate_sessions()
                 }]}
             ]}
         ]);
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes)?)?;
+        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
         let scenario = async {
             ports.wait_for_all_ports().await?;
             let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
@@ -168,11 +168,11 @@ async fn transport_compatibility(peer: Peer) -> Result<(), Box<dyn std::error::E
         let count = Arc::new(AtomicUsize::new(0));
         let mut forwarding = JoinSet::new();
         forwarding.spawn(forward_carriers(listener, server, count.clone()));
-        let shoes = json!([support::relay_config(entry, carrier_port, json!({
+        let blazecore = json!([support::relay_config(entry, carrier_port, json!({
             "type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
             "protocol": {"type": "naiveproxy", "username": "user", "password": "pass"}
         }))]);
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes)?)?;
+        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
         let scenario = async {
             ports.wait_for_all_ports().await?;
             let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;

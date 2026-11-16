@@ -72,7 +72,7 @@ async fn download_source(
     let source = source.clone();
     crate::config::blocking_compile(move || {
         let loaded = crate::rule_set::load_memory(&source, &bytes, digest, retained_bytes)
-            .map_err(|_| invalid("download failed Shoes rule validation"))?;
+            .map_err(|_| invalid("download failed BlazeCore rule validation"))?;
         Ok(Downloaded {
             bytes,
             loaded: Arc::new(loaded),

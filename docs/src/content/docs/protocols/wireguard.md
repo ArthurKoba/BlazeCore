@@ -1,6 +1,6 @@
 ---
 title: "WireGuard"
-description: shoes wireguard configuration.
+description: blazecore wireguard configuration.
 ---
 
 **Complete example:** [wireguard_server.yaml](/examples/wireguard_server/). Adapt addresses and secrets before deployment.
@@ -85,8 +85,9 @@ not a hostname, port range, or Unix socket path. `0.0.0.0:51820` listens only on
 ephemeral dual-stack wildcard, with IPv4 fallback when IPv6 is unavailable.
 Outer sockets retain mobile socket protection and interface binding. Optional
 `bind_interface` belongs at the client-config level for clients and inside
-`protocol` for servers; Linux/Android/Fuchsia support it. No OS interface,
-route, firewall rule, or NAT rule is created.
+`protocol` for servers. Linux, Android, Fuchsia, and Windows support it.
+On Windows the alias selects the outgoing interface for outer UDP packets.
+WireGuard runs on the userspace stack.
 
 Servers require explicit nonempty top-level `rules` and may specify top-level
 `dns` and `sniff`. Missing, null, or empty rules reject; `rules: block-all` is valid.
@@ -131,13 +132,13 @@ peer_client_chain:
         udp_enabled: true
 ```
 
-The effective path is `shoes -> peer client chain -> WireGuard peer -> optional
+The effective path is `blazecore -> peer client chain -> WireGuard peer -> optional
 inner proxy chain -> destination`. The routing rule still selects WireGuard
 at hop zero. See [the complete detour example](/examples/wireguard_outer_chain/).
 
 Peer chains use the normal inline, named-group and pool syntax. Their final hop
 must support UDP; earlier hops may be TCP-only. VLESS, VMess and compatible
-Shadowsocks/AnyTLS UDP-over-TCP configurations work. shoes' SOCKS outbound only
+Shadowsocks/AnyTLS UDP-over-TCP configurations work. blazecore' SOCKS outbound only
 implements CONNECT, and Trojan outbound UDP is not implemented, so neither can
 be the final UDP hop. Pools select UDP-capable final members. Selection remains
 fixed for the life of an association; reconnection may select another member.
@@ -201,7 +202,7 @@ DNS, not DNS through the not-yet-active tunnel.
 
 This is TCP/UDP proxying, not arbitrary IP routing. Remote destinations see
 the gateway's outgoing proxy connection, not the original client's source
-address. A non-shoes gateway must provide the required routes and forwarding
+address. A non-blazecore gateway must provide the required routes and forwarding
 or NAT for destinations behind it. ICMP forwarding, IP fragment reassembly,
 peer-to-peer IP forwarding, WARP reserved bytes, and
 wg-quick import are not implemented.
@@ -216,7 +217,7 @@ replies should use TCP-based transports. Reduce MTU for constrained underlays;
 automatic path-MTU discovery is not provided.
 Packets received from a peer above the local MTU are also dropped. Configure
 matching MTUs on both sides, including peers whose default is 1420 rather than
-shoes' 1408; TCP MSS negotiation does not protect UDP traffic.
+blazecore' 1408; TCP MSS negotiation does not protect UDP traffic.
 
 Default admission limits are 256 TCP connections, 32 KiB TCP buffers, a
 32 MiB TCP buffer budget, 1024 UDP sessions, 4096 UDP destinations, 64
@@ -227,7 +228,7 @@ TUN defaults. Stack packet and command queues are bounded at 64; inbound UDP
 session and destination upload queues are bounded at 128 and drop when full.
 Inbound UDP replies wait for bounded forwarding queue capacity; a destination
 closes if response-queue space remains unavailable for 30 seconds. These budgets
-cover modeled shoes-owned state, not total process RSS or all GotaTun state.
+cover modeled blazecore-owned state, not total process RSS or all GotaTun state.
 
 The TCP buffers bound the advertised receive window and in-flight data across
 the tunnel. A 32 KiB window limits a single flow to roughly 5 Mbit/s at 50 ms RTT
@@ -244,6 +245,6 @@ handshake age, and byte counters. Private keys and PSKs are redacted.
 Preparation failures retain the old configuration. Reload activation stops
 existing tunnel flows and rebuilds endpoints; sessions are not migrated.
 Bind failures during activation trigger rollback to the previous configuration,
-but disconnected tunnel sessions are not restored. If rollback fails, shoes
+but disconnected tunnel sessions are not restored. If rollback fails, blazecore
 exits with status 1. Shutdown waits for buffered UDP tasks to release their
 sockets before rebind. No host route cleanup is necessary.

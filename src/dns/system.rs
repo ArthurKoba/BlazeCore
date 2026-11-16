@@ -228,9 +228,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn native_preflight_checks_managed_bootstrap_instead_of_os_dns() {
-        const CHILD: &str = "SHOES_NATIVE_PREFLIGHT_TEST";
+        const CHILD: &str = "BLAZECORE_NATIVE_PREFLIGHT_TEST";
         if std::env::var_os(CHILD).is_none() {
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "dns::system::tests::native_preflight_checks_managed_bootstrap_instead_of_os_dns",
                 CHILD,
                 "1",

@@ -1,23 +1,11 @@
-//! iOS FFI bindings for shoes.
+//! iOS FFI bindings for blazecore.
 //!
 //! This module provides C-compatible functions that can be called from Swift
 //! via the iOS Network Extension (PacketTunnelProvider).
 //!
-//! # Usage from Swift
-//!
-//! ```swift
-//! // Initialize logging
-//! shoes_init("info")
-//!
-//! // Set log file (optional, for debugging)
-//! shoes_set_log_file("/path/to/log.txt")
-//!
-//! // Start VPN with config YAML and packet tunnel fd
-//! let handle = shoes_start(configYaml, protectCallback)
-//!
-//! // Stop VPN
-//! shoes_stop(handle)
-//! ```
+//! Connect the public packet-flow APIs using the packet-flow C ABI.
+//! The descriptor-based start function is available for embedders
+//! that already have a packet descriptor.
 
 use std::ffi::{CStr, c_char, c_int, c_long};
 use std::sync::Arc;
@@ -30,8 +18,13 @@ use tokio::sync::oneshot;
 use crate::logging::{DynamicFileLogWriter, LogWriter};
 
 use super::common::{
-    self, INITIALIZED, LOG_FILE, LOGGER_INITIALIZED, TUN_SERVICE, TunServiceHandle, setup_log_file,
+    self, INITIALIZED, LOG_FILE, LOGGER_INITIALIZED, TUN_SERVICE, TunServiceHandle, TunnelSource,
+    setup_log_file,
 };
+
+mod packet_flow;
+#[cfg(target_os = "ios")]
+pub use packet_flow::*;
 
 /// Socket protector callback type.
 /// Called from Rust to protect sockets from VPN routing.
@@ -51,7 +44,7 @@ impl crate::tun::SocketProtector for IosSocketProtector {
     }
 }
 
-/// Initialize the shoes library.
+/// Initialize the blazecore library.
 ///
 /// # Arguments
 /// * `log_level` - Log level string: "error", "warn", "info", "debug", "trace"
@@ -63,7 +56,7 @@ impl crate::tun::SocketProtector for IosSocketProtector {
 /// # Safety
 /// `log_level` must be a valid null-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn shoes_init(log_level: *const c_char) -> c_int {
+pub unsafe extern "C" fn blazecore_init(log_level: *const c_char) -> c_int {
     let _setup = common::LOGGER_SETUP.lock();
     if INITIALIZED.load(Ordering::SeqCst) {
         return 0;
@@ -97,11 +90,11 @@ pub unsafe extern "C" fn shoes_init(log_level: *const c_char) -> c_int {
     TUN_SERVICE.get_or_init(|| Mutex::new(None));
     INITIALIZED.store(true, Ordering::SeqCst);
 
-    info!("shoes iOS initialized with log level: {}", level_str);
+    info!("blazecore iOS initialized with log level: {}", level_str);
     0
 }
 
-/// Start the shoes VPN service.
+/// Start the blazecore VPN service.
 ///
 /// # Arguments
 /// * `config_yaml` - YAML configuration string (must include device_fd in TUN config)
@@ -114,11 +107,27 @@ pub unsafe extern "C" fn shoes_init(log_level: *const c_char) -> c_int {
 /// # Safety
 /// `config_yaml` must be a valid null-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn shoes_start(
+pub unsafe extern "C" fn blazecore_start(
     config_yaml: *const c_char,
     protect_callback: ProtectSocketCallback,
 ) -> c_long {
-    if !common::is_lifecycle_thread() {
+    unsafe {
+        start_ios(
+            config_yaml,
+            protect_callback,
+            TunnelSource::ConfiguredFd,
+            None,
+        )
+    }
+}
+
+unsafe fn start_ios(
+    config_yaml: *const c_char,
+    protect_callback: ProtectSocketCallback,
+    source: TunnelSource,
+    packet_flow: Option<(c_long, crate::tun::PacketFlowInput)>,
+) -> c_long {
+    if packet_flow::in_callback() || !common::is_lifecycle_thread() {
         return -1;
     }
     let _lifecycle = common::SERVICE_LIFECYCLE.lock();
@@ -126,23 +135,26 @@ pub unsafe extern "C" fn shoes_start(
         .get()
         .is_some_and(|service| service.lock().is_some())
     {
-        error!("Stop the previous shoes service before starting another");
+        error!("Stop the previous blazecore service before starting another");
         return -1;
     }
     if config_yaml.is_null() {
-        error!("shoes_start: config_yaml is null");
+        error!("blazecore_start: config_yaml is null");
         return -1;
     }
 
     let config_str = match unsafe { CStr::from_ptr(config_yaml) }.to_str() {
         Ok(s) => s.to_string(),
         Err(e) => {
-            error!("shoes_start: invalid UTF-8 in config_yaml: {}", e);
+            error!("blazecore_start: invalid UTF-8 in config_yaml: {}", e);
             return -1;
         }
     };
 
-    info!("shoes_start: config length = {} bytes", config_str.len());
+    info!(
+        "blazecore_start: config length = {} bytes",
+        config_str.len()
+    );
 
     crate::tun::set_global_socket_protector(Arc::new(IosSocketProtector(protect_callback)));
 
@@ -154,7 +166,7 @@ pub unsafe extern "C" fn shoes_start(
     {
         Ok(rt) => rt,
         Err(e) => {
-            error!("shoes_start: failed to create runtime: {}", e);
+            error!("blazecore_start: failed to create runtime: {}", e);
             crate::tun::clear_global_socket_protector();
             return -1;
         }
@@ -162,46 +174,61 @@ pub unsafe extern "C" fn shoes_start(
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let task = common::spawn_service(&runtime, config_str, shutdown_rx, running.clone());
+    let id = packet_flow.as_ref().map_or(1, |(id, _)| *id);
+    let task = common::spawn_service_with_source(
+        &runtime,
+        config_str,
+        shutdown_rx,
+        running.clone(),
+        source,
+    );
 
     let handle = TunServiceHandle {
         shutdown_tx: Some(shutdown_tx),
         running,
         runtime,
         task,
+        packet_flow,
     };
 
     let mut guard = TUN_SERVICE.get_or_init(|| Mutex::new(None)).lock();
     *guard = Some(handle);
 
-    1
+    id
 }
 
-/// Stop the shoes VPN service.
+/// Stop the blazecore VPN service.
 ///
 /// # Arguments
-/// * `handle` - Handle returned by shoes_start (currently unused, we use global state)
+/// Pass the handle returned by start. Packet-flow sessions require their own handle.
 #[unsafe(no_mangle)]
-pub extern "C" fn shoes_stop(_handle: c_long) {
-    common::stop_service();
+pub extern "C" fn blazecore_stop(handle: c_long) {
+    if !packet_flow::in_callback() {
+        common::stop_service_if(|active| {
+            active
+                .packet_flow
+                .as_ref()
+                .is_none_or(|(id, _)| handle == *id)
+        });
+    }
 }
 
-/// Check if the shoes service is running.
+/// Check if the blazecore service is running.
 ///
 /// # Returns
 /// * true if running
 /// * false if not running
 #[unsafe(no_mangle)]
-pub extern "C" fn shoes_is_running() -> bool {
+pub extern "C" fn blazecore_is_running() -> bool {
     common::is_service_running()
 }
 
-/// Get the shoes library version.
+/// Get the blazecore library version.
 ///
 /// # Returns
 /// A static string containing the version. Do not free this pointer.
 #[unsafe(no_mangle)]
-pub extern "C" fn shoes_get_version() -> *const c_char {
+pub extern "C" fn blazecore_get_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
 }
 
@@ -217,7 +244,7 @@ pub extern "C" fn shoes_get_version() -> *const c_char {
 /// # Safety
 /// `path` must be a valid null-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn shoes_set_log_file(path: *const c_char) -> c_int {
+pub unsafe extern "C" fn blazecore_set_log_file(path: *const c_char) -> c_int {
     if path.is_null() {
         return -1;
     }
@@ -265,7 +292,7 @@ mod tests {
     fn subprocess_rejects_missing_test() {
         run_in_subprocess(
             "ffi::ios::tests::__missing_subprocess_case__",
-            "SHOES_FILE_LOG_MISSING_CHILD",
+            "BLAZECORE_FILE_LOG_MISSING_CHILD",
         );
     }
 
@@ -273,7 +300,7 @@ mod tests {
     fn file_logging_stop_flushes_buffered_records_without_closing_sink() {
         if run_in_subprocess(
             "ffi::ios::tests::file_logging_stop_flushes_buffered_records_without_closing_sink",
-            "SHOES_FILE_LOG_BUFFERED_CHILD",
+            "BLAZECORE_FILE_LOG_BUFFERED_CHILD",
         ) {
             return;
         }
@@ -293,7 +320,7 @@ mod tests {
             }
         }
 
-        assert_eq!(unsafe { shoes_init(std::ptr::null()) }, 0);
+        assert_eq!(unsafe { blazecore_init(std::ptr::null()) }, 0);
         let visible = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::new(
             crate::logging::FileLogWriter::with_test_writer(BufferedOutput {
@@ -306,7 +333,7 @@ mod tests {
         info!("buffered before stop");
         assert!(visible.lock().is_empty());
 
-        shoes_stop(0);
+        blazecore_stop(0);
 
         let contents = String::from_utf8(visible.lock().clone()).unwrap();
         assert!(
@@ -336,7 +363,7 @@ mod tests {
 
         if run_in_subprocess(
             "ffi::ios::tests::file_logging_stalled_replacement_retains_one_worker",
-            "SHOES_FILE_LOG_STALL_CHILD",
+            "BLAZECORE_FILE_LOG_STALL_CHILD",
         ) {
             return;
         }
@@ -358,7 +385,7 @@ mod tests {
         let path = directory.path().join("replacement.log");
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        assert_eq!(unsafe { shoes_init(std::ptr::null()) }, 0);
+        assert_eq!(unsafe { blazecore_init(std::ptr::null()) }, 0);
         let writer = Arc::new(
             crate::logging::FileLogWriter::with_test_writer(Gate {
                 entered: entered_tx,
@@ -392,25 +419,25 @@ mod tests {
     fn file_logging_repeated_init_replacement_and_stop() {
         if run_in_subprocess(
             "ffi::ios::tests::file_logging_repeated_init_replacement_and_stop",
-            "SHOES_FILE_LOG_TEST_CHILD",
+            "BLAZECORE_FILE_LOG_TEST_CHILD",
         ) {
             return;
         }
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.log");
         let second = directory.path().join("second.log");
-        assert_eq!(unsafe { shoes_init(std::ptr::null()) }, 0);
+        assert_eq!(unsafe { blazecore_init(std::ptr::null()) }, 0);
         assert_eq!(setup_log_file(first.to_str().unwrap()), 0);
         let writer = LOG_FILE.get().unwrap().lock().clone().unwrap();
         info!("before stop");
-        shoes_stop(0);
+        blazecore_stop(0);
         assert!(
             std::fs::read_to_string(&first)
                 .unwrap()
                 .contains("before stop")
         );
         assert!(!writer.is_finished());
-        assert_eq!(unsafe { shoes_init(std::ptr::null()) }, 0);
+        assert_eq!(unsafe { blazecore_init(std::ptr::null()) }, 0);
         assert!(Arc::ptr_eq(
             &writer,
             LOG_FILE.get().unwrap().lock().as_ref().unwrap()
@@ -429,7 +456,7 @@ mod tests {
                 .contains("after repeated init")
         );
         common::write_to_log_file(log::Level::Info, "test", "new\n\u{1b}[31m record");
-        shoes_stop(0);
+        blazecore_stop(0);
         assert!(
             std::fs::read_to_string(&second)
                 .unwrap()
@@ -445,13 +472,13 @@ mod tests {
     fn file_logging_init_failure_does_not_mark_initialized() {
         if run_in_subprocess(
             "ffi::ios::tests::file_logging_init_failure_does_not_mark_initialized",
-            "SHOES_FILE_LOG_FAILURE_CHILD",
+            "BLAZECORE_FILE_LOG_FAILURE_CHILD",
         ) {
             return;
         }
         let _capture = crate::logging::test_capture::Capture::new();
-        assert_eq!(unsafe { shoes_init(std::ptr::null()) }, -1);
-        assert_eq!(unsafe { shoes_init(std::ptr::null()) }, -1);
+        assert_eq!(unsafe { blazecore_init(std::ptr::null()) }, -1);
+        assert_eq!(unsafe { blazecore_init(std::ptr::null()) }, -1);
         assert!(!INITIALIZED.load(Ordering::SeqCst));
         assert!(!LOGGER_INITIALIZED.load(Ordering::SeqCst));
     }

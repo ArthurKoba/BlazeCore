@@ -6,11 +6,11 @@
 ///
 /// This tests the newly added cross-protocol variants in TcpClientUdpSetupResult
 /// and the copy_session_to_sourced / copy_targeted_to_session functions.
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::{start_shoes_server, start_singbox_server as start_singbox};
+use common::test_fixture::{start_blazecore_server, start_singbox_server as start_singbox};
 use common::test_servers::start_udp_echo_server;
 
 use std::net::SocketAddr;
@@ -22,25 +22,25 @@ const VLESS_UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 
 // CROSS-PROTOCOL TESTS
 
-/// Test: VLESS server (shoes, XUDP) -> Shadowsocks client (shoes, UoT) -> SS server (sing-box)
+/// Test: VLESS server (blazecore, XUDP) -> Shadowsocks client (blazecore, UoT) -> SS server (sing-box)
 ///
 /// This tests the SessionToMulti cross-protocol variant.
 /// Architecture:
-///   sing-box VLESS client (XUDP) -> shoes VLESS server -> shoes SS client (UoT) -> sing-box SS server -> UDP echo
+///   sing-box VLESS client (XUDP) -> blazecore VLESS server -> blazecore SS client (UoT) -> sing-box SS server -> UDP echo
 ///
-/// The shoes VLESS server receives SessionBased UDP, and the shoes SS client
+/// The blazecore VLESS server receives SessionBased UDP, and the blazecore SS client
 /// outputs MultiDirectional (Sourced) UDP. This requires copy_session_to_sourced().
 #[tokio::test]
 async fn test_vless_server_to_ss_client_cross_protocol() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
+    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
     let (singbox_ss_ip, singbox_ss_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Cross-protocol: VLESS(shoes)={} -> SS client(shoes) -> SS server(sing-box)={} -> echo={}",
-        shoes_vless_port, singbox_ss_port, udp_echo_port
+        "[TEST] Cross-protocol: VLESS(blazecore)={} -> SS client(blazecore) -> SS server(sing-box)={} -> echo={}",
+        blazecore_vless_port, singbox_ss_port, udp_echo_port
     );
 
     // Start UDP echo server
@@ -66,8 +66,8 @@ async fn test_vless_server_to_ss_client_cross_protocol() -> Result<(), Box<dyn s
     );
     let (_singbox_ss_guard, _singbox_ss_cfg) = start_singbox(&singbox_ss_config)?;
 
-    // Start shoes with VLESS server that chains to SS client
-    let shoes_config = format!(
+    // Start blazecore with VLESS server that chains to SS client
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -84,9 +84,14 @@ async fn test_vless_server_to_ss_client_cross_protocol() -> Result<(), Box<dyn s
           password: "{}"
           udp_enabled: true
 "#,
-        shoes_vless_ip, shoes_vless_port, VLESS_UUID, singbox_ss_ip, singbox_ss_port, TEST_PASSWORD
+        blazecore_vless_ip,
+        blazecore_vless_port,
+        VLESS_UUID,
+        singbox_ss_ip,
+        singbox_ss_port,
+        TEST_PASSWORD
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box as VLESS CLIENT with SOCKS inbound (to test from)
     let singbox_client_config = format!(
@@ -108,7 +113,7 @@ async fn test_vless_server_to_ss_client_cross_protocol() -> Result<(), Box<dyn s
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_vless_ip, shoes_vless_port, VLESS_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_vless_ip, blazecore_vless_port, VLESS_UUID
     );
     let (_singbox_client_guard, _singbox_client_cfg) = start_singbox(&singbox_client_config)?;
 
@@ -133,25 +138,25 @@ async fn test_vless_server_to_ss_client_cross_protocol() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Test: Shadowsocks server (shoes, UoT) -> VLESS client (shoes, XUDP) -> VLESS server (sing-box)
+/// Test: Shadowsocks server (blazecore, UoT) -> VLESS client (blazecore, XUDP) -> VLESS server (sing-box)
 ///
 /// This tests the MultiToSession cross-protocol variant.
 /// Architecture:
-///   sing-box SS client (UoT) -> shoes SS server -> shoes VLESS client (XUDP) -> sing-box VLESS server -> UDP echo
+///   sing-box SS client (UoT) -> blazecore SS server -> blazecore VLESS client (XUDP) -> sing-box VLESS server -> UDP echo
 ///
-/// The shoes SS server receives MultiDirectional (Targeted) UDP, and the shoes VLESS client
+/// The blazecore SS server receives MultiDirectional (Targeted) UDP, and the blazecore VLESS client
 /// outputs SessionBased UDP. This requires copy_targeted_to_session().
 #[tokio::test]
 async fn test_ss_server_to_vless_client_cross_protocol() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ss_ip, shoes_ss_port) = port_helper.get_listener_port();
+    let (blazecore_ss_ip, blazecore_ss_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Cross-protocol: SS(shoes)={} -> VLESS client(shoes) -> VLESS server(sing-box)={} -> echo={}",
-        shoes_ss_port, singbox_vless_port, udp_echo_port
+        "[TEST] Cross-protocol: SS(blazecore)={} -> VLESS client(blazecore) -> VLESS server(sing-box)={} -> echo={}",
+        blazecore_ss_port, singbox_vless_port, udp_echo_port
     );
 
     // Start UDP echo server
@@ -176,8 +181,8 @@ async fn test_ss_server_to_vless_client_cross_protocol() -> Result<(), Box<dyn s
     );
     let (_singbox_vless_guard, _singbox_vless_cfg) = start_singbox(&singbox_vless_config)?;
 
-    // Start shoes with SS server that chains to VLESS client
-    let shoes_config = format!(
+    // Start blazecore with SS server that chains to VLESS client
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -194,9 +199,14 @@ async fn test_ss_server_to_vless_client_cross_protocol() -> Result<(), Box<dyn s
           type: vless
           user_id: "{}"
 "#,
-        shoes_ss_ip, shoes_ss_port, TEST_PASSWORD, singbox_vless_ip, singbox_vless_port, VLESS_UUID
+        blazecore_ss_ip,
+        blazecore_ss_port,
+        TEST_PASSWORD,
+        singbox_vless_ip,
+        singbox_vless_port,
+        VLESS_UUID
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box as SS CLIENT with SOCKS inbound (to test from)
     let singbox_client_config = format!(
@@ -219,7 +229,7 @@ async fn test_ss_server_to_vless_client_cross_protocol() -> Result<(), Box<dyn s
   }}],
   "route": {{ "final": "ss-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ss_ip, shoes_ss_port, TEST_PASSWORD
+        singbox_socks_ip, singbox_socks_port, blazecore_ss_ip, blazecore_ss_port, TEST_PASSWORD
     );
     let (_singbox_client_guard, _singbox_client_cfg) = start_singbox(&singbox_client_config)?;
 
@@ -250,7 +260,7 @@ async fn test_ss_server_to_vless_client_cross_protocol() -> Result<(), Box<dyn s
 #[tokio::test]
 async fn test_ss_to_ss_chain() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ss1_ip, shoes_ss1_port) = port_helper.get_listener_port();
+    let (blazecore_ss1_ip, blazecore_ss1_port) = port_helper.get_listener_port();
     let (singbox_ss2_ip, singbox_ss2_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
@@ -259,8 +269,8 @@ async fn test_ss_to_ss_chain() -> Result<(), Box<dyn std::error::Error>> {
     let password2 = "password-hop-2";
 
     eprintln!(
-        "[TEST] SS chain: SS1(shoes)={} -> SS2(sing-box)={} -> echo={}",
-        shoes_ss1_port, singbox_ss2_port, udp_echo_port
+        "[TEST] SS chain: SS1(blazecore)={} -> SS2(sing-box)={} -> echo={}",
+        blazecore_ss1_port, singbox_ss2_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
@@ -285,8 +295,8 @@ async fn test_ss_to_ss_chain() -> Result<(), Box<dyn std::error::Error>> {
     );
     let (_singbox_ss2_guard, _singbox_ss2_cfg) = start_singbox(&singbox_ss2_config)?;
 
-    // Start shoes SS server that chains to sing-box SS
-    let shoes_config = format!(
+    // Start blazecore SS server that chains to sing-box SS
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -305,9 +315,14 @@ async fn test_ss_to_ss_chain() -> Result<(), Box<dyn std::error::Error>> {
           password: "{}"
           udp_enabled: true
 "#,
-        shoes_ss1_ip, shoes_ss1_port, password1, singbox_ss2_ip, singbox_ss2_port, password2
+        blazecore_ss1_ip,
+        blazecore_ss1_port,
+        password1,
+        singbox_ss2_ip,
+        singbox_ss2_port,
+        password2
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box as first SS client
     let singbox_client_config = format!(
@@ -330,7 +345,7 @@ async fn test_ss_to_ss_chain() -> Result<(), Box<dyn std::error::Error>> {
   }}],
   "route": {{ "final": "ss-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ss1_ip, shoes_ss1_port, password1
+        singbox_socks_ip, singbox_socks_port, blazecore_ss1_ip, blazecore_ss1_port, password1
     );
     let (_singbox_client_guard, _singbox_client_cfg) = start_singbox(&singbox_client_config)?;
 

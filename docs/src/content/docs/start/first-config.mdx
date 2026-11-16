@@ -12,11 +12,11 @@ Create `quickstart_socks.yaml` in your working directory with this configuration
 
 <Code code={quickstart} lang="yaml" title="quickstart_socks.yaml" />
 
-With [shoes installed](/start/installation/), validate the file before starting a listener:
+With [blazecore installed](/start/installation/), validate the file before starting a listener:
 
 ```sh
-shoes check quickstart_socks.yaml
-shoes quickstart_socks.yaml
+blazecore check quickstart_socks.yaml
+blazecore quickstart_socks.yaml
 ```
 
 Point a SOCKS5-capable application at `127.0.0.1:1080`. The listener allows direct connections by default. To accept remote users, bind to another interface and add authentication and destination rules before exposing the port. See [SOCKS5](/protocols/socks5/) and [rules](/routing/rules/).

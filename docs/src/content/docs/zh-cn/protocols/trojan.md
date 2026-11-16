@@ -1,6 +1,6 @@
 ---
 title: "Trojan"
-description: "shoes trojan 配置。"
+description: "blazecore trojan 配置。"
 ---
 
 **完整示例：** [trojan_basic.yaml](/zh-cn/examples/trojan_basic/)。在部署之前调整地址和机密。

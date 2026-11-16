@@ -1,5 +1,5 @@
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::test_fixture::start_shoes_server;
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::test_fixture::start_blazecore_server;
 use std::{io, net::SocketAddrV4, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -97,7 +97,7 @@ async fn pipelined_payload_banner_and_delayed_response_after_half_close() -> io:
             } else {
                 String::new()
             };
-            let (_process, _config) = start_shoes_server(&format!(
+            let (_process, _config) = start_blazecore_server(&format!(
                 "- address: '0.0.0.0:{port}'\n  protocol:\n    type: {protocol}\n{target}"
             ))?;
             ports.wait_for_all_ports().await?;
@@ -151,7 +151,7 @@ async fn server_half_close_preserves_later_client_upload() -> io::Result<()> {
             } else {
                 String::new()
             };
-            let (_process, _config) = start_shoes_server(&format!(
+            let (_process, _config) = start_blazecore_server(&format!(
                 "- address: '0.0.0.0:{port}'\n  protocol:\n    type: {protocol}\n{target}"
             ))?;
             ports.wait_for_all_ports().await?;
@@ -193,7 +193,7 @@ async fn upstream_handshake_banner_follows_inbound_success_response() -> io::Res
         let peer_port = peer.local_addr()?.port();
         let mut ports = PortHelper::new();
         let (_, port) = ports.get_localhost_listener_port();
-        let (_process, _config) = start_shoes_server(&format!(
+        let (_process, _config) = start_blazecore_server(&format!(
             r#"
 - address: '0.0.0.0:{port}'
   protocol:

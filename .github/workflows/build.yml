@@ -19,8 +19,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 1
   CROSS_VERSION: 0.2.5
-  SHOES_BUILD_REVISION: ${{ github.sha }}
-  SHOES_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  BLAZECORE_BUILD_REVISION: ${{ github.sha }}
+  BLAZECORE_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 
 defaults:
   run:
@@ -28,6 +28,7 @@ defaults:
 
 jobs:
   version:
+    if: github.repository == 'cfal/shoes'
     name: Validate release version
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -55,6 +56,7 @@ jobs:
         run: python3 scripts/test-smoke-release.py
 
   build:
+    if: github.repository == 'cfal/shoes'
     name: Build ${{ matrix.target }}
     needs: version
     runs-on: ${{ matrix.os }}
@@ -154,15 +156,15 @@ jobs:
 
       - name: Build binary (cross)
         if: matrix.use_cross
-        run: cross build --release --locked --target "$TARGET" --bin shoes
+        run: cross build --release --locked --target "$TARGET" --bin blazecore
 
       - name: Build binary (native)
         if: ${{ !matrix.use_cross && !matrix.build_std }}
-        run: cargo build --release --locked --target "$TARGET" --bin shoes
+        run: cargo build --release --locked --target "$TARGET" --bin blazecore
 
       - name: Build binary (MIPS Tier 3)
         if: matrix.build_std
-        run: RUSTC_BOOTSTRAP=1 cargo build -Z build-std --release --locked --target "$TARGET" --bin shoes
+        run: RUSTC_BOOTSTRAP=1 cargo build -Z build-std --release --locked --target "$TARGET" --bin blazecore
 
       - name: Verify lockfile unchanged
         run: git diff --exit-code -- Cargo.lock
@@ -170,31 +172,31 @@ jobs:
       # Cargo's release profile strips with the target toolchain before packaging.
       - name: Package binary and notices
         run: |
-          test -x "target/$TARGET/release/shoes"
-          file "target/$TARGET/release/shoes"
+          test -x "target/$TARGET/release/blazecore"
+          file "target/$TARGET/release/blazecore"
           case "$TARGET" in
-            *musl*) file "target/$TARGET/release/shoes" | grep -E 'static.*linked' ;;
+            *musl*) file "target/$TARGET/release/blazecore" | grep -E 'static.*linked' ;;
           esac
           mkdir -p package artifacts smoke
-          cp "target/$TARGET/release/shoes" LICENSE THIRD_PARTY_NOTICES.md package/
+          cp "target/$TARGET/release/blazecore" LICENSE THIRD_PARTY_NOTICES.md package/
           cp -R licenses package/
-          tar -czf "artifacts/shoes-$TARGET.tar.gz" -C package shoes LICENSE THIRD_PARTY_NOTICES.md licenses
-          python3 scripts/check-release-notices.py "artifacts/shoes-$TARGET.tar.gz"
-          tar -xzf "artifacts/shoes-$TARGET.tar.gz" -C smoke
+          tar -czf "artifacts/blazecore-$TARGET.tar.gz" -C package blazecore LICENSE THIRD_PARTY_NOTICES.md licenses
+          python3 scripts/check-release-notices.py "artifacts/blazecore-$TARGET.tar.gz"
+          tar -xzf "artifacts/blazecore-$TARGET.tar.gz" -C smoke
 
       - name: Verify MIPS ABI and smoke-test packaged binary
         if: matrix.build_std
         timeout-minutes: 5
         run: |
-          file smoke/shoes | grep -F 'ELF 32-bit MSB executable, MIPS, MIPS32 rel2'
-          readelf -h smoke/shoes | grep -E 'Flags:.*o32, mips32r2'
-          readelf -A smoke/shoes | grep -F 'Tag_GNU_MIPS_ABI_FP: Soft float'
-          readelf -l -d smoke/shoes > "$RUNNER_TEMP/mips-elf.txt"
+          file smoke/blazecore | grep -F 'ELF 32-bit MSB executable, MIPS, MIPS32 rel2'
+          readelf -h smoke/blazecore | grep -E 'Flags:.*o32, mips32r2'
+          readelf -A smoke/blazecore | grep -F 'Tag_GNU_MIPS_ABI_FP: Soft float'
+          readelf -l -d smoke/blazecore > "$RUNNER_TEMP/mips-elf.txt"
           if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/mips-elf.txt"; then
             echo "MIPS executable must be fully static" >&2
             exit 1
           fi
-          python3 scripts/smoke-release.py qemu-mips-static -cpu 24Kc ./smoke/shoes
+          python3 scripts/smoke-release.py qemu-mips-static -cpu 24Kc ./smoke/blazecore
 
       - name: Smoke-test packaged binary (cross/QEMU)
         if: matrix.use_cross
@@ -207,24 +209,24 @@ jobs:
           esac
           python3 scripts/smoke-release.py docker run --rm \
             --volume "$PWD:/work:ro" --workdir /work \
-            "$image" "$runner" "${TARGET%%-*}" ./smoke/shoes
+            "$image" "$runner" "${TARGET%%-*}" ./smoke/blazecore
 
       - name: Smoke-test packaged binary (native)
         if: ${{ !matrix.use_cross && !matrix.build_std }}
         timeout-minutes: 5
-        run: python3 scripts/smoke-release.py ./smoke/shoes
+        run: python3 scripts/smoke-release.py ./smoke/blazecore
 
       - name: Upload verified archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: shoes-${{ matrix.target }}
-          path: artifacts/shoes-${{ matrix.target }}.tar.gz
+          name: blazecore-${{ matrix.target }}
+          path: artifacts/blazecore-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   release:
     name: Create Draft Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.repository == 'cfal/shoes' && (startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -250,19 +252,19 @@ jobs:
       - name: Download verified archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: shoes-*
+          pattern: blazecore-*
           path: release-artifacts
           merge-multiple: true
 
       - name: Verify notices and checksum final archives
         run: |
-          archives=(release-artifacts/shoes-*.tar.gz)
+          archives=(release-artifacts/blazecore-*.tar.gz)
           test "${#archives[@]}" -eq 9
           for archive in "${archives[@]}"; do
             python3 scripts/check-release-notices.py "$archive"
           done
           cd release-artifacts
-          sha256sum shoes-*.tar.gz > SHA256SUMS
+          sha256sum blazecore-*.tar.gz > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
       - name: Attest final release artifacts

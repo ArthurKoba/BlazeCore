@@ -269,10 +269,10 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
 async fn endpoint_reservations_survive_window_reload() {
     use crate::config::GlobalLimits;
 
-    if std::env::var_os("SHOES_QUIC_RELOAD_TEST_CHILD").is_none() {
-        shoes_test_support::isolated::run_isolated(
+    if std::env::var_os("BLAZECORE_QUIC_RELOAD_TEST_CHILD").is_none() {
+        blazecore_test_support::isolated::run_isolated(
             "quic_endpoint::tests::endpoint_reservations_survive_window_reload",
-            "SHOES_QUIC_RELOAD_TEST_CHILD",
+            "BLAZECORE_QUIC_RELOAD_TEST_CHILD",
             "1",
         );
         return;

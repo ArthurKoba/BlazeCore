@@ -2000,14 +2000,14 @@ mod auth_tests {
 
     #[test]
     fn pre_auth_pressure_and_cleanup_release_stream_permits() {
-        if std::env::var_os("SHOES_TUIC_PRESSURE_CHILD").is_none() {
+        if std::env::var_os("BLAZECORE_TUIC_PRESSURE_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "tuic_server::auth_tests::pre_auth_pressure_and_cleanup_release_stream_permits",
                     "--quiet",
                 ])
-                .env("SHOES_TUIC_PRESSURE_CHILD", "1")
+                .env("BLAZECORE_TUIC_PRESSURE_CHILD", "1")
                 .output()
                 .unwrap();
             assert!(

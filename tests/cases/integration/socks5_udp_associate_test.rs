@@ -2,7 +2,7 @@
 ///
 /// Test Architecture:
 /// ==================
-/// These tests verify that shoes correctly implements native SOCKS5 UDP ASSOCIATE.
+/// These tests verify that blazecore correctly implements native SOCKS5 UDP ASSOCIATE.
 /// Unlike UoT tests which tunnel UDP over TCP, UDP ASSOCIATE uses a real UDP socket.
 ///
 /// Key Protocol Points:
@@ -20,14 +20,14 @@
 /// 5. Multiple associations - multiple concurrent UDP relays
 /// 6. Error handling - disabled UDP, auth failures
 /// 7. Edge cases - various packet sizes, domain addresses
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::port_helper::PortHelper;
 use common::socks5::{
     Socks5UdpAssociation, SocksDestination, decode_udp_datagram, encode_udp_datagram,
     send_udp_datagram,
 };
-use common::test_fixture::start_shoes_server;
+use common::test_fixture::start_blazecore_server;
 use common::test_servers::{start_udp_echo_server, start_udp_echo_server_with_suffix};
 
 use std::collections::HashSet;
@@ -46,7 +46,7 @@ async fn udp_associate_accepts_private_and_cross_family_hints()
     let (ip, port) = ports.get_listener_port();
     let (echo_ip, echo_port) = ports.get_port();
     let _echo = start_udp_echo_server(&echo_ip, echo_port).await?;
-    let (_server, _config) = start_shoes_server(&format!(
+    let (_server, _config) = start_blazecore_server(&format!(
         "- address: '{ip}:{port}'\n  protocol: {{type: socks, udp_enabled: true}}\n"
     ))?;
     ports.wait_for_all_ports().await?;
@@ -85,31 +85,31 @@ async fn udp_associate_accepts_private_and_cross_family_hints()
 #[tokio::test]
 async fn test_udp_associate_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] Basic UDP ASSOCIATE: shoes={}, echo={}",
-        shoes_port, udp_echo_port
+        "[TEST] Basic UDP ASSOCIATE: blazecore={}, echo={}",
+        blazecore_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
     let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
 
     let response = association.send_to(target, b"Hello UDP!").await?;
@@ -129,14 +129,14 @@ async fn test_udp_associate_basic() -> Result<(), Box<dyn std::error::Error + Se
 #[tokio::test]
 async fn test_udp_associate_with_auth() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] UDP ASSOCIATE with auth");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -145,16 +145,16 @@ async fn test_udp_associate_with_auth() -> Result<(), Box<dyn std::error::Error 
     password: testpass123
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect_with_password(
-        &shoes_ip,
-        shoes_port,
+        &blazecore_ip,
+        blazecore_port,
         "testuser",
         "testpass123",
     )
@@ -174,28 +174,28 @@ async fn test_udp_associate_with_auth() -> Result<(), Box<dyn std::error::Error 
 #[tokio::test]
 async fn test_udp_associate_many_packets() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] Many packets through UDP ASSOCIATE");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
     let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
 
     // Send 50 packets
@@ -217,28 +217,28 @@ async fn test_udp_associate_many_packets() -> Result<(), Box<dyn std::error::Err
 #[tokio::test]
 async fn test_udp_associate_rapid_fire() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] Rapid-fire UDP packets");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
     let target = SocksDestination::Ip(format!("{udp_echo_ip}:{udp_echo_port}").parse()?);
 
     // Send packets as fast as possible, then collect responses
@@ -293,7 +293,7 @@ async fn test_udp_associate_rapid_fire() -> Result<(), Box<dyn std::error::Error
 async fn test_udp_associate_multi_destination()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip1, udp_echo_port1) = port_helper.get_port();
     let (udp_echo_ip2, udp_echo_port2) = port_helper.get_port();
     let (udp_echo_ip3, udp_echo_port3) = port_helper.get_port();
@@ -307,21 +307,21 @@ async fn test_udp_associate_multi_destination()
     let _echo_server3 =
         start_udp_echo_server_with_suffix(&udp_echo_ip3, udp_echo_port3, b" [SERVER-3]").await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
 
     // Send to each destination and verify responses come from correct server
     let targets = [
@@ -366,28 +366,28 @@ async fn test_udp_associate_multi_destination()
 async fn test_udp_associate_tcp_close_terminates_relay()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] TCP close terminates UDP relay");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
     let target = SocksDestination::Ip(format!("{udp_echo_ip}:{udp_echo_port}").parse()?);
 
     // Verify UDP works before TCP close
@@ -435,23 +435,23 @@ async fn test_udp_associate_tcp_close_terminates_relay()
 async fn test_udp_associate_reestablish_after_close()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] Re-establish UDP ASSOCIATE after close");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
@@ -460,7 +460,7 @@ async fn test_udp_associate_reestablish_after_close()
 
     // First association
     {
-        let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+        let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
         let response = association.send_to(target, b"First").await?;
         assert_eq!(response, b"First [ECHO]");
         eprintln!("[TEST] First association works");
@@ -471,7 +471,7 @@ async fn test_udp_associate_reestablish_after_close()
 
     // Second association (should get a new port)
     {
-        let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+        let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
         let response = association.send_to(target, b"Second").await?;
         assert_eq!(response, b"Second [ECHO]");
         eprintln!("[TEST] Second association works");
@@ -488,23 +488,23 @@ async fn test_udp_associate_reestablish_after_close()
 async fn test_udp_associate_multiple_concurrent()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] Multiple concurrent UDP associations");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
@@ -516,7 +516,7 @@ async fn test_udp_associate_multiple_concurrent()
     let mut associations = Vec::new();
 
     for i in 0..num_associations {
-        let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+        let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
         eprintln!(
             "[TEST] Created association {} at {}",
             i,
@@ -559,26 +559,26 @@ async fn test_udp_associate_multiple_concurrent()
 #[tokio::test]
 async fn test_udp_associate_disabled() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
 
     eprintln!("[TEST] UDP ASSOCIATE disabled");
 
     // Explicitly disable UDP
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: false
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
 
     // UDP ASSOCIATE should fail with command not supported (0x07)
-    let error = Socks5UdpAssociation::connect(&shoes_ip, shoes_port)
+    let error = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port)
         .await
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
@@ -595,11 +595,11 @@ async fn test_udp_associate_disabled() -> Result<(), Box<dyn std::error::Error +
 #[tokio::test]
 async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
 
     eprintln!("[TEST] Wrong authentication");
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -608,13 +608,13 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
     password: correctpass
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
 
-    let mut control = TcpStream::connect((shoes_ip.as_str(), shoes_port)).await?;
+    let mut control = TcpStream::connect((blazecore_ip.as_str(), blazecore_port)).await?;
     control.write_all(&[5, 1, 2]).await?;
 
     let mut greeting = [0; 2];
@@ -649,8 +649,8 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
     let _association = timeout(
         Duration::from_secs(5),
         Socks5UdpAssociation::connect_with_password(
-            &shoes_ip,
-            shoes_port,
+            &blazecore_ip,
+            blazecore_port,
             "correctuser",
             "correctpass",
         ),
@@ -669,28 +669,28 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
 async fn test_udp_associate_various_sizes() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] Various UDP packet sizes");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
     let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
 
     // Test various sizes from tiny to large
@@ -714,28 +714,28 @@ async fn test_udp_associate_various_sizes() -> Result<(), Box<dyn std::error::Er
 async fn test_udp_associate_empty_payload() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] Empty UDP payload");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
     let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
 
     // Send an empty payload before verifying the association with a nonempty packet.
@@ -765,29 +765,29 @@ async fn test_udp_associate_empty_payload() -> Result<(), Box<dyn std::error::Er
 #[tokio::test]
 async fn test_mixed_server_udp_associate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!("[TEST] Mixed server UDP ASSOCIATE");
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: mixed
     udp_enabled: true
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(200)).await;
 
     // SOCKS5 through mixed server should work
-    let association = Socks5UdpAssociation::connect(&shoes_ip, shoes_port).await?;
+    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
     let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
 
     let response = association.send_to(target, b"Mixed server!").await?;

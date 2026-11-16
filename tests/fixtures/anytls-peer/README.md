@@ -11,13 +11,13 @@ payloads above 65535 bytes.
 From this directory:
 
 ```sh
-GOMAXPROCS=1 go build -mod=readonly -p 1 -o "$HOME/tmp/shoes-anytls-peer" .
+GOMAXPROCS=1 go build -mod=readonly -p 1 -o "$HOME/tmp/blazecore-anytls-peer" .
 ```
 
 From the repository root:
 
 ```sh
-ANYTLS_REFERENCE_PEER="$HOME/tmp/shoes-anytls-peer" CARGO_BUILD_JOBS=1 \
+ANYTLS_REFERENCE_PEER="$HOME/tmp/blazecore-anytls-peer" CARGO_BUILD_JOBS=1 \
   cargo test --locked --lib reference_peer_tcp_uot_and_concurrent_session_reuse -- --ignored
 ```
 

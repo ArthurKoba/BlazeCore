@@ -18,7 +18,7 @@ byte-identical to the previously pinned `1b1647cd`, v26.10.21.
 From that Xray checkout:
 
 ```sh
-GOMAXPROCS=1 go run -p 1 /path/to/shoes/tests/fixtures/sudoku/xray.go
+GOMAXPROCS=1 go run -p 1 /path/to/blazecore/tests/fixtures/sudoku/xray.go
 ```
 
 Runtime random choices intentionally vary. These fixtures pin decoding, not
@@ -31,7 +31,7 @@ For the reverse check, export Rust samples and pass them to the same reference:
 SUDOKU_RUST_VECTORS="$HOME/tmp/sudoku-rust.json" CARGO_BUILD_JOBS=1 \
   cargo test --locked --lib export_rust_wire_samples -- --ignored
 # In the Xray checkout:
-GOMAXPROCS=1 go run -p 1 /path/to/shoes/tests/fixtures/sudoku/xray.go \
+GOMAXPROCS=1 go run -p 1 /path/to/blazecore/tests/fixtures/sudoku/xray.go \
   -verify "$HOME/tmp/sudoku-rust.json"
 ```
 

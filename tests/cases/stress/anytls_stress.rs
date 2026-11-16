@@ -1,12 +1,12 @@
 use std::error::Error;
 
-use shoes_test_support::test_fixture::ProxyTestFixture;
+use blazecore_test_support::test_fixture::ProxyTestFixture;
 
 #[tokio::test]
 async fn test_anytls_streaming_100mb() -> Result<(), Box<dyn Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;

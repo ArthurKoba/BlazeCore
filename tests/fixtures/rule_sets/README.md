@@ -27,4 +27,4 @@ mihomo convert-ruleset ipcidr text tests/fixtures/rule_sets/mihomo-ip.txt \
 
 Tests compare each binary against the corresponding text adapter and construct
 small original raw zstd frames for malformed headers, ranges and window bounds.
-No upstream matcher implementation or subscription data is copied into Shoes.
+No upstream matcher implementation or subscription data is copied into BlazeCore.

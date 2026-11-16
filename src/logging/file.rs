@@ -83,7 +83,7 @@ impl FileLogWriter {
         });
         let worker_shared = shared.clone();
         let worker = std::thread::Builder::new()
-            .name("shoes-file-log".into())
+            .name("blazecore-file-log".into())
             .spawn(move || run_worker(worker_shared, writer))?;
         Ok(Self {
             shared,

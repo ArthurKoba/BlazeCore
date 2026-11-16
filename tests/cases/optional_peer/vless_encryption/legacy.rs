@@ -30,7 +30,7 @@ pub(super) fn wrap_singbox(
 }
 
 fn enable_legacy_vision(config: &mut Value, server: bool, transport: Transport) {
-    let outer = shoes_protocol_mut(config, server);
+    let outer = blazecore_protocol_mut(config, server);
     let target = if !server {
         outer
     } else if matches!(transport, Transport::Tls) {
@@ -172,7 +172,12 @@ async fn decision_case(
     let client_port = free_port().await;
     let mut server_settings = wrap(
         server_kind,
-        server_config(server_kind, server_port, "none", server_kind != Kind::Shoes),
+        server_config(
+            server_kind,
+            server_port,
+            "none",
+            server_kind != Kind::BlazeCore,
+        ),
         true,
         transport,
         &cert,
@@ -186,7 +191,7 @@ async fn decision_case(
             client_port,
             server_port,
             "none",
-            client_kind != Kind::Shoes,
+            client_kind != Kind::BlazeCore,
         ),
         false,
         transport,
@@ -194,7 +199,7 @@ async fn decision_case(
         &key,
         cover,
     );
-    if server_kind == Kind::Shoes {
+    if server_kind == Kind::BlazeCore {
         enable_legacy_vision(&mut server_settings, true, transport);
     } else {
         enable_legacy_vision(&mut client_settings, false, transport);
@@ -228,10 +233,10 @@ async fn decision_case(
     .await
     .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)))
     .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)));
-    let shoes = if peer_client { &server } else { &client };
+    let blazecore = if peer_client { &server } else { &client };
     let direct = inner_tls12 == Some(false);
     for direction in ["READ", "WRITE"] {
-        let logs = shoes.logs();
+        let logs = blazecore.logs();
         assert_eq!(
             logs.contains(&format!(
                 "VISION {direction}: Switching to direct copy mode"
@@ -259,17 +264,17 @@ struct LegacyObservation {
 }
 
 #[tokio::test]
-#[ignore = "requires debug Shoes binaries; SHOES_BASELINE_BINARY from 001495285ac16e2121a539682d1a1f6a7c07c5ed"]
+#[ignore = "requires debug BlazeCore binaries; BLAZECORE_BASELINE_BINARY from 001495285ac16e2121a539682d1a1f6a7c07c5ed"]
 async fn legacy_baseline_matches_backpressure_and_half_close() {
-    let baseline = std::env::var_os("SHOES_BASELINE_BINARY").expect("baseline binary required");
+    let baseline = std::env::var_os("BLAZECORE_BASELINE_BINARY").expect("baseline binary required");
     let transport = Transport::Tls;
-    for shoes_server in [false, true] {
+    for blazecore_server in [false, true] {
         let mut observations = Vec::new();
-        for binary in [PathBuf::from(&baseline), Kind::Shoes.binary()] {
+        for binary in [PathBuf::from(&baseline), Kind::BlazeCore.binary()] {
             observations.push(
                 timeout(
                     Duration::from_secs(30),
-                    exchange_legacy(binary, transport, shoes_server),
+                    exchange_legacy(binary, transport, blazecore_server),
                 )
                 .await
                 .unwrap(),
@@ -277,7 +282,7 @@ async fn legacy_baseline_matches_backpressure_and_half_close() {
         }
         assert_eq!(
             observations[0], observations[1],
-            "{transport:?}, server={shoes_server}"
+            "{transport:?}, server={blazecore_server}"
         );
     }
 }
@@ -285,26 +290,26 @@ async fn legacy_baseline_matches_backpressure_and_half_close() {
 async fn exchange_legacy(
     binary: PathBuf,
     transport: Transport,
-    shoes_server: bool,
+    blazecore_server: bool,
 ) -> LegacyObservation {
     let (target, connector, mut target_task) = tls_echo(false).await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let server_kind = if shoes_server {
-        Kind::Shoes
+    let server_kind = if blazecore_server {
+        Kind::BlazeCore
     } else {
         Kind::Xray
     };
-    let client_kind = if shoes_server {
+    let client_kind = if blazecore_server {
         Kind::Xray
     } else {
-        Kind::Shoes
+        Kind::BlazeCore
     };
     let server_port = free_port().await;
     let client_port = free_port().await;
     let mut server_config = wrap(
         server_kind,
-        server_config(server_kind, server_port, "none", !shoes_server),
+        server_config(server_kind, server_port, "none", !blazecore_server),
         true,
         transport,
         &cert,
@@ -313,14 +318,20 @@ async fn exchange_legacy(
     );
     let mut client_config = wrap(
         client_kind,
-        client_config(client_kind, client_port, server_port, "none", shoes_server),
+        client_config(
+            client_kind,
+            client_port,
+            server_port,
+            "none",
+            blazecore_server,
+        ),
         false,
         transport,
         &cert,
         &key,
         target,
     );
-    if shoes_server {
+    if blazecore_server {
         match transport {
             Transport::Tls => {
                 server_config[0]["protocol"]["default_target"]["vision"] = json!(true)
@@ -337,7 +348,7 @@ async fn exchange_legacy(
         server_kind,
         server_port,
         server_config,
-        if shoes_server {
+        if blazecore_server {
             binary.clone()
         } else {
             server_kind.binary()
@@ -348,7 +359,7 @@ async fn exchange_legacy(
         client_kind,
         client_port,
         client_config,
-        if shoes_server {
+        if blazecore_server {
             client_kind.binary()
         } else {
             binary
@@ -398,7 +409,7 @@ async fn exchange_legacy(
         Err(_) => false,
         result => panic!("unexpected data or read error after half-close: {result:?}"),
     };
-    let logs = if shoes_server {
+    let logs = if blazecore_server {
         server.logs()
     } else {
         client.logs()

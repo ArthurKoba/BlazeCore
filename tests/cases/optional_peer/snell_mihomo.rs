@@ -1,13 +1,13 @@
 use std::error::Error;
 use std::time::Duration;
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use common::process::start_mihomo_server;
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::start_shoes_server;
+use common::test_fixture::start_blazecore_server;
 use common::test_servers::{start_tcp_stream_echo_server, start_udp_echo_server};
 
 async fn roundtrip(version: u8, cipher: &str) -> Result<(), Box<dyn Error>> {
@@ -16,7 +16,7 @@ async fn roundtrip(version: u8, cipher: &str) -> Result<(), Box<dyn Error>> {
     let (client_ip, client_port) = ports.get_localhost_listener_port();
     let tcp_echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
     let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
-    let _server = start_shoes_server(&format!(
+    let _server = start_blazecore_server(&format!(
         "- address: '{server_ip}:{server_port}'\n  protocol:\n    type: snell\n    cipher: {cipher}\n    password: snell-peer-test\n"
     ))?;
     let _client = start_mihomo_server(&format!(

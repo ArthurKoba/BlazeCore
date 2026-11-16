@@ -1,6 +1,6 @@
 ---
 title: "Clash控制器"
-description: "shoes clash 控制器配置。"
+description: "blazecore clash 控制器配置。"
 ---
 
 CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则控制器将被禁用。它不会改变现有组的循环行为。
@@ -10,7 +10,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
   secret: "replace-with-a-strong-secret"
   cors_origins: ["https://dashboard.example.com"]
 
-- clash_api_path: "/run/shoes/clash.sock"
+- clash_api_path: "/run/blazecore/clash.sock"
   secret: "replace-with-a-local-secret"
 
 - cache_file_path: "./cache.db"
@@ -83,7 +83,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 <a id="persistence"></a>
 ## 持久化
 
-所有输入文件中只允许有一个 `cache_file_path`。它的缺失会导致持久性失效；相对路径根据进程工作目录进行解析。该文件是 shoes 特定版本的 JSON，而不是 sing-box/Mihomo 数据库。父目录必须存在，并且 Unix 缓存/锁定文件必须是私有的。显式 API 选择优先于 `default`，然后是第一个成员。启动/重新加载从不保存默认值或重写 YAML。每个接受的选择 PUT 都会在发布新选择之前保存。失败的保存使路由保持不变。原子替换后的错误可能会在磁盘上留下未确认的选择；日志报告了这种持久性的不确定性。已删除组的已保存条目将被保留。读取和写入均限制为 1 MiB；仅当 shoes 停止时删除过时的条目。
+所有输入文件中只允许有一个 `cache_file_path`。它的缺失会导致持久性失效；相对路径根据进程工作目录进行解析。该文件是 blazecore 特定版本的 JSON，而不是 sing-box/Mihomo 数据库。父目录必须存在，并且 Unix 缓存/锁定文件必须是私有的。显式 API 选择优先于 `default`，然后是第一个成员。启动/重新加载从不保存默认值或重写 YAML。每个接受的选择 PUT 都会在发布新选择之前保存。失败的保存使路由保持不变。原子替换后的错误可能会在磁盘上留下未确认的选择；日志报告了这种持久性的不确定性。已删除组的已保存条目将被保留。读取和写入均限制为 1 MiB；仅当 blazecore 停止时删除过时的条目。
 
 ## API行为
 

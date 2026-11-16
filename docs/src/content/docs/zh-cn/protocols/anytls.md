@@ -1,6 +1,6 @@
 ---
 title: "AnyTLS"
-description: "shoes anytls 配置。"
+description: "blazecore anytls 配置。"
 ---
 
 **完整示例：** [anytls.yaml](/zh-cn/examples/anytls/)。在部署之前调整地址和机密。

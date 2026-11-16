@@ -1,16 +1,16 @@
 use crate::wireguard_support as config;
-use serde_json::{Value, json};
-use shoes_test_support::{
+use blazecore_test_support::{
     port_helper::PortHelper,
-    test_fixture::{ProcessGuard, start_shoes_server},
+    test_fixture::{ProcessGuard, start_blazecore_server},
 };
+use serde_json::{Value, json};
 use std::{io, net::SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub type Process = (ProcessGuard, tempfile::NamedTempFile);
 
 pub fn start(configs: &Value) -> io::Result<Process> {
-    start_shoes_server(&serde_yaml::to_string(configs).unwrap())
+    start_blazecore_server(&serde_yaml::to_string(configs).unwrap())
 }
 
 pub fn target(ipv6: bool, port: u16) -> SocketAddr {
@@ -75,11 +75,11 @@ pub async fn exchange(stream: &mut tokio::net::TcpStream, bytes: &[u8]) -> io::R
 
 // Bounded WireGuard queues may drop datagrams under load or during a handshake.
 pub async fn udp_echo(
-    association: &shoes_test_support::socks5::Socks5UdpAssociation,
+    association: &blazecore_test_support::socks5::Socks5UdpAssociation,
     destination: SocketAddr,
     payload: &[u8],
 ) -> io::Result<()> {
-    use shoes_test_support::socks5::SocksDestination;
+    use blazecore_test_support::socks5::SocksDestination;
     use std::time::Duration;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

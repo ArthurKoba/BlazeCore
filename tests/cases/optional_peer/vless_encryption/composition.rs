@@ -1,5 +1,5 @@
 use super::*;
-use shoes_test_support::{
+use blazecore_test_support::{
     socks5::Socks5UdpAssociation, test_servers::start_udp_echo_server_with_suffix,
 };
 
@@ -15,7 +15,7 @@ pub(super) fn wrap_xhttp(
     let carrier = match (version, kind) {
         ("reality", _) => Some(Transport::Reality),
         ("plain" | "h2c", _) => None,
-        ("h3", Kind::Shoes) => Some(Transport::Quic),
+        ("h3", Kind::BlazeCore) => Some(Transport::Quic),
         _ => Some(Transport::Tls),
     };
     if let Some(carrier) = carrier {
@@ -28,8 +28,8 @@ pub(super) fn wrap_xhttp(
     };
     match kind {
         Kind::SingBox => unreachable!("sing-box does not implement XHTTP"),
-        Kind::Shoes => {
-            let mut protocol = shoes_protocol_mut(&mut config, server);
+        Kind::BlazeCore => {
+            let mut protocol = blazecore_protocol_mut(&mut config, server);
             if protocol["type"] == "tls" {
                 protocol = if !server {
                     &mut protocol["protocol"]
@@ -181,14 +181,14 @@ async fn wrapped_case(
                 .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)));
         }
     }
-    let shoes = if peer_client { &server } else { &client };
+    let blazecore = if peer_client { &server } else { &client };
     if encrypted {
-        shoes.assert_handshakes(&["fresh", "resumed"]);
+        blazecore.assert_handshakes(&["fresh", "resumed"]);
     }
     if vision {
         for direction in ["READ", "WRITE"] {
             assert_eq!(
-                shoes
+                blazecore
                     .logs()
                     .matches(&format!(
                         "VISION {direction}: Switching to direct copy mode"
@@ -196,7 +196,7 @@ async fn wrapped_case(
                     .count(),
                 2,
                 "{}",
-                shoes.logs()
+                blazecore.logs()
             );
         }
     }
@@ -288,7 +288,7 @@ async fn encrypted_non_vision_and_wss_resume_through_wrappers() {
         }
     }
     for vision in [false, true] {
-        wrapped_case(Kind::Shoes, false, Transport::Quic, true, vision).await;
+        wrapped_case(Kind::BlazeCore, false, Transport::Quic, true, vision).await;
     }
 }
 

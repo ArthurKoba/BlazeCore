@@ -4,9 +4,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
 fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
-    const CHILD: &str = "SHOES_FFI_CERTIFICATES_CHILD";
+    const CHILD: &str = "BLAZECORE_FFI_CERTIFICATES_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ffi::common::certificate_tests::managed_sources_release_listeners_and_storage_on_stop_and_rollback",
             CHILD,
             "1",
@@ -71,9 +71,9 @@ fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
 
 #[test]
 fn file_watches_rotate_embedded_tls_without_restarting_the_instance() {
-    const CHILD: &str = "SHOES_FFI_FILE_CERTIFICATES_CHILD";
+    const CHILD: &str = "BLAZECORE_FFI_FILE_CERTIFICATES_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ffi::common::certificate_tests::file_watches_rotate_embedded_tls_without_restarting_the_instance",
             CHILD,
             "1",

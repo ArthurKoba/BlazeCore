@@ -1,16 +1,16 @@
 use std::{io, net::SocketAddr, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::{Value, json};
-use shoes_test_support::{
+use blazecore_test_support::{
     certs::generate_test_cert_files,
     port_helper::PortHelper,
     process::{ProcessGuard, start_mihomo_server_with_env, start_singbox_server},
     socks5::Socks5UdpAssociation,
-    test_fixture::start_shoes_server,
+    test_fixture::start_blazecore_server,
     test_servers::{start_tcp_stream_echo_server, start_udp_echo_server_with_suffix},
     xray,
 };
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -24,7 +24,7 @@ const LIMIT_TLS_CASES: [(usize, bool); 3] = [(8, false), (2048, false), (2048, t
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
-    Shoes,
+    BlazeCore,
     #[cfg_attr(not(feature = "optional-peer-tests"), expect(dead_code))]
     SingBox,
     #[cfg_attr(not(feature = "optional-peer-tests"), expect(dead_code))]
@@ -44,7 +44,7 @@ enum Running {
 
 async fn start(kind: Kind, config: Value) -> io::Result<Running> {
     let (process, config) = match kind {
-        Kind::Shoes => start_shoes_server(&config.to_string())?,
+        Kind::BlazeCore => start_blazecore_server(&config.to_string())?,
         Kind::SingBox => start_singbox_server(&config.to_string())?,
         Kind::Mihomo => {
             // Independent loopback connections can reuse source ports across destinations.
@@ -84,7 +84,7 @@ fn config(kind: Kind, server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value
         key,
     } = ws;
     match kind {
-        Kind::Shoes => {
+        Kind::BlazeCore => {
             let mut transport = json!({
                 "matching_path": "/ws",
                 "protocol": {"type": "vless", "user_id": UUID, "udp_enabled": true}
@@ -368,7 +368,7 @@ fn check_capture(
     );
     assert!(decoded.len() <= expected_max);
     assert_eq!(&decoded[..common], &expected[..common]);
-    if client == Kind::Shoes {
+    if client == Kind::BlazeCore {
         let SocketAddr::V4(target) = target else {
             panic!("expected IPv4 fixture")
         };
@@ -377,13 +377,13 @@ fn check_capture(
         expected.push(1);
         expected.extend(target.ip().octets());
         expected.truncate(expected_max);
-        assert_eq!(decoded, expected, "wrong Shoes first-flight prefix");
+        assert_eq!(decoded, expected, "wrong BlazeCore first-flight prefix");
     }
 }
 
 async fn run_case(
     peer: Kind,
-    shoes_client: bool,
+    blazecore_client: bool,
     header: Option<&str>,
     max: usize,
     server_max: usize,
@@ -391,7 +391,7 @@ async fn run_case(
 ) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(45), async {
         eprintln!(
-            "WS peer={peer:?}, shoes_client={shoes_client}, header={header:?}, \
+            "WS peer={peer:?}, blazecore_client={blazecore_client}, header={header:?}, \
              max={max}, server_max={server_max}, tls={tls}"
         );
         let mut ports = PortHelper::new();
@@ -404,8 +404,16 @@ async fn run_case(
             cert: cert.to_str().unwrap(),
             key: key.to_str().unwrap(),
         };
-        let server_kind = if shoes_client { peer } else { Kind::Shoes };
-        let client_kind = if shoes_client { Kind::Shoes } else { peer };
+        let server_kind = if blazecore_client {
+            peer
+        } else {
+            Kind::BlazeCore
+        };
+        let client_kind = if blazecore_client {
+            Kind::BlazeCore
+        } else {
+            peer
+        };
         let server_ws = Ws {
             max: server_max,
             header: header.filter(|_| server_max > 0),
@@ -478,20 +486,20 @@ async fn run_case(
 }
 
 #[tokio::test]
-async fn shoes_ws_wss_tcp_udp_and_split_first_flight() -> io::Result<()> {
+async fn blazecore_ws_wss_tcp_udp_and_split_first_flight() -> io::Result<()> {
     for header in CARRIERS {
         for (max, tls) in LIMIT_TLS_CASES {
-            run_case(Kind::Shoes, true, header, max, max, tls).await?;
+            run_case(Kind::BlazeCore, true, header, max, max, tls).await?;
         }
     }
-    run_case(Kind::Shoes, true, None, 0, 0, false).await
+    run_case(Kind::BlazeCore, true, None, 0, 0, false).await
 }
 
 #[tokio::test]
-async fn shoes_standard_header_to_default_server_ws_wss_tcp_udp() -> io::Result<()> {
+async fn blazecore_standard_header_to_default_server_ws_wss_tcp_udp() -> io::Result<()> {
     for tls in [false, true] {
         run_case(
-            Kind::Shoes,
+            Kind::BlazeCore,
             false,
             Some("Sec-WebSocket-Protocol"),
             2048,
@@ -534,7 +542,8 @@ async fn vless_mixed_configuration_accepts_plain_and_automatic_but_rejects_other
                     } else {
                         (defaults, enabled)
                     };
-                    let mut server_config = config(Kind::Shoes, true, server_port, 0, server_ws);
+                    let mut server_config =
+                        config(Kind::BlazeCore, true, server_port, 0, server_ws);
                     if client_enabled {
                         let protocol = &mut server_config[0]["protocol"];
                         let ws = if tls {
@@ -544,13 +553,13 @@ async fn vless_mixed_configuration_accepts_plain_and_automatic_but_rejects_other
                         };
                         ws["targets"][0]["max_early_data"] = 0.into();
                     }
-                    let _server = start(Kind::Shoes, server_config).await?;
+                    let _server = start(Kind::BlazeCore, server_config).await?;
                     ports.wait_for_all_ports().await?;
                     let (carrier, mut captures, mut tasks) = capture(server_port, tls).await?;
                     let (_, socks_port) = ports.get_localhost_listener_port();
                     let _client = start(
-                        Kind::Shoes,
-                        config(Kind::Shoes, false, socks_port, carrier, client_ws),
+                        Kind::BlazeCore,
+                        config(Kind::BlazeCore, false, socks_port, carrier, client_ws),
                     )
                     .await?;
                     ports.wait_for_all_ports().await?;
@@ -576,7 +585,7 @@ async fn vless_mixed_configuration_accepts_plain_and_automatic_but_rejects_other
                         let captured = captures.recv().await.expect(
                             "capture proxy stopped before recording a mixed-configuration upgrade",
                         );
-                        check_capture(&captured, header, client_ws.max, Kind::Shoes, 1, target);
+                        check_capture(&captured, header, client_ws.max, Kind::BlazeCore, 1, target);
                     }
                     tasks.shutdown().await;
                     io::Result::Ok(())
@@ -589,7 +598,7 @@ async fn vless_mixed_configuration_accepts_plain_and_automatic_but_rejects_other
 }
 
 #[tokio::test]
-async fn shoes_websocket_after_socks_hop_supports_server_first_noop() -> io::Result<()> {
+async fn blazecore_websocket_after_socks_hop_supports_server_first_noop() -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
         let listener = TcpListener::bind("0.0.0.0:0").await?;
         let mut ports = PortHelper::new();
@@ -617,7 +626,7 @@ async fn shoes_websocket_after_socks_hop_supports_server_first_noop() -> io::Res
             {"address": format!("0.0.0.0:{hop_port}"), "protocol": {"type": "socks"}},
             {"address": format!("0.0.0.0:{ws_port}"), "protocol": protocol}
         ]);
-        let (_server, _server_config) = start_shoes_server(&server_config.to_string())?;
+        let (_server, _server_config) = start_blazecore_server(&server_config.to_string())?;
         ports.wait_for_all_ports().await?;
         let (_, client_port) = ports.get_localhost_listener_port();
         let client_config = json!([{
@@ -645,7 +654,7 @@ async fn shoes_websocket_after_socks_hop_supports_server_first_noop() -> io::Res
                 ]
             }]
         }]);
-        let (_client, _client_config) = start_shoes_server(&client_config.to_string())?;
+        let (_client, _client_config) = start_blazecore_server(&client_config.to_string())?;
         ports.wait_for_all_ports().await?;
         let mut stream = xray::connect(([127, 0, 0, 1], client_port).into(), target).await?;
         let mut banner = [0; 19];
@@ -661,10 +670,10 @@ async fn shoes_websocket_after_socks_hop_supports_server_first_noop() -> io::Res
 #[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn sing_box_both_directions_all_carriers_ws_wss_tcp_udp() -> io::Result<()> {
-    for shoes_client in [false, true] {
+    for blazecore_client in [false, true] {
         for header in CARRIERS {
             for (max, tls) in LIMIT_TLS_CASES {
-                run_case(Kind::SingBox, shoes_client, header, max, max, tls).await?;
+                run_case(Kind::SingBox, blazecore_client, header, max, max, tls).await?;
             }
         }
     }
@@ -696,11 +705,11 @@ async fn mihomo_client_all_carriers_and_server_standard_header_ws_wss_tcp_udp() 
 #[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_both_directions_ws_wss_tcp_udp_and_oversize_fallback() -> io::Result<()> {
-    for shoes_client in [true, false] {
+    for blazecore_client in [true, false] {
         for (max, tls) in LIMIT_TLS_CASES {
             run_case(
                 Kind::Xray,
-                shoes_client,
+                blazecore_client,
                 Some("Sec-WebSocket-Protocol"),
                 max,
                 max,

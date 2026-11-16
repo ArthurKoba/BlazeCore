@@ -5,7 +5,7 @@
 //! Run with: `cargo test --features privileged-tests --test privileged tun:: -- --test-threads=1`.
 //! Device creation and the long idle test are ignored and must be selected explicitly.
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use std::time::Duration;
 
@@ -68,7 +68,7 @@ async fn test_tun_device_creation() {
     // Create TUN device configuration
     let mut config = tun::Configuration::default();
     config
-        .tun_name("shoes_test0")
+        .tun_name("blazecore_test0")
         .address((10, 200, 200, 1))
         .netmask((255, 255, 255, 0))
         .destination((10, 200, 200, 1))
@@ -88,7 +88,7 @@ async fn test_tun_device_creation() {
     assert_eq!(mtu, 1500);
 
     let name = device.tun_name().expect("Failed to get name");
-    assert!(name.starts_with("shoes_test"));
+    assert!(name.starts_with("blazecore_test"));
 
     println!("TUN device created: {} with MTU {}", name, mtu);
 }
@@ -337,7 +337,7 @@ async fn test_tun_tcp_idle_connection() -> Result<(), Box<dyn std::error::Error>
     let echo = common::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     let config = format!(
         r#"
-- device_name: shoes_idle
+- device_name: blazecore_idle
   address: "10.200.249.1"
   netmask: 255.255.255.0
   rules:
@@ -350,9 +350,9 @@ async fn test_tun_tcp_idle_connection() -> Result<(), Box<dyn std::error::Error>
 "#,
         echo.local_addr().port(),
     );
-    let (_guard, _config) = start_shoes_server_with_sudo(&config)?;
+    let (_guard, _config) = start_blazecore_server_with_sudo(&config)?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let _route = add_route_via_device("10.200.249.2/32", "shoes_idle")?;
+    let _route = add_route_via_device("10.200.249.2/32", "blazecore_idle")?;
     let mut stream = timeout(
         Duration::from_secs(5),
         TcpStream::connect(("10.200.249.2", echo.local_addr().port())),
@@ -485,7 +485,7 @@ async fn test_tun_tcp_half_close() -> Result<(), Box<dyn std::error::Error>> {
 
 use common::port_helper::PortHelper;
 use common::test_fixture::{
-    add_route_via_device, start_shoes_server, start_shoes_server_with_sudo,
+    add_route_via_device, start_blazecore_server, start_blazecore_server_with_sudo,
 };
 use common::test_servers::{start_udp_echo_server_with_suffix, start_udp_response_server};
 use std::path::Path;
@@ -504,10 +504,10 @@ use tokio::net::UdpSocket;
 /// Traffic flow:
 /// ```text
 /// UDP Client (tokio UdpSocket)
-///   -> TUN device (shoes_udp_tun)
+///   -> TUN device (blazecore_udp_tun)
 ///      -> our smoltcp stack (UDP handler)
-///         -> shoes TUN server with UdpRouter
-///            -> shoes VLESS server (UDP-over-TCP)
+///         -> blazecore TUN server with UdpRouter
+///            -> blazecore VLESS server (UDP-over-TCP)
 ///               -> UDP Echo Server
 ///               <- Echo response
 ///            <- VLESS UDP response
@@ -542,7 +542,7 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
     // don't need it because the VLESS server is on a separate machine.
     // ==========================================================================
 
-    let tun_name = "shoes_udp_tun";
+    let tun_name = "blazecore_udp_tun";
     let tun_ip = "10.200.250.1";
     let tun_target_ip = "10.200.250.2"; // What test client sends to (goes through TUN)
     let echo_ip = "127.0.0.1"; // Where echo server actually listens
@@ -566,7 +566,7 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Generate test certificate for VLESS TLS
     let (cert_path, key_path) = common::certs::generate_test_cert_files()?;
 
-    // 3. Start shoes VLESS server with UDP enabled
+    // 3. Start blazecore VLESS server with UDP enabled
     // override_address rewrites tun_target_ip -> echo_ip (loopback)
     // This is a TEST WORKAROUND for single-machine testing only.
     let vless_server_config = format!(
@@ -600,9 +600,9 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
         echo_port,
     );
 
-    let (_vless_guard, _vless_config_file) = start_shoes_server(&vless_server_config)?;
+    let (_vless_guard, _vless_config_file) = start_blazecore_server(&vless_server_config)?;
     eprintln!(
-        "[TEST] Started shoes VLESS server on {}:{}",
+        "[TEST] Started blazecore VLESS server on {}:{}",
         vless_ip, vless_port
     );
 
@@ -610,7 +610,7 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
     port_helper.wait_for_all_ports().await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // 4. Start shoes TUN server that routes through VLESS
+    // 4. Start blazecore TUN server that routes through VLESS
     // TUN config is a top-level config type (not wrapped in protocol like ServerConfig)
     // Uses device_name/device_fd to clearly identify it as a TUN config
     let tun_server_config = format!(
@@ -643,7 +643,7 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] TUN config:\n{}", tun_server_config);
 
     // Start TUN server with sudo (requires root for TUN device creation)
-    let (_tun_guard, _tun_config_file) = start_shoes_server_with_sudo(&tun_server_config)?;
+    let (_tun_guard, _tun_config_file) = start_blazecore_server_with_sudo(&tun_server_config)?;
 
     // Give TUN server time to initialize
     tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -946,11 +946,11 @@ fn test_packet_filtering_multicast() {
 /// Run with: `cargo test test_tun_icmp_ping -- --nocapture`
 #[tokio::test]
 async fn test_tun_icmp_ping() -> Result<(), Box<dyn std::error::Error>> {
-    let tun_name = "shoes_ping";
+    let tun_name = "blazecore_ping";
     let tun_ip = "10.200.251.1";
     let ping_target = "10.200.251.2"; // Will be handled by smoltcp
 
-    // Start shoes TUN server with minimal config
+    // Start blazecore TUN server with minimal config
     let tun_config = format!(
         r#"
 - device_name: "{}"
@@ -971,7 +971,7 @@ async fn test_tun_icmp_ping() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Start TUN server with sudo (requires root for TUN device creation)
-    let (_guard, _config_file) = start_shoes_server_with_sudo(&tun_config)?;
+    let (_guard, _config_file) = start_blazecore_server_with_sudo(&tun_config)?;
 
     // Wait for TUN to be ready
     tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -1027,7 +1027,7 @@ async fn test_tun_udp_multi_local_address() -> Result<(), Box<dyn std::error::Er
     let (vless_ip, vless_port) = port_helper.get_listener_port();
     let (_, echo_port) = port_helper.get_port();
 
-    let tun_name = "shoes_mloc"; // Max 15 chars for Linux TUN
+    let tun_name = "blazecore_mloc"; // Max 15 chars for Linux TUN
     let tun_ip = "10.200.252.1";
     let tun_target_ip = "10.200.252.2";
     let echo_ip = "127.0.0.1";
@@ -1085,7 +1085,7 @@ async fn test_tun_udp_multi_local_address() -> Result<(), Box<dyn std::error::Er
         echo_port,
     );
 
-    let (_vless_guard, _vless_config) = start_shoes_server(&vless_config)?;
+    let (_vless_guard, _vless_config) = start_blazecore_server(&vless_config)?;
     port_helper.wait_for_all_ports().await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -1115,7 +1115,7 @@ async fn test_tun_udp_multi_local_address() -> Result<(), Box<dyn std::error::Er
         tun_name, tun_ip, vless_ip, vless_port,
     );
 
-    let (_tun_guard, _tun_config) = start_shoes_server_with_sudo(&tun_config)?;
+    let (_tun_guard, _tun_config) = start_blazecore_server_with_sudo(&tun_config)?;
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
     // Add route
@@ -1210,7 +1210,7 @@ async fn test_tun_udp_multi_destination() -> Result<(), Box<dyn std::error::Erro
     let (_, echo_port2) = port_helper.get_port();
     let (_, echo_port3) = port_helper.get_port();
 
-    let tun_name = "shoes_mdst"; // Max 15 chars for Linux TUN
+    let tun_name = "blazecore_mdst"; // Max 15 chars for Linux TUN
     let tun_ip = "10.200.253.1";
     let tun_target_ip = "10.200.253.2";
     let echo_ip = "127.0.0.1";
@@ -1284,7 +1284,7 @@ async fn test_tun_udp_multi_destination() -> Result<(), Box<dyn std::error::Erro
         echo_port3,
     );
 
-    let (_vless_guard, _vless_config) = start_shoes_server(&vless_config)?;
+    let (_vless_guard, _vless_config) = start_blazecore_server(&vless_config)?;
     port_helper.wait_for_all_ports().await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -1314,7 +1314,7 @@ async fn test_tun_udp_multi_destination() -> Result<(), Box<dyn std::error::Erro
         tun_name, tun_ip, vless_ip, vless_port,
     );
 
-    let (_tun_guard, _tun_config) = start_shoes_server_with_sudo(&tun_config)?;
+    let (_tun_guard, _tun_config) = start_blazecore_server_with_sudo(&tun_config)?;
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
     let destination = format!("{tun_target_ip}/32");
@@ -1395,7 +1395,7 @@ async fn test_tun_udp_stress() -> Result<(), Box<dyn std::error::Error>> {
     let (vless_ip, vless_port) = port_helper.get_listener_port();
     let (_, echo_port) = port_helper.get_port();
 
-    let tun_name = "shoes_strs"; // Max 15 chars for Linux TUN
+    let tun_name = "blazecore_strs"; // Max 15 chars for Linux TUN
     let tun_ip = "10.200.255.1";
     let tun_target_ip = "10.200.255.2";
     let echo_ip = "127.0.0.1";
@@ -1453,7 +1453,7 @@ async fn test_tun_udp_stress() -> Result<(), Box<dyn std::error::Error>> {
         echo_port,
     );
 
-    let (_vless_guard, _vless_config) = start_shoes_server(&vless_config)?;
+    let (_vless_guard, _vless_config) = start_blazecore_server(&vless_config)?;
     port_helper.wait_for_all_ports().await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -1483,7 +1483,7 @@ async fn test_tun_udp_stress() -> Result<(), Box<dyn std::error::Error>> {
         tun_name, tun_ip, vless_ip, vless_port,
     );
 
-    let (_tun_guard, _tun_config) = start_shoes_server_with_sudo(&tun_config)?;
+    let (_tun_guard, _tun_config) = start_blazecore_server_with_sudo(&tun_config)?;
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
     let destination = format!("{tun_target_ip}/32");

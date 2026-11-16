@@ -18,7 +18,7 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
   [bounded-frame backport](https://github.com/hyperium/h3/pull/366) that rejects
   oversized buffered frames from their declared lengths and skips unknown-frame
   payloads incrementally. The fork also defaults the local decoded-header limit
-  to 64 KiB. Used by both Shoes and Hickory through h3/h3-quinn.
+  to 64 KiB. Used by both BlazeCore and Hickory through h3/h3-quinn.
 - `cfal/hickory-dns`: connection-close recovery, healthy-upstream failover and
   bounded TCP/DoT receive progress.
 - `cfal/smoltcp`: TUN/WireGuard TCP retransmission ACK sequencing.
@@ -27,7 +27,7 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
 
 Preserve each repository and full revision unless explicitly updating that fork.
 Check every resolved consumer, especially Quinn, tokio-rustls, hyper-rustls,
-rustls-platform-verifier, Hickory and Shoes; absence of unused-patch warnings is
+rustls-platform-verifier, Hickory and BlazeCore; absence of unused-patch warnings is
 not sufficient. Keep `publish = false` while workspace patches remain.
 
 ### GotaTun
@@ -36,7 +36,7 @@ Pinned to upstream main at `c06582e41022bcecbf33751631fd5a63d5794dc5`, including
 [#221](https://github.com/mullvad/gotatun/pull/221). Published 0.10.2 lacks that
 fix despite sharing the package version. The git workspace also splits out
 `gotatun-crypto` and `gotatun-packet`; retain their matching source revision and
-the corresponding source links in `THIRD_PARTY_NOTICES.md`. Shoes keeps AWS-LC
+the corresponding source links in `THIRD_PARTY_NOTICES.md`. BlazeCore keeps AWS-LC
 and uses its own conditional atomic imports on targets without 64-bit atomics.
 
 ### Hickory
@@ -51,9 +51,9 @@ Neither is a published stable upgrade.
 
 The maintained series is pinned at
 [`14df4ec4d6c501e23d7815cecd7f556b1cece4a1`](https://github.com/cfal/hickory-dns/commit/14df4ec4d6c501e23d7815cecd7f556b1cece4a1)
-on `shoes/0.26.3-multiplexer-wakeup-20261107-1794067200053000`.
+on `blazecore/0.26.3-multiplexer-wakeup-20261107-1794067200053000`.
 It retains both original commits from `fix/0.26-closed-transport-failover`,
-including the previous Shoes pin
+including the previous BlazeCore pin
 [`3fa0a0e3ebd9df778256f18e9264f70d284d31c0`](https://github.com/cfal/hickory-dns/commit/3fa0a0e3ebd9df778256f18e9264f70d284d31c0)
 as an ancestor. Existing published branches and tags remain intact. The fork's
 default branch does not carry the complete series; discover published refs
@@ -63,7 +63,7 @@ The additional patch backports upstream
 [`a14d6027eca8a1cdcc3ef1d5d2deeafed21175b0`](https://github.com/hickory-dns/hickory-dns/commit/a14d6027eca8a1cdcc3ef1d5d2deeafed21175b0):
 count received messages rather than their zero-based index, so consuming the
 100-message receive budget schedules another poll. The budget itself is
-unchanged. Shoes retains the 32-request per-connection limit, so this is not a
+unchanged. BlazeCore retains the 32-request per-connection limit, so this is not a
 normal high-concurrency lookup failure. A buffered burst of unsolicited or stale
 responses can nevertheless hide a valid answer behind that limit. Local,
 certificate-verified DoT regressions reproduce timeouts in both hostname lookup
@@ -93,7 +93,7 @@ Future refreshes must retain the closed-exchange, H3 body/classification,
 pool-failover, error-precedence and exact reconnect-count regressions. Run the
 standalone production check `cargo check -p hickory-net --locked --features
 h3-aws-lc-rs` as well as tests: H3's test-only backend feature can hide production
-compilation errors. Test Shoes' high-level hostname resolver and separate raw
+compilation errors. Test BlazeCore' high-level hostname resolver and separate raw
 exchange path, including buffered-response progress, deadlines, configured
 routing and H3 socket-memory teardown.
 
@@ -108,19 +108,19 @@ pin [`042e568bfa39d0f111a23a4718ec257e474fd1e7`](https://github.com/cfal/smoltcp
 
 The November 2026 refresh retains all three October commits on upstream
 [`8b0e5c8598647fe92e2a1b87932d1932354fee0b`](https://github.com/smoltcp-rs/smoltcp/commit/8b0e5c8598647fe92e2a1b87932d1932354fee0b).
-The series lives on `shoes/tcp-recovery-20261107-000034`, pinned at
+The series lives on `blazecore/tcp-recovery-20261107-000034`, pinned at
 [`7ef43e497f575cb0340a43e4f414f0f0b8760bf6`](https://github.com/cfal/smoltcp/commit/7ef43e497f575cb0340a43e4f414f0f0b8760bf6);
 existing branches, tags and old pins remain intact.
 
 The package version and latest stable registry release remain **0.14.0**.
 The new upstream changes are unreleased: [#1242](https://github.com/smoltcp-rs/smoltcp/pull/1242)
 cancels an armed idle keepalive deadline when `set_keep_alive(None)` is called,
-without cancelling retransmission, persist or closing timers. Shoes uses this
+without cancelling retransmission, persist or closing timers. BlazeCore uses this
 when draining orphaned connections. [#1238](https://github.com/smoltcp-rs/smoltcp/pull/1238)
 ends SLAAC polling after router solicitations are exhausted, and
 [#1240](https://github.com/smoltcp-rs/smoltcp/pull/1240) adds `Interface::reset_slaac()`.
-SLAAC remains disabled in Shoes. Features, dependencies, Rust minimum and
-platform requirements are unchanged; no Shoes adapter changes are required.
+SLAAC remains disabled in BlazeCore. Features, dependencies, Rust minimum and
+platform requirements are unchanged; no BlazeCore adapter changes are required.
 Earlier RTO bounds, zero-window timer recovery, failed-fast-retransmission retry,
 no-std CUBIC and full-window FIN clamping fixes remain included.
 
@@ -147,7 +147,7 @@ The exact lost-FIN allowance, FIN-only ACK frontier and RST cursor are retained
 fork policies, not universal RFC or OS behavior. Keepalive sequence placement
 does not establish timer reachability with outstanding data.
 
-Shoes retains explicit CUBIC, IPv4/IPv6, medium-IP and 32-segment assembly.
+BlazeCore retains explicit CUBIC, IPv4/IPv6, medium-IP and 32-segment assembly.
 Linux TUN transmit offload remains IPv4-only: the interface still does not
 forward IPv6 segmentation metadata. TUN supplies partial TCP checksums when
 offload is enabled; WireGuard's queue device uses software checksums and MTU-sized
@@ -157,12 +157,12 @@ without checking `Device`, tokens, `PacketMeta`, ownership and poll wakeups.
 For future refreshes, discover and compare published fork branches before
 rebasing, inspect the complete upstream delta and `range-diff`, and pin the
 tested full SHA in both manifest and lockfile. Run the fork's `ci.sh` matrix,
-`socket::tcp::test::` with Reno/CUBIC, and library tests with the exact Shoes
+`socket::tcp::test::` with Reno/CUBIC, and library tests with the exact BlazeCore
 feature set. Use separate target directories for baseline comparisons.
 The oversized-frame offload fixture selects no congestion control; a separate
 CUBIC regression checks its real flight limit. This avoids mistaking the old
 fixture's 65 KB expectation under a 2,048-byte CUBIC window for a runtime bug.
-Require deterministic loss/window/FIN/reset regressions as well as Shoes'
+Require deterministic loss/window/FIN/reset regressions as well as BlazeCore'
 rootless TUN, shared IP-stack, WireGuard, kernel and macOS rootless-TUN checks.
 Neither those tests nor the original [Shoes #197](https://github.com/cfal/shoes/pull/197)
 establish the historical macOS stall's cause or comprehensive Linux/BSD/XNU interoperability.
@@ -171,7 +171,7 @@ establish the historical macOS stall's cause or comprehensive Linux/BSD/XNU inte
 
 The `nix-rust/nix` patch is upstream, not a maintained fork. Published 0.31.3
 still lacks [#2821](https://github.com/nix-rust/nix/pull/2821), despite sharing
-the pinned commit's package version. With libc 0.2.191 and Shoes' iOS features
+the pinned commit's package version. With libc 0.2.191 and BlazeCore' iOS features
 (`fs,ioctl,net,socket,time,uio,user`), registry 0.31.3 fails to compile on
 `aarch64-apple-ios`; the pinned commit succeeds. Retain it until a published
 release passes that regression and the complete mobile builds.
@@ -216,14 +216,14 @@ separate compatibility change, not an available version bump.
 Build tools use cargo-about 0.9.3, cargo-ndk 4.1.2, cross 0.2.5, Node 26 and
 the Rust 1.99.1 Docker builder. The Rust minimum is now 1.99.1, checked separately
 in CI, and the Docker runtime remains Bookworm. Go 1.27.3, cbindgen 0.29.4 and
-cargo-llvm-cov 0.9.1 were already current. Keep peer hashes, frozen Shoes
+cargo-llvm-cov 0.9.1 were already current. Keep peer hashes, frozen BlazeCore
 baselines, fixture-generation provenance and historical benchmark evidence
 unchanged when refreshing tooling.
 
 ## November 2026 Refresh
 
 The November 6 inventory checks direct, development and transitive dependencies
-against non-yanked stable releases. The refresh advances Shoes' BLAKE2 requirement
+against non-yanked stable releases. The refresh advances BlazeCore' BLAKE2 requirement
 to 0.11 and rtnetlink to 0.24, and takes ML-KEM 0.3.4, log 0.4.35, mime 0.3.18, cc 1.11.0,
 crc32fast 1.5.4, ctutils 0.4.8, module-lattice 0.2.4, notify-types 2.2.0,
 netlink-packet-route 0.34, netlink-proto 0.14.1, utf8_iter 1.1/utf_types 1.0,
@@ -243,7 +243,7 @@ generic-array 0.14.7, blocking even the newer 0.14.9 patch release.
 
 [rtnetlink 0.24](https://github.com/rust-netlink/rtnetlink/releases/tag/v0.24.0)
 updates route/link parsing and netlink error handling. Strict kernel checking
-remains opt-in; Shoes retains its existing connection construction, request
+remains opt-in; BlazeCore retains its existing connection construction, request
 timeouts and reconciliation. Its nix 0.31 requirement removes the older 0.30
 registry copy: Linux rtnetlink now selects the existing upstream git pin too,
 enabling its `mount,process,sched,signal` features in the Linux cross-build matrix.

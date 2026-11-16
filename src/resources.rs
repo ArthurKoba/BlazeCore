@@ -431,14 +431,14 @@ mod tests {
 
     #[test]
     fn yaml_limits_apply_in_a_fresh_process() {
-        if std::env::var_os("SHOES_RESOURCE_TEST_CHILD").is_none() {
+        if std::env::var_os("BLAZECORE_RESOURCE_TEST_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "resources::tests::yaml_limits_apply_in_a_fresh_process",
                     "--quiet",
                 ])
-                .env("SHOES_RESOURCE_TEST_CHILD", "1")
+                .env("BLAZECORE_RESOURCE_TEST_CHILD", "1")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);

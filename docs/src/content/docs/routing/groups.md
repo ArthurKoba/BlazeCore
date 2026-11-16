@@ -1,6 +1,6 @@
 ---
 title: "Named Groups"
-description: shoes named groups configuration.
+description: blazecore named groups configuration.
 ---
 
 ### Client Group

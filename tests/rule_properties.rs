@@ -1,8 +1,8 @@
 use std::io::Write;
 use std::path::Path;
 
-use shoes::rule_set::{Behavior, Format, RuleSource, load_source};
-use shoes::rules::{Compiler, Outcome};
+use blazecore::rule_set::{Behavior, Format, RuleSource, load_source};
+use blazecore::rules::{Compiler, Outcome};
 
 const MAX_INPUT: usize = 4096;
 const BUDGET: usize = 72 * 1024 * 1024;
@@ -139,7 +139,7 @@ fn generated_domain_rules_agree_for_shared_normalized_subset() {
                 Outcome::Miss
             };
             for query in [format!("h{i}.example"), format!("H{i}.EXAMPLE.")] {
-                let name = shoes::rules::domain::normalize(&query).unwrap();
+                let name = blazecore::rules::domain::normalize(&query).unwrap();
                 assert_eq!(json_rules.evaluate(Some(&name), None, 443), expected);
                 assert_eq!(text_rules.evaluate(Some(&name), None, 443), expected);
             }

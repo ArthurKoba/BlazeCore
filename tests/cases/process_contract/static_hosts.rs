@@ -1,10 +1,10 @@
 use crate::{Process, available_address};
+use blazecore_test_support::socks5::Socks5UdpAssociation;
 use hickory_resolver::proto::{
     op::{Message, Query, ResponseCode},
     rr::{Name, RData, RecordType},
 };
 use serde_json::json;
-use shoes_test_support::socks5::Socks5UdpAssociation;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -20,7 +20,7 @@ async fn static_hosts_check_and_dry_run_reject_tun_collisions_without_fake_dns()
         ]);
         std::fs::write(&path, config.to_string()).unwrap();
         for mode in ["check", "--dry-run"] {
-            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
                 .output()
@@ -98,7 +98,7 @@ async fn static_hosts_drive_ip_routing_without_upstream_queries() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+        let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
             .await.unwrap();
         let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let front = available_address();

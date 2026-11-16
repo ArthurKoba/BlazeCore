@@ -1,11 +1,11 @@
 use super::support::{exchange, start, target, udp_echo};
 use crate::wireguard_support as config;
-use serde_json::json;
-use shoes_test_support::{
+use blazecore_test_support::{
     port_helper::PortHelper,
     socks5::Socks5UdpAssociation,
     wireguard::{EchoTargets, connect},
 };
+use serde_json::json;
 use std::{
     io,
     net::SocketAddr,

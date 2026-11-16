@@ -12,11 +12,11 @@ Run from the repository root. Limit Rust build concurrency on small machines:
 ```sh
 export CARGO_BUILD_JOBS=1
 cargo test --workspace --locked --lib --bins
-cargo test -p shoes --locked --lib --features ffi -- --test-threads=1
-cargo test -p shoes --locked --test process_contract -- --test-threads=1
-cargo test -p shoes --locked --test rule_allocation
-cargo test -p shoes --locked --test retention_allocation --test matcher_invariants -- --nocapture
-cargo test -p shoes --locked --test rule_properties -- --test-threads=1
+cargo test -p blazecore --locked --lib --features ffi -- --test-threads=1
+cargo test -p blazecore --locked --test process_contract -- --test-threads=1
+cargo test -p blazecore --locked --test rule_allocation
+cargo test -p blazecore --locked --test retention_allocation --test matcher_invariants -- --nocapture
+cargo test -p blazecore --locked --test rule_properties -- --test-threads=1
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
@@ -34,7 +34,7 @@ the reported test count when renaming modules or changing CI filters.
 The nonzero-test guard checks the aggregate output. Independently required
 targets or filters need separate guarded invocations so one cannot mask another.
 
-Tests that relaunch themselves should use `shoes_test_support::isolated::run_isolated`,
+Tests that relaunch themselves should use `blazecore_test_support::isolated::run_isolated`,
 which requires exactly one passing child test, not just exit status zero. Custom
 namespace or environment launchers can use `assert_one_test_passed` on their
 captured output. Empty-filter and failed-child regressions exercise the guard.
@@ -71,15 +71,15 @@ cargo test --locked --lib vless::vless_message_stream::tests::
 
 | Target | Feature | Prerequisites and scope |
 | --- | --- | --- |
-| `integration` | `integration-tests` | Local endpoints, Shoes subprocesses, and sing-box for peer cases. Includes TCP/UDP protocols, chaining, sniffing, Fake DNS, resource lifecycle, and userspace WireGuard. |
-| `process_contract` | None | Shoes subprocesses; Unix-only cases exercise signals and filesystem reloads. |
+| `integration` | `integration-tests` | Local endpoints, BlazeCore subprocesses, and sing-box for peer cases. Includes TCP/UDP protocols, chaining, sniffing, Fake DNS, resource lifecycle, and userspace WireGuard. |
+| `process_contract` | None | BlazeCore subprocesses; Unix-only cases exercise signals and filesystem reloads. |
 | `rule_allocation` | None | Local rule compilation and allocation limits. |
 | `retention_allocation` | None | Isolated requested-heap retention across failed compilation, generation replacement, retained owners, and final destruction. |
 | `matcher_invariants` | None | Fixed-seed port-range membership against a linear oracle, including Boolean composition and boundary cases. |
 | `rule_properties` | None | Bounded deterministic rule parser mutations and cross-format properties; no peers or network. |
 | `optional_peer` | `optional-peer-tests` | sing-box, Mihomo, Xray, shadowsocks-rust, and Naive Caddy as required by each case. Includes carrier sharing and idle reuse. |
 | `xhttp_interop` | `integration-tests` | Local-only filters or pinned Xray and Mihomo; see [XHTTP.md](XHTTP.md). |
-| `ws_early_data` | `integration-tests` | Local WS/WSS TCP/UDP, split prefixes, automatic standard-header reception with omitted/zero server limits, remaining VLESS carrier mismatches, and SOCKS chaining. `optional-peer-tests` also runs sing-box, Xray, and Mihomo in both directions and against default Shoes servers, with plaintext carrier captures. Linux CI runs the full target in the optional-peer job; macOS runs the local-only target and focused unit/configuration tests. |
+| `ws_early_data` | `integration-tests` | Local WS/WSS TCP/UDP, split prefixes, automatic standard-header reception with omitted/zero server limits, remaining VLESS carrier mismatches, and SOCKS chaining. `optional-peer-tests` also runs sing-box, Xray, and Mihomo in both directions and against default BlazeCore servers, with plaintext carrier captures. Linux CI runs the full target in the optional-peer job; macOS runs the local-only target and focused unit/configuration tests. |
 | `reality_interop` | `optional-peer-tests` | Pinned Xray and local TLS camouflage endpoints. |
 | `vless_encryption_interop` | `optional-peer-tests` | Pinned Xray, Mihomo, and sing-box; see the [fixture guide](fixtures/vless_encryption/README.md). |
 | `external_network` | `external-network-tests` | Internet access and sing-box for DNS, external REALITY, and proxy cases. |
@@ -93,23 +93,23 @@ Examples:
 cargo test --locked --features integration-tests --test integration plain_tcp_relay:: -- --test-threads=1
 
 # The full local-protocol suite also requires sing-box.
-SHOES_TEST_SING_BOX_BIN=/absolute/path/to/sing-box \
+BLAZECORE_TEST_SING_BOX_BIN=/absolute/path/to/sing-box \
   cargo test --locked --features integration-tests --test integration -- --test-threads=1
 
 # Includes same-name device replacement and active-flow teardown.
 cargo test --locked --features privileged-tests --test privileged tun_kernel:: -- --test-threads=1
 
 # SS2022 client identity headers: Xray, shadowsocks-rust, and sing-box UoT.
-SHOES_TEST_XRAY_BIN=/absolute/path/to/xray \
-SHOES_TEST_SSSERVER_BIN=/absolute/path/to/ssserver \
-SHOES_TEST_SING_BOX_BIN=/absolute/path/to/sing-box \
+BLAZECORE_TEST_XRAY_BIN=/absolute/path/to/xray \
+BLAZECORE_TEST_SSSERVER_BIN=/absolute/path/to/ssserver \
+BLAZECORE_TEST_SING_BOX_BIN=/absolute/path/to/sing-box \
   cargo test --locked --features optional-peer-tests --test optional_peer \
     shadowsocks_identity:: -- --test-threads=1
 ```
 
 Use absolute peer paths to avoid accidentally testing a different installed
-version. Most fixtures accept `SHOES_TEST_SING_BOX_BIN`, `SHOES_TEST_MIHOMO_BIN`,
-`SHOES_TEST_XRAY_BIN`, `SHOES_TEST_SSSERVER_BIN`, or `SHOES_TEST_NAIVE_CADDY_BIN`.
+version. Most fixtures accept `BLAZECORE_TEST_SING_BOX_BIN`, `BLAZECORE_TEST_MIHOMO_BIN`,
+`BLAZECORE_TEST_XRAY_BIN`, `BLAZECORE_TEST_SSSERVER_BIN`, or `BLAZECORE_TEST_NAIVE_CADDY_BIN`.
 The dedicated VLESS/REALITY fixtures additionally use `XRAY_BINARY` and
 `MIHOMO_BINARY`; their fixture guide and workflow specify the exact pins.
 Requested but unavailable peers should fail, not silently skip.
@@ -118,7 +118,7 @@ The WebSocket early-data suite requires sing-box 1.14.3 or newer because older
 clients discard bytes read ahead during the HTTP upgrade. CI pins 1.14.3 only
 for `ws_early_data`; the other suites retain their existing peer versions.
 Mihomo uses the optional-peer job's existing 1.19.31 pin: all three client
-carriers, standard-header server reception, and default Shoes server reception.
+carriers, standard-header server reception, and default BlazeCore server reception.
 
 Run the focused early-data, framing, configuration-validation, and factory tests with:
 
@@ -129,12 +129,12 @@ cargo test --locked --lib -- websocket:: config::validate::tests::websocket_earl
 These cover parser boundaries, explicit limits above the automatic cap,
 routing before decoding, and independently
 scheduled reader/writer success, failure, cancellation, and timeout paths.
-Plaintext integration captures compare the exact Shoes VLESS first-flight prefix,
+Plaintext integration captures compare the exact BlazeCore VLESS first-flight prefix,
 including its configured split point. Peer captures allow different write batching.
 WSS cases verify end-to-end delivery, not decrypted carrier contents.
 
 The oversized AnyTLS padding test pins sing-box 1.15.0-alpha.13 through
-`SHOES_TEST_ANYTLS_SING_BOX_BIN`; locally it falls back to the normal sing-box
+`BLAZECORE_TEST_ANYTLS_SING_BOX_BIN`; locally it falls back to the normal sing-box
 selection. The 1.14 releases require authentication padding to fit in their first
 read and cannot handle this fixture's 40,000-byte auth padding. Other sing-box
 peer tests retain their existing pins.
@@ -144,7 +144,7 @@ and sing-box 1.14.1 with multi-user Shadowsocks and SagerNet UoT. They cover
 both AES key sizes, concurrent users, ordered relays, wrong/missing/reordered
 identity rejection, large bidirectional transfers, half-close, server-first data,
 and TCP/UoT behind an HTTP proxy hop. CI installs all three peers for this suite;
-`ssserver` uses `SHOES_TEST_SSSERVER_BIN` locally.
+`ssserver` uses `BLAZECORE_TEST_SSSERVER_BIN` locally.
 Xray and shadowsocks-rust must return the complete payload after client upload
 EOF. sing-box uses reply-first exchanges: the pinned build truncates replies
 after early upload EOF even with a single-key SS2022 configuration. All three
@@ -179,7 +179,7 @@ working tree, includes uncovered line numbers, and reports `null` rather than
 missing source instrumentation is distinguished from uncovered executable lines.
 Unknown/non-executable lines are never implicitly called covered.
 
-On Linux, `SHOES_TEST_GRACEFUL_STOP` makes both shared guards and process-contract
+On Linux, `BLAZECORE_TEST_GRACEFUL_STOP` makes both shared guards and process-contract
 guards send SIGTERM before bounded SIGKILL fallback. The coverage script sets it
 and preserves per-process profile filenames. Forced exits or failed startup can
 still lack profiles; successful smoke verifies a normal server shutdown, not
@@ -251,7 +251,7 @@ platforms explicitly report FD/RSS as unavailable (`None`). RSS is informational
 These are lifecycle primitives, not a replacement for process activation tests.
 The real SIGHUP datapath measurement remains in `benches/reload_memory.mjs`.
 
-`shoes_test_support::measure` supplies the shared counting system allocator,
+`blazecore_test_support::measure` supplies the shared counting system allocator,
 Linux process samples, and bounded state polling. Do not use process-wide
 samples in concurrently running tests. Allocation tests have one test per
 executable, warm up first, and sample equivalent owner states before printing.

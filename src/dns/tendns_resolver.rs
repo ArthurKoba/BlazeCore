@@ -26,7 +26,7 @@ impl RawExchange {
                 && response.queries == request.queries,
             "unassociated tendns upstream response"
         );
-        // Shoes can retain TC after exhausting its configured reliable transports.
+        // BlazeCore can retain TC after exhausting its configured reliable transports.
         anyhow::ensure!(
             !response.metadata.truncation,
             "truncated tendns upstream response"

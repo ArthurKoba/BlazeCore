@@ -423,9 +423,9 @@ mod material_tests {
 
     #[test]
     fn prebuilt_dns_tls_config_uses_positive_and_negative_clock_corrections() {
-        const CHILD: &str = "SHOES_DNS_TLS_CLOCK_CHILD";
+        const CHILD: &str = "BLAZECORE_DNS_TLS_CLOCK_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "rustls_config_util::material_tests::prebuilt_dns_tls_config_uses_positive_and_negative_clock_corrections",
                 CHILD,
                 "1",
@@ -476,9 +476,9 @@ mod material_tests {
 
     #[test]
     fn prebuilt_tls_configs_use_corrected_clock_for_both_certificate_roles() {
-        const CHILD: &str = "SHOES_TLS_CLOCK_CHILD";
+        const CHILD: &str = "BLAZECORE_TLS_CLOCK_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "rustls_config_util::material_tests::prebuilt_tls_configs_use_corrected_clock_for_both_certificate_roles",
                 CHILD,
                 "1",

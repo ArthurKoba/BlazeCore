@@ -12,6 +12,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+const WSAEMSGSIZE: i32 = 10040;
+const WSAECONNRESET: i32 = 10054;
+
 pub(super) struct IpSink {
     pub sender: mpsc::Sender<PacketBuffer>,
     pub wake: Wake,
@@ -30,6 +33,24 @@ impl IpSend for IpSink {
             .await
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         self.wake.notify();
+        Ok(())
+    }
+}
+impl IpSink {
+    pub fn send_datagram(&self, packet: &[u8]) -> io::Result<()> {
+        if packet.len() > self.mtu as usize {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        match self.sender.try_send(PacketBuffer::copy_from_slice(packet)) {
+            Ok(()) => self.wake.notify(),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+        }
         Ok(())
     }
 }
@@ -63,6 +84,7 @@ struct Socket {
     socket: Option<tokio::net::UdpSocket>,
     closed: Option<oneshot::Sender<()>>,
     ipv6: bool,
+    drops: Arc<AtomicU64>,
 }
 impl Drop for Socket {
     fn drop(&mut self) {
@@ -92,6 +114,7 @@ impl Factory {
     pub fn new(
         listen: Option<SocketAddr>,
         interface: Option<String>,
+        drops: Arc<AtomicU64>,
     ) -> io::Result<(Self, oneshot::Receiver<()>, SocketAddr)> {
         let socket = if let Some(listen) = listen {
             let socket = crate::socket_util::new_outbound_socket2_udp_socket(
@@ -109,6 +132,7 @@ impl Factory {
             socket: Some(socket),
             closed: Some(closed),
             ipv6: local.is_ipv6(),
+            drops,
         }));
         Ok((
             Self(Some((
@@ -125,6 +149,12 @@ impl Factory {
             UdpSender::Detour(sender),
             UdpReceiver::Detour(receiver),
         )))
+    }
+
+    pub fn into_pair(mut self) -> (UdpSender, UdpReceiver) {
+        self.0
+            .take()
+            .expect("unused UDP factory always contains transport")
     }
 }
 impl UdpTransportFactory for Factory {
@@ -146,15 +176,40 @@ impl UdpTransportFactory for Factory {
 impl UdpSend for UdpSender {
     type SendManyBuf = ();
     async fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
-        match self {
-            Self::Direct(socket) => socket.send_to(packet, target).await,
-            Self::Detour(sender) => sender.send_to(packet, target),
-        }
+        self.send_datagram(&packet, target).await
     }
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         match self {
             Self::Direct(socket) => socket.local_addr(),
             Self::Detour(_) => Ok(None),
+        }
+    }
+}
+
+impl UdpSender {
+    pub async fn send_datagram(&self, packet: &[u8], target: SocketAddr) -> io::Result<()> {
+        match self {
+            Self::Direct(socket) => socket.send_datagram(packet, target).await,
+            Self::Detour(sender) => sender.send_to(packet, target),
+        }
+    }
+
+    pub fn supports_roaming(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+}
+
+impl UdpReceiver {
+    pub async fn recv_datagram(&mut self, dst: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Direct(socket) => socket.recv_datagram(dst).await,
+            Self::Detour(receiver) => {
+                let (datagram, source) = receiver.recv_datagram().await?;
+                dst.get_mut(..datagram.len())
+                    .ok_or(io::ErrorKind::InvalidInput)?
+                    .copy_from_slice(&datagram);
+                Ok((datagram.len(), source))
+            }
         }
     }
 }
@@ -168,9 +223,8 @@ impl UdpRecv for UdpReceiver {
         }
     }
 }
-impl UdpSend for Udp {
-    type SendManyBuf = ();
-    async fn send_to(&self, packet: Packet, mut target: SocketAddr) -> io::Result<()> {
+impl Udp {
+    async fn send_datagram(&self, packet: &[u8], mut target: SocketAddr) -> io::Result<()> {
         if self.0.ipv6
             && let std::net::IpAddr::V4(ip) = target.ip()
         {
@@ -181,7 +235,7 @@ impl UdpSend for Udp {
             .socket
             .as_ref()
             .unwrap()
-            .send_to(&packet, target)
+            .send_to(packet, target)
             .await?;
         if len != packet.len() {
             return Err(io::ErrorKind::WriteZero.into());
@@ -191,20 +245,32 @@ impl UdpSend for Udp {
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         self.0.socket.as_ref().unwrap().local_addr().map(Some)
     }
+
+    async fn recv_datagram(&self, dst: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let socket = self.0.socket.as_ref().unwrap();
+        loop {
+            match socket.recv_from(dst).await {
+                Ok((len, source)) => return Ok((len, super::canonical_socket_addr(source))),
+                // Winsock reports oversized datagrams and ICMP port unreachable here.
+                Err(error)
+                    if cfg!(windows)
+                        && matches!(error.raw_os_error(), Some(WSAEMSGSIZE | WSAECONNRESET)) =>
+                {
+                    self.0.drops.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 impl UdpRecv for Udp {
     type RecvManyBuf = ();
     async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
         let mut packet = pool.get();
-        let (len, source) = self
-            .0
-            .socket
-            .as_ref()
-            .unwrap()
-            .recv_from(packet.buf_mut())
-            .await?;
+        let (len, source) = self.recv_datagram(packet.buf_mut()).await?;
         packet.truncate(len);
-        Ok((packet, super::canonical_socket_addr(source)))
+        Ok((packet, source))
     }
 }
 
@@ -223,7 +289,7 @@ mod tests {
             mtu: 1408,
             drops: Arc::clone(&drops),
         };
-        let bytes = crate::tun::udp_handler::build_udp_packet(
+        let bytes = crate::ip_stack::udp_packet::build_udp_packet(
             b"packet",
             "10.77.0.1:1".parse().unwrap(),
             "10.77.0.2:2".parse().unwrap(),

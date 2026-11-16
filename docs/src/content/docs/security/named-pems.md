@@ -1,6 +1,6 @@
 ---
 title: "Named PEMs"
-description: shoes named pems configuration.
+description: blazecore named pems configuration.
 ---
 
 Define certificates once and reference throughout configuration.

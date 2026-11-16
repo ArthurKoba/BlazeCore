@@ -87,7 +87,7 @@ async fn ntp_protocol_time_survives_reload_and_rollback_and_can_be_disabled() {
     let raw_path = directory.path().join("raw.yaml");
     let ntp = TimeServer::start(Some(600)).await;
     let changed = TimeServer::start(Some(1200)).await;
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let upstream = available_address();
@@ -193,7 +193,7 @@ async fn ntp_check_dry_run_and_disabled_startup_do_not_query() {
         config[0]["global_settings"]["ntp"]["server"] = endpoint.into();
         write(&path, &config);
         for mode in ["check", "--dry-run"] {
-            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
                 .output()

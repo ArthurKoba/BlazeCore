@@ -1,9 +1,4 @@
-//! TUN UDP Session Manager.
-//!
-//! Provides session-based UDP handling for TUN devices. Each destination
-//! connection runs in its own task, blocking on reads and processing writes
-//! via channel. This eliminates the busy-polling loop that previously caused
-//! CPU runaway under high-churn UDP workloads.
+//! Session-based forwarding for UDP packets received from an IP stack.
 
 use std::collections::HashMap;
 use std::io;
@@ -21,15 +16,16 @@ use tokio::io::ReadBuf;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::tun::TunResourceLimits;
 use crate::resolver::Resolver;
 use crate::resources::{Budget, BudgetPermit};
 
-use super::packet::PacketBuffer;
-use super::udp_handler::{UdpMessage, UdpReader, UdpWriter};
+use crate::ip_stack::{packet::PacketBuffer, udp_packet::UdpMessage};
+
+use super::channel::{UdpReader, UdpWriter};
 
 /// Session timeout - sessions without activity are expired
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -38,7 +34,7 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 const CHANNEL_SIZE: usize = 128;
 
 /// Response channel buffer size. Bounds memory growth when destination
-/// tasks produce responses faster than the manager can write to TUN.
+/// tasks produce responses faster than the manager can write to the stack.
 const RESPONSE_CHANNEL_SIZE: usize = 32;
 
 /// Per-destination connection timeout (self-enforced by destination tasks)
@@ -49,20 +45,11 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 /// stream stalls (e.g. unresponsive remote, full TCP send buffer).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Convert a SocketAddr to a NetLocation.
-fn socket_addr_to_net_location(addr: SocketAddr) -> NetLocation {
-    let address = match addr.ip() {
-        std::net::IpAddr::V4(v4) => Address::Ipv4(v4),
-        std::net::IpAddr::V6(v6) => Address::Ipv6(v6),
-    };
-    NetLocation::new(address, addr.port())
-}
-
-/// TUN UDP Manager - handles all UDP traffic through the TUN.
+/// Routes UDP packets from a TUN or WireGuard stack through the selected outbound.
 ///
 /// Sessions are keyed by the local (app) address, ensuring each app's
 /// traffic is handled independently and responses are routed correctly.
-pub struct TunUdpManager {
+pub struct PacketUdpManager {
     reader: UdpReader,
     writer: UdpWriter,
     sessions: LruCache<SocketAddr, Session>,
@@ -115,7 +102,7 @@ impl Drop for Session {
     }
 }
 
-impl TunUdpManager {
+impl PacketUdpManager {
     pub(crate) fn destination_counter(&self) -> Arc<Budget> {
         self.destination_slots.clone()
     }
@@ -157,22 +144,8 @@ impl TunUdpManager {
 
         loop {
             tokio::select! {
-                // Handle responses from destination tasks (write to TUN)
-                Some((payload, src_addr, dst_addr)) = self.response_rx.recv() => {
-                    if let Some(session) = self.sessions.get_mut(&dst_addr) {
-                        session.last_active = Instant::now();
-                    }
-                    debug!(
-                        "[TunUdpManager] Response: {} -> {} ({} bytes)",
-                        src_addr, dst_addr, payload.len()
-                    );
-
-                    if let Err(e) = self.writer.send((payload, src_addr, dst_addr)).await {
-                        if e.kind() == io::ErrorKind::BrokenPipe {
-                            return Err(e);
-                        }
-                        debug!("[TunUdpManager] Failed to write response to TUN: {}", e);
-                    }
+                Some(response) = self.response_rx.recv() => {
+                    self.write_response(response).await?;
                 }
 
                 // Handle packets from TUN (route to sessions)
@@ -201,6 +174,26 @@ impl TunUdpManager {
         }
 
         debug!("[TunUdpManager] Stopping");
+        Ok(())
+    }
+
+    async fn write_response(&mut self, response: UdpMessage) -> io::Result<()> {
+        let (_, src_addr, dst_addr) = &response;
+        if let Some(session) = self.sessions.get_mut(dst_addr) {
+            session.last_active = Instant::now();
+        }
+        debug!(
+            "[TunUdpManager] Response: {} -> {} ({} bytes)",
+            src_addr,
+            dst_addr,
+            response.0.len()
+        );
+        if let Err(error) = self.writer.send(response).await {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return Err(error);
+            }
+            debug!("[TunUdpManager] Failed to write response to TUN: {}", error);
+        }
         Ok(())
     }
 
@@ -347,7 +340,7 @@ async fn session_task(
                     break;
                 };
 
-                let dest = socket_addr_to_net_location(dest_addr);
+                let dest = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
 
                 // Remove dead destination entry so we recreate below
                 if let Some(entry) = destinations.get(&dest)
@@ -367,66 +360,23 @@ async fn session_task(
                     let Some(permit) = destination_slots.acquire(1) else {
                         continue;
                     };
-                    let setup = tokio::time::timeout(
-                        WRITE_TIMEOUT,
-                        crate::routing::ingress::connect_udp_packet(
-                            &proxy_selector, dest.clone(), &resolver, Some(peer_addr), &packet.payload,
-                        ),
+                    let Some(entry) = open_udp_destination(
+                        peer_addr,
+                        &dest,
+                        &packet.payload,
+                        &proxy_selector,
+                        &resolver,
+                        &response_tx,
+                        permit,
                     )
                     .await
-                    .unwrap_or_else(|_| {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "TUN UDP setup timed out"))
-                    });
-                    let stream = match setup {
-                        Ok(stream) => stream,
-                        Err(e) => {
-                            debug!(
-                                "[TunUdpSession {}] Failed to connect to {}: {}",
-                                peer_addr, dest, e
-                            );
-                            continue;
-                        }
-                    };
-                    let Some(source_addr) = dest.to_socket_addr_nonblocking() else {
+                    else {
                         continue;
                     };
-
-                    let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
-                    let handle = tokio::spawn(destination_task(
-                        peer_addr,
-                        source_addr,
-                        stream,
-                        write_rx,
-                        response_tx.clone(),
-                        permit,
-                    ));
-
-                    debug!(
-                        "[TunUdpSession {}] Created destination task for {}",
-                        peer_addr, dest
-                    );
-                    destinations.insert(dest.clone(), DestinationEntry { write_tx, handle });
+                    destinations.insert(dest.clone(), entry);
                 }
 
-                // Forward payload to destination task. Uses try_send to avoid
-                // blocking the session loop on a single slow destination.
-                let entry = destinations.get(&dest).unwrap();
-                match entry.write_tx.try_send(packet) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        debug!(
-                            "[TunUdpSession {}] Destination queue full for {}, dropping packet",
-                            peer_addr, dest
-                        );
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        debug!(
-                            "[TunUdpSession {}] Destination task for {} died on send",
-                            peer_addr, dest
-                        );
-                        destinations.remove(&dest);
-                    }
-                }
+                send_to_destination(&mut destinations, peer_addr, &dest, packet);
             }
 
             // Remove entries whose tasks have exited (timeout, error, etc.)
@@ -449,6 +399,85 @@ async fn session_task(
     // DestinationEntry::Drop. This also fires when the session is
     // abort-cancelled, since tokio drops task locals on cancellation.
     debug!("[TunUdpSession {}] Stopping", peer_addr);
+}
+
+// A full destination queue must not block forwarding for other destinations.
+fn send_to_destination(
+    destinations: &mut HashMap<NetLocation, DestinationEntry>,
+    peer_addr: SocketAddr,
+    dest: &NetLocation,
+    packet: QueuedPacket,
+) {
+    let entry = destinations.get(dest).unwrap();
+    match entry.write_tx.try_send(packet) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            debug!(
+                "[TunUdpSession {}] Destination queue full for {}, dropping packet",
+                peer_addr, dest
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            debug!(
+                "[TunUdpSession {}] Destination task for {} died on send",
+                peer_addr, dest
+            );
+            destinations.remove(dest);
+        }
+    }
+}
+
+async fn open_udp_destination(
+    peer_addr: SocketAddr,
+    destination: &NetLocation,
+    payload: &[u8],
+    selector: &ClientProxySelector,
+    resolver: &Arc<dyn Resolver>,
+    responses: &mpsc::Sender<UdpMessage>,
+    permit: BudgetPermit,
+) -> Option<DestinationEntry> {
+    let setup = tokio::time::timeout(
+        WRITE_TIMEOUT,
+        crate::routing::ingress::connect_udp_packet(
+            selector,
+            destination.clone(),
+            resolver,
+            Some(peer_addr),
+            payload,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TUN UDP setup timed out",
+        ))
+    });
+    let stream = match setup {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!(
+                "[TunUdpSession {}] Failed to connect to {}: {}",
+                peer_addr, destination, error
+            );
+            return None;
+        }
+    };
+    let source_addr = destination.to_socket_addr_nonblocking()?;
+    let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
+    let handle = tokio::spawn(destination_task(
+        peer_addr,
+        source_addr,
+        stream,
+        write_rx,
+        responses.clone(),
+        permit,
+    ));
+    debug!(
+        "[TunUdpSession {}] Created destination task for {}",
+        peer_addr, destination
+    );
+    Some(DestinationEntry { write_tx, handle })
 }
 
 /// Per-destination task. Owns the proxy stream exclusively, handling both

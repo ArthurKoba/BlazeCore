@@ -130,6 +130,8 @@ struct PreparedServers {
     ntp: crate::ntp::Prepared,
     #[cfg(target_os = "linux")]
     managed: Option<std::sync::Arc<crate::desktop::Ingress>>,
+    #[cfg(windows)]
+    managed: Option<crate::tun::WindowsPacketIo>,
     cache_lease: Option<std::sync::Arc<CacheLease>>,
     #[cfg(unix)]
     remote_rules: crate::rule_updater::Refresh,
@@ -138,7 +140,7 @@ struct PreparedServers {
     validated: ValidatedConfigs,
     dns: DnsRegistry,
     tcp: TcpListeners,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     wireguard: crate::wireguard::Prepared,
     #[cfg(unix)]
     tun_fds: std::collections::HashMap<std::os::fd::RawFd, std::sync::Arc<std::os::fd::OwnedFd>>,
@@ -215,7 +217,7 @@ async fn prepare_tracking(
                 )
             })?;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let wireguard = if let Some(previous) = previous {
         crate::wireguard::Prepared::with_forbidden(&mut validated, previous.forbidden_ranges())
             .await?
@@ -331,6 +333,8 @@ async fn prepare_tracking(
         ),
         #[cfg(target_os = "linux")]
         managed: network.ingress(),
+        #[cfg(windows)]
+        managed: network.windows_device(),
         cache_lease: cache_lease.clone(),
         #[cfg(unix)]
         remote_rules: crate::rule_updater::Refresh::new(
@@ -345,7 +349,7 @@ async fn prepare_tracking(
         validated,
         dns,
         tcp: TcpListeners::default(),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         wireguard,
         #[cfg(unix)]
         tun_fds,
@@ -356,12 +360,12 @@ async fn prepare_tracking(
 struct RunningServers {
     ntp: Option<crate::ntp::Running>,
     listeners: Vec<JoinHandle<()>>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     tun: Vec<JoinHandle<io::Result<()>>>,
     reporter: Option<resources::ResourceReporter>,
     dns_snapshots: Option<dns::DnsSnapshotTask>,
     quic_retirements: crate::listener_tasks::QuicRetirements,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     wireguard: crate::wireguard::Running,
 }
 
@@ -384,7 +388,7 @@ impl RunningServers {
         }
     }
     async fn tun_failure(&mut self) -> io::Error {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if !self.tun.is_empty() {
             let (result, index, _) = futures::future::select_all(self.tun.iter_mut()).await;
             drop(self.tun.swap_remove(index));
@@ -417,7 +421,7 @@ impl RunningServers {
         if let Some(ntp) = &mut self.ntp {
             ntp.stop().await;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             for task in &self.tun {
                 task.abort();
@@ -432,7 +436,7 @@ impl RunningServers {
         for task in self.listeners.drain(..) {
             let _ = task.await;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         self.wireguard.stop().await;
         self.reporter = None;
         self.dns_snapshots = None;
@@ -450,7 +454,7 @@ impl RunningServers {
         prepared.certificates.bind_pending().await?;
         self.reporter = Some(resources::ResourceReporter::start());
         self.dns_snapshots = Some(prepared.dns.snapshot_task());
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Err(error) = prepared
             .wireguard
             .start(&mut prepared.dns, &mut self.wireguard)
@@ -500,6 +504,22 @@ impl RunningServers {
                 )
                 .await
                 {
+                    Ok(task) => self.tun.push(task),
+                    Err(error) => {
+                        self.stop().await;
+                        return Err(error);
+                    }
+                }
+                continue;
+            }
+            #[cfg(windows)]
+            if let ResolvedConfig::TunServer(config) = config {
+                let device = if config.auto_route {
+                    prepared.managed.clone()
+                } else {
+                    None
+                };
+                match crate::tun::start_windows_tun(config.clone(), resolver, device).await {
                     Ok(task) => self.tun.push(task),
                     Err(error) => {
                         self.stop().await;
@@ -596,7 +616,7 @@ impl RunningServers {
 
 impl Drop for RunningServers {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         for task in &self.tun {
             task.abort();
         }
@@ -842,6 +862,10 @@ async fn run_inner(
     #[cfg(target_os = "linux")]
     {
         prepared.managed = network.ingress();
+    }
+    #[cfg(windows)]
+    {
+        prepared.managed = network.windows_device();
     }
     prepared.tcp =
         TcpListeners::prepare(&prepared.validated.configs, &TcpListeners::default(), &[])?;

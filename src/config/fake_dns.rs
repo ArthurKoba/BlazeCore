@@ -359,7 +359,7 @@ mod tests {
         for endpoint in ["10.233.0.1:123", "[::ffff:10.233.0.1]:123", "[fd73::1]:123"] {
             let config = serde_json::json!([
                 {"global_settings": {"ntp": {"server": endpoint}}},
-                {"device_name": "shoes0", "auto_route": true, "auto_dns": false,
+                {"device_name": "blazecore0", "auto_route": true, "auto_dns": false,
                  "addresses": ["10.233.0.1/30", "fd73::1/126"], "bootstrap_dns": ["192.0.2.53:53"]}
             ]);
             let error = validate_yaml(&config.to_string()).err().unwrap();
@@ -379,7 +379,7 @@ mod tests {
         for endpoint in ["198.18.0.1:53", "198.18.0.5:53", "[2001:2::5]:53"] {
             let mut configs = json!([
                 {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv6_range":"2001:2::/48"}},
-                {"device_name":"shoes0", "auto_route":true, "auto_dns":false,
+                {"device_name":"blazecore0", "auto_route":true, "auto_dns":false,
                  "addresses":["10.233.0.1/30", "fd73::1/126"], "bootstrap_dns":[endpoint]}
             ]);
             let error = validate_yaml(&configs.to_string()).err().unwrap();
@@ -550,8 +550,8 @@ mod tests {
         let mut names = std::collections::HashSet::new();
         for fake_ip in [true, false] {
             for path in [
-                "//tmp/shoes.sock",
-                "/tmp/region://shoes.sock",
+                "//tmp/blazecore.sock",
+                "/tmp/region://blazecore.sock",
                 "/tmp/%2F.sock",
             ] {
                 let configs = validate_yaml(&format!(
@@ -601,7 +601,7 @@ mod tests {
             let crate::config::Config::Server(server) = config else {
                 panic!()
             };
-            let mut path = b"/tmp/shoes-".to_vec();
+            let mut path = b"/tmp/blazecore-".to_vec();
             path.push(byte);
             server.bind_location =
                 super::super::BindLocation::Path(OsString::from_vec(path).into());

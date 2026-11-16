@@ -1,9 +1,9 @@
 ---
 title: "TUN Config"
-description: shoes tun config configuration.
+description: blazecore tun config configuration.
 ---
 
-TUN (network TUNnel) devices operate at the IP layer (Layer 3), allowing shoes to act as a transparent VPN.
+TUN (network TUNnel) devices operate at the IP layer (Layer 3), allowing blazecore to act as a transparent VPN.
 
 ```yaml
 # Linux: Create TUN device by name
@@ -12,8 +12,8 @@ address: string                # Device IP address (e.g., "10.0.0.1")
 netmask: string?               # Netmask (e.g., "255.255.255.0")
 destination: string?           # Gateway/destination (Linux only)
 
-# iOS/Android: Use existing file descriptor
-device_fd: int                 # FD from VpnService (Android) or NEPacketTunnelProvider (iOS)
+# Mobile descriptor form
+device_fd: int                 # Legacy descriptor-based FFI
 
 # Common settings
 mtu: 1500                      # Default: 1500 (Linux), 9000 (Android), 4064 (iOS)
@@ -28,8 +28,36 @@ rules: [RuleConfig]
 
 **Platform notes:**
 - **Linux**: Requires root or `CAP_NET_ADMIN`. Creates device with specified name/address.
-- **Android**: Use `device_fd` from `VpnService.Builder.establish()`. Routes configured via VpnService.
-- **iOS**: Use `device_fd` from `NEPacketTunnelProvider.packetFlow`.
+- **Windows**: BlazeCore creates the Wintun adapter and attaches it to the IP
+  stack. Put `wintun.dll` beside `blazecore.exe` and start it with administrator
+  rights. Set `address` and optionally `device_name` and `netmask`. Windows
+  TUN accepts IPv4 or IPv6 addresses and an MTU of at least 1280. Use the
+  managed Windows profile below to let the core set host routes.
+- **Android**: Pass the descriptor from `VpnService.Builder.establish()` to
+  `startWithFd`. The core duplicates it before JNI returns.
+- **iOS**: Connect `NEPacketTunnelFlow` to the packet-flow C ABI.
+
+### Mobile packet adapters
+
+For the mobile packet adapters, use a TUN config entry with `device_name` and
+omit `device_fd`. The OS provider configures routes, addresses and DNS.
+
+On Android, `com.blazecore.BlazeCoreNative.startWithFd(configYaml, fd, protector)`
+takes the descriptor from the provider and a callback exposing
+`protect(fd: Int): Boolean`. Call `stop(handle)` to shut down the stack and
+close the core's copy. The provider closes its original descriptor.
+
+On iOS, start with `blazecore_start_packet_flow` from the C header. Submit the
+IP packets returned by `NEPacketTunnelFlow.readPackets` in a batch using
+`blazecore_submit_packets(handle, packets, count)`. The return value is the
+number accepted from the beginning of the batch. The queue holds at most
+128 packets and 512 KiB. Keep each packet's memory alive until submit returns.
+
+In the write callback, use the IP version nibble to select `AF_INET` or
+`AF_INET6` and pass the packet to `writePackets`. The packet bytes are borrowed
+until the write callback returns. A nonzero callback context requires a release
+callback. BlazeCore releases it once, including after a failed start. Keep
+callbacks short and call `blazecore_stop(handle)` from outside them.
 
 ## Resource limits and device framing
 
@@ -79,7 +107,7 @@ initialization fails; `false` disables it and `true` requires it at startup.
 Explicit enablement is rejected with `device_fd`, packet-information headers,
 or non-Linux devices. IPv6 continues using ordinary MTU-sized packets.
 
-Devices shoes creates on iOS and macOS always use four-byte packet-information
+Devices blazecore creates on iOS and macOS always use four-byte packet-information
 headers; this cannot be disabled. For a supplied `device_fd`,
 `packet_information` defaults to `true` on iOS/macOS and `false` elsewhere.
 If an iOS or macOS app supplies a header-less FD, including one bridged from
@@ -106,9 +134,43 @@ does not configure routes in the host VPN service.
             user_id: "uuid"
 ```
 
+### Managed Windows Desktop Capture
+
+`auto_route: true` starts one core-owned Wintun adapter and applies routes when
+the TCP and UDP handlers are ready. Set `addresses` to one CIDR per family you
+want to capture. With an empty `route_address` list, each configured family uses
+two routes that cover its default route. `route_exclude_address` carves CIDRs
+out of the capture. Windows applies its usual longest-prefix route selection.
+
+```yaml
+- device_name: BlazeCore
+  auto_route: true
+  addresses: [10.233.0.1/30]
+  bootstrap_dns: ["1.1.1.1:53"]
+  route_exclude_address: ["192.168.1.0/24"]
+  rules: allow-all-direct
+```
+
+Choose an unused TUN subnet and the exclusions for your network. The core binds
+its outgoing sockets to the underlying interface and uses literal
+`bootstrap_dns` endpoints. An outbound `bind_interface` can select a different
+interface by alias. When the default route changes, new sockets use the
+updated interface. Existing sockets retain their bindings.
+
+`auto_dns` defaults to enabled and configures the Wintun adapter's DNS for each
+configured family. Reserve the address immediately after each TUN address for
+its DNS peer. The per-adapter DNS API requires Windows 10 version 2004 or later.
+Set `auto_dns: false` to manage DNS externally. Windows still applies its
+system resolver policies for DNS on other interfaces.
+
+Run BlazeCore elevated. Stopping it removes its capture routes and adapter.
+Routing rules can reload while keeping the same adapter. Restart the process
+to change address, capture routes, or DNS settings. The `auto_redirect` and
+`linux` options apply to Linux.
+
 ### Managed Linux Desktop Capture
 
-`auto_route: true` gives the shoes process ownership of one nonpersistent TUN,
+`auto_route: true` gives the blazecore process ownership of one nonpersistent TUN,
 private routing table, policy rules, nftables table, and optional per-link DNS
 configuration. It captures host-originated TCP/UDP using conntrack-aware output
 marking. Both protocols use the existing TUN engine unless `auto_redirect: true`
@@ -116,16 +178,16 @@ selects kernel TCP REDIRECT. The system `nft` executable runs only for control-p
 changes and reconciliation, not per packet or connection.
 
 See [the desktop example](/examples/tun_desktop/) and
-[the systemd unit on master](https://github.com/cfal/shoes/blob/master/examples/shoes-desktop.service).
+[the systemd unit on master](https://github.com/ArthurKoba/BlazeCore/blob/master/examples/blazecore-desktop.service).
 These are manual deployment examples, not files installed by the release archive.
-The unit expects the binary at `/usr/local/bin/shoes` and configuration at
-`/etc/shoes/desktop.yaml`; install it as
-`/etc/systemd/system/shoes-desktop.service` to run under systemd. The
+The unit expects the binary at `/usr/local/bin/blazecore` and configuration at
+`/etc/blazecore/desktop.yaml`; install it as
+`/etc/systemd/system/blazecore-desktop.service` to run under systemd. The
 configuration example forwards DIRECT; replace its `rules` with the desired
 proxy policy before using it as a proxy.
 
 ```yaml
-- device_name: shoes0
+- device_name: blazecore0
   auto_route: true
   auto_redirect: true
   addresses: [10.233.0.1/30, 'fd73:686f:6573::1/126']
@@ -150,7 +212,7 @@ proxy policy before using it as a proxy.
 | `linux.table` | Private route table; default `12000` |
 | `linux.rule_priority` | Policy rule priority; default `12000` |
 | `linux.capture_mark` | Capture bit; default `536870912` (`0x20000000`) |
-| `linux.bypass_mark` | shoes socket bypass bit; default `1073741824` (`0x40000000`) |
+| `linux.bypass_mark` | blazecore socket bypass bit; default `1073741824` (`0x40000000`) |
 | `linux.mark_mask` | Combined reserved bits; default `1610612736` (`0x60000000`) |
 
 Requirements: Linux, `/dev/net/tun`, trusted system `nft` with JSON support, and
@@ -159,28 +221,28 @@ systemd-resolved, `busctl` with JSON support, and authorization to
 configure the owned link. Automatic DNS setup and cleanup are best-effort, with
 bounded helper calls. Missing services, failed namespace checks, and configuration
 errors produce warnings rather than stopping capture. Failed setup may leave
-partial per-link settings until cleanup; system DNS routing through shoes is not
+partial per-link settings until cleanup; system DNS routing through blazecore is not
 guaranteed in that case. Resolver settings are not continuously monitored or
 restored after external changes, and resolver restarts do not stop the proxy.
 Namespace checks assume a standard local system bus whose
 listener and daemon share a PID namespace, with procfs mounted for that namespace;
-resolved must share shoes' network namespace. Custom bus arrangements should use
-`auto_dns: false`. Restart shoes to reapply automatic DNS after restarting the
+resolved must share blazecore' network namespace. Custom bus arrangements should use
+`auto_dns: false`. Restart blazecore to reapply automatic DNS after restarting the
 resolver or system bus. The supplied
 service runs as root with a bounded
-capability set. File capabilities on shoes alone do not grant privileges to
+capability set. File capabilities on blazecore alone do not grant privileges to
 `nft` children or authorize resolved changes.
 
-Use `auto_dns: false` for externally managed DNS. shoes never rewrites
-`/etc/resolv.conf`. Bootstrap and native resolution use protected shoes sockets
+Use `auto_dns: false` for externally managed DNS. blazecore never rewrites
+`/etc/resolv.conf`. Bootstrap and native resolution use protected blazecore sockets
 while managed mode is active; listener bind addresses must be literal IPs.
 Real DNS does not require fake-IP. Automatic DNS requires interception and room
 after each interface address for its adjacent virtual DNS endpoint. Settings are
 published after ingress workers start, without a separate DNS readiness probe.
 The owned link disables DNS-over-TLS, DNSSEC validation, LLMNR, and mDNS;
-upstream encryption and DNS policy belong in shoes' `dns` configuration.
+upstream encryption and DNS policy belong in blazecore' `dns` configuration.
 Cleanup attempts to revert per-link settings on the owned interface, even if
-another manager changed them while shoes was running. Removing the owned TUN also
+another manager changed them while blazecore was running. Removing the owned TUN also
 discards its transient resolver settings. Other links are not changed.
 Automatically published virtual DNS endpoints remain reachable over TCP/UDP
 port 53 even when `route_address` omits their subnet or `route_exclude_address`
@@ -193,7 +255,7 @@ rule at priority `32768`, only for families selected by `route_address`, sends
 locally originated, unmarked traffic without an
 earlier native route through the TUN for classification. IPv4-only or IPv6-only
 underlays can therefore carry both destination families through a suitable
-proxy. Protected Shoes outbounds never use this fallback: DIRECT connections
+proxy. Protected BlazeCore outbounds never use this fallback: DIRECT connections
 and the transport to a proxy still require native connectivity in their own
 family. Explicit native unreachable, prohibit, and blackhole routes remain
 effective.
@@ -209,16 +271,16 @@ For explicitly IPv4-only capture, configure only an IPv4 address and
 `route_address: [0.0.0.0/0]`; IPv6
 then remains native. This is not an IPv6 blocking policy.
 
-When IPv6 is configured, shoes enables it on the owned TUN before assigning
+When IPv6 is configured, blazecore enables it on the owned TUN before assigning
 addresses, even if the interface inherits `net.ipv6.conf.default.disable_ipv6=1`.
 It does not change `all`, `default`, loopback, or physical-interface IPv6 settings.
 IPv4-only configurations leave the TUN's inherited IPv6 setting unchanged.
 
 TCP REDIRECT requires usable loopback for each accelerated family. If a loopback
-address is unavailable at startup, or IPv6 is disabled on loopback, shoes warns
+address is unavailable at startup, or IPv6 is disabled on loopback, blazecore warns
 and uses the TUN TCP engine for that family instead. Traffic remains captured;
 other families can still use REDIRECT. This choice is retained across reloads;
-restart shoes after restoring loopback to enable acceleration. Losing loopback
+restart blazecore after restoring loopback to enable acceleration. Losing loopback
 connectivity for an accelerated family, through address removal, IPv6 disablement,
 or taking the interface down, causes reconciliation to fail and the managed
 session to shut down.
@@ -244,7 +306,7 @@ forwarding. This is host capture, not gateway or container forwarding.
 Conflicting tables, priorities (including the fixed fallback priority `32768`),
 mark reservations, or preceding nonlocal policy
 rules cause startup rejection. Other VPNs and firewall managers require explicit
-coexistence validation; shoes does not override foreign firewall decisions.
+coexistence validation; blazecore does not override foreign firewall decisions.
 REDIRECT also rejects native routes using its virtual peer as a gateway and
 opaque nexthop-object routes. Captured replies carry the capture mark before
 mark-aware reverse-path filtering.
@@ -258,7 +320,7 @@ traffic, but do not disable capture. Failed candidates roll back on the same
 network lease. Unexpected owned routing changes or a missing private firewall
 table cause orderly shutdown. Resolver-setting changes do not.
 
-shoes exclusively owns its token-named `inet` nftables table, including all of its
+blazecore exclusively owns its token-named `inet` nftables table, including all of its
 contents. Do not add rules, chains, or sets to that table: external changes inside
 it are neither audited nor preserved. Cleanup removes the exact owned table even
 if its contents have changed; other tables are left untouched. Connected-network
@@ -272,8 +334,8 @@ can leave through the TUN while active. Shutdown removes owned routing and the
 owned interface before removing the guard, so unselected traffic cannot enter
 the TUN during preparation or teardown.
 SIGKILL cannot run cleanup: the service's `ExecStopPost` invokes
-`shoes cleanup-tun`, and the next managed startup also reconciles stale state.
-Recovery uses a private namespace-scoped journal under `/run/shoes` to track
+`blazecore cleanup-tun`, and the next managed startup also reconciles stale state.
+Recovery uses a private namespace-scoped journal under `/run/blazecore` to track
 cleanup identity and pending operations, not firewall policies. Interface and
 routing ownership checks remain strict; conflicting changes are refused, with
 errors reported. Temporary outages and lost connections are possible. Cached fake

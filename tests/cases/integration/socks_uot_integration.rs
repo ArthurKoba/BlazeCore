@@ -10,13 +10,13 @@
 /// Test Scenario:
 /// ==============
 /// sing-box SOCKS client (with UoT enabled via direct outbound)
-///   -> shoes SOCKS Server with UoT
+///   -> blazecore SOCKS Server with UoT
 ///      -> UDP Echo Server (local)
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{start_blazecore_server, start_singbox_server};
 use common::test_servers::start_udp_echo_server;
 
 use std::net::SocketAddr;
@@ -26,32 +26,32 @@ use tokio::time::sleep;
 // SOCKS UoT V1 TESTS
 
 /// Test SOCKS UoT V1 - basic functionality
-/// Architecture: singbox(socks client + socks outbound w/ uot_v1) -> shoes(socks server) -> udp echo
+/// Architecture: singbox(socks client + socks outbound w/ uot_v1) -> blazecore(socks server) -> udp echo
 #[tokio::test]
 async fn test_socks_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] SOCKS UoT V1: shoes SOCKS={}, sing-box SOCKS={}, UDP echo={}",
-        shoes_port, singbox_socks_port, udp_echo_port
+        "[TEST] SOCKS UoT V1: blazecore SOCKS={}, sing-box SOCKS={}, UDP echo={}",
+        blazecore_port, singbox_socks_port, udp_echo_port
     );
 
     // Start UDP echo server
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    // Start shoes SOCKS server
-    let shoes_config = format!(
+    // Start blazecore SOCKS server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> SOCKS outbound with UoT V1
     let singbox_config = format!(
@@ -83,7 +83,7 @@ async fn test_socks_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
     "final": "socks-out"
   }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -111,7 +111,7 @@ async fn test_socks_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn test_socks_uot_v1_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -119,15 +119,15 @@ async fn test_socks_uot_v1_multiple_packets() -> Result<(), Box<dyn std::error::
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     let singbox_config = format!(
         r#"{{
@@ -139,7 +139,7 @@ async fn test_socks_uot_v1_multiple_packets() -> Result<(), Box<dyn std::error::
   }}],
   "route": {{ "final": "socks-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
     );
     let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
 
@@ -168,7 +168,7 @@ async fn test_socks_uot_v1_multiple_packets() -> Result<(), Box<dyn std::error::
 #[tokio::test]
 async fn test_socks_uot_v1_multi_destination() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip1, udp_echo_port1) = port_helper.get_port();
     let (udp_echo_ip2, udp_echo_port2) = port_helper.get_port();
@@ -178,15 +178,15 @@ async fn test_socks_uot_v1_multi_destination() -> Result<(), Box<dyn std::error:
     let _echo_server1 = start_udp_echo_server(&udp_echo_ip1, udp_echo_port1).await?;
     let _echo_server2 = start_udp_echo_server(&udp_echo_ip2, udp_echo_port2).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     let singbox_config = format!(
         r#"{{
@@ -198,7 +198,7 @@ async fn test_socks_uot_v1_multi_destination() -> Result<(), Box<dyn std::error:
   }}],
   "route": {{ "final": "socks-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
     );
     let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
 
@@ -229,26 +229,26 @@ async fn test_socks_uot_v1_multi_destination() -> Result<(), Box<dyn std::error:
 #[tokio::test]
 async fn test_socks_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] SOCKS UoT V2: shoes SOCKS={}, sing-box SOCKS={}, UDP echo={}",
-        shoes_port, singbox_socks_port, udp_echo_port
+        "[TEST] SOCKS UoT V2: blazecore SOCKS={}, sing-box SOCKS={}, UDP echo={}",
+        blazecore_port, singbox_socks_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> SOCKS outbound with UoT V2
     let singbox_config = format!(
@@ -280,7 +280,7 @@ async fn test_socks_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
     "final": "socks-out"
   }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -305,7 +305,7 @@ async fn test_socks_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn test_socks_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -313,15 +313,15 @@ async fn test_socks_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     let singbox_config = format!(
         r#"{{
@@ -333,7 +333,7 @@ async fn test_socks_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::
   }}],
   "route": {{ "final": "socks-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
     );
     let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
 
@@ -363,7 +363,7 @@ async fn test_socks_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::
 #[tokio::test]
 async fn test_socks_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -371,15 +371,15 @@ async fn test_socks_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     let singbox_config = format!(
         r#"{{
@@ -391,7 +391,7 @@ async fn test_socks_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>
   }}],
   "route": {{ "final": "socks-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
     );
     let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
 
@@ -421,18 +421,18 @@ async fn test_socks_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>
 #[tokio::test]
 async fn test_socks_uot_config_parses() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
     type: socks
 "#,
-        shoes_ip, shoes_port
+        blazecore_ip, blazecore_port
     );
 
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
 

@@ -63,8 +63,8 @@ async fn remote_refresh_is_rejected_before_ffi_opens_resources() {
             unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) },
             flags
         );
-        assert!(!dir.path().join("cache.json.shoes-update.tmp").exists());
-        assert!(!dir.path().join("cache.json.shoes-update.lock").exists());
+        assert!(!dir.path().join("cache.json.blazecore-update.tmp").exists());
+        assert!(!dir.path().join("cache.json.blazecore-update.lock").exists());
     }
 }
 
@@ -124,7 +124,7 @@ async fn invalid_sources_fail_before_ffi_opens_listeners_or_tun() {
 
 #[test]
 fn ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd() {
-    const CHILD: &str = "SHOES_FFI_RULE_SOURCES_CHILD";
+    const CHILD: &str = "BLAZECORE_FFI_RULE_SOURCES_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ffi::common::rule_source_tests::ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd", "--nocapture"])

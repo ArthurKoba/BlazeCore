@@ -1,6 +1,6 @@
 ---
 title: "NaiveProxy"
-description: shoes naiveproxy configuration.
+description: blazecore naiveproxy configuration.
 ---
 
 **Complete example:** [naiveproxy.yaml](/examples/naiveproxy/). Adapt addresses and secrets before deployment.

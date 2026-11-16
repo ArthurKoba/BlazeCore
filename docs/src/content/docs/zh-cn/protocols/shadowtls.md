@@ -1,6 +1,6 @@
 ---
 title: "ShadowTLS"
-description: "shoes shadowtls 配置。"
+description: "blazecore shadowtls 配置。"
 ---
 
 **完整示例：** [shadowtls_v3_local_handshake.yaml](/zh-cn/examples/shadowtls_v3_local_handshake/)。在部署之前调整地址和机密。

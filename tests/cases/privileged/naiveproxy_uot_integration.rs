@@ -6,15 +6,15 @@
 ///
 /// Test architecture:
 /// sing-box (SOCKS inbound + naive outbound with UoT)
-///   -> shoes NaiveProxy server (inside TLS)
+///   -> blazecore NaiveProxy server (inside TLS)
 ///   -> UDP target
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::certs::generate_ca_signed_cert_bundle_files;
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
 use common::test_fixture::{
-    ProcessGuard, SingBoxCapability, start_shoes_server, start_singbox_server_with,
+    ProcessGuard, SingBoxCapability, start_blazecore_server, start_singbox_server_with,
 };
 use common::test_servers::start_udp_echo_server;
 
@@ -31,7 +31,7 @@ fn start_singbox_server(config: &str) -> std::io::Result<(ProcessGuard, tempfile
 // NaiveProxy UoT V2 TESTS (Connect mode - default for sing-box)
 
 /// Test NaiveProxy UoT V2 - basic functionality
-/// Architecture: singbox(socks + naive outbound w/ uot) -> shoes(tls + naiveproxy) -> udp echo
+/// Architecture: singbox(socks + naive outbound w/ uot) -> blazecore(tls + naiveproxy) -> udp echo
 ///
 /// Note: Requires sing-box compiled with libcronet for naive outbound support.
 /// Run with: sudo LD_LIBRARY_PATH=/tmp cargo test --test naiveproxy_uot_integration
@@ -43,14 +43,14 @@ fn start_singbox_server(config: &str) -> std::io::Result<(ProcessGuard, tempfile
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for shoes server since libcronet only works with 127.0.0.1
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] NaiveProxy UoT V2: shoes={}, sing-box SOCKS={}, UDP echo={}",
-        shoes_port, singbox_socks_port, udp_echo_port
+        "[TEST] NaiveProxy UoT V2: blazecore={}, sing-box SOCKS={}, UDP echo={}",
+        blazecore_port, singbox_socks_port, udp_echo_port
     );
 
     // Start UDP echo server
@@ -59,8 +59,8 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
     // Generate test certificate
     let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
 
-    // Start shoes NaiveProxy server (TLS + NaiveProxy inner)
-    let shoes_config = format!(
+    // Start blazecore NaiveProxy server (TLS + NaiveProxy inner)
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -76,12 +76,12 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
             - name: "testuser"
               username: "testuser"
               password: "testpassword123""#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> naive outbound with UoT V2
     let singbox_config = format!(
@@ -122,8 +122,8 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
 }}"#,
         singbox_socks_ip,
         singbox_socks_port,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         ca_path.to_str().unwrap()
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
@@ -155,8 +155,8 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for shoes server since libcronet only works with 127.0.0.1
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -168,8 +168,8 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
     // Generate test certificate
     let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
 
-    // Start shoes NaiveProxy server
-    let shoes_config = format!(
+    // Start blazecore NaiveProxy server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -185,12 +185,12 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
             - name: "testuser"
               username: "testuser"
               password: "testpassword123""#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with UoT V2
     let singbox_config = format!(
@@ -211,8 +211,8 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
 }}"#,
         singbox_socks_ip,
         singbox_socks_port,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         ca_path.to_str().unwrap()
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
@@ -246,14 +246,14 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for shoes server since libcronet only works with 127.0.0.1
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] NaiveProxy UoT V1: shoes={}, sing-box SOCKS={}, UDP echo={}",
-        shoes_port, singbox_socks_port, udp_echo_port
+        "[TEST] NaiveProxy UoT V1: blazecore={}, sing-box SOCKS={}, UDP echo={}",
+        blazecore_port, singbox_socks_port, udp_echo_port
     );
 
     // Start UDP echo server
@@ -262,8 +262,8 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
     // Generate test certificate
     let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
 
-    // Start shoes NaiveProxy server
-    let shoes_config = format!(
+    // Start blazecore NaiveProxy server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -279,12 +279,12 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
             - name: "testuser"
               username: "testuser"
               password: "testpassword123""#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with UoT V1
     let singbox_config = format!(
@@ -305,8 +305,8 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
 }}"#,
         singbox_socks_ip,
         singbox_socks_port,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         ca_path.to_str().unwrap()
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
@@ -338,8 +338,8 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for shoes server since libcronet only works with 127.0.0.1
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip1, udp_echo_port1) = port_helper.get_port();
     let (udp_echo_ip2, udp_echo_port2) = port_helper.get_port();
@@ -353,8 +353,8 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
     // Generate test certificate
     let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
 
-    // Start shoes NaiveProxy server
-    let shoes_config = format!(
+    // Start blazecore NaiveProxy server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -370,12 +370,12 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
             - name: "testuser"
               username: "testuser"
               password: "testpassword123""#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with UoT V1
     let singbox_config = format!(
@@ -396,8 +396,8 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
 }}"#,
         singbox_socks_ip,
         singbox_socks_port,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         ca_path.to_str().unwrap()
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
@@ -434,8 +434,8 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for shoes server since libcronet only works with 127.0.0.1
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -447,8 +447,8 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
     // Generate test certificate
     let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
 
-    // Start shoes NaiveProxy server with udp_enabled: false
-    let shoes_config = format!(
+    // Start blazecore NaiveProxy server with udp_enabled: false
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -464,12 +464,12 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
             - name: "testuser"
               username: "testuser"
               password: "testpassword123""#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with UoT V2
     let singbox_config = format!(
@@ -490,8 +490,8 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
 }}"#,
         singbox_socks_ip,
         singbox_socks_port,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         ca_path.to_str().unwrap()
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
@@ -508,7 +508,7 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
         Ok(association) => {
             let target: SocketAddr = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
 
-            // Try to send - should timeout because shoes rejected UoT
+            // Try to send - should timeout because blazecore rejected UoT
             let send_result =
                 timeout(Duration::from_secs(3), association.send_to(target, b"Test")).await;
 
@@ -538,8 +538,8 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for shoes server since libcronet only works with 127.0.0.1
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -551,8 +551,8 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
     // Generate test certificate
     let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
 
-    // Start shoes NaiveProxy server
-    let shoes_config = format!(
+    // Start blazecore NaiveProxy server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -568,12 +568,12 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
             - name: "testuser"
               username: "testuser"
               password: "testpassword123""#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with UoT V2
     let singbox_config = format!(
@@ -594,8 +594,8 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
 }}"#,
         singbox_socks_ip,
         singbox_socks_port,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         ca_path.to_str().unwrap()
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;

@@ -11,15 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def check_version(command):
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
-    release_tag = os.environ.get("SHOES_RELEASE_TAG", "")
-    revision = os.environ.get("SHOES_BUILD_REVISION", "")
-    expected = re.escape(f"shoes {version}")
+    release_tag = os.environ.get("BLAZECORE_RELEASE_TAG", "")
+    revision = os.environ.get("BLAZECORE_BUILD_REVISION", "")
+    expected = re.escape(f"BlazeCore {version}")
     if release_tag:
         if release_tag != f"v{version}":
             raise ValueError("Release tag does not match package version")
     elif revision:
         if not re.fullmatch(r"[0-9a-fA-F]{12,64}(?:\.dirty)?", revision):
-            raise ValueError("Invalid SHOES_BUILD_REVISION")
+            raise ValueError("Invalid BLAZECORE_BUILD_REVISION")
         suffix = f"+g{revision[:12].lower()}"
         if revision.endswith(".dirty"):
             suffix += ".dirty"

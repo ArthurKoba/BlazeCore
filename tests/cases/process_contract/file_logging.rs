@@ -7,7 +7,7 @@ fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
     let log = directory.path().join("check.log");
     let secret = "d55f24e6-5508-4fce-aeaf-858613a97e47";
     std::fs::write(&config, format!("- address: '127.0.0.1:0'\n  protocol:\n    type: vmess\n    cipher: aes-128-gcm\n    user_id: {secret}\n    force_aead: true\n")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["check", "-t", "1", "-l"])
         .arg(&log)
         .arg(&config)
@@ -80,7 +80,7 @@ async fn file_logging_flushes_both_sinks_on_sigterm() {
 fn file_logging_open_error_is_explicit_after_another_sink_started() {
     let directory = tempfile::tempdir().unwrap();
     let first = directory.path().join("first.log");
-    let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .arg("-l")
         .arg(&first)
         .arg("-l")

@@ -5,7 +5,7 @@
   type: acme
   domains: [proxy.example.com]
   directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
-  state_dir: /var/lib/shoes/acme/staging-public
+  state_dir: /var/lib/blazecore/acme/staging-public
   contacts: [mailto:operator@example.com]
   terms_of_service: https://example.invalid/replace-with-accepted-ca-terms-url
   challenge:

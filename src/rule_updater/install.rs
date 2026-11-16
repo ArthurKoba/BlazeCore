@@ -103,7 +103,7 @@ pub(crate) fn cache_lease(directory: &Path) -> io::Result<CacheLease> {
         let name = c_name(&name)?;
         let file = open_lock_file(&directory, &name)?;
         file.try_lock()
-            .map_err(|_| invalid("already owned by another Shoes process"))?;
+            .map_err(|_| invalid("already owned by another BlazeCore process"))?;
         let lease = CacheLease {
             path,
             directory,
@@ -559,9 +559,9 @@ mod tests {
 
     #[test]
     fn cache_directory_creation_preserves_existing_modes_and_contextualizes_errors() {
-        const CHILD: &str = "SHOES_RULE_DIRECTORY_CREATION_TEST";
+        const CHILD: &str = "BLAZECORE_RULE_DIRECTORY_CREATION_TEST";
         if std::env::var_os(CHILD).is_none() {
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "rule_updater::install::tests::cache_directory_creation_preserves_existing_modes_and_contextualizes_errors",
                 CHILD,
                 "1",
@@ -605,16 +605,16 @@ mod tests {
     fn non_owned_directory_can_be_opened_for_cache_paths() {
         let root = Path::new("/");
         let metadata = root.metadata().unwrap();
-        let (directory, _) = checked_path(&root.join("shoes-cache-ownership-probe")).unwrap();
+        let (directory, _) = checked_path(&root.join("blazecore-cache-ownership-probe")).unwrap();
         assert_eq!(directory.metadata().unwrap().uid(), metadata.uid());
     }
 
     #[test]
     fn group_writable_directories_support_leased_reads_and_installs() {
-        const CHILD: &str = "SHOES_RULE_DIRECTORY_ACCESS_TEST";
+        const CHILD: &str = "BLAZECORE_RULE_DIRECTORY_ACCESS_TEST";
         if std::env::var_os(CHILD).is_none() {
             // Concurrent test subprocesses can otherwise inherit the update lock between installs.
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "rule_updater::install::tests::group_writable_directories_support_leased_reads_and_installs",
                 CHILD,
                 "1",
@@ -690,7 +690,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("already owned by another Shoes process"),
+                .contains("already owned by another BlazeCore process"),
             "{error}"
         );
     }
@@ -700,7 +700,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = dir.path().canonicalize().unwrap();
-        for name in ["rules.SHOES-UPDATE.LOCK", "rules.Shoes-Update.Tmp"] {
+        for name in ["rules.BLAZECORE-UPDATE.LOCK", "rules.BlazeCore-Update.Tmp"] {
             let path = root.join(name);
             let error = Install::open(&path).err().unwrap();
             assert!(error.to_string().contains("reserved"), "{error}");
@@ -744,11 +744,11 @@ mod tests {
 
     #[test]
     fn new_sidecars_are_private_and_usable_under_restrictive_umasks() {
-        const CHILD: &str = "SHOES_RULE_UMASK_TEST";
+        const CHILD: &str = "BLAZECORE_RULE_UMASK_TEST";
         let Some(mask) = std::env::var_os(CHILD) else {
             for mask in ["200", "400", "600", "777"] {
                 eprintln!("umask {mask}");
-                shoes_test_support::isolated::run_isolated(
+                blazecore_test_support::isolated::run_isolated(
                     "rule_updater::install::tests::new_sidecars_are_private_and_usable_under_restrictive_umasks",
                     CHILD,
                     mask,
@@ -780,7 +780,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_blocking_preparation_cannot_publish_or_stall_the_runtime() {
-        const CHILD: &str = "SHOES_RULE_CANCELLED_PREPARATION_TEST";
+        const CHILD: &str = "BLAZECORE_RULE_CANCELLED_PREPARATION_TEST";
         if std::env::var_os(CHILD).is_none() {
             // Isolation prevents concurrent test subprocesses from inheriting flock descriptors.
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -837,7 +837,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
-        assert!(!dir.path().join("rules.json.shoes-update.tmp").exists());
+        assert!(!dir.path().join("rules.json.blazecore-update.tmp").exists());
         drop(Install::open(&path).unwrap());
         cache_lease(dir.path()).unwrap();
     }
@@ -860,7 +860,8 @@ mod tests {
                 std::fs::rename(&root, &moved).unwrap();
                 create_cache_directory(&root).unwrap();
                 std::fs::write(&path, b"replacement").unwrap();
-                std::fs::write(root.join("rules.json.shoes-update.tmp"), b"other stage").unwrap();
+                std::fs::write(root.join("rules.json.blazecore-update.tmp"), b"other stage")
+                    .unwrap();
                 moved
             } else {
                 std::fs::remove_file(root.join("owner.lock")).unwrap();
@@ -880,11 +881,11 @@ mod tests {
             assert!(install.finish(blake3::hash(b"new")).is_err());
             drop(install);
             assert_eq!(std::fs::read(old_root.join("rules.json")).unwrap(), b"old");
-            assert!(!old_root.join("rules.json.shoes-update.tmp").exists());
+            assert!(!old_root.join("rules.json.blazecore-update.tmp").exists());
             if replace_root {
                 assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
                 assert_eq!(
-                    std::fs::read(root.join("rules.json.shoes-update.tmp")).unwrap(),
+                    std::fs::read(root.join("rules.json.blazecore-update.tmp")).unwrap(),
                     b"other stage"
                 );
             }

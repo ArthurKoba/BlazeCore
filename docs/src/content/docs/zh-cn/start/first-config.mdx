@@ -12,11 +12,11 @@ import quickstart from '../../../../../../examples/quickstart_socks.yaml?raw';
 
 <Code code={quickstart} lang="yaml" title="quickstart_socks.yaml" />
 
-[安装 shoes](/zh-cn/start/installation/) 后，先验证文件，再启动监听器：
+[安装 blazecore](/zh-cn/start/installation/) 后，先验证文件，再启动监听器：
 
 ```sh
-shoes check quickstart_socks.yaml
-shoes quickstart_socks.yaml
+blazecore check quickstart_socks.yaml
+blazecore quickstart_socks.yaml
 ```
 
 将支持 SOCKS5 的应用指向 `127.0.0.1:1080`。默认情况下，该监听器允许直接连接。如需接受远程用户，应绑定其他网络接口，并在开放端口前添加身份验证和目标地址规则。参见 [SOCKS5](/zh-cn/protocols/socks5/) 和[规则](/zh-cn/routing/rules/)。

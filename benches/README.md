@@ -26,7 +26,7 @@ classic/packed directions, and 0%/10% padding. Build and run it explicitly:
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --release --locked --lib sudoku_measurement --no-run
 SUDOKU_BENCH_MS=500 SUDOKU_BENCH_SAMPLES=7 taskset -c 0 \
-  target/release/deps/shoes-TEST_HASH sudoku_measurement --ignored --nocapture
+  target/release/deps/blazecore-TEST_HASH sudoku_measurement --ignored --nocapture
 ```
 
 Use the test executable reported by Cargo. `SUDOKU_BENCH_FILTER` selects case
@@ -65,10 +65,10 @@ private ingress, cache and routing paths. It is not a standalone Cargo bench.
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --release --lib measurement_bench --no-run
 BENCH_CPU=2 BENCH_REPEATS=3 bash benches/run_selector.sh \
-  target/release/deps/shoes-TEST_HASH "$HOME/tmp/selector-results.log"
+  target/release/deps/blazecore-TEST_HASH "$HOME/tmp/selector-results.log"
 ```
 
-Use the test executable printed by Cargo, not the production `shoes` binary.
+Use the test executable printed by Cargo, not the production `blazecore` binary.
 The runner refuses to overwrite results. Each case runs in a fresh process and
 checks all 4,096 deterministic queries before timing. Entry selection, hit/miss,
 case variation and port guards are independently randomized. Timings are the
@@ -126,12 +126,12 @@ SIGHUP reloads and must continue echoing exact bytes. The server uses jemalloc;
 RSS includes allocator retention and does not measure live heap allocations.
 
 ```sh
-CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo build --bin shoes
-export BENCH_BUILD_COMMAND='CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo build --bin shoes'
+CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo build --bin blazecore
+export BENCH_BUILD_COMMAND='CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo build --bin blazecore'
 BENCH_PROFILE=debug BENCH_WORKERS=1 node benches/reload_memory.mjs \
-  SHOES_BINARY SCRATCH_DIR REJECT_YAML CN_SRS US_SRS
+  BLAZECORE_BINARY SCRATCH_DIR REJECT_YAML CN_SRS US_SRS
 BENCH_PROFILE=debug BENCH_WORKERS=8 node benches/reload_memory.mjs \
-  SHOES_BINARY SCRATCH_DIR REJECT_YAML CN_SRS US_SRS
+  BLAZECORE_BINARY SCRATCH_DIR REJECT_YAML CN_SRS US_SRS
 ```
 
 Run from the source checkout used to build the binary. `BENCH_BUILD_COMMAND`

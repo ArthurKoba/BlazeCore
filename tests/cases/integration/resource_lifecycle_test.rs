@@ -2,11 +2,11 @@ use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::socks5::Socks5UdpAssociation;
+use blazecore_test_support::test_fixture::ProcessGuard;
+use blazecore_test_support::test_servers::start_tcp_stream_echo_server;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::socks5::Socks5UdpAssociation;
-use shoes_test_support::test_fixture::ProcessGuard;
-use shoes_test_support::test_servers::start_tcp_stream_echo_server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -27,8 +27,8 @@ fn start_process_with_limits(
     writeln!(file, "- global_settings: {{{limits}}}")?;
     file.write_all(config.as_bytes())?;
     file.flush()?;
-    let binary = std::env::var_os("SHOES_TEST_SHOES_BIN")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_shoes").into());
+    let binary = std::env::var_os("BLAZECORE_TEST_BLAZECORE_BIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_blazecore").into());
     let mut command = Command::new(binary);
     command
         .args(["-t", "1"])
@@ -41,7 +41,7 @@ fn start_process_with_limits(
     command.arg(file.path());
     let child = command.spawn()?;
     let pid = child.id();
-    Ok((ProcessGuard::new(child, "lifecycle-shoes"), file, pid))
+    Ok((ProcessGuard::new(child, "lifecycle-blazecore"), file, pid))
 }
 
 async fn round_trip(stream: &mut TcpStream, message: &[u8]) -> io::Result<()> {
@@ -197,7 +197,7 @@ async fn tcp_reload_drains_existing_connections_within_grace() -> io::Result<()>
 #[tokio::test]
 async fn hysteria2_control_streams_survive_small_application_caps()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use shoes_test_support::certs::generate_test_cert_files;
+    use blazecore_test_support::certs::generate_test_cert_files;
     use std::sync::Arc;
 
     let (cert, key) = generate_test_cert_files()?;
@@ -280,7 +280,7 @@ async fn hysteria2_control_streams_survive_small_application_caps()
 #[tokio::test]
 async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use shoes_test_support::certs::generate_test_cert_files;
+    use blazecore_test_support::certs::generate_test_cert_files;
     use std::sync::Arc;
 
     let mut ports = PortHelper::new();

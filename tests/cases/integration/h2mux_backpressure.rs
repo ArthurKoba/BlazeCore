@@ -1,8 +1,8 @@
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::test_fixture::start_blazecore_server;
+use blazecore_test_support::test_servers::start_tcp_eof_echo_server;
+use blazecore_test_support::vless::parse_uuid;
 use bytes::Bytes;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::test_fixture::start_shoes_server;
-use shoes_test_support::test_servers::start_tcp_eof_echo_server;
-use shoes_test_support::vless::parse_uuid;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,19 +16,19 @@ const TEST_UUID: &str = "a3482e88-686a-4a58-8126-99c9034e4b09";
 async fn first_response_survives_one_byte_credit() -> Result<(), Box<dyn std::error::Error>> {
     timeout(Duration::from_secs(30), async {
         let mut ports = PortHelper::new();
-        let (_, shoes_port) = ports.get_localhost_listener_port();
+        let (_, blazecore_port) = ports.get_localhost_listener_port();
         let echo = start_tcp_eof_echo_server("0.0.0.0", 0).await?;
         let config = format!(
-            r#"- address: '0.0.0.0:{shoes_port}'
+            r#"- address: '0.0.0.0:{blazecore_port}'
   protocol:
     type: vless
     user_id: '{TEST_UUID}'
 "#
         );
-        let (_shoes, _config) = start_shoes_server(&config)?;
+        let (_blazecore, _config) = start_blazecore_server(&config)?;
         ports.wait_for_all_ports().await?;
 
-        let mut transport = TcpStream::connect((Ipv4Addr::LOCALHOST, shoes_port)).await?;
+        let mut transport = TcpStream::connect((Ipv4Addr::LOCALHOST, blazecore_port)).await?;
         let hostname = b"sp.mux.sing-box.arpa";
         let mut request = vec![0];
         request.extend_from_slice(&parse_uuid(TEST_UUID)?);

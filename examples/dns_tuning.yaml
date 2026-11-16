@@ -6,7 +6,7 @@
 # - attempts: retry count for failed queries
 #
 # Without a global default, omitting dns selects the OS resolver. An explicit dns
-# object with omitted or empty servers always does. shoes caches successful results
+# object with omitted or empty servers always does. blazecore caches successful results
 # for 60 seconds from lookup completion, across ports, with at most 10,000 cached hosts.
 # This is an application result-age policy, not a DNS record TTL: OS/getaddrinfo
 # lookups do not expose authoritative TTLs and may themselves return OS-cached

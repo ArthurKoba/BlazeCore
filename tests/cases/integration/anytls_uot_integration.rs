@@ -5,13 +5,13 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 use tempfile::NamedTempFile;
 
 use common::certs::generate_test_cert_files;
 use common::process::ProcessGuard;
 use common::socks5::{Socks5UdpAssociation, SocksDestination};
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{start_blazecore_server, start_singbox_server};
 use common::test_servers::{TestServer, start_udp_echo_server};
 
 const PASSWORD: &str = "testpassword123";
@@ -21,8 +21,8 @@ struct AnyTlsUotFixture {
     association: Socks5UdpAssociation,
     destination: SocketAddr,
     _echo: TestServer,
-    _shoes: ProcessGuard,
-    _shoes_config: NamedTempFile,
+    _blazecore: ProcessGuard,
+    _blazecore_config: NamedTempFile,
     _singbox: ProcessGuard,
     _singbox_config: NamedTempFile,
 }
@@ -42,7 +42,7 @@ impl AnyTlsUotFixture {
 
 async fn start_fixture(udp_enabled: Option<bool>) -> TestResult<AnyTlsUotFixture> {
     let mut ports = common::port_helper::PortHelper::new();
-    let (shoes_ip, shoes_port) = ports.get_listener_port();
+    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
     let (singbox_ip, singbox_port) = ports.get_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
     let destination = echo.local_addr();
@@ -51,8 +51,8 @@ async fn start_fixture(udp_enabled: Option<bool>) -> TestResult<AnyTlsUotFixture
         .unwrap_or_default();
 
     let (cert_path, key_path) = generate_test_cert_files()?;
-    let shoes_config = format!(
-        r#"- address: "{shoes_ip}:{shoes_port}"
+    let blazecore_config = format!(
+        r#"- address: "{blazecore_ip}:{blazecore_port}"
   protocol:
     type: tls
     tls_targets:
@@ -80,8 +80,8 @@ async fn start_fixture(udp_enabled: Option<bool>) -> TestResult<AnyTlsUotFixture
   "outbounds": [{{
     "type": "anytls",
     "tag": "anytls-out",
-    "server": "{shoes_ip}",
-    "server_port": {shoes_port},
+    "server": "{blazecore_ip}",
+    "server_port": {blazecore_port},
     "password": "{PASSWORD}",
     "tls": {{
       "enabled": true,
@@ -93,7 +93,7 @@ async fn start_fixture(udp_enabled: Option<bool>) -> TestResult<AnyTlsUotFixture
 }}"#
     );
 
-    let (shoes, shoes_config) = start_shoes_server(&shoes_config)?;
+    let (blazecore, blazecore_config) = start_blazecore_server(&blazecore_config)?;
     let (singbox, singbox_config) = start_singbox_server(&singbox_config)?;
     ports.wait_for_all_ports().await?;
     let association = Socks5UdpAssociation::connect(&singbox_ip, singbox_port).await?;
@@ -102,8 +102,8 @@ async fn start_fixture(udp_enabled: Option<bool>) -> TestResult<AnyTlsUotFixture
         association,
         destination,
         _echo: echo,
-        _shoes: shoes,
-        _shoes_config: shoes_config,
+        _blazecore: blazecore,
+        _blazecore_config: blazecore_config,
         _singbox: singbox,
         _singbox_config: singbox_config,
     })

@@ -32,7 +32,7 @@ async fn persisted_acme_retry_is_reported_once_without_contacting_the_ca() {
         ])).unwrap()).unwrap();
         drop(challenge_listener);
         drop(proxy_listener);
-        let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["-t", "1"]).arg(&path).env_remove("RUST_LOG")
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let mut child = Process::from_child(child);
@@ -89,7 +89,7 @@ async fn certificate_failures_are_visible_with_default_logging() {
         ])).unwrap()).unwrap();
         drop(challenge_listener);
         drop(proxy_listener);
-        let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["-t", "1"]).arg(&path).env_remove("RUST_LOG")
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let mut child = Process::from_child(child);
@@ -122,7 +122,7 @@ async fn rotation_roundtrip(named: bool, no_reload: bool) {
         let second = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
         std::fs::write(&cert_path, first.cert.pem()).unwrap();
         std::fs::write(&key_path, first.signing_key.serialize_pem()).unwrap();
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0).await.unwrap();
+        let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0).await.unwrap();
         let tcp = available_address();
         let quic = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let mut config = json!([
@@ -520,7 +520,7 @@ fn managed_check_has_no_network_state_or_bind_side_effects() {
     ]);
     std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
     for mode in ["check", "--dry-run"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args([mode, "-t", "1"])
             .arg(&path)
             .output()

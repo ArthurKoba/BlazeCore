@@ -1,10 +1,10 @@
 ---
 title: "命令行"
-description: "shoes 命令行配置。"
+description: "blazecore 命令行配置。"
 ---
 
 ```bash
-shoes [OPTIONS] <config.yaml> [config.yaml...]
+blazecore [OPTIONS] <config.yaml> [config.yaml...]
 
 OPTIONS:
   -t, --threads NUM    Worker threads (default: CPU count)
@@ -32,15 +32,15 @@ COMMANDS:
 
 ### 构建信息
 
-报告问题时，请附上 `shoes --version`（或 `shoes version`）的输出。例如：
+报告问题时，请附上 `blazecore --version`（或 `blazecore version`）的输出。例如：
 
 ```text
-shoes 0.3.6+gabc123456789
+BlazeCore 0.3.6+gabc123456789
 target: x86_64-unknown-linux-musl
 compiler: rustc 1.99.1 (58cf8f9c3 2026-10-13)
 ```
 
-`shoes -V` 只输出第一行。官方发行版不包含提交后缀；其他构建包含源代码提交哈希的前
+`blazecore -V` 只输出第一行。官方发行版不包含提交后缀；其他构建包含源代码提交哈希的前
 12 位十六进制字符。`.dirty` 表示构建时已跟踪文件存在暂存或未暂存的修改，不统计未跟踪
 文件。`+unknown` 表示无法获取提交信息。所有字段均在编译时嵌入，不会读取运行时的当前目录。
 
@@ -52,14 +52,14 @@ compiler: rustc 1.99.1 (58cf8f9c3 2026-10-13)
 
 [Tendns](https://github.com/cfal/tendns) 是一个 Rust 库和 DNS 转发器，可通过普通 DNS TXT 记录发布加密的 A、AAAA 和 CNAME 条目。支持 tendns 的解析器使用共享的发现密钥解密这些记录，并解析发布的名称。
 
-`generate-tendns-txt` 可离线生成加密的 TXT 发布内容，无需 Shoes 配置文件或访问 DNS 服务商。
+`generate-tendns-txt` 可离线生成加密的 TXT 发布内容，无需 BlazeCore 配置文件或访问 DNS 服务商。
 请通过 `TENDNS_KEY` 环境变量提供已有的 32 字节发现密钥，使用无填充的 base64url 编码，
 不要通过命令行选项传入密钥。
 
 ```bash
 read -r -s -p 'Tendns key: ' TENDNS_KEY
 export TENDNS_KEY
-shoes generate-tendns-txt \
+blazecore generate-tendns-txt \
   --name example.com \
   --entry nas:A:192.0.2.10 \
   --entry nas:AAAA:2001:db8::10 \
@@ -79,14 +79,14 @@ unset TENDNS_KEY
 
 该值代表完整的发布内容，而不是对现有内容的增量更新。更新时应替换或删除旧的 `td1.` 值；
 仅在旧值旁添加新值会使两者同时生效。即使同一域名下存在另一个有效值，无效或过期的值
-仍会导致查询失败。生成发布内容不会启用 Shoes 的 tendns 解析；目前尚未提供运行时启用功能。
+仍会导致查询失败。生成发布内容不会启用 BlazeCore 的 tendns 解析；目前尚未提供运行时启用功能。
 
 ### 配置诊断
 
 检查启动时将使用的同一组文件：
 
 ```bash
-shoes check groups.yaml listeners.yaml
+blazecore check groups.yaml listeners.yaml
 ```
 
 配置解码失败可识别输入文件和条目的从零开始的 `config[N]` 索引。规则组解码还识别 `rules[N]`（或单个对象的 `rules`）。例如，第三个条目的第二个规则源中不支持的字段报告 `config[2]`、`rules[1]` 和未知字段。 YAML 语法和重复键错误保留解析器的原始诊断和行/列信息（如果可用），而不是添加条目前缀。对于 `config[N]` 解码错误，尾随行/列（如果有）标记文件顶级列表的开始，而不是条目 N 或失败字段；使用该上下文的 `config[N]` 和 `rules[N]` 路径。

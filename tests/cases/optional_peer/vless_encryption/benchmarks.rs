@@ -1,5 +1,5 @@
 use super::*;
-use shoes_test_support::{
+use blazecore_test_support::{
     curl::{CurlOptions, run_curl},
     test_servers::{TlsVersion, start_local_http_server, start_local_https_server},
 };
@@ -25,7 +25,7 @@ async fn download(url: &str, proxy: Option<u16>) -> Duration {
 }
 
 #[tokio::test]
-#[ignore = "sustained 2 GiB downloads; use release Shoes and pinned Xray on an idle host"]
+#[ignore = "sustained 2 GiB downloads; use release BlazeCore and pinned Xray on an idle host"]
 async fn native_sustained_download_without_injected_latency() {
     timeout(Duration::from_secs(1200), sustained_downloads())
         .await
@@ -74,7 +74,7 @@ async fn sustained_downloads() {
                 server_config(Kind::Xray, server_port, &decryption, vision),
             )
             .await;
-            for kind in [Kind::Shoes, Kind::Xray] {
+            for kind in [Kind::BlazeCore, Kind::Xray] {
                 let client_port = free_port().await;
                 let client = start(
                     kind,
@@ -127,13 +127,13 @@ fn report(label: &str, mut samples: Vec<Duration>, bytes: usize, peer: &Peer) {
 }
 
 #[tokio::test]
-#[ignore = "local performance sampling; requires pinned Xray and SHOES_BASELINE_BINARY"]
+#[ignore = "local performance sampling; requires pinned Xray and BLAZECORE_BASELINE_BINARY"]
 async fn native_and_legacy_latency_throughput() {
     timeout(Duration::from_secs(600), samples()).await.unwrap();
 }
 
 async fn samples() {
-    let baseline: PathBuf = std::env::var_os("SHOES_BASELINE_BINARY")
+    let baseline: PathBuf = std::env::var_os("BLAZECORE_BASELINE_BINARY")
         .expect("baseline binary required")
         .into();
     let (target, _, mut echo_task) = echo().await;
@@ -161,7 +161,7 @@ async fn samples() {
                     server_config(Kind::Xray, server_port, &decryption, false),
                 )
                 .await;
-                for kind in [Kind::Shoes, Kind::Xray] {
+                for kind in [Kind::BlazeCore, Kind::Xray] {
                     let client_port = free_port().await;
                     let client = start(
                         kind,
@@ -223,14 +223,14 @@ async fn samples() {
     // Repeat in reverse order to expose ordering/warm-cache bias.
     for (label, binary) in [
         ("baseline", baseline.clone()),
-        ("current", Kind::Shoes.binary()),
-        ("current", Kind::Shoes.binary()),
+        ("current", Kind::BlazeCore.binary()),
+        ("current", Kind::BlazeCore.binary()),
         ("baseline", baseline),
     ] {
         let client_port = free_port().await;
         let mut config = wrap(
-            Kind::Shoes,
-            client_config(Kind::Shoes, client_port, server_port, "none", false),
+            Kind::BlazeCore,
+            client_config(Kind::BlazeCore, client_port, server_port, "none", false),
             false,
             Transport::Tls,
             &cert_pem,
@@ -238,7 +238,7 @@ async fn samples() {
             target,
         );
         config[0]["rules"][0]["client_chain"]["protocol"]["vision"] = json!(true);
-        let client = start_binary(Kind::Shoes, client_port, config, binary).await;
+        let client = start_binary(Kind::BlazeCore, client_port, config, binary).await;
         let mut samples = Vec::new();
         for _ in 0..12 {
             let start = std::time::Instant::now();

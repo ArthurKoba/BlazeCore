@@ -26,6 +26,7 @@ env:
 
 jobs:
   dependency-notices:
+    if: github.repository == 'cfal/shoes'
     name: Dependency notices
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -46,6 +47,7 @@ jobs:
         python3 scripts/test-release-notices.py
 
   wireguard-interop:
+    if: github.repository == 'cfal/shoes'
     name: WireGuard interoperability
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -60,7 +62,7 @@ jobs:
       id: wireguard-peers
       uses: actions/cache/restore@v6
       with:
-        path: ~/.cache/shoes-wireguard
+        path: ~/.cache/blazecore-wireguard
         key: ${{ runner.os }}-${{ runner.arch }}-wireguard-peers-go1.27.3-${{ env.WG_SING_BOX_COMMIT }}-${{ env.WG_XRAY_COMMIT }}
     - uses: actions/setup-go@v7
       if: steps.wireguard-peers.outputs.cache-hit != 'true'
@@ -79,7 +81,7 @@ jobs:
     - name: Build pinned independent WireGuard peers
       if: steps.wireguard-peers.outputs.cache-hit != 'true'
       run: |
-        mkdir -p "$HOME/.cache/shoes-wireguard"
+        mkdir -p "$HOME/.cache/blazecore-wireguard"
         git clone --filter=blob:none --no-checkout https://github.com/SagerNet/sing-box.git "$HOME/wg-sing-box"
         git -C "$HOME/wg-sing-box" checkout --detach "$WG_SING_BOX_COMMIT"
         test "$(git -C "$HOME/wg-sing-box" rev-parse HEAD)" = "$WG_SING_BOX_COMMIT"
@@ -87,29 +89,30 @@ jobs:
         git -C "$HOME/wg-xray" checkout --detach "$WG_XRAY_COMMIT"
         test "$(git -C "$HOME/wg-xray" rev-parse HEAD)" = "$WG_XRAY_COMMIT"
         cd "$HOME/wg-sing-box"
-        go build -mod=readonly -p 1 -tags with_gvisor,with_wireguard -o "$HOME/.cache/shoes-wireguard/sing-box" ./cmd/sing-box
+        go build -mod=readonly -p 1 -tags with_gvisor,with_wireguard -o "$HOME/.cache/blazecore-wireguard/sing-box" ./cmd/sing-box
         cd "$HOME/wg-xray"
-        go build -mod=readonly -p 1 -o "$HOME/.cache/shoes-wireguard/xray" ./main
+        go build -mod=readonly -p 1 -o "$HOME/.cache/blazecore-wireguard/xray" ./main
     - name: Save pinned WireGuard peers
       if: steps.wireguard-peers.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
-        path: ~/.cache/shoes-wireguard
+        path: ~/.cache/blazecore-wireguard
         key: ${{ steps.wireguard-peers.outputs.cache-primary-key }}
     - name: Select WireGuard peers
       run: |
-        echo "SHOES_TEST_SING_BOX_BIN=$HOME/.cache/shoes-wireguard/sing-box" >> "$GITHUB_ENV"
-        echo "SHOES_TEST_XRAY_BIN=$HOME/.cache/shoes-wireguard/xray" >> "$GITHUB_ENV"
-        "$HOME/.cache/shoes-wireguard/sing-box" version
-        "$HOME/.cache/shoes-wireguard/xray" version
+        echo "BLAZECORE_TEST_SING_BOX_BIN=$HOME/.cache/blazecore-wireguard/sing-box" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_XRAY_BIN=$HOME/.cache/blazecore-wireguard/xray" >> "$GITHUB_ENV"
+        "$HOME/.cache/blazecore-wireguard/sing-box" version
+        "$HOME/.cache/blazecore-wireguard/xray" version
     - name: Test both roles, inner address families, and real rekey
       env:
         RUST_LOG: warn
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --features optional-peer-tests
+        .github/require-tests.sh cargo test -p blazecore --locked --features optional-peer-tests
         --test optional_peer wireguard -- --ignored --test-threads=1
 
   unit-tests:
+    if: github.repository == 'cfal/shoes'
     name: Unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -145,7 +148,7 @@ jobs:
       run: cargo test --workspace --locked --lib --bins --verbose
 
     - name: Check resolved configuration type contracts
-      run: .github/require-tests.sh cargo test -p shoes --locked --doc config::resolved
+      run: .github/require-tests.sh cargo test -p blazecore --locked --doc config::resolved
 
     - uses: actions/setup-go@v7
       with:
@@ -154,37 +157,38 @@ jobs:
 
     - name: Build pinned AnyTLS reference peer
       working-directory: tests/fixtures/anytls-peer
-      run: GOMAXPROCS=1 go build -mod=readonly -p 1 -o "$RUNNER_TEMP/shoes-anytls-peer" .
+      run: GOMAXPROCS=1 go build -mod=readonly -p 1 -o "$RUNNER_TEMP/blazecore-anytls-peer" .
 
     - name: Test AnyTLS pooling against the reference peer
       env:
-        ANYTLS_REFERENCE_PEER: ${{ runner.temp }}/shoes-anytls-peer
+        ANYTLS_REFERENCE_PEER: ${{ runner.temp }}/blazecore-anytls-peer
         CARGO_BUILD_JOBS: 1
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib
+        .github/require-tests.sh cargo test -p blazecore --locked --lib
         reference_peer_tcp_uot_and_concurrent_session_reuse -- --ignored
 
     - name: Run process contract tests
-      run: cargo test -p shoes --locked --test process_contract --verbose -- --test-threads=1
+      run: cargo test -p blazecore --locked --test process_contract --verbose -- --test-threads=1
 
     - name: Run rule compilation allocation regression
-      run: cargo test -p shoes --locked --test rule_allocation --verbose
+      run: cargo test -p blazecore --locked --test rule_allocation --verbose
 
     - name: Run retention allocation and matcher invariants
-      run: cargo test -p shoes --locked --test retention_allocation --test matcher_invariants -- --nocapture
+      run: cargo test -p blazecore --locked --test retention_allocation --test matcher_invariants -- --nocapture
 
     - name: Run bounded rule property corpus
       env:
         CARGO_BUILD_JOBS: 1
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: timeout --kill-after=5s 30s
       run: >-
-        .github/require-tests.sh timeout --kill-after=10s 10m cargo test -p shoes --locked
+        .github/require-tests.sh timeout --kill-after=10s 10m cargo test -p blazecore --locked
         --test rule_properties -- --test-threads=1
 
     - name: Run host FFI tests
-      run: cargo test -p shoes --locked --lib --features ffi -- --test-threads=1
+      run: cargo test -p blazecore --locked --lib --features ffi -- --test-threads=1
 
   benchmark-tooling:
+    if: github.repository == 'cfal/shoes'
     name: Benchmark tooling
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -198,6 +202,7 @@ jobs:
       run: node --test benches/*.test.mjs scripts/coverage-lines.test.mjs scripts/require-tests.test.mjs
 
   tun-macos:
+    if: github.repository == 'cfal/shoes'
     name: Rootless TUN (macOS)
     runs-on: macos-latest
     timeout-minutes: 30
@@ -218,32 +223,32 @@ jobs:
 
     - name: Run raw-FD and packet tests without a TUN device
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features ffi tun:: -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi tun:: -- --test-threads=1
 
     - name: Run rootless WireGuard, FFI, and process lifecycle tests
       run: |
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features ffi wireguard -- --test-threads=1
-        .github/require-tests.sh cargo test -p shoes --locked --test process_contract --features ffi wireguard -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi wireguard -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi wireguard -- --test-threads=1
 
     - name: Run FFI rule-source startup and packet tests
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features ffi ffi::common::rule_source_tests -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi ffi::common::rule_source_tests -- --test-threads=1
 
     - name: Run rule-source routing and filesystem reload tests
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --test process_contract --features ffi rule_sets:: -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi rule_sets:: -- --test-threads=1
 
     - name: Run process filesystem watcher unit tests
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib process:: -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib process:: -- --test-threads=1
 
     - name: Run native filesystem watcher regressions
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib file_watcher:: -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib file_watcher:: -- --test-threads=1
 
     - name: Run remote-rule installer tests
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features ffi
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi
         rule_updater:: -- --test-threads=1
 
     - name: Run whole-path routing and consumer tests
@@ -251,31 +256,32 @@ jobs:
         CARGO_BUILD_JOBS: 1
       run: |
         for filter in client_proxy_chain:: config::composition_tests:: config::resolved:: control:: dns:: naiveproxy::; do
-          .github/require-tests.sh cargo test -p shoes --locked --lib --features ffi "$filter" -- --test-threads=1
+          .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi "$filter" -- --test-threads=1
         done
-        .github/require-tests.sh cargo test -p shoes --locked --test process_contract --features ffi clash_api:: -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi clash_api:: -- --test-threads=1
 
     - name: Run remote-rule process tests
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --test process_contract --features ffi
+        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi
         remote_rules:: -- --test-threads=1
 
     - name: Run WebSocket unit and configuration tests
       env:
         CARGO_BUILD_JOBS: 1
       run: |
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features ffi websocket:: -- --test-threads=1
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features ffi config::validate::tests::websocket_early_data_ -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi websocket:: -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi config::validate::tests::websocket_early_data_ -- --test-threads=1
 
     - name: Run local WebSocket early-data interoperability tests
       env:
         CARGO_BUILD_JOBS: 1
         RUST_LOG: warn
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --features ffi,integration-tests
+        .github/require-tests.sh cargo test -p blazecore --locked --features ffi,integration-tests
         --test ws_early_data -- --test-threads=1
 
   integration-tests:
+    if: github.repository == 'cfal/shoes'
     name: Integration (${{ matrix.name }})
     needs: unit-tests
     runs-on: ubuntu-latest
@@ -364,7 +370,7 @@ jobs:
         tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP"
         binary="$RUNNER_TEMP/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box"
         chmod +x "$binary"
-        echo "SHOES_TEST_SING_BOX_BIN=$binary" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_SING_BOX_BIN=$binary" >> "$GITHUB_ENV"
 
     - name: Install sing-box AnyTLS padding test peer
       if: matrix.target == 'optional_peer'
@@ -378,7 +384,7 @@ jobs:
         tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP"
         binary="$RUNNER_TEMP/sing-box-${ANYTLS_SING_BOX_VERSION}-linux-amd64/sing-box"
         chmod +x "$binary"
-        echo "SHOES_TEST_ANYTLS_SING_BOX_BIN=$binary" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_ANYTLS_SING_BOX_BIN=$binary" >> "$GITHUB_ENV"
 
     - name: Install Mihomo test peer
       if: matrix.peer == 'mihomo'
@@ -392,7 +398,7 @@ jobs:
         echo "${MIHOMO_SHA256}  ${archive}" | sha256sum --check --strict
         gzip --decompress --stdout "$archive" > "$binary"
         chmod +x "$binary"
-        echo "SHOES_TEST_MIHOMO_BIN=$binary" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_MIHOMO_BIN=$binary" >> "$GITHUB_ENV"
 
     - name: Install Xray test peer
       if: matrix.target == 'optional_peer'
@@ -406,7 +412,7 @@ jobs:
         unzip "$archive" xray -d "$RUNNER_TEMP/xray-peer"
         binary="$RUNNER_TEMP/xray-peer/xray"
         chmod +x "$binary"
-        echo "SHOES_TEST_XRAY_BIN=$binary" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_XRAY_BIN=$binary" >> "$GITHUB_ENV"
 
     - name: Install shadowsocks-rust test peer
       if: matrix.target == 'optional_peer'
@@ -420,7 +426,7 @@ jobs:
         tar --extract --xz --file "$archive" --directory "$RUNNER_TEMP" ssserver
         binary="$RUNNER_TEMP/ssserver"
         chmod +x "$binary"
-        echo "SHOES_TEST_SSSERVER_BIN=$binary" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_SSSERVER_BIN=$binary" >> "$GITHUB_ENV"
 
     - name: Install native Naive Caddy test peer
       if: matrix.target == 'optional_peer'
@@ -434,25 +440,25 @@ jobs:
         tar --extract --xz --file "$archive" --directory "$RUNNER_TEMP"
         binary="$RUNNER_TEMP/caddy-forwardproxy-naive/caddy"
         chmod +x "$binary"
-        echo "SHOES_TEST_NAIVE_CADDY_BIN=$binary" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_NAIVE_CADDY_BIN=$binary" >> "$GITHUB_ENV"
 
     - name: Run sing-box mux lifecycle tests
       if: matrix.name == 'local protocols'
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features integration-tests
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features integration-tests
         h2mux::h2mux_server_session::singbox_interop_tests:: -- --test-threads=1
 
     - name: Run bounded XUDP payload integrity regression
       if: matrix.name == 'local protocols'
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --features stress-tests
+        .github/require-tests.sh cargo test -p blazecore --locked --features stress-tests
         --test stress vless_xudp_long_lived::test_content_integrity_varying_sizes
         -- --exact --test-threads=1
 
     - name: Run native QUIC client interoperability tests
       if: matrix.target == 'optional_peer'
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --lib --features optional-peer-tests
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features optional-peer-tests
         quic_client::interop:: -- --test-threads=1
 
     - name: Restore pinned XHTTP peers
@@ -461,8 +467,8 @@ jobs:
       uses: actions/cache/restore@v6
       with:
         path: |
-          ~/.cache/shoes-xray/xray
-          ~/.cache/shoes-mihomo/mihomo
+          ~/.cache/blazecore-xray/xray
+          ~/.cache/blazecore-mihomo/mihomo
         key: ${{ runner.os }}-xhttp-peers-go1.27.3-${{ env.XRAY_COMMIT }}-${{ env.MIHOMO_ALPHA_COMMIT }}
 
     - name: Install Go for XHTTP peers
@@ -475,7 +481,7 @@ jobs:
     - name: Build pinned Xray test peer
       if: matrix.target == 'xhttp_interop' && steps.xhttp-peers.outputs.cache-hit != 'true'
       run: |
-        source="$HOME/.cache/shoes-xray"
+        source="$HOME/.cache/blazecore-xray"
         git clone --filter=blob:none --no-checkout https://github.com/XTLS/Xray-core.git "$source"
         git -C "$source" checkout --detach "$XRAY_COMMIT"
         test "$(git -C "$source" rev-parse HEAD)" = "$XRAY_COMMIT"
@@ -485,7 +491,7 @@ jobs:
     - name: Build pinned Mihomo Alpha test peer
       if: matrix.target == 'xhttp_interop' && steps.xhttp-peers.outputs.cache-hit != 'true'
       run: |
-        source="$HOME/.cache/shoes-mihomo"
+        source="$HOME/.cache/blazecore-mihomo"
         git clone --filter=blob:none --no-checkout https://github.com/MetaCubeX/mihomo.git "$source"
         git -C "$source" checkout --detach "$MIHOMO_ALPHA_COMMIT"
         test "$(git -C "$source" rev-parse HEAD)" = "$MIHOMO_ALPHA_COMMIT"
@@ -499,17 +505,17 @@ jobs:
       uses: actions/cache/save@v6
       with:
         path: |
-          ~/.cache/shoes-xray/xray
-          ~/.cache/shoes-mihomo/mihomo
+          ~/.cache/blazecore-xray/xray
+          ~/.cache/blazecore-mihomo/mihomo
         key: ${{ steps.xhttp-peers.outputs.cache-primary-key }}
 
     - name: Select XHTTP peers
       if: matrix.target == 'xhttp_interop'
       run: |
-        echo "SHOES_TEST_XRAY_BIN=$HOME/.cache/shoes-xray/xray" >> "$GITHUB_ENV"
-        echo "SHOES_TEST_MIHOMO_BIN=$HOME/.cache/shoes-mihomo/mihomo" >> "$GITHUB_ENV"
-        "$HOME/.cache/shoes-xray/xray" version
-        "$HOME/.cache/shoes-mihomo/mihomo" -v
+        echo "BLAZECORE_TEST_XRAY_BIN=$HOME/.cache/blazecore-xray/xray" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_MIHOMO_BIN=$HOME/.cache/blazecore-mihomo/mihomo" >> "$GITHUB_ENV"
+        "$HOME/.cache/blazecore-xray/xray" version
+        "$HOME/.cache/blazecore-mihomo/mihomo" -v
 
     - name: Install WebSocket early-data test peer
       id: ws_peer
@@ -532,10 +538,10 @@ jobs:
       env:
         CARGO_BUILD_JOBS: 1
         RUST_LOG: warn
-        SHOES_TEST_SING_BOX_BIN: ${{ steps.ws_peer.outputs.binary }}
+        BLAZECORE_TEST_SING_BOX_BIN: ${{ steps.ws_peer.outputs.binary }}
       run: |
-        "$SHOES_TEST_SING_BOX_BIN" version
-        .github/require-tests.sh cargo test -p shoes --locked --features optional-peer-tests \
+        "$BLAZECORE_TEST_SING_BOX_BIN" version
+        .github/require-tests.sh cargo test -p blazecore --locked --features optional-peer-tests \
           --test ws_early_data -- --test-threads=1
 
     - name: Run integration tests
@@ -544,13 +550,13 @@ jobs:
         RUST_LOG: warn
       run: |
         if [ -z "$TEST_FILTERS" ]; then
-          cargo test -p shoes --locked \
+          cargo test -p blazecore --locked \
             --features "${{ matrix.features }}" \
             --test "${{ matrix.target }}" \
             --verbose -- --test-threads=1
         else
           for filter in $TEST_FILTERS; do
-            .github/require-tests.sh cargo test -p shoes --locked \
+            .github/require-tests.sh cargo test -p blazecore --locked \
               --features "${{ matrix.features }}" \
               --test "${{ matrix.target }}" \
               --verbose "$filter::" -- --test-threads=1
@@ -560,5 +566,5 @@ jobs:
     - name: Run public HTTPS rule delivery
       if: matrix.name == 'external proxies'
       run: >-
-        .github/require-tests.sh cargo test -p shoes --locked --features external-network-tests
+        .github/require-tests.sh cargo test -p blazecore --locked --features external-network-tests
         --test process_contract remote_rules::public_https -- --test-threads=1

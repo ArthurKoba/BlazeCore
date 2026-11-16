@@ -7,30 +7,30 @@
 ///
 /// Test Scenarios:
 /// ===============
-/// 1. shoes as Snell Server (with shoes HTTP client) - TCP tests
-/// 2. shoes as Snell Client (connecting to shoes Snell server) - TCP tests
+/// 1. blazecore as Snell Server (with blazecore HTTP client) - TCP tests
+/// 2. blazecore as Snell Client (connecting to blazecore Snell server) - TCP tests
 /// 3. UDP tests via SOCKS5 UDP ASSOCIATE -> Snell chain
 ///
 /// Note: sing-box does not support Snell as an outbound type, so we test
-/// shoes-to-shoes interoperability.
-use shoes_test_support as common;
+/// blazecore-to-blazecore interoperability.
+use blazecore_test_support as common;
 
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::{ProxyTestFixture, ShadowsocksCipher, start_shoes_server};
+use common::test_fixture::{ProxyTestFixture, ShadowsocksCipher, start_blazecore_server};
 use common::test_servers::start_udp_echo_server;
 use std::net::SocketAddr;
 
 const TEST_PASSWORD: &str = "test-snell-password-1234";
 
-// Snell Server Tests (shoes as server, shoes as client)
+// Snell Server Tests (blazecore as server, blazecore as client)
 
 #[tokio::test]
 async fn test_snell_server_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> shoes HTTP proxy (with Snell client) -> shoes Snell server -> internet
+    // Chain: curl -> blazecore HTTP proxy (with Snell client) -> blazecore Snell server -> internet
     ProxyTestFixture::new()
-        .with_shoes_snell_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_snell_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .test_local_http_hostname(1024)
         .await
 }
@@ -38,8 +38,8 @@ async fn test_snell_server_aes256gcm() -> Result<(), Box<dyn std::error::Error>>
 #[tokio::test]
 async fn test_snell_server_aes128gcm() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_snell_client(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
-        .with_shoes_snell_server(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_client(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_server(ShadowsocksCipher::Aes128Gcm, TEST_PASSWORD)
         .test_local_http(1024)
         .await
 }
@@ -47,8 +47,8 @@ async fn test_snell_server_aes128gcm() -> Result<(), Box<dyn std::error::Error>>
 #[tokio::test]
 async fn test_snell_server_chacha20() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_snell_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
-        .with_shoes_snell_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_snell_client(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
+        .with_blazecore_snell_server(ShadowsocksCipher::ChaCha20IetfPoly1305, TEST_PASSWORD)
         .test_local_http(1024)
         .await
 }
@@ -58,8 +58,8 @@ async fn test_snell_server_chacha20() -> Result<(), Box<dyn std::error::Error>> 
 #[tokio::test]
 async fn test_snell_https_aes256gcm() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_snell_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_snell_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .test_local_https_tls13(1024)
         .await
 }
@@ -67,8 +67,8 @@ async fn test_snell_https_aes256gcm() -> Result<(), Box<dyn std::error::Error>> 
 #[tokio::test]
 async fn test_snell_multiple_requests() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_snell_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
-        .with_shoes_snell_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_client(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
+        .with_blazecore_snell_server(ShadowsocksCipher::Aes256Gcm, TEST_PASSWORD)
         .with_local_http_server()
         .build()
         .await?;
@@ -104,7 +104,7 @@ async fn test_snell_udp_basic() -> Result<(), Box<dyn std::error::Error + Send +
     // Start UDP echo server
     let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
 
-    // shoes config: SOCKS5 server -> Snell client -> Snell server
+    // blazecore config: SOCKS5 server -> Snell client -> Snell server
     let config = format!(
         r#"
 - address: "{socks5_ip}:{socks5_port}"
@@ -135,7 +135,7 @@ async fn test_snell_udp_basic() -> Result<(), Box<dyn std::error::Error + Send +
         TEST_PASSWORD = TEST_PASSWORD
     );
 
-    let _shoes = start_shoes_server(&config)?;
+    let _blazecore = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     // Perform UDP ASSOCIATE
@@ -200,7 +200,7 @@ async fn test_snell_udp_multiple_packets() -> Result<(), Box<dyn std::error::Err
         TEST_PASSWORD = TEST_PASSWORD
     );
 
-    let _shoes = start_shoes_server(&config)?;
+    let _blazecore = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     let association = Socks5UdpAssociation::connect(&socks5_ip, socks5_port).await?;
@@ -265,7 +265,7 @@ async fn test_snell_udp_chacha20() -> Result<(), Box<dyn std::error::Error + Sen
         TEST_PASSWORD = TEST_PASSWORD
     );
 
-    let _shoes = start_shoes_server(&config)?;
+    let _blazecore = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     let association = Socks5UdpAssociation::connect(&socks5_ip, socks5_port).await?;
@@ -324,7 +324,7 @@ async fn test_snell_udp_various_sizes() -> Result<(), Box<dyn std::error::Error 
         TEST_PASSWORD = TEST_PASSWORD
     );
 
-    let _shoes = start_shoes_server(&config)?;
+    let _blazecore = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     let association = Socks5UdpAssociation::connect(&socks5_ip, socks5_port).await?;
@@ -407,7 +407,7 @@ async fn test_snell_udp_multi_destination() -> Result<(), Box<dyn std::error::Er
         TEST_PASSWORD = TEST_PASSWORD
     );
 
-    let _shoes = start_shoes_server(&config)?;
+    let _blazecore = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     let association = Socks5UdpAssociation::connect(&socks5_ip, socks5_port).await?;
@@ -507,7 +507,7 @@ async fn test_snell_udp_rapid_destination_switching()
         TEST_PASSWORD = TEST_PASSWORD
     );
 
-    let _shoes = start_shoes_server(&config)?;
+    let _blazecore = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     let association = Socks5UdpAssociation::connect(&socks5_ip, socks5_port).await?;
@@ -584,7 +584,7 @@ async fn test_snell_udp_hostname_destination()
         TEST_PASSWORD = TEST_PASSWORD
     );
 
-    let _shoes = start_shoes_server(&config)?;
+    let _blazecore = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     let association = Socks5UdpAssociation::connect(&socks5_ip, socks5_port).await?;

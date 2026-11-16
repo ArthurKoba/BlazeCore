@@ -1,6 +1,6 @@
 ---
 title: "Proxy Chaining"
-description: shoes proxy chaining configuration.
+description: blazecore proxy chaining configuration.
 ---
 
 **Complete examples:** [multi-hop chains](/examples/multi_hop_chain/) and

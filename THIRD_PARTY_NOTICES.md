@@ -40,10 +40,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## Dependency Bundle
 
 `licenses/dependencies.txt` reproduces the license texts and attributions for
-Shoes' production and build dependencies, including transitive dependencies
+BlazeCore' production and build dependencies, including transitive dependencies
 across all target platforms. A given binary may link only a subset of them.
-The release tarballs include this bundle and the additional GotaTun and
-anytls-rs notices below. Applications embedding Shoes' native libraries must
+The release tarballs include this bundle and the additional GotaTun, awgtun
+and anytls-rs notices below. Applications embedding BlazeCore' native libraries must
 also distribute these notices and corresponding source information.
 
 Regenerate the bundle after changing Cargo.lock, using cargo-about 0.9.3:
@@ -62,6 +62,8 @@ clarifications, without replacing the existing bundle.
 
 `about.toml` records the license choices and verified clarifications. CI checks
 that regeneration is clean and that every production/build dependency appears.
+`licenses/curve25519-dalek-4.1.3-BSD-3-Clause.txt` preserves the complete
+attribution for that release, including the original Go authors' notice.
 `scripts/check-release-notices.py <artifact>` checks the exact notice bytes in
 a release tarball. The binary release workflow (`.github/workflows/build.yml`)
 invokes it before uploading tarballs. Do not remove the bundle when redistributing.
@@ -95,6 +97,13 @@ GPL-3.0-or-later WITH GCC-exception-3.1. The GCC Runtime Library Exception
 permits the combined executable to be distributed under its own terms:
 https://github.com/gcc-mirror/gcc/blob/b71f1de6e9cf7181a288c0f39f9b1ef6580cf5c8/COPYING.RUNTIME.
 
+## Wintun driver for Windows
+
+Windows builds with TUN support use the Wintun driver from WireGuard LLC. The
+unmodified `wintun.dll` is taken from the distribution bundled with the pinned
+`wintun-bindings` crate. Windows artifacts ship it beside `blazecore.exe` along
+with [the prebuilt binaries license](licenses/wintun-prebuilt.txt).
+
 ## WireGuard Source
 
 Unix builds, including Android and iOS libraries, link GotaTun 0.10.2 and its
@@ -111,12 +120,26 @@ The unmodified corresponding source is available at:
 - https://github.com/mullvad/gotatun/archive/c06582e41022bcecbf33751631fd5a63d5794dc5.tar.gz
 
 Recipients may obtain, modify, and redistribute the covered source under the
-MPL 2.0. Shoes does not modify GotaTun's source. Shoes' own source remains under
+MPL 2.0. BlazeCore does not modify GotaTun's source. BlazeCore' own source remains under
 its existing MIT license. Distributors of modified GotaTun builds must also
 provide the corresponding modified covered source and retain these notices.
-Embedding a Shoes static or dynamic library does not remove these obligations.
+Embedding a BlazeCore static or dynamic library does not remove these obligations.
 
 These source-availability details supplement the reproduced dependency licenses.
+
+## AmneziaWG Source
+
+Unix builds link awgtun 0.12.0, an implementation of the AmneziaWG protocol
+derived from Cloudflare's BoringTun. Its BSD 3-Clause license is reproduced
+in `licenses/awgtun-BSD-3-Clause.txt`.
+
+The corresponding code, with its local changes recorded in
+`vendor/awgtun/BLAZECORE-PATCHES.md`, is included in the BlazeCore source tree under
+`vendor/awgtun`. The upstream revision is
+`738ce7e26b520dd621571e913a53bdc9795fc2f5`.
+
+- https://github.com/AYastrebov/awgtun/tree/738ce7e26b520dd621571e913a53bdc9795fc2f5
+- https://github.com/AYastrebov/awgtun/archive/738ce7e26b520dd621571e913a53bdc9795fc2f5.tar.gz
 
 ## AnyTLS Source
 

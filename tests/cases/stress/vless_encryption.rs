@@ -4,8 +4,8 @@ use std::{
     time::Duration,
 };
 
+use blazecore_test_support::process::ProcessGuard;
 use serde_json::json;
-use shoes_test_support::process::ProcessGuard;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -82,7 +82,7 @@ async fn vless_encryption_pressure_cancellation_and_slow_duplex_remain_bounded()
 
 async fn run() {
     for mode in ["native", "xorpub", "random"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args([
                 "generate-vless-encryption",
                 "--mode",
@@ -140,9 +140,9 @@ async fn run() {
             }]},
         ]);
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let log_path = directory.path().join("shoes.log");
+        let log_path = directory.path().join("blazecore.log");
         let log = std::fs::File::create(&log_path).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["--threads", "1", "--no-reload"])
             .arg(path)
             .env("RUST_LOG", "warn")

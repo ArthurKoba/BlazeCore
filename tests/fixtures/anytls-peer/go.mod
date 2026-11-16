@@ -1,4 +1,4 @@
-module shoes-anytls-peer
+module blazecore-anytls-peer
 
 go 1.24.0
 

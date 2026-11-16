@@ -1,6 +1,6 @@
 ---
 title: "H2MUX"
-description: "shoes h2mux 配置。"
+description: "blazecore h2mux 配置。"
 ---
 
 **完整示例：** [h2mux_client.yaml](/zh-cn/examples/h2mux_client/)。在部署之前调整地址和机密。

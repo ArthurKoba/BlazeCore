@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests build metadata and Cargo invalidation without compiling Shoes dependencies."""
+"""Tests build metadata and Cargo invalidation without compiling BlazeCore dependencies."""
 
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ class BuildVersionTests(unittest.TestCase):
     def setUpClass(cls):
         scratch = Path.home() / "tmp"
         scratch.mkdir(exist_ok=True)
-        cls.temporary = tempfile.TemporaryDirectory(prefix="shoes-version-", dir=scratch)
+        cls.temporary = tempfile.TemporaryDirectory(prefix="blazecore-version-", dir=scratch)
         cls.root = Path(cls.temporary.name)
         cls.script = cls.root / "build-script"
         subprocess.run(["rustc", "--edition=2024", str(ROOT / "build.rs"), "-o", str(cls.script)], check=True)
@@ -33,7 +33,7 @@ class BuildVersionTests(unittest.TestCase):
         self.repo.mkdir()
         self.env = dict(os.environ, CARGO_MANIFEST_DIR=str(self.repo), CARGO_PKG_VERSION="1.2.3",
                         TARGET="aarch64-unknown-linux-musl", RUSTC=shutil.which("rustc"),
-                        SHOES_RELEASE_TAG="", SHOES_BUILD_REVISION="", CARGO_BUILD_JOBS="1",
+                        BLAZECORE_RELEASE_TAG="", BLAZECORE_BUILD_REVISION="", CARGO_BUILD_JOBS="1",
                         CARGO_TERM_COLOR="never",
                         CARGO_TARGET_DIR=str(Path(self.directory.name) / "target"))
         self.env.pop("CARGO_ENCODED_RUSTFLAGS", None)
@@ -62,51 +62,51 @@ class BuildVersionTests(unittest.TestCase):
 
     def test_gitless_and_explicit_metadata(self):
         result = self.metadata()
-        self.assertEqual(result, {"SHOES_VERSION": "1.2.3+unknown",
-                                  "SHOES_TARGET": "aarch64-unknown-linux-musl",
-                                  "SHOES_COMPILER": self.compiler})
+        self.assertEqual(result, {"BLAZECORE_VERSION": "1.2.3+unknown",
+                                  "BLAZECORE_TARGET": "aarch64-unknown-linux-musl",
+                                  "BLAZECORE_COMPILER": self.compiler})
         for revision in ["a" * 40, "b" * 64 + ".dirty"]:
             suffix = ".dirty" if revision.endswith(".dirty") else ""
-            self.assertEqual(self.metadata(SHOES_BUILD_REVISION=revision)["SHOES_VERSION"],
+            self.assertEqual(self.metadata(BLAZECORE_BUILD_REVISION=revision)["BLAZECORE_VERSION"],
                              f"1.2.3+g{revision[:12]}{suffix}")
-        self.assertEqual(self.metadata(SHOES_RELEASE_TAG="v1.2.3")["SHOES_VERSION"], "1.2.3")
+        self.assertEqual(self.metadata(BLAZECORE_RELEASE_TAG="v1.2.3")["BLAZECORE_VERSION"], "1.2.3")
 
     def test_tagged_checkout_is_not_automatically_official(self):
         revision = self.initialize()
         self.git("tag", "v1.2.3")
-        self.assertEqual(self.metadata()["SHOES_VERSION"], f"1.2.3+g{revision[:12]}")
+        self.assertEqual(self.metadata()["BLAZECORE_VERSION"], f"1.2.3+g{revision[:12]}")
         (self.repo / "untracked").write_text("not part of the build\n")
-        self.assertEqual(self.metadata()["SHOES_VERSION"], f"1.2.3+g{revision[:12]}")
+        self.assertEqual(self.metadata()["BLAZECORE_VERSION"], f"1.2.3+g{revision[:12]}")
         (self.repo / "tracked").write_text("changed\n")
-        self.assertEqual(self.metadata()["SHOES_VERSION"], f"1.2.3+g{revision[:12]}.dirty")
-        self.assertTrue(self.metadata(SHOES_BUILD_REVISION="a" * 40)["SHOES_VERSION"].endswith(".dirty"))
+        self.assertEqual(self.metadata()["BLAZECORE_VERSION"], f"1.2.3+g{revision[:12]}.dirty")
+        self.assertTrue(self.metadata(BLAZECORE_BUILD_REVISION="a" * 40)["BLAZECORE_VERSION"].endswith(".dirty"))
 
     def test_invalid_inputs_and_dirty_releases_fail(self):
         self.initialize()
-        for environment in [{"SHOES_RELEASE_TAG": "v9.9.9"},
-                            {"SHOES_BUILD_REVISION": "abc"},
-                            {"SHOES_BUILD_REVISION": "a" * 40 + "\ncargo:rustc-env=BAD=1"},
-                            {"SHOES_RELEASE_TAG": "v1.2.3", "SHOES_BUILD_REVISION": "a" * 40 + ".dirty"}]:
+        for environment in [{"BLAZECORE_RELEASE_TAG": "v9.9.9"},
+                            {"BLAZECORE_BUILD_REVISION": "abc"},
+                            {"BLAZECORE_BUILD_REVISION": "a" * 40 + "\ncargo:rustc-env=BAD=1"},
+                            {"BLAZECORE_RELEASE_TAG": "v1.2.3", "BLAZECORE_BUILD_REVISION": "a" * 40 + ".dirty"}]:
             with self.subTest(environment=environment):
                 result = subprocess.run([str(self.script)], env=dict(self.env, **environment), capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
         (self.repo / "tracked").write_text("changed\n")
-        result = subprocess.run([str(self.script)], env=dict(self.env, SHOES_RELEASE_TAG="v1.2.3"), capture_output=True)
+        result = subprocess.run([str(self.script)], env=dict(self.env, BLAZECORE_RELEASE_TAG="v1.2.3"), capture_output=True)
         self.assertNotEqual(result.returncode, 0)
 
     def test_archive_does_not_inherit_parent_repository(self):
         self.initialize()
         archive = self.repo / "archive"
         archive.mkdir()
-        self.assertEqual(self.metadata(CARGO_MANIFEST_DIR=str(archive))["SHOES_VERSION"], "1.2.3+unknown")
+        self.assertEqual(self.metadata(CARGO_MANIFEST_DIR=str(archive))["BLAZECORE_VERSION"], "1.2.3+unknown")
 
     def test_missing_git_is_not_mistaken_for_a_release(self):
         self.initialize()
         compiler = shutil.which("rustc")
         if shutil.which("rustup"):
             compiler = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
-        self.assertEqual(self.metadata(PATH="", RUSTC=compiler)["SHOES_VERSION"], "1.2.3+unknown")
-        self.assertEqual(self.metadata(PATH="", RUSTC=compiler, SHOES_BUILD_REVISION="a" * 40)["SHOES_VERSION"],
+        self.assertEqual(self.metadata(PATH="", RUSTC=compiler)["BLAZECORE_VERSION"], "1.2.3+unknown")
+        self.assertEqual(self.metadata(PATH="", RUSTC=compiler, BLAZECORE_BUILD_REVISION="a" * 40)["BLAZECORE_VERSION"],
                          "1.2.3+g" + "a" * 12)
 
     def cargo_version(self, **environment):
@@ -116,16 +116,16 @@ class BuildVersionTests(unittest.TestCase):
         return result.stdout.strip()
 
     def cargo_fixture(self):
-        (self.repo / "Cargo.toml").write_text('[package]\nname = "version-fixture"\nversion = "1.2.3"\nedition = "2024"\n')
+        (self.repo / "Cargo.toml").write_text('[package]\nname = "blazecore"\nversion = "1.2.3"\nedition = "2024"\n')
         (self.repo / "src").mkdir()
-        (self.repo / "src/main.rs").write_text('fn main() { println!("{}", env!("SHOES_VERSION")); }\n')
+        (self.repo / "src/main.rs").write_text('fn main() { println!("{}", env!("BLAZECORE_VERSION")); }\n')
         subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.repo, env=self.env, check=True)
 
     def assert_fresh(self):
         result = subprocess.run(["cargo", "build", "--offline", "--verbose"], cwd=self.repo,
                                 env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Fresh version-fixture", result.stderr)
+        self.assertIn("Fresh blazecore", result.stderr)
 
     def test_cargo_rebuilds_on_git_and_environment_changes(self):
         self.cargo_fixture()
@@ -155,9 +155,9 @@ class BuildVersionTests(unittest.TestCase):
         self.git("commit", "--allow-empty", "-qm", "After packing refs")
         revision = self.git("rev-parse", "HEAD")
         self.assertEqual(self.cargo_version(), f"1.2.3+g{revision[:12]}")
-        self.assertEqual(self.cargo_version(SHOES_RELEASE_TAG="v1.2.3"), "1.2.3")
+        self.assertEqual(self.cargo_version(BLAZECORE_RELEASE_TAG="v1.2.3"), "1.2.3")
         self.assertEqual(self.cargo_version(), f"1.2.3+g{revision[:12]}")
-        self.assertEqual(self.cargo_version(SHOES_BUILD_REVISION="c" * 40), "1.2.3+g" + "c" * 12)
+        self.assertEqual(self.cargo_version(BLAZECORE_BUILD_REVISION="c" * 40), "1.2.3+g" + "c" * 12)
         self.git("checkout", "-q", "--detach", "HEAD~1")
         revision = self.git("rev-parse", "HEAD")
         self.assertEqual(self.cargo_version(), f"1.2.3+g{revision[:12]}")

@@ -112,7 +112,7 @@ pub(super) async fn proxy_delivery() -> io::Result<()> {
     let mut proxy = tokio::process::Command::new("ip")
         .args(["netns", "exec", "peer"])
         .arg(std::env::current_exe()?)
-        .env("SHOES_MANAGED_PROCESS_CONFIG", path)
+        .env("BLAZECORE_MANAGED_PROCESS_CONFIG", path)
         .args(KERNEL_TEST_ARGS)
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -249,7 +249,7 @@ async fn ownership() -> io::Result<()> {
     let retained = session.ingress().unwrap();
     run(
         "ip",
-        &["link", "set", "shoes0", "alias", "externally-changed"],
+        &["link", "set", "blazecore0", "alias", "externally-changed"],
     )?;
     assert!(
         session
@@ -262,7 +262,13 @@ async fn ownership() -> io::Result<()> {
     quiescent_capture_rejected(&session).await?;
     run(
         "ip",
-        &["link", "set", "shoes0", "alias", &session.record.alias()],
+        &[
+            "link",
+            "set",
+            "blazecore0",
+            "alias",
+            &session.record.alias(),
+        ],
     )?;
     session.close().await?;
     drop(retained);
@@ -343,7 +349,7 @@ async fn noncapture() -> io::Result<()> {
             "fallback_probe",
             "egress",
             "oifname",
-            "shoes0",
+            "blazecore0",
             "counter",
         ],
     )?;

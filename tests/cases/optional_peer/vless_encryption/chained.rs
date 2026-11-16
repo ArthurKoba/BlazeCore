@@ -16,9 +16,9 @@ async fn tls_and_anytls_consumers_survive_backpressure_and_cancelled_streams() {
                 let decryption = with_padding_gap(decryption);
                 let carrier_port = free_port().await;
                 let carrier = start(
-                    Kind::Shoes,
+                    Kind::BlazeCore,
                     carrier_port,
-                    server_config(Kind::Shoes, carrier_port, &decryption, vision),
+                    server_config(Kind::BlazeCore, carrier_port, &decryption, vision),
                 )
                 .await;
                 let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -34,10 +34,10 @@ async fn tls_and_anytls_consumers_survive_backpressure_and_cancelled_streams() {
                         "cert":cert.cert.pem(),"key":cert.signing_key.serialize_pem(),"protocol":hop_protocol
                     }}
                 }]);
-                let hop = start(Kind::Shoes, hop_port, hop_config).await;
+                let hop = start(Kind::BlazeCore, hop_port, hop_config).await;
                 let proxy = free_port().await;
                 let mut config =
-                    client_config(Kind::Shoes, proxy, carrier_port, &encryption, vision);
+                    client_config(Kind::BlazeCore, proxy, carrier_port, &encryption, vision);
                 let vless_hop = config[0]["rules"][0]["client_chain"].take();
                 let hop_client_protocol = if anytls {
                     json!({"type":"anytls","password":"test-password"})
@@ -48,7 +48,7 @@ async fn tls_and_anytls_consumers_survive_backpressure_and_cancelled_streams() {
                     "address":format!("127.0.0.1:{hop_port}"),
                     "protocol":{"type":"tls","sni_hostname":"localhost","verify":false,"protocol":hop_client_protocol}
                 }]);
-                let client = start(Kind::Shoes, proxy, config).await;
+                let client = start(Kind::BlazeCore, proxy, config).await;
                 let (target, _, mut target_task) = echo().await;
                 let result = timeout(Duration::from_secs(30), async {
                     // Keep one stream alive while abandoning a different stream with unread data.

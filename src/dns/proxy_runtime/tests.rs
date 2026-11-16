@@ -155,7 +155,7 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
   client_chains:
     - chain:
         - name: unavailable
-          bind_interface: shoes-missing
+          bind_interface: blazecore-missing
           protocol: {type: direct}
     - chain:
         - name: usable
@@ -248,7 +248,7 @@ fn test_quic_binder_available() {
 }
 
 fn run_quic_test_in_child(name: &str) -> bool {
-    if std::env::var("SHOES_DNS_QUIC_TEST_CHILD").as_deref() == Ok(name) {
+    if std::env::var("BLAZECORE_DNS_QUIC_TEST_CHILD").as_deref() == Ok(name) {
         crate::resources::configure(crate::config::GlobalLimits {
             quic_memory_bytes: Some(16 << 20),
             ..Default::default()
@@ -256,9 +256,9 @@ fn run_quic_test_in_child(name: &str) -> bool {
         .unwrap();
         return false;
     }
-    shoes_test_support::isolated::run_isolated(
+    blazecore_test_support::isolated::run_isolated(
         &format!("dns::proxy_runtime::tests::{name}"),
-        "SHOES_DNS_QUIC_TEST_CHILD",
+        "BLAZECORE_DNS_QUIC_TEST_CHILD",
         name,
     );
     true

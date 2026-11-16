@@ -133,9 +133,9 @@ mod tests {
 
     #[test]
     fn publication_updates_existing_providers_and_preserves_ownership() {
-        const CHILD: &str = "SHOES_CLOCK_TEST_CHILD";
+        const CHILD: &str = "BLAZECORE_CLOCK_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "clock::tests::publication_updates_existing_providers_and_preserves_ownership",
                 CHILD,
                 "1",

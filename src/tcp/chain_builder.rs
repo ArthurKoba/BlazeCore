@@ -204,7 +204,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn socket_initialization_failure_is_returned() {
-        let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: '127.0.0.1:443'\ntransport: quic\nbind_interface: shoes-missing-interface\nprotocol: {type: socks}\n").unwrap();
+        let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: '127.0.0.1:443'\ntransport: quic\nbind_interface: blazecore-missing-interface\nprotocol: {type: socks}\n").unwrap();
         let result = try_build_client_proxy_chain(
             OneOrSome::One(ResolvedClientHop::Single(config)),
             mock_resolver(),

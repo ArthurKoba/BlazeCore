@@ -1,5 +1,5 @@
 use super::*;
-use shoes_test_support::{
+use blazecore_test_support::{
     socks5::Socks5UdpAssociation, test_servers::start_udp_echo_server_with_suffix,
 };
 
@@ -36,8 +36,8 @@ fn mask_protocol(protocol: &mut Value, masks: &[Value]) {
 
 fn masked(kind: Kind, mut config: Value, server: bool, case: &Case) -> Value {
     match kind {
-        Kind::Shoes => {
-            mask_protocol(shoes_protocol_mut(&mut config, server), &case.masks);
+        Kind::BlazeCore => {
+            mask_protocol(blazecore_protocol_mut(&mut config, server), &case.masks);
         }
         Kind::Xray => {
             let stream = &mut xray_endpoint_mut(&mut config, server)["streamSettings"];
@@ -50,12 +50,12 @@ fn masked(kind: Kind, mut config: Value, server: bool, case: &Case) -> Value {
                 .rev()
                 .map(|options| {
                     let mut settings = options.clone();
-                    for (shoes, xray) in [
+                    for (blazecore, xray) in [
                         ("custom_tables", "customTables"),
                         ("padding_min", "paddingMin"),
                         ("padding_max", "paddingMax"),
                     ] {
-                        if let Some(value) = settings.as_object_mut().unwrap().remove(shoes) {
+                        if let Some(value) = settings.as_object_mut().unwrap().remove(blazecore) {
                             settings[xray] = value;
                         }
                     }
@@ -70,8 +70,8 @@ fn masked(kind: Kind, mut config: Value, server: bool, case: &Case) -> Value {
 }
 
 fn legacy_vision(kind: Kind, config: &mut Value, server: bool, transport: Transport) {
-    if kind == Kind::Shoes {
-        let outer = shoes_protocol_mut(config, server);
+    if kind == Kind::BlazeCore {
+        let outer = blazecore_protocol_mut(config, server);
         let target = if !server {
             outer
         } else if matches!(transport, Transport::Tls) {
@@ -241,13 +241,13 @@ async fn run(case: Case) {
         }
     }
     if case.vision {
-        let shoes = if server_kind == Kind::Shoes {
+        let blazecore = if server_kind == Kind::BlazeCore {
             &server
         } else {
             &client
         };
         assert!(
-            shoes.logs().contains("Switching to direct copy mode"),
+            blazecore.logs().contains("Switching to direct copy mode"),
             "{}",
             pair_logs(&client, &server)
         );
@@ -259,24 +259,28 @@ async fn run(case: Case) {
 }
 
 #[tokio::test]
-async fn shoes_tcp_outer_stacking() {
+async fn blazecore_tcp_outer_stacking() {
     for transport in [
         Transport::Raw,
         Transport::Tls,
         Transport::Websocket,
         Transport::Reality,
     ] {
-        let mut case = Case::new(Kind::Shoes, false, transport);
+        let mut case = Case::new(Kind::BlazeCore, false, transport);
         case.masks.push(json!({"password":"distinct inner mapping","custom_tables":["xpxvvpvv","vxpvxvvp"],"padding_min":100}));
         run(case).await;
     }
 }
 
 #[tokio::test]
-async fn shoes_xhttp_masked_carriers() {
+async fn blazecore_xhttp_masked_carriers() {
     for version in ["plain", "h1", "h2c", "h2", "reality"] {
         for mode in ["packet-up", "stream-up", "stream-one"] {
-            let mut case = Case::new(Kind::Shoes, false, Transport::XhttpMode { version, mode });
+            let mut case = Case::new(
+                Kind::BlazeCore,
+                false,
+                Transport::XhttpMode { version, mode },
+            );
             case.masks.push(json!({"password":"distinct carrier mapping","custom_tables":["","vxpvxvvp"],"padding_min":100}));
             run(case).await;
         }
@@ -338,7 +342,7 @@ async fn xray_tcp_carriers_and_native_encryption() {
 #[tokio::test]
 async fn vision_direct_cannot_bypass_the_mask() {
     for (peer, peer_client) in [
-        (Kind::Shoes, false),
+        (Kind::BlazeCore, false),
         (Kind::Xray, false),
         (Kind::Xray, true),
     ] {
@@ -360,7 +364,7 @@ async fn vision_direct_cannot_bypass_the_mask() {
 async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
     let prefix_port = free_port().await;
     let prefix = start(
-        Kind::Shoes,
+        Kind::BlazeCore,
         prefix_port,
         json!([{
             "address":format!("0.0.0.0:{prefix_port}"),"protocol":{"type":"socks"}
@@ -374,23 +378,23 @@ async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
     let mut pool = Vec::new();
     for (index, xhttp) in [false, true].into_iter().enumerate() {
         let server_port = free_port().await;
-        let mut server = server_config(Kind::Shoes, server_port, "none", false);
-        let mut client = client_config(Kind::Shoes, client_port, server_port, "none", false);
+        let mut server = server_config(Kind::BlazeCore, server_port, "none", false);
+        let mut client = client_config(Kind::BlazeCore, client_port, server_port, "none", false);
         if xhttp {
             for (config, is_server) in [(&mut server, true), (&mut client, false)] {
-                let protocol = shoes_protocol_mut(config, is_server);
+                let protocol = blazecore_protocol_mut(config, is_server);
                 let inner = protocol.take();
                 *protocol = json!({"type":"xhttp","http_version":"h2","mode":"stream-one",
                     "path":"/pooled", "protocol":inner});
             }
         } else {
-            shoes_protocol_mut(&mut client, false)["h2mux"] =
+            blazecore_protocol_mut(&mut client, false)["h2mux"] =
                 json!({"max_connections":1,"min_streams":8,"padding":true});
         }
         let masks = [json!({"password":format!("pool-{index}"),"ascii":"ascii","padding_min":100})];
-        mask_protocol(shoes_protocol_mut(&mut server, true), &masks);
-        mask_protocol(shoes_protocol_mut(&mut client, false), &masks);
-        peers.push(start(Kind::Shoes, server_port, server).await);
+        mask_protocol(blazecore_protocol_mut(&mut server, true), &masks);
+        mask_protocol(blazecore_protocol_mut(&mut client, false), &masks);
+        peers.push(start(Kind::BlazeCore, server_port, server).await);
         let (tap_port, captures, task) = tap(server_port).await;
         let mut hop = client[0]["rules"][0]["client_chain"].take();
         hop["address"] = json!(format!("127.0.0.1:{tap_port}"));
@@ -398,7 +402,7 @@ async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
         taps.push((captures, task));
     }
     let client = start(
-        Kind::Shoes,
+        Kind::BlazeCore,
         client_port,
         json!([{
             "address":format!("0.0.0.0:{client_port}"), "protocol":{"type":"socks"},
@@ -450,31 +454,31 @@ async fn anytls_separate_tasks_preserve_full_duplex_under_backpressure() {
         let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
         let server_port = free_port().await;
         let client_port = free_port().await;
-        let mut server = server_config(Kind::Shoes, server_port, "none", false);
-        *shoes_protocol_mut(&mut server, true) = json!({"type":"anytls",
+        let mut server = server_config(Kind::BlazeCore, server_port, "none", false);
+        *blazecore_protocol_mut(&mut server, true) = json!({"type":"anytls",
             "users":[{"name":"test","password":"anytls-secret"}]});
-        let mut client = client_config(Kind::Shoes, client_port, server_port, "none", false);
-        *shoes_protocol_mut(&mut client, false) =
+        let mut client = client_config(Kind::BlazeCore, client_port, server_port, "none", false);
+        *blazecore_protocol_mut(&mut client, false) =
             json!({"type":"anytls","password":"anytls-secret"});
-        let mut case = Case::new(Kind::Shoes, false, transport);
+        let mut case = Case::new(Kind::BlazeCore, false, transport);
         case.masks[0]["padding_min"] = json!(100);
         let server = start(
-            Kind::Shoes,
+            Kind::BlazeCore,
             server_port,
             masked(
-                Kind::Shoes,
-                wrap(Kind::Shoes, server, true, transport, &cert, &key, 0),
+                Kind::BlazeCore,
+                wrap(Kind::BlazeCore, server, true, transport, &cert, &key, 0),
                 true,
                 &case,
             ),
         )
         .await;
         let client = start(
-            Kind::Shoes,
+            Kind::BlazeCore,
             client_port,
             masked(
-                Kind::Shoes,
-                wrap(Kind::Shoes, client, false, transport, &cert, &key, 0),
+                Kind::BlazeCore,
+                wrap(Kind::BlazeCore, client, false, transport, &cert, &key, 0),
                 false,
                 &case,
             ),

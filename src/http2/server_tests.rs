@@ -658,9 +658,9 @@ fn connect_authority_and_method_validation() {
 
 #[tokio::test]
 async fn admission_permits_are_released_on_reset_and_owner_drop() {
-    const CHILD: &str = "SHOES_HTTP2_ADMISSION_TEST_CHILD";
+    const CHILD: &str = "BLAZECORE_HTTP2_ADMISSION_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "http2::server::tests::admission_permits_are_released_on_reset_and_owner_drop",
             CHILD,
             "1",

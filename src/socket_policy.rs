@@ -3,6 +3,11 @@ use std::sync::Arc;
 
 use crate::resolver::Resolver;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{SocketPolicy, socket_index};
+
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Policy {
@@ -70,7 +75,9 @@ pub(crate) fn bootstrap() -> Option<Arc<dyn Resolver>> {
         .read()
         .as_ref()
         .map(|policy| policy.bootstrap.clone());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return windows::bootstrap();
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -80,7 +87,9 @@ pub(crate) fn bootstrap_endpoints() -> Option<Vec<std::net::SocketAddr>> {
         .read()
         .as_ref()
         .map(|policy| policy.bootstrap_endpoints.clone());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return windows::bootstrap_endpoints();
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -127,6 +136,8 @@ pub(crate) fn check_dns_endpoint(address: std::net::IpAddr) -> io::Result<()> {
             ));
         }
     }
+    #[cfg(windows)]
+    windows::check_dns_endpoint(address)?;
     let _ = address;
     Ok(())
 }
@@ -144,6 +155,8 @@ pub(crate) fn check_outbound_address(address: std::net::IpAddr) -> io::Result<()
             "managed TUN subnet cannot be an outbound target",
         ));
     }
+    #[cfg(windows)]
+    windows::check_outbound_address(address)?;
     let _ = address;
     Ok(())
 }
@@ -213,7 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_resolution_never_falls_back_to_native_and_policy_is_process_scoped() {
-        const CHILD: &str = "SHOES_SOCKET_POLICY_TEST";
+        const CHILD: &str = "BLAZECORE_SOCKET_POLICY_TEST";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "socket_policy::tests::managed_resolution_never_falls_back_to_native_and_policy_is_process_scoped", "--nocapture"])

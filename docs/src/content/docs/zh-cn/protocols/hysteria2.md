@@ -1,6 +1,6 @@
 ---
 title: "Hysteria2"
-description: "shoes hysteria2 配置。"
+description: "blazecore hysteria2 配置。"
 ---
 
 **完整示例：** [hysteria2.yaml](/zh-cn/examples/hysteria2/)。在部署之前调整地址和机密。
@@ -39,7 +39,7 @@ TCP 流和 UDP 关联共享经过身份验证的连接。连接替换永远不�
 
 拥塞控制是自适应的（Quinn 的默认 CUBIC），未知的接收带宽被通告为零。没有进行残酷的固定带宽协商； `up_mbps`、`down_mbps` 和 0-RTT 选项被拒绝。
 
-可选的 `obfs: {type: salamander, password: your-obfs-password}` 使用 Salamander 混淆包装 QUIC 数据报（至少四个密码字节）。对等方必须使用相同的设置。它为每个线路数据报添加了 8 个字节；因此，最小路径 UDP 有效负载为 1208 字节。 shoes' Hysteria2 服务器尚未实现此选项。
+可选的 `obfs: {type: salamander, password: your-obfs-password}` 使用 Salamander 混淆包装 QUIC 数据报（至少四个密码字节）。对等方必须使用相同的设置。它为每个线路数据报添加了 8 个字节；因此，最小路径 UDP 有效负载为 1208 字节。 blazecore' Hysteria2 服务器尚未实现此选项。
 
 可选端口跳跃使用专用的连接拥有的端点：
 

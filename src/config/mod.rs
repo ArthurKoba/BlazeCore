@@ -11,7 +11,7 @@
 //! - [`load_configs`]: Load config files from disk
 //! - [`convert_cert_paths`]: Convert PEM file paths to inline data
 //! - [`create_server_configs`]: Validate and create final server configs
-//! - [`singbox::convert_singbox_config`]: Convert sing-box configs to shoes format
+//! - [`singbox::convert_singbox_config`]: Convert sing-box configs to blazecore format
 
 pub(crate) mod client_visit;
 mod compiler;
@@ -31,7 +31,7 @@ pub(crate) mod test_support;
 mod tests;
 mod types;
 mod validate;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod wireguard_devices;
 
 #[cfg(unix)]
@@ -57,7 +57,7 @@ fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, serde_yaml::Error>
         type Value = Vec<Config>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a sequence of Shoes configuration entries")
+            formatter.write_str("a sequence of BlazeCore configuration entries")
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -136,7 +136,19 @@ pub(crate) async fn compile_configs_with_memory(
     configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,
 ) -> std::io::Result<ValidatedConfigs> {
-    blocking_compile(move || validate::create_server_configs_with_memory(configs, memory)).await
+    blocking_compile(move || validate::create_server_configs_with_memory(configs, memory, false))
+        .await
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(test, unix, feature = "ffi")
+))]
+pub(crate) async fn compile_configs_with_attached_tun(
+    configs: Vec<Config>,
+) -> std::io::Result<ValidatedConfigs> {
+    blocking_compile(move || validate::create_server_configs_with_memory(configs, None, true)).await
 }
 
 pub(crate) async fn blocking_compile<T: Send + 'static>(

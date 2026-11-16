@@ -2,13 +2,13 @@ use std::{net::SocketAddr, time::Duration};
 
 use aws_lc_rs::signature::{self, KeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::json;
-use shoes_test_support::{
+use blazecore_test_support::{
     socks5::Socks5UdpAssociation,
-    test_fixture::{generate_reality_keypair, start_shoes_server},
+    test_fixture::{generate_reality_keypair, start_blazecore_server},
     test_servers::{start_tcp_stream_echo_server, start_udp_echo_server_with_suffix},
     xray,
 };
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[path = "xhttp_fixture.rs"]
@@ -44,7 +44,7 @@ async fn exchange(
 
 async fn matrix_peer(
     peer: Peer,
-    shoes_client: bool,
+    blazecore_client: bool,
     protocol: &str,
     versions: &[&str],
 ) -> fixture::Result {
@@ -60,9 +60,11 @@ async fn matrix_peer(
             if mode == "auto" && !matches!(version, "reality" | "h2") {
                 continue;
             }
-            eprintln!("XHTTP {peer:?}, shoes_client={shoes_client}, {version} {mode} {protocol}");
+            eprintln!(
+                "XHTTP {peer:?}, blazecore_client={blazecore_client}, {version} {mode} {protocol}"
+            );
             let pair = fixture
-                .start(peer, shoes_client, protocol, version, mode)
+                .start(peer, blazecore_client, protocol, version, mode)
                 .await?;
             tokio::time::timeout(Duration::from_secs(30), async {
                 let (mut first, mut second) = tokio::try_join!(
@@ -80,7 +82,7 @@ async fn matrix_peer(
                 }
                 drop(next);
                 if peer == Peer::Xray
-                    && !shoes_client
+                    && !blazecore_client
                     && protocol == "vless"
                     && version == "plain"
                     && mode == "packet-up"
@@ -98,7 +100,7 @@ async fn matrix_peer(
                 if protocol == "vless" {
                     let udp = Socks5UdpAssociation::connect("127.0.0.1", pair.socks.port()).await?;
                     let large = payload(
-                        if peer == Peer::Shoes {
+                        if peer == Peer::BlazeCore {
                             40 * 1024
                         } else {
                             7 * 1024
@@ -123,7 +125,7 @@ async fn matrix_peer(
             })
             .await
             .map_err(|error| {
-                format!("{peer:?}, shoes_client={shoes_client}, {version} {mode}: {error}")
+                format!("{peer:?}, blazecore_client={blazecore_client}, {version} {mode}: {error}")
             })??;
         }
     }
@@ -131,9 +133,9 @@ async fn matrix_peer(
 }
 
 #[tokio::test]
-async fn shoes_to_shoes_modes_and_transports() -> fixture::Result {
+async fn blazecore_to_blazecore_modes_and_transports() -> fixture::Result {
     matrix_peer(
-        Peer::Shoes,
+        Peer::BlazeCore,
         true,
         "vless",
         &["plain", "h2c", "h1", "h2", "h3", "reality"],
@@ -142,7 +144,7 @@ async fn shoes_to_shoes_modes_and_transports() -> fixture::Result {
 }
 
 #[tokio::test]
-async fn shoes_client_mihomo_alpha_server() -> fixture::Result {
+async fn blazecore_client_mihomo_alpha_server() -> fixture::Result {
     matrix_peer(
         Peer::Mihomo,
         true,
@@ -153,7 +155,7 @@ async fn shoes_client_mihomo_alpha_server() -> fixture::Result {
 }
 
 #[tokio::test]
-async fn mihomo_alpha_client_shoes_server() -> fixture::Result {
+async fn mihomo_alpha_client_blazecore_server() -> fixture::Result {
     matrix_peer(
         Peer::Mihomo,
         false,
@@ -164,21 +166,21 @@ async fn mihomo_alpha_client_shoes_server() -> fixture::Result {
 }
 
 #[tokio::test]
-async fn shoes_default_http_versions_follow_the_transport() -> fixture::Result {
-    let fixture = Fixture::new(Peer::Shoes).await?;
+async fn blazecore_default_http_versions_follow_the_transport() -> fixture::Result {
+    let fixture = Fixture::new(Peer::BlazeCore).await?;
     let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     for version in ["plain", "h2", "h3"] {
         let pair = fixture
             .start_with_client_patch(
                 fixture::Case {
-                    peer: Peer::Shoes,
-                    shoes_client: true,
+                    peer: Peer::BlazeCore,
+                    blazecore_client: true,
                     protocol: "vless",
                     version,
                     mode: "auto",
                 },
                 |client| {
-                    fixture::shoes_xhttp(client)
+                    fixture::blazecore_xhttp(client)
                         .as_object_mut()
                         .unwrap()
                         .remove("http_version");
@@ -202,8 +204,8 @@ async fn shoes_default_http_versions_follow_the_transport() -> fixture::Result {
 async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fixture::Result {
     let first = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"first").await?;
     let second = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"second").await?;
-    for (peer, shoes_client) in [
-        (Peer::Shoes, true),
+    for (peer, blazecore_client) in [
+        (Peer::BlazeCore, true),
         (Peer::Xray, true),
         (Peer::Xray, false),
         (Peer::Mihomo, true),
@@ -213,7 +215,7 @@ async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fi
         // Force fragmentation without exceeding the peers' UDP socket buffers.
         fixture.post_bytes = 1024;
         let pair = fixture
-            .start(peer, shoes_client, "vless", "h2", "packet-up")
+            .start(peer, blazecore_client, "vless", "h2", "packet-up")
             .await?;
         tokio::time::timeout(Duration::from_secs(15), async {
             let a = Socks5UdpAssociation::connect("127.0.0.1", pair.socks.port()).await?;
@@ -236,7 +238,7 @@ async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fi
         })
         .await
         .map_err(|error| {
-            format!("UDP fragmentation {peer:?}, shoes_client={shoes_client}: {error}")
+            format!("UDP fragmentation {peer:?}, blazecore_client={blazecore_client}: {error}")
         })??;
     }
     Ok(())
@@ -249,10 +251,10 @@ async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Resul
         start_udp_echo_server_with_suffix("0.0.0.0", echo.local_addr().port(), b"chain").await?;
     let target = ([127, 0, 0, 1], udp.local_addr().port()).into();
     for (peer, suffix) in [
-        (Peer::Shoes, false),
+        (Peer::BlazeCore, false),
         (Peer::Xray, false),
         (Peer::Mihomo, false),
-        (Peer::Shoes, true),
+        (Peer::BlazeCore, true),
     ] {
         let fixture = Fixture::new(peer).await?;
         let hop = port();
@@ -262,7 +264,7 @@ async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Resul
         } else {
             json!({"type":"socks"})
         };
-        let extra = start_shoes_server(&serde_yaml::to_string(&json!([
+        let extra = start_blazecore_server(&serde_yaml::to_string(&json!([
             {"address":format!("0.0.0.0:{hop}"),"protocol":hop_protocol},
             {"address":format!("0.0.0.0:{readiness}"),"protocol":{"type":"socks"}}
         ]))?)?;
@@ -271,7 +273,7 @@ async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Resul
             .start_with_client_patch(
                 fixture::Case {
                     peer,
-                    shoes_client: true,
+                    blazecore_client: true,
                     protocol: "vless",
                     version: if suffix { "h3" } else { "h2" },
                     mode: "packet-up",
@@ -337,13 +339,13 @@ async fn pause_with_exchange(
     Ok(completed)
 }
 
-async fn pressure(peer: Peer, shoes_client: bool, version: &str) -> fixture::Result {
-    pressure_with_limits(peer, shoes_client, version, true).await
+async fn pressure(peer: Peer, blazecore_client: bool, version: &str) -> fixture::Result {
+    pressure_with_limits(peer, blazecore_client, version, true).await
 }
 
 async fn pressure_with_limits(
     peer: Peer,
-    shoes_client: bool,
+    blazecore_client: bool,
     version: &str,
     tight: bool,
 ) -> fixture::Result {
@@ -354,7 +356,7 @@ async fn pressure_with_limits(
     // Small byte budgets force backpressure while retaining the default request-count limits.
     fixture.pressure = tight;
     let pair = fixture
-        .start(peer, shoes_client, "vless", version, "packet-up")
+        .start(peer, blazecore_client, "vless", version, "packet-up")
         .await?;
     let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     let echo_address = ([127, 0, 0, 1], echo.local_addr().port()).into();
@@ -409,7 +411,7 @@ async fn pressure_with_limits(
                 uploaded.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
             ),
-            "{peer:?}, shoes_client={shoes_client}, {version}: stalled upload was entirely buffered or failed after {upload_pause:?}"
+            "{peer:?}, blazecore_client={blazecore_client}, {version}: stalled upload was entirely buffered or failed after {upload_pause:?}"
         );
         resume.notify_one();
         if !completed {
@@ -449,7 +451,7 @@ async fn pressure_with_limits(
         let source_result = tasks.try_join_next();
         assert!(
             source_result.is_none(),
-            "{peer:?}, shoes_client={shoes_client}, {version}: stalled download completed after {download_pause:?}: {source_result:?}"
+            "{peer:?}, blazecore_client={blazecore_client}, {version}: stalled download completed after {download_pause:?}: {source_result:?}"
         );
         let mut rest = vec![0; download_size - 1];
         tokio::try_join!(download.read_exact(&mut rest), async {
@@ -479,24 +481,24 @@ async fn pressure_with_limits(
     })
     .await
     .map_err(|error| {
-        format!("pressure: {peer:?}, shoes_client={shoes_client}, {version}: {error}")
+        format!("pressure: {peer:?}, blazecore_client={blazecore_client}, {version}: {error}")
     })??;
     Ok(())
 }
 
 #[tokio::test]
-async fn shoes_backpressure_cancellation_and_churn() -> fixture::Result {
+async fn blazecore_backpressure_cancellation_and_churn() -> fixture::Result {
     for version in ["h2", "h3"] {
-        pressure(Peer::Shoes, true, version).await?;
+        pressure(Peer::BlazeCore, true, version).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn xray_backpressure_cancellation_and_churn() -> fixture::Result {
-    for shoes_client in [true, false] {
+    for blazecore_client in [true, false] {
         for version in ["h2", "h3"] {
-            pressure(Peer::Xray, shoes_client, version).await?;
+            pressure(Peer::Xray, blazecore_client, version).await?;
         }
     }
     Ok(())
@@ -507,7 +509,7 @@ async fn xray_h2_packet_inactivity_bounds_permanent_stalls() -> fixture::Result 
     let mut fixture = Fixture::new(Peer::Xray).await?;
     fixture.server_packet_timeout_secs = Some(2);
     let pair = fixture.start_with_client_patch(fixture::Case {
-        peer: Peer::Xray, shoes_client: false, protocol: "vless", version: "h2", mode: "packet-up",
+        peer: Peer::Xray, blazecore_client: false, protocol: "vless", version: "h2", mode: "packet-up",
     }, |config| {
         config["outbounds"][0]["streamSettings"]["xhttpSettings"]["extra"]["scMinPostsIntervalMs"] = json!(30);
     }).await?;
@@ -574,7 +576,7 @@ async fn xray_stalled_upload(version: &str, request_limit: Option<usize>) -> fix
     let mut fixture = Fixture::new(Peer::Xray).await?;
     fixture.server_request_limit = request_limit;
     let pair = fixture.start_with_client_patch(fixture::Case {
-            peer: Peer::Xray, shoes_client: false, protocol: "vless", version, mode: "packet-up",
+            peer: Peer::Xray, blazecore_client: false, protocol: "vless", version, mode: "packet-up",
         }, |config| {
             config["outbounds"][0]["streamSettings"]["xhttpSettings"]["extra"]["scMinPostsIntervalMs"] = json!(30);
         }).await?;
@@ -686,7 +688,7 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
             .collect()
     }
     let directions = std::env::var("XHTTP_BENCH_DIRECTIONS")
-        .unwrap_or_else(|_| "xray-xray,xray-shoes,shoes-xray".into());
+        .unwrap_or_else(|_| "xray-xray,xray-blazecore,blazecore-xray".into());
     for rtt in values("XHTTP_BENCH_RTT_MS", "0,150") {
         for pause in values("XHTTP_BENCH_PAUSE_SECS", "0") {
             for post in values("XHTTP_BENCH_POST_BYTES", "32768,1000000") {
@@ -695,7 +697,7 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
                         for direction in directions.split(',') {
                             assert!(matches!(
                                 direction,
-                                "xray-xray" | "xray-shoes" | "shoes-xray"
+                                "xray-xray" | "xray-blazecore" | "blazecore-xray"
                             ));
                             let mut fixture = Fixture::new(Peer::Xray).await?;
                             fixture.post_bytes = post as usize;
@@ -711,7 +713,7 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
                                 fixture
                                     .start(
                                         Peer::Xray,
-                                        direction == "shoes-xray",
+                                        direction == "blazecore-xray",
                                         "vless",
                                         "h2",
                                         "packet-up",
@@ -825,7 +827,7 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
                                 json!({
                                     "direction":direction,"rtt_ms":rtt,"pause_secs":pause,
                                     "post_bytes":post,"server_request_cap":cap,"sessions":sessions,
-                                "shoes_window_override":fixture.h2_window_bytes,
+                                "blazecore_window_override":fixture.h2_window_bytes,
                                     "seconds":elapsed,"duplex_mib_per_sec":32.0 * sessions as f64 / elapsed,
                                     "peer_peak_rss_kib":peak_rss.load(std::sync::atomic::Ordering::Relaxed),
                                     "success":matches!(&result, Ok(Ok(())))
@@ -843,8 +845,8 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
 
 #[tokio::test]
 async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
-    for (peer, shoes_client) in [
-        (Peer::Shoes, true),
+    for (peer, blazecore_client) in [
+        (Peer::BlazeCore, true),
         (Peer::Xray, true),
         (Peer::Xray, false),
         (Peer::Mihomo, true),
@@ -858,15 +860,15 @@ async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
                 .start_with_client_patch(
                     fixture::Case {
                         peer,
-                        shoes_client,
+                        blazecore_client,
                         protocol: "vless",
                         version: "h2",
                         mode,
                     },
                     |client| {
                         let wrong = json!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-                        if shoes_client {
-                            fixture::shoes_xhttp(client)["protocol"]["user_id"] = wrong;
+                        if blazecore_client {
+                            fixture::blazecore_xhttp(client)["protocol"]["user_id"] = wrong;
                         } else if peer == Peer::Xray {
                             client["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] =
                                 wrong;
@@ -877,18 +879,18 @@ async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
                 )
                 .await?;
             assert_rejected(pair.socks, target).await.map_err(|error| {
-                format!("{peer:?}, shoes_client={shoes_client}, {mode}: {error}")
+                format!("{peer:?}, blazecore_client={blazecore_client}, {mode}: {error}")
             })?;
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), destination.accept())
                     .await
                     .is_err(),
-                "{peer:?}, shoes_client={shoes_client}, {mode}: rejected request dialed the target"
+                "{peer:?}, blazecore_client={blazecore_client}, {mode}: rejected request dialed the target"
             );
             drop(pair);
             let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
             let good = fixture
-                .start(peer, shoes_client, "vless", "h2", mode)
+                .start(peer, blazecore_client, "vless", "h2", mode)
                 .await?;
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -923,7 +925,7 @@ async fn client_matching_headers(peer: Peer) -> fixture::Result {
         fixture.start_with_client_patch(
             fixture::Case {
                 peer,
-                shoes_client: false,
+                blazecore_client: false,
                 protocol: "vless",
                 version,
                 mode,
@@ -977,8 +979,8 @@ async fn client_matching_headers(peer: Peer) -> fixture::Result {
 }
 
 #[tokio::test]
-async fn shoes_client_xray_server_all_modes_and_versions() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn blazecore_client_xray_server_all_modes_and_versions()
+-> Result<(), Box<dyn std::error::Error>> {
     matrix_peer(
         Peer::Xray,
         true,
@@ -989,8 +991,8 @@ async fn shoes_client_xray_server_all_modes_and_versions() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
-async fn xray_client_shoes_server_all_modes_and_versions() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn xray_client_blazecore_server_all_modes_and_versions()
+-> Result<(), Box<dyn std::error::Error>> {
     matrix_peer(
         Peer::Xray,
         false,
@@ -1019,7 +1021,7 @@ async fn trojan_transport_independence() -> Result<(), Box<dyn std::error::Error
 }
 
 #[tokio::test]
-async fn shoes_reality_client_and_udp_through_a_tcp_prefix()
+async fn blazecore_reality_client_and_udp_through_a_tcp_prefix()
 -> Result<(), Box<dyn std::error::Error>> {
     let echo_port = port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
@@ -1086,7 +1088,7 @@ async fn shoes_reality_client_and_udp_through_a_tcp_prefix()
                         "sni_hostname":"localhost","protocol":xhttp}}
                 ]]}]}
         ]);
-        let _server = start_shoes_server(&serde_yaml::to_string(&config)?)?;
+        let _server = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
         let address: SocketAddr = ([127, 0, 0, 1], socks).into();
         xray::wait_socks(address).await?;
         let connected =
@@ -1136,7 +1138,7 @@ async fn xray_packet_upload_survives_a_slow_consumer() -> Result<(), Box<dyn std
     });
     let remote = port();
     let socks_port = port();
-    let _shoes = start_shoes_server(&serde_yaml::to_string(&json!([
+    let _blazecore = start_blazecore_server(&serde_yaml::to_string(&json!([
         {"address":format!("0.0.0.0:{remote}"),"protocol":{"type":"xhttp","path":"/slow",
             "protocol":{"type":"vless","user_id":UUID}}}
     ]))?)?;
@@ -1216,7 +1218,7 @@ async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
             }
         }
     }
-    let _server = start_shoes_server(&serde_yaml::to_string(&configs)?)?;
+    let _server = start_blazecore_server(&serde_yaml::to_string(&configs)?)?;
     for (version, client_group, server_group, socks) in cases {
         let address = ([127, 0, 0, 1], socks).into();
         xray::wait_socks(address).await?;
@@ -1242,6 +1244,6 @@ async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
 }
 
 #[tokio::test]
-async fn shoes_client_xray_reality_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn blazecore_client_xray_reality_server() -> Result<(), Box<dyn std::error::Error>> {
     matrix_peer(Peer::Xray, true, "vless", &["reality"]).await
 }

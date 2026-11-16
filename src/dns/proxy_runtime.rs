@@ -150,16 +150,17 @@ impl RuntimeProvider for ProxyRuntimeProvider {
     fn bind_udp(
         &self,
         local_addr: SocketAddr,
-        _server_addr: SocketAddr,
+        server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
         let chain_group = self.chain_group.clone();
 
         Box::pin(async move {
             let bind_interface = chain_group.select_bind_interface()?;
-            let socket = crate::socket_util::new_outbound_socket2_udp_socket(
+            let socket = crate::socket_util::new_outbound_socket2_udp_socket_for(
                 local_addr.is_ipv6(),
                 bind_interface,
                 Some(local_addr),
+                Some(server_addr),
             )?;
             tokio::net::UdpSocket::from_std(socket.into())
         })
@@ -184,14 +185,15 @@ impl QuicSocketBinder for ProxyQuicBinder {
     fn bind_quic(
         &self,
         local_addr: SocketAddr,
-        _server_addr: SocketAddr,
+        server_addr: SocketAddr,
     ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, io::Error> {
         let memory = crate::resources::try_quic_memory(self.memory_bytes)
             .ok_or_else(|| crate::resources::quic_memory_exhausted(self.memory_bytes))?;
-        let socket = crate::socket_util::new_outbound_socket2_udp_socket(
+        let socket = crate::socket_util::new_outbound_socket2_udp_socket_for(
             local_addr.is_ipv6(),
             self.chain_group.select_bind_interface()?,
             Some(local_addr),
+            Some(server_addr),
         )?;
         crate::socket_util::set_udp_socket_buffers(
             socket2::SockRef::from(&socket),

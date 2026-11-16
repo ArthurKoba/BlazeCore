@@ -1,106 +1,17 @@
-//! UDP Handler for direct packet processing.
-//!
-//! This module handles UDP packets directly without going through smoltcp,
-//! since UDP is stateless and doesn't benefit from smoltcp's TCP state machine.
-//!
-//! We use smoltcp's wire types for parsing and etherparse for building packets.
+//! Parsing and construction of IPv4 and IPv6 UDP packets.
 
-use std::{
-    io,
-    net::SocketAddr,
-    ops::Range,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::{io, net::SocketAddr, ops::Range};
 
 use etherparse::PacketBuilder;
-use futures::{Stream, ready};
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket};
-use tokio::sync::mpsc::{Receiver, Sender};
 
 use super::packet::PacketBuffer;
-use super::wake::Wake;
 
-/// UDP message: (payload, local_addr, remote_addr)
-pub type UdpMessage = (PacketBuffer, SocketAddr, SocketAddr);
-
-/// UDP handler for reading/writing UDP packets from/to TUN.
-pub struct UdpHandler {
-    /// Receiver for UDP packets from TUN
-    from_tun_rx: Receiver<PacketBuffer>,
-    /// Sender for UDP packets to TUN
-    to_tun_tx: Sender<PacketBuffer>,
-    wake: Wake,
-}
-
-impl UdpHandler {
-    /// Create a new UDP handler.
-    pub fn new(
-        from_tun_rx: Receiver<PacketBuffer>,
-        to_tun_tx: Sender<PacketBuffer>,
-        wake: Wake,
-    ) -> Self {
-        Self {
-            from_tun_rx,
-            to_tun_tx,
-            wake,
-        }
-    }
-
-    /// Split into read and write halves.
-    pub fn split(self) -> (UdpReader, UdpWriter) {
-        (
-            UdpReader {
-                from_tun_rx: self.from_tun_rx,
-            },
-            UdpWriter {
-                to_tun_tx: self.to_tun_tx,
-                wake: self.wake,
-            },
-        )
-    }
-}
-
-/// Read half for receiving UDP packets.
-pub struct UdpReader {
-    from_tun_rx: Receiver<PacketBuffer>,
-}
-
-/// Write half for sending UDP packets.
-pub struct UdpWriter {
-    to_tun_tx: Sender<PacketBuffer>,
-    wake: Wake,
-}
-
-impl UdpWriter {
-    /// Applies bounded backpressure until the stack thread accepts the packet.
-    pub async fn send(&self, message: UdpMessage) -> io::Result<()> {
-        let (payload, src_addr, dst_addr) = message;
-        let packet = build_udp_packet(&payload, src_addr, dst_addr)?;
-        self.to_tun_tx
-            .send(packet)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"))?;
-        self.wake.notify();
-        Ok(())
-    }
-}
-
-impl Stream for UdpReader {
-    type Item = UdpMessage;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        while let Some(packet) = ready!(self.from_tun_rx.poll_recv(cx)) {
-            if let Some(message) = parse_udp_packet(packet) {
-                return Poll::Ready(Some(message));
-            }
-        }
-        Poll::Ready(None)
-    }
-}
+/// UDP payload with source and destination addresses in wire order.
+pub(crate) type UdpMessage = (PacketBuffer, SocketAddr, SocketAddr);
 
 /// Parse a raw IP packet containing UDP data.
-fn parse_udp_packet(mut packet: PacketBuffer) -> Option<UdpMessage> {
+pub(crate) fn parse_udp_packet(mut packet: PacketBuffer) -> Option<UdpMessage> {
     let (range, src, dst) = match packet.first()? >> 4 {
         4 => parse_ipv4_udp(&packet),
         6 => parse_ipv6_udp(&packet),
@@ -188,7 +99,7 @@ fn parse_ipv6_udp(packet: &[u8]) -> Option<(Range<usize>, SocketAddr, SocketAddr
 }
 
 /// Build a raw IP packet containing UDP data.
-pub fn build_udp_packet(
+pub(crate) fn build_udp_packet(
     payload: &[u8],
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
@@ -263,43 +174,6 @@ mod tests {
     }
 
     #[test]
-    fn reader_skips_invalid_packets_before_pending_delivery_and_eof() {
-        let (sender, from_tun_rx) = tokio::sync::mpsc::channel(2);
-        let mut reader = UdpReader { from_tun_rx };
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-
-        sender
-            .try_send(PacketBuffer::copy_from_slice(&[0]))
-            .unwrap();
-        assert!(Pin::new(&mut reader).poll_next(&mut cx).is_pending());
-
-        let src = "192.0.2.1:1234".parse().unwrap();
-        let dst = "198.51.100.1:53".parse().unwrap();
-        sender
-            .try_send(PacketBuffer::copy_from_slice(&[0]))
-            .unwrap();
-        sender
-            .try_send(build_udp_packet(b"payload", src, dst).unwrap())
-            .unwrap();
-        let Poll::Ready(Some((payload, actual_src, actual_dst))) =
-            Pin::new(&mut reader).poll_next(&mut cx)
-        else {
-            panic!("queued UDP packet was not delivered");
-        };
-        assert_eq!(&*payload, b"payload");
-        assert_eq!((actual_src, actual_dst), (src, dst));
-
-        sender
-            .try_send(PacketBuffer::copy_from_slice(&[0]))
-            .unwrap();
-        drop(sender);
-        assert!(matches!(
-            Pin::new(&mut reader).poll_next(&mut cx),
-            Poll::Ready(None)
-        ));
-    }
-
-    #[test]
     fn payload_ranges_preserve_ipv4_options_and_ignore_padding() {
         let src = "192.0.2.1:1234".parse().unwrap();
         let dst = "198.51.100.1:53".parse().unwrap();
@@ -342,61 +216,6 @@ mod tests {
             UdpPacket::new_unchecked(&mut packet[20..]).set_len(length);
             assert!(parse_udp_packet(packet).is_none());
         }
-    }
-
-    #[tokio::test]
-    async fn only_successful_response_enqueues_notify_the_stack() {
-        use std::os::{fd::AsRawFd, unix::net::UnixStream};
-        use std::time::Duration;
-        use tokio::sync::mpsc;
-
-        let (_peer, tun) = UnixStream::pair().unwrap();
-        let (wake, mut receiver) = Wake::new().unwrap();
-        let (_, input) = mpsc::channel(1);
-        let (output, mut queued) = mpsc::channel(1);
-        let (_, writer) = UdpHandler::new(input, output, wake).split();
-        let message = || {
-            (
-                PacketBuffer::copy_from_slice(b"reply"),
-                "1.1.1.1:53".parse().unwrap(),
-                "10.0.0.2:1000".parse().unwrap(),
-            )
-        };
-        writer.send(message()).await.unwrap();
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
-        receiver.drain().unwrap();
-        let send = writer.send(message());
-        tokio::pin!(send);
-        assert!(futures::poll!(&mut send).is_pending());
-        assert_eq!(queued.len(), 1);
-        assert!(
-            !receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
-        queued.recv().await.unwrap();
-        send.await.unwrap();
-        assert_eq!(queued.len(), 1);
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
-        receiver.drain().unwrap();
-        let send = writer.send(message());
-        tokio::pin!(send);
-        assert!(futures::poll!(&mut send).is_pending());
-        drop(queued);
-        assert_eq!(send.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        assert!(
-            !receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
     }
 
     #[test]

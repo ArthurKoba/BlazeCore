@@ -1,24 +1,24 @@
 ---
 title: "使用技巧"
-description: "shoes提示配置。"
+description: "blazecore提示配置。"
 ---
 
 ### 生成密钥
 
 **Reality 密钥对：**
 ```bash
-shoes generate-reality-keypair
+blazecore generate-reality-keypair
 ```
 
 **可选的 Reality 后量子身份验证密钥：**
 ```bash
-shoes generate-reality-mldsa65-keypair
+blazecore generate-reality-mldsa65-keypair
 ```
 在服务器上保留`mldsa65_seed`；仅向客户端分发 `mldsa65_verify`。
 
 **Shadowsocks 2022 密码：**
 ```bash
-shoes generate-shadowsocks-2022-password 2022-blake3-aes-256-gcm
+blazecore generate-shadowsocks-2022-password 2022-blake3-aes-256-gcm
 ```
 
 **UUID：**

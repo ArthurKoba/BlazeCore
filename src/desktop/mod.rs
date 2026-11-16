@@ -1,8 +1,10 @@
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
-pub(crate) const MANAGED_STATE_DIRECTORY: &str = "/run/shoes";
+pub(crate) const MANAGED_STATE_DIRECTORY: &str = "/run/blazecore";
 
 use std::io;
 
@@ -10,6 +12,8 @@ use std::io;
 pub(crate) struct NetworkSession {
     #[cfg(target_os = "linux")]
     session: Option<linux::Session>,
+    #[cfg(windows)]
+    session: Option<windows::Session>,
     #[cfg(test)]
     test_events: Option<(
         tokio::sync::mpsc::Receiver<()>,
@@ -29,6 +33,14 @@ impl NetworkSession {
                 });
             }
         }
+        #[cfg(windows)]
+        if let Some(session) = windows::Session::prepare(configs).await? {
+            return Ok(Self {
+                session: Some(session),
+                #[cfg(test)]
+                test_events: None,
+            });
+        }
         let _ = configs;
         Ok(Self::default())
     }
@@ -45,6 +57,17 @@ impl NetworkSession {
             }
             _ => {}
         }
+        #[cfg(windows)]
+        match &self.session {
+            Some(session) => return session.validate(configs),
+            None if windows::Session::validate_config(configs)? => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "enabling managed TUN requires a restart",
+                ));
+            }
+            _ => {}
+        }
         let _ = configs;
         Ok(())
     }
@@ -54,8 +77,13 @@ impl NetworkSession {
         self.session.as_ref().and_then(linux::Session::ingress)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn windows_device(&self) -> Option<crate::tun::WindowsPacketIo> {
+        self.session.as_ref().and_then(windows::Session::device)
+    }
+
     pub(crate) async fn prepare_network(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(session) = &mut self.session {
             session.prepare_network().await?;
         }
@@ -63,7 +91,7 @@ impl NetworkSession {
     }
 
     pub(crate) async fn activate(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(session) = &mut self.session {
             session.activate().await?;
         }
@@ -76,7 +104,7 @@ impl NetworkSession {
             changes.recv().await.unwrap();
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(session) = &mut self.session {
             return session.changed().await;
         }
@@ -89,7 +117,7 @@ impl NetworkSession {
             reconciled.send(()).await.unwrap();
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(session) = &mut self.session {
             session.reconcile().await?;
         }
@@ -108,7 +136,7 @@ impl NetworkSession {
     }
 
     pub(crate) async fn deactivate(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(session) = &mut self.session {
             session.deactivate().await?;
         }
@@ -116,7 +144,7 @@ impl NetworkSession {
     }
 
     pub(crate) async fn close(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(session) = &mut self.session {
             session.close().await?;
         }
@@ -132,14 +160,17 @@ pub(crate) fn validate_config(configs: &[crate::config::ResolvedConfig]) -> io::
     {
         linux::Spec::from_resolved_configs(configs)?;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    windows::Session::validate_config(configs)?;
+    #[cfg(not(any(target_os = "linux", windows)))]
     for config in configs {
-        if let crate::config::ResolvedConfig::TunServer(tun) = config
-            && tun.has_managed_options()
-        {
+        let crate::config::ResolvedConfig::TunServer(tun) = config else {
+            continue;
+        };
+        if tun.has_managed_options() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "managed TUN is currently supported only on Linux",
+                "managed TUN is currently supported on Linux and Windows",
             ));
         }
     }

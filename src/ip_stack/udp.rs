@@ -128,7 +128,7 @@ impl AsyncWriteMessage for UdpConnection {
             return Poll::Ready(Ok(()));
         };
         let packet =
-            crate::tun::udp_handler::build_udp_packet(data, control.local, control.remote)?;
+            crate::ip_stack::udp_packet::build_udp_packet(data, control.local, control.remote)?;
         control.outgoing.push_back(Datagram {
             packet: packet.into_payload(true),
             _permit: permit,

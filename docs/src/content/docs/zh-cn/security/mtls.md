@@ -1,6 +1,6 @@
 ---
 title: "mTLS（相互 TLS）"
-description: "shoes mtls（互为tls）配置。"
+description: "blazecore mtls（互为tls）配置。"
 ---
 
 需要客户端证书进行身份验证：

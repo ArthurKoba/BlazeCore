@@ -59,7 +59,7 @@ and controller probes do not inherit this setting. See
 
 ## NTP
 
-Optional application-local clock correction, useful when shoes cannot change the
+Optional application-local clock correction, useful when blazecore cannot change the
 host clock. Omit `ntp` or set it to `null` to disable it. Providing the object opts
 in; there is no `enabled` field. Disabled instances send no NTP requests.
 
@@ -78,7 +78,7 @@ in; there is no `enabled` field. Disabled instances send no NTP requests.
 | `timeout_secs` | 5 | Integer seconds, 1-30 |
 
 The application clock is **system time + the last measured signed offset**.
-NTP measurements always use uncorrected system time. shoes never writes the OS
+NTP measurements always use uncorrected system time. blazecore never writes the OS
 clock or requires permission to set it. REALITY, VMess, Shadowsocks 2022, and
 rustls certificate validation (including TLS-based DNS and QUIC) use the corrected
 clock. Logs and other protocols retain their existing clocks. Certificate-source
@@ -97,7 +97,7 @@ stratum-zero responses, such as `INIT` or `STEP`, are discarded without stopping
 address failover or periodic retries. Only plain 48-byte NTP replies are accepted;
 extensions and authentication trailers are not supported.
 
-Traffic goes directly through shoes' protected/policy-aware UDP sockets, not
+Traffic goes directly through blazecore' protected/policy-aware UDP sockets, not
 proxy chains. Hostnames use native DNS, or managed-TUN bootstrap DNS, independently
 of `default_dns`. Active/retained fake-IP ranges, protected TUN endpoints, and
 managed TUN subnets cannot be NTP destinations. Prefer an IP literal on embedded

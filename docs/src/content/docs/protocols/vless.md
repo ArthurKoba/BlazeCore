@@ -1,6 +1,6 @@
 ---
 title: "VLESS"
-description: shoes vless configuration.
+description: blazecore vless configuration.
 ---
 
 **Complete example:** [vless_over_tls.yaml](/examples/vless_over_tls/). Adapt addresses and secrets before deployment.

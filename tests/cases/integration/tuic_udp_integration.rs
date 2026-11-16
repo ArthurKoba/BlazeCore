@@ -2,22 +2,22 @@
 ///
 /// Test Architecture:
 /// ==================
-/// These tests verify that shoes correctly implements UDP relay over TUIC v5 QUIC.
+/// These tests verify that blazecore correctly implements UDP relay over TUIC v5 QUIC.
 ///
 /// Test Chain:
-/// UDP Client -> sing-box SOCKS5 (UDP ASSOCIATE) -> TUIC client -> shoes TUIC server -> UDP echo server
+/// UDP Client -> sing-box SOCKS5 (UDP ASSOCIATE) -> TUIC client -> blazecore TUIC server -> UDP echo server
 ///
 /// Key Protocol Points:
 /// 1. Client establishes SOCKS5 UDP ASSOCIATE with sing-box
-/// 2. sing-box forwards UDP packets via TUIC to shoes
-/// 3. shoes TUIC server relays UDP to the target (echo server)
+/// 2. sing-box forwards UDP packets via TUIC to blazecore
+/// 3. blazecore TUIC server relays UDP to the target (echo server)
 /// 4. Response flows back through the same path
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::certs::generate_test_cert_files;
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::{ProcessGuard, start_shoes_server, start_singbox_server};
+use common::test_fixture::{ProcessGuard, start_blazecore_server, start_singbox_server};
 use common::test_servers::start_udp_echo_server;
 
 use std::net::SocketAddr;
@@ -70,19 +70,19 @@ fn start_singbox_tuic_socks_client(
 // TUIC UDP RELAY TESTS
 
 /// Test basic UDP relay through TUIC
-/// Chain: UDP client -> sing-box SOCKS5 -> TUIC -> shoes TUIC server -> UDP echo
+/// Chain: UDP client -> sing-box SOCKS5 -> TUIC -> blazecore TUIC server -> UDP echo
 #[tokio::test]
 async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
     let password = "test_tuic_udp_password";
 
     eprintln!(
-        "[TEST] TUIC UDP relay: shoes={}:{}, socks={}:{}, echo={}:{}",
-        shoes_ip, shoes_port, socks_ip, socks_port, echo_ip, echo_port
+        "[TEST] TUIC UDP relay: blazecore={}:{}, socks={}:{}, echo={}:{}",
+        blazecore_ip, blazecore_port, socks_ip, socks_port, echo_ip, echo_port
     );
 
     // Start UDP echo server
@@ -91,8 +91,8 @@ async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + S
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes TUIC server
-    let shoes_config = format!(
+    // Start blazecore TUIC server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -107,18 +107,23 @@ async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + S
     uuid: "{}"
     password: "{}"
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         TEST_UUID,
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) =
-        start_singbox_tuic_socks_client(&socks_ip, socks_port, &shoes_ip, shoes_port, password)?;
+    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
+    )?;
 
     // Wait for servers to start
     port_helper.wait_for_all_ports().await?;
@@ -151,7 +156,7 @@ async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + S
 async fn test_tuic_udp_relay_multiple_packets()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
@@ -165,8 +170,8 @@ async fn test_tuic_udp_relay_multiple_packets()
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes TUIC server
-    let shoes_config = format!(
+    // Start blazecore TUIC server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -181,18 +186,23 @@ async fn test_tuic_udp_relay_multiple_packets()
     uuid: "{}"
     password: "{}"
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         TEST_UUID,
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) =
-        start_singbox_tuic_socks_client(&socks_ip, socks_port, &shoes_ip, shoes_port, password)?;
+    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
+    )?;
 
     // Wait for servers to start
     port_helper.wait_for_all_ports().await?;
@@ -222,7 +232,7 @@ async fn test_tuic_udp_relay_multiple_packets()
 async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
@@ -236,8 +246,8 @@ async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::E
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes TUIC server
-    let shoes_config = format!(
+    // Start blazecore TUIC server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -252,18 +262,23 @@ async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::E
     uuid: "{}"
     password: "{}"
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         TEST_UUID,
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) =
-        start_singbox_tuic_socks_client(&socks_ip, socks_port, &shoes_ip, shoes_port, password)?;
+    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
+    )?;
 
     // Wait for servers to start
     port_helper.wait_for_all_ports().await?;
@@ -303,7 +318,7 @@ async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::E
 async fn test_tuic_udp_relay_multi_destination()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip1, echo_port1) = port_helper.get_port();
     let (echo_ip2, echo_port2) = port_helper.get_port();
@@ -319,8 +334,8 @@ async fn test_tuic_udp_relay_multi_destination()
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes TUIC server
-    let shoes_config = format!(
+    // Start blazecore TUIC server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -335,18 +350,23 @@ async fn test_tuic_udp_relay_multi_destination()
     uuid: "{}"
     password: "{}"
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         TEST_UUID,
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) =
-        start_singbox_tuic_socks_client(&socks_ip, socks_port, &shoes_ip, shoes_port, password)?;
+    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
+    )?;
 
     // Wait for servers to start
     port_helper.wait_for_all_ports().await?;

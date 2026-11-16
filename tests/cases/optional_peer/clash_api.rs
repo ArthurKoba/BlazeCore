@@ -4,10 +4,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use blazecore_test_support::process::ProcessGuard;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
-use shoes_test_support::process::ProcessGuard;
 use tokio_util::task::AbortOnDropHandle;
 
 const SECRET: &str = "controller-differential-test";
@@ -86,15 +86,15 @@ async fn ready(address: SocketAddr, process: &mut ProcessGuard) {
     .unwrap();
 }
 
-async fn start_shoes(path: &Path) -> ProcessGuard {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+async fn start_blazecore(path: &Path) -> ProcessGuard {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["-t", "1", "--no-reload"])
         .arg(path)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
-    let process = ProcessGuard::new(child, "Clash API Shoes");
+    let process = ProcessGuard::new(child, "Clash API BlazeCore");
     let (ready, started) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut ready = Some(ready);
@@ -111,8 +111,8 @@ async fn start_shoes(path: &Path) -> ProcessGuard {
     });
     tokio::time::timeout(Duration::from_secs(10), started)
         .await
-        .expect("Shoes forwarding activation timed out")
-        .expect("Shoes exited before forwarding activation");
+        .expect("BlazeCore forwarding activation timed out")
+        .expect("BlazeCore exited before forwarding activation");
     process
 }
 
@@ -146,7 +146,7 @@ async fn forwarding_ready(socks: SocketAddr, target: SocketAddr, process: &mut P
             );
             let attempt = tokio::time::timeout(Duration::from_secs(1), async {
                 let mut stream =
-                    shoes_test_support::wireguard::connect(socks.port(), target).await?;
+                    blazecore_test_support::wireguard::connect(socks.port(), target).await?;
                 stream.write_all(b"ready").await?;
                 let mut reply = [0; 5];
                 stream.read_exact(&mut reply).await?;
@@ -165,18 +165,18 @@ async fn forwarding_ready(socks: SocketAddr, target: SocketAddr, process: &mut P
 
 #[tokio::test]
 async fn clash_api_pinned_mihomo_contract() {
-    let binary = std::env::var_os("SHOES_TEST_MIHOMO_BIN").expect(
-        "set SHOES_TEST_MIHOMO_BIN to Mihomo built at 94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f",
+    let binary = std::env::var_os("BLAZECORE_TEST_MIHOMO_BIN").expect(
+        "set BLAZECORE_TEST_MIHOMO_BIN to Mihomo built at 94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f",
     );
     let directory = tempfile::tempdir().unwrap();
-    let shoes = address();
+    let blazecore = address();
     let mihomo = address();
-    let shoes_config = directory.path().join("shoes.yaml");
+    let blazecore_config = directory.path().join("blazecore.yaml");
     let mihomo_config = directory.path().join("mihomo.yaml");
     std::fs::write(
-        &shoes_config,
+        &blazecore_config,
         serde_yaml::to_string(&json!([
-            {"clash_api_address":format!("0.0.0.0:{}", shoes.port()), "secret":SECRET},
+            {"clash_api_address":format!("0.0.0.0:{}", blazecore.port()), "secret":SECRET},
             {"client_group":"outbound", "type":"selector", "client_chains":["direct"]}
         ]))
         .unwrap(),
@@ -193,7 +193,7 @@ async fn clash_api_pinned_mihomo_contract() {
         .unwrap(),
     )
     .unwrap();
-    let mut shoes_process = start_shoes(&shoes_config).await;
+    let mut blazecore_process = start_blazecore(&blazecore_config).await;
     let mut mihomo_process = ProcessGuard::new(
         Command::new(binary)
             .arg("-d")
@@ -205,7 +205,7 @@ async fn clash_api_pinned_mihomo_contract() {
             .unwrap(),
         "pinned Mihomo",
     );
-    ready(shoes, &mut shoes_process).await;
+    ready(blazecore, &mut blazecore_process).await;
     ready(mihomo, &mut mihomo_process).await;
     proxy_ready(mihomo, "outbound").await;
     for (method, path, body, auth, status) in [
@@ -235,9 +235,9 @@ async fn clash_api_pinned_mihomo_contract() {
         ("DELETE", "/connections/missing", Value::Null, true, 204),
         ("DELETE", "/connections", Value::Null, true, 204),
     ] {
-        let ours = request(shoes, method, path, body.clone(), auth).await;
+        let ours = request(blazecore, method, path, body.clone(), auth).await;
         let reference = request(mihomo, method, path, body, auth).await;
-        assert_eq!(ours.0, status, "Shoes {path}: {ours:?}");
+        assert_eq!(ours.0, status, "BlazeCore {path}: {ours:?}");
         assert_eq!(reference.0, status, "Mihomo {path}: {reference:?}");
         if status >= 400 {
             assert!(ours.1["message"].is_string(), "{ours:?}");
@@ -246,7 +246,7 @@ async fn clash_api_pinned_mihomo_contract() {
             assert_eq!(ours.1, reference.1);
         }
     }
-    for backend in [shoes, mihomo] {
+    for backend in [blazecore, mihomo] {
         let (status, proxies) = request(backend, "GET", "/proxies", Value::Null, true).await;
         assert_eq!(status, 200);
         assert!(proxies["proxies"].is_object());
@@ -257,13 +257,13 @@ async fn clash_api_pinned_mihomo_contract() {
             let (status, providers) = request(backend, "GET", path, Value::Null, true).await;
             assert_eq!(status, 200);
             assert!(providers["providers"].is_object());
-            // Mihomo synthesizes Compatible providers; Shoes has no managed providers.
-            if backend == shoes || path == "/providers/rules" {
+            // Mihomo synthesizes Compatible providers; BlazeCore has no managed providers.
+            if backend == blazecore || path == "/providers/rules" {
                 assert_eq!(providers, json!({"providers":{}}));
             }
         }
         let (_, connections) = request(backend, "GET", "/connections", Value::Null, true).await;
-        // The pinned Go backend encodes an empty slice as null; Shoes always emits an array.
+        // The pinned Go backend encodes an empty slice as null; BlazeCore always emits an array.
         assert!(
             connections["connections"].is_array()
                 || (backend == mihomo && connections["connections"].is_null())
@@ -275,20 +275,21 @@ async fn clash_api_pinned_mihomo_contract() {
 
 #[tokio::test]
 async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
-    use shoes_test_support::socks5::Socks5UdpAssociation;
+    use blazecore_test_support::socks5::Socks5UdpAssociation;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let binary = std::env::var_os("SHOES_TEST_MIHOMO_BIN")
-        .expect("set SHOES_TEST_MIHOMO_BIN to pinned Mihomo");
+    let binary = std::env::var_os("BLAZECORE_TEST_MIHOMO_BIN")
+        .expect("set BLAZECORE_TEST_MIHOMO_BIN to pinned Mihomo");
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let tcp = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+    let tcp = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
-    let readiness = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
-        .await
-        .unwrap();
+    let readiness =
+        blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+            .await
+            .unwrap();
     let readiness_target = SocketAddr::from(([127, 0, 0, 1], readiness.local_addr().port()));
     let udp =
-        shoes_test_support::test_servers::start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
+        blazecore_test_support::test_servers::start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
             .await
             .unwrap();
     let tcp_target = SocketAddr::from(([127, 0, 0, 1], tcp.local_addr().port()));
@@ -299,21 +300,21 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
         let remote = address();
         let socks = address();
         let mihomo_api = address();
-        let shoes_path = directory.path().join("shoes.yaml");
+        let blazecore_path = directory.path().join("blazecore.yaml");
         let mihomo_path = directory.path().join("mihomo.yaml");
         let mut server = json!({"type":protocol, "password":"quic-test-password"});
         let mut proxy = json!({"name":"quic-out", "type":protocol, "server":"127.0.0.1", "port":remote.port(), "password":"quic-test-password", "sni":"localhost", "skip-cert-verify":true, "alpn":["h3"], "udp":true});
         if protocol == "tuic" {
-            server["uuid"] = json!(shoes_test_support::test_fixture::TEST_UUID);
-            proxy["uuid"] = json!(shoes_test_support::test_fixture::TEST_UUID);
+            server["uuid"] = json!(blazecore_test_support::test_fixture::TEST_UUID);
+            proxy["uuid"] = json!(blazecore_test_support::test_fixture::TEST_UUID);
             proxy["congestion-controller"] = json!("bbr");
         }
-        std::fs::write(&shoes_path, serde_yaml::to_string(&json!([
+        std::fs::write(&blazecore_path, serde_yaml::to_string(&json!([
             {"clash_api_address":format!("0.0.0.0:{}", controller.port()), "secret":SECRET},
             {"name":protocol, "address":format!("0.0.0.0:{}", remote.port()), "transport":"quic", "quic_settings":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":["h3"], "num_endpoints":1}, "protocol":server, "rules":"allow-all-direct"}
         ])).unwrap()).unwrap();
         std::fs::write(&mihomo_path, serde_yaml::to_string(&json!({"external-controller":format!("0.0.0.0:{}",mihomo_api.port()), "secret":SECRET, "socks-port":socks.port(), "allow-lan":true, "bind-address":"*", "log-level":"error", "proxies":[proxy], "rules":[format!("AND,((NETWORK,TCP),(DST-PORT,{})),DIRECT",readiness_target.port()),"MATCH,quic-out"]})).unwrap()).unwrap();
-        let mut shoes = start_shoes(&shoes_path).await;
+        let mut blazecore = start_blazecore(&blazecore_path).await;
         let mut client = ProcessGuard::new(
             Command::new(&binary)
                 .arg("-d")
@@ -325,7 +326,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
                 .unwrap(),
             "Mihomo QUIC client",
         );
-        ready(controller, &mut shoes).await;
+        ready(controller, &mut blazecore).await;
         ready(socks, &mut client).await;
         ready(mihomo_api, &mut client).await;
         proxy_ready(mihomo_api, "quic-out").await;
@@ -335,7 +336,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
         for _ in 0..2 {
             let mut stream = tokio::time::timeout(
                 Duration::from_secs(10),
-                shoes_test_support::wireguard::connect(socks.port(), tcp_target),
+                blazecore_test_support::wireguard::connect(socks.port(), tcp_target),
             )
             .await
             .unwrap()

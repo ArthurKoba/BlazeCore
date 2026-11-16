@@ -160,7 +160,7 @@ impl PacketStack {
         };
         let worker_counts = counts.clone();
         let thread = thread::Builder::new()
-            .name("shoes-wireguard-stack".into())
+            .name("blazecore-wireguard-stack".into())
             .spawn(move || {
                 struct Stop(Arc<AtomicBool>);
                 impl Drop for Stop {

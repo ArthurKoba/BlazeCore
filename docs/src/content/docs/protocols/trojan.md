@@ -1,6 +1,6 @@
 ---
 title: "Trojan"
-description: shoes trojan configuration.
+description: blazecore trojan configuration.
 ---
 
 **Complete example:** [trojan_basic.yaml](/examples/trojan_basic/). Adapt addresses and secrets before deployment.

@@ -1,8 +1,10 @@
 //! VLESS integration tests using sing-box as a peer.
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 // Import shared test infrastructure
-use common::test_fixture::{ProxyTestFixture, TEST_UUID, start_shoes_server, start_singbox_server};
+use common::test_fixture::{
+    ProxyTestFixture, TEST_UUID, start_blazecore_server, start_singbox_server,
+};
 
 use std::path::Path;
 
@@ -29,7 +31,7 @@ async fn fixed_target_udp_preserves_empty_reply_and_keeps_connection_open()
     let config = format!(
         "- address: '0.0.0.0:{proxy_port}'\n  protocol:\n    type: vless\n    user_id: '{TEST_UUID}'\n    udp_enabled: true\n"
     );
-    let (_process, _config) = start_shoes_server(&config)?;
+    let (_process, _config) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
     timeout(Duration::from_secs(5), async {
         let stream = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
@@ -53,74 +55,74 @@ async fn fixed_target_udp_preserves_empty_reply_and_keeps_connection_open()
 }
 
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_server() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes VLESS+Vision server -> local HTTPS
+async fn test_blazecore_vless_tls_vision_server() -> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> sing-box HTTP proxy -> blazecore VLESS+Vision server -> local HTTPS
     ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .test_local_https_tls13(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_client() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> shoes HTTP proxy (with Vision client) -> sing-box Vision server -> local HTTPS
+async fn test_blazecore_vless_tls_vision_client() -> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> blazecore HTTP proxy (with Vision client) -> sing-box Vision server -> local HTTPS
     ProxyTestFixture::new()
-        .with_shoes_vision_client()
+        .with_blazecore_vision_client()
         .with_singbox_vision_server()
         .test_local_https_tls13(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_vless_server() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes VLESS server -> local hostname
+async fn test_blazecore_vless_server() -> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> sing-box HTTP proxy -> blazecore VLESS server -> local hostname
     ProxyTestFixture::new()
         .with_singbox_vless_client()
-        .with_shoes_vless_server()
+        .with_blazecore_vless_server()
         .test_local_http_hostname(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_vless_client() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> shoes HTTP proxy (with VLESS client) -> sing-box VLESS server -> local hostname
+async fn test_blazecore_vless_client() -> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> blazecore HTTP proxy (with VLESS client) -> sing-box VLESS server -> local hostname
     ProxyTestFixture::new()
-        .with_shoes_vless_client()
+        .with_blazecore_vless_client()
         .with_singbox_vless_server()
         .test_local_http_hostname(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_vless_tls_server() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes VLESS+TLS server -> local HTTPS
+async fn test_blazecore_vless_tls_server() -> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> sing-box HTTP proxy -> blazecore VLESS+TLS server -> local HTTPS
     ProxyTestFixture::new()
         .with_singbox_vless_tls_client()
-        .with_shoes_vless_tls_server()
+        .with_blazecore_vless_tls_server()
         .test_local_https_tls13(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_vless_tls_client() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> shoes HTTP proxy (with VLESS+TLS client) -> sing-box VLESS+TLS server -> local HTTPS
+async fn test_blazecore_vless_tls_client() -> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> blazecore HTTP proxy (with VLESS+TLS client) -> sing-box VLESS+TLS server -> local HTTPS
     ProxyTestFixture::new()
-        .with_shoes_vless_tls_client()
+        .with_blazecore_vless_tls_client()
         .with_singbox_vless_tls_server()
         .test_local_https_tls13(1024)
         .await
 }
 
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_server_http_endpoint() -> Result<(), Box<dyn std::error::Error>>
-{
-    // Chain: curl -> sing-box HTTP proxy -> shoes VLESS+Vision server -> local HTTP server
+async fn test_blazecore_vless_tls_vision_server_http_endpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> sing-box HTTP proxy -> blazecore VLESS+Vision server -> local HTTP server
     // Tests Vision End command with HTTP (non-TLS) endpoint
     // Uses local server that properly closes connections after response
     let fixture = ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -132,13 +134,13 @@ async fn test_shoes_vless_tls_vision_server_http_endpoint() -> Result<(), Box<dy
 }
 
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_client_http_endpoint() -> Result<(), Box<dyn std::error::Error>>
-{
-    // Chain: curl -> shoes HTTP proxy (Vision client) -> sing-box Vision server -> local HTTP server
+async fn test_blazecore_vless_tls_vision_client_http_endpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Chain: curl -> blazecore HTTP proxy (Vision client) -> sing-box Vision server -> local HTTP server
     // Tests Vision End command with HTTP (non-TLS) endpoint
     // Uses local server that properly closes connections after response
     let fixture = ProxyTestFixture::new()
-        .with_shoes_vision_client()
+        .with_blazecore_vision_client()
         .with_singbox_vision_server()
         .with_local_http_server()
         .build()
@@ -157,12 +159,13 @@ async fn test_shoes_vless_tls_vision_client_http_endpoint() -> Result<(), Box<dy
 /// Test VISION with small data (1 byte) over local HTTP server
 /// Tests End command behavior with minimal data transfer
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_local_http_small() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes Vision server -> local HTTP server
+async fn test_blazecore_vless_tls_vision_local_http_small() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Chain: curl -> sing-box HTTP proxy -> blazecore Vision server -> local HTTP server
     // Tests Vision End command with small transfer (1 byte)
     let fixture = ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -175,12 +178,13 @@ async fn test_shoes_vless_tls_vision_local_http_small() -> Result<(), Box<dyn st
 /// Test VISION with large data (200KB) over local HTTP server
 /// Tests End command behavior with substantial data transfer beyond 8 packet threshold
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_local_http_large() -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes Vision server -> local HTTP server
+async fn test_blazecore_vless_tls_vision_local_http_large() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Chain: curl -> sing-box HTTP proxy -> blazecore Vision server -> local HTTP server
     // Tests Vision End command with large transfer (200KB)
     let fixture = ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -193,13 +197,13 @@ async fn test_shoes_vless_tls_vision_local_http_large() -> Result<(), Box<dyn st
 /// Test VISION with small data (1 byte) over local HTTPS/TLS 1.3 server
 /// Tests Direct mode behavior with TLS 1.3
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_local_https_tls13_small()
+async fn test_blazecore_vless_tls_vision_local_https_tls13_small()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes Vision server -> local HTTPS/TLS1.3 server
+    // Chain: curl -> sing-box HTTP proxy -> blazecore Vision server -> local HTTPS/TLS1.3 server
     // Tests Vision Direct mode with small transfer (1 byte) over TLS 1.3
     let fixture = ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -212,13 +216,13 @@ async fn test_shoes_vless_tls_vision_local_https_tls13_small()
 /// Test VISION with large data (200KB) over local HTTPS/TLS 1.3 server
 /// Tests Direct mode behavior with substantial data transfer
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_local_https_tls13_large()
+async fn test_blazecore_vless_tls_vision_local_https_tls13_large()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes Vision server -> local HTTPS/TLS1.3 server
+    // Chain: curl -> sing-box HTTP proxy -> blazecore Vision server -> local HTTPS/TLS1.3 server
     // Tests Vision Direct mode with large transfer (200KB) over TLS 1.3
     let fixture = ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -231,13 +235,13 @@ async fn test_shoes_vless_tls_vision_local_https_tls13_large()
 /// Test VISION with small data (1 byte) over local HTTPS/TLS 1.2 server
 /// Tests End mode behavior with TLS 1.2
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_local_https_tls12_small()
+async fn test_blazecore_vless_tls_vision_local_https_tls12_small()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes Vision server -> local HTTPS/TLS1.2 server
+    // Chain: curl -> sing-box HTTP proxy -> blazecore Vision server -> local HTTPS/TLS1.2 server
     // Tests Vision End mode with small transfer (1 byte) over TLS 1.2
     let fixture = ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .with_local_https_tls12_server()
         .build()
         .await?;
@@ -250,13 +254,13 @@ async fn test_shoes_vless_tls_vision_local_https_tls12_small()
 /// Test VISION with large data (200KB) over local HTTPS/TLS 1.2 server
 /// Tests End mode behavior with substantial data transfer
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_local_https_tls12_large()
+async fn test_blazecore_vless_tls_vision_local_https_tls12_large()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Chain: curl -> sing-box HTTP proxy -> shoes Vision server -> local HTTPS/TLS1.2 server
+    // Chain: curl -> sing-box HTTP proxy -> blazecore Vision server -> local HTTPS/TLS1.2 server
     // Tests Vision End mode with large transfer (200KB) over TLS 1.2
     let fixture = ProxyTestFixture::new()
         .with_singbox_vision_client()
-        .with_shoes_vision_server()
+        .with_blazecore_vision_server()
         .with_local_https_tls12_server()
         .build()
         .await?;
@@ -271,7 +275,8 @@ async fn test_shoes_vless_tls_vision_local_https_tls12_large()
 /// Test VISION with small HTTP POST upload (1KB) to local server
 /// Tests write path with minimal data transfer
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_vless_tls_vision_small_http_upload()
+-> Result<(), Box<dyn std::error::Error>> {
     use common::curl::*;
     use common::test_servers::*;
 
@@ -291,8 +296,8 @@ async fn test_shoes_vless_tls_vision_small_http_upload() -> Result<(), Box<dyn s
     // Generate test certificate
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    // shoes VLESS+VISION server
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -351,7 +356,7 @@ async fn test_shoes_vless_tls_vision_small_http_upload() -> Result<(), Box<dyn s
     );
 
     // Start servers
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
     port_helper.wait_for_all_ports().await?;
 
@@ -388,7 +393,8 @@ async fn test_shoes_vless_tls_vision_small_http_upload() -> Result<(), Box<dyn s
 /// Test VISION with large HTTP POST upload (200KB) to local server
 /// Tests write path with substantial data transfer
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_vless_tls_vision_large_http_upload()
+-> Result<(), Box<dyn std::error::Error>> {
     use common::curl::*;
     use common::test_servers::*;
 
@@ -408,8 +414,8 @@ async fn test_shoes_vless_tls_vision_large_http_upload() -> Result<(), Box<dyn s
     // Generate test certificate
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
-    // shoes VLESS+VISION server
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -468,7 +474,7 @@ async fn test_shoes_vless_tls_vision_large_http_upload() -> Result<(), Box<dyn s
     );
 
     // Start servers
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
     port_helper.wait_for_all_ports().await?;
 
@@ -511,7 +517,7 @@ async fn test_shoes_vless_tls_vision_large_http_upload() -> Result<(), Box<dyn s
 /// Test VISION with small HTTPS/TLS 1.3 POST upload (1KB) to local server
 /// Tests write path in Direct mode with TLS 1.3
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_small_https_tls13_upload()
+async fn test_blazecore_vless_tls_vision_small_https_tls13_upload()
 -> Result<(), Box<dyn std::error::Error>> {
     use common::curl::*;
     use common::test_servers::*;
@@ -543,8 +549,8 @@ async fn test_shoes_vless_tls_vision_small_https_tls13_upload()
     // Generate test certificate
     let (cert_temp_path, key_temp_path) = (vless_cert, vless_key);
 
-    // shoes VLESS+VISION server
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -603,7 +609,7 @@ async fn test_shoes_vless_tls_vision_small_https_tls13_upload()
     );
 
     // Start servers
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
     port_helper.wait_for_all_ports().await?;
 
@@ -640,7 +646,7 @@ async fn test_shoes_vless_tls_vision_small_https_tls13_upload()
 /// Test VISION with large HTTPS/TLS 1.3 POST upload (200KB) to local server
 /// Tests write path in Direct mode with substantial data transfer
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_large_https_tls13_upload()
+async fn test_blazecore_vless_tls_vision_large_https_tls13_upload()
 -> Result<(), Box<dyn std::error::Error>> {
     use common::curl::*;
     use common::test_servers::*;
@@ -672,8 +678,8 @@ async fn test_shoes_vless_tls_vision_large_https_tls13_upload()
     // Generate test certificate
     let (cert_temp_path, key_temp_path) = (vless_cert, vless_key);
 
-    // shoes VLESS+VISION server
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -732,7 +738,7 @@ async fn test_shoes_vless_tls_vision_large_https_tls13_upload()
     );
 
     // Start servers
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
     port_helper.wait_for_all_ports().await?;
 
@@ -781,8 +787,8 @@ async fn test_shoes_vless_tls_vision_large_https_tls13_upload()
 ///
 /// Architecture:
 /// sing-box HTTP client
-///   -> shoes VLESS+Vision server #1 (intermediate proxy)
-///      -> shoes VLESS server #2 (non-Vision)
+///   -> blazecore VLESS+Vision server #1 (intermediate proxy)
+///      -> blazecore VLESS server #2 (non-Vision)
 ///         -> local HTTPS/TLS1.3 server
 ///
 /// This test verifies that Vision correctly handles the scenario where:
@@ -793,8 +799,8 @@ async fn test_shoes_vless_tls_vision_large_https_tls13_upload()
 /// Expected behavior: Vision should detect the inner TLS handshake (client → target)
 /// and switch to Direct mode for optimal performance.
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_vless_tls_vision_proxy_chain_to_https()
+-> Result<(), Box<dyn std::error::Error>> {
     use common::test_servers::*;
 
     // Allocate random ports
@@ -823,10 +829,10 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
     )
     .await?;
 
-    // shoes config with TWO VLESS servers:
+    // blazecore config with TWO VLESS servers:
     // 1. Vision VLESS server (intermediate proxy) - this has a client_proxy to #2
     // 2. Non-Vision VLESS server (routes to local HTTPS)
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # Non-Vision VLESS server that proxies to the local HTTPS server
 - address: "{}:{}"
@@ -869,7 +875,7 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
         TEST_UUID
     );
 
-    // sing-box HTTP proxy that connects to shoes Vision VLESS #1
+    // sing-box HTTP proxy that connects to blazecore Vision VLESS #1
     let singbox_config = format!(
         r#"{{
   "log": {{
@@ -906,14 +912,14 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
     );
 
     // Start servers
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
     port_helper.wait_for_all_ports().await?;
 
     // Test HTTPS request through the proxy chain
     eprintln!("[TEST] Testing HTTPS/TLS1.3 request through Vision proxy chain");
     eprintln!(
-        "[TEST] Flow: sing-box → shoes Vision VLESS → shoes non-Vision VLESS → local HTTPS server"
+        "[TEST] Flow: sing-box → blazecore Vision VLESS → blazecore non-Vision VLESS → local HTTPS server"
     );
     eprintln!("[TEST] Expected: Vision should detect inner TLS and switch to Direct mode");
 
@@ -955,27 +961,27 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
 /// sing-box HTTP client
 ///   -> sing-box vless-outer (Vision flow)
 ///      -> sing-box vless-inner (detour target, initiates inner TLS)
-///         -> shoes Vision VLESS server
-///            -> shoes non-Vision VLESS client
+///         -> blazecore Vision VLESS server
+///            -> blazecore non-Vision VLESS client
 ///               -> local HTTPS/TLS1.3 server
 ///
 /// This test demonstrates an important architectural limitation:
-/// 1. sing-box's vless-outer has Vision flow and connects to shoes Vision server
+/// 1. sing-box's vless-outer has Vision flow and connects to blazecore Vision server
 /// 2. sing-box's vless-inner is the detour target that makes the actual HTTPS connection
 /// 3. The inner TLS handshake (vless-inner → HTTPS) is wrapped in VLESS protocol
-/// 4. shoes Vision server never sees the raw inner TLS records
+/// 4. blazecore Vision server never sees the raw inner TLS records
 ///
 /// Expected behavior: Vision will NOT switch to Direct mode in this configuration.
-/// - sing-box's Vision client filters the outer TLS layer (sing-box ↔ shoes)
+/// - sing-box's Vision client filters the outer TLS layer (sing-box ↔ blazecore)
 /// - The inner TLS (to HTTPS server) is encapsulated inside VLESS protocol
-/// - shoes Vision server only sees VLESS protocol data, not raw inner TLS
+/// - blazecore Vision server only sees VLESS protocol data, not raw inner TLS
 /// - After sing-box's filter count expires, it sends END command → TLS mode
 ///
 /// This is correct behavior! Vision is designed to detect TLS at the layer it operates on,
 /// not to unwrap nested protocols. For Direct mode with proxy chaining, the proxy server
-/// itself must initiate the inner TLS connection (see test_shoes_vless_vision_proxy_chain_to_https).
+/// itself must initiate the inner TLS connection (see test_blazecore_vless_vision_proxy_chain_to_https).
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_server_with_singbox_detour_chain()
+async fn test_blazecore_vless_tls_vision_server_with_singbox_detour_chain()
 -> Result<(), Box<dyn std::error::Error>> {
     use common::test_servers::*;
 
@@ -1005,10 +1011,10 @@ async fn test_shoes_vless_tls_vision_server_with_singbox_detour_chain()
     )
     .await?;
 
-    // shoes config with TWO servers:
+    // blazecore config with TWO servers:
     // 1. Non-Vision VLESS server - intermediate proxy to target
     // 2. Vision VLESS server - entry point from sing-box
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # Non-Vision VLESS server (intermediate) - proxies to target
 - address: "{}:{}"
@@ -1042,8 +1048,8 @@ async fn test_shoes_vless_tls_vision_server_with_singbox_detour_chain()
 
     // sing-box config with detour-based chaining:
     // - HTTP inbound
-    // - vless-inner: Non-Vision VLESS to shoes non-Vision server, with detour to vless-outer
-    // - vless-outer: Vision VLESS+TLS to shoes Vision server
+    // - vless-inner: Non-Vision VLESS to blazecore non-Vision server, with detour to vless-outer
+    // - vless-outer: Vision VLESS+TLS to blazecore Vision server
     // - Route final goes to vless-inner
     let singbox_config = format!(
         r#"{{
@@ -1096,14 +1102,14 @@ async fn test_shoes_vless_tls_vision_server_with_singbox_detour_chain()
     );
 
     // Start servers
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
     port_helper.wait_for_all_ports().await?;
 
     // Test HTTPS request through the proxy chain
     eprintln!("[TEST] Testing HTTPS/TLS1.3 request through sing-box detour chain");
     eprintln!(
-        "[TEST] Flow: HTTP client → sing-box Vision VLESS (detour) → sing-box non-Vision VLESS → shoes Vision VLESS → local HTTPS server"
+        "[TEST] Flow: HTTP client → sing-box Vision VLESS (detour) → sing-box non-Vision VLESS → blazecore Vision VLESS → local HTTPS server"
     );
     eprintln!("[TEST] Expected: Vision should detect inner TLS and switch to Direct mode");
 
@@ -1143,12 +1149,12 @@ async fn test_shoes_vless_tls_vision_server_with_singbox_detour_chain()
 /// Tests FuzzyTlsDeframer's ability to skip HTTP CONNECT headers before TLS data
 ///
 /// This test creates a proxy chain with an HTTP proxy as the intermediate:
-/// curl → sing-box (Vision VLESS) → shoes (Vision VLESS) → shoes (HTTP proxy) → target HTTPS server
+/// curl → sing-box (Vision VLESS) → blazecore (Vision VLESS) → blazecore (HTTP proxy) → target HTTPS server
 ///
 /// The inner TLS handshake (client hello to target) gets prefixed with HTTP CONNECT headers
 /// when it passes through the HTTP proxy. FuzzyTlsDeframer should detect and skip these headers.
 #[tokio::test]
-async fn test_shoes_vless_tls_vision_server_with_http_detour_chain()
+async fn test_blazecore_vless_tls_vision_server_with_http_detour_chain()
 -> Result<(), Box<dyn std::error::Error>> {
     use common::test_servers::*;
 
@@ -1178,10 +1184,10 @@ async fn test_shoes_vless_tls_vision_server_with_http_detour_chain()
     )
     .await?;
 
-    // shoes config with TWO servers:
+    // blazecore config with TWO servers:
     // 1. HTTP proxy server - intermediate proxy to target
     // 2. Vision VLESS server - entry point from sing-box
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # HTTP proxy server (intermediate) - proxies to target
 - address: "{}:{}"
@@ -1213,8 +1219,8 @@ async fn test_shoes_vless_tls_vision_server_with_http_detour_chain()
 
     // sing-box config with HTTP proxy detour:
     // - HTTP inbound
-    // - http-inner: HTTP proxy to shoes HTTP server, with detour to vless-outer
-    // - vless-outer: Vision VLESS+TLS to shoes Vision server
+    // - http-inner: HTTP proxy to blazecore HTTP server, with detour to vless-outer
+    // - vless-outer: Vision VLESS+TLS to blazecore Vision server
     // - Route final goes to http-inner
     let singbox_config = format!(
         r#"{{
@@ -1265,14 +1271,14 @@ async fn test_shoes_vless_tls_vision_server_with_http_detour_chain()
     );
 
     // Start servers
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
     port_helper.wait_for_all_ports().await?;
 
     // Test HTTPS request through the proxy chain
     eprintln!("[TEST] Testing HTTPS/TLS1.3 request through HTTP proxy detour chain");
     eprintln!(
-        "[TEST] Flow: curl → sing-box HTTP → sing-box Vision VLESS (detour) → shoes Vision VLESS → shoes HTTP proxy → local HTTPS server"
+        "[TEST] Flow: curl → sing-box HTTP → sing-box Vision VLESS (detour) → blazecore Vision VLESS → blazecore HTTP proxy → local HTTPS server"
     );
     eprintln!("[TEST] Expected: FuzzyTlsDeframer should skip HTTP CONNECT headers before TLS data");
 
@@ -1308,19 +1314,19 @@ async fn test_shoes_vless_tls_vision_server_with_http_detour_chain()
     Ok(())
 }
 
-/// Test shoes VLESS+Vision client connecting to shoes VLESS+Vision server
-/// This tests the complete shoes-to-shoes Vision implementation without sing-box
+/// Test blazecore VLESS+Vision client connecting to blazecore VLESS+Vision server
+/// This tests the complete blazecore-to-blazecore Vision implementation without sing-box
 ///
-/// Flow: curl → shoes HTTP proxy (with Vision client) → shoes Vision server → internet
+/// Flow: curl → blazecore HTTP proxy (with Vision client) → blazecore Vision server → internet
 #[tokio::test]
-async fn test_shoes_tls_vision_client_to_shoes_tls_vision_server()
+async fn test_blazecore_tls_vision_client_to_blazecore_tls_vision_server()
 -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("[TEST] Testing shoes Vision client → shoes Vision server");
-    eprintln!("[TEST] This validates the complete shoes Vision implementation");
+    eprintln!("[TEST] Testing blazecore Vision client → blazecore Vision server");
+    eprintln!("[TEST] This validates the complete blazecore Vision implementation");
 
     ProxyTestFixture::new()
-        .with_shoes_vision_client() // Entry: HTTP proxy that routes through Vision client
-        .with_shoes_vision_server() // Exit: Vision server
+        .with_blazecore_vision_client() // Entry: HTTP proxy that routes through Vision client
+        .with_blazecore_vision_server() // Exit: Vision server
         .test_local_https_tls13(1024)
         .await
 }

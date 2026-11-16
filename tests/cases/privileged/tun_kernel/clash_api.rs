@@ -50,7 +50,7 @@ async fn whole_path_selector_pins_kernel_tcp_and_udp_flows() {
         for ipv6 in [false, true] {
             let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
             let prefix_port = listener.local_addr().unwrap().port();
-            let mut ports = shoes_test_support::port_helper::PortHelper::new();
+            let mut ports = blazecore_test_support::port_helper::PortHelper::new();
             let (_, api_port) = ports.get_localhost_listener_port();
             let (_, socks_port) = ports.get_localhost_listener_port();
             let (_, exit_port) = ports.get_localhost_listener_port();
@@ -97,7 +97,7 @@ async fn whole_path_selector_pins_kernel_tcp_and_udp_flows() {
                     json!({"address":format!("0.0.0.0:{socks_port}"), "protocol":{"type":"socks"}}),
                     json!({"address":format!("0.0.0.0:{exit_port}"), "protocol":protocol}),
                 ]);
-                start_shoes_server_with_sudo(&serde_yaml::to_string(&config).unwrap())
+                start_blazecore_server_with_sudo(&serde_yaml::to_string(&config).unwrap())
             }).await.unwrap();
             let tcp_peer = start_tcp_stream_echo_server(bind, 0).await.unwrap();
             let destination = SocketAddr::new(tun.target, udp_peer.local_addr().port());
@@ -157,7 +157,7 @@ async fn clash_api_tun_counts_payload_and_cancels_destinations_independently() {
     let controller = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
     drop(listener);
     let tun = KernelTun::start_with(false, Some(false), 1500, 32768, |config| {
-        start_shoes_server_with_sudo(&format!(
+        start_blazecore_server_with_sudo(&format!(
             "{config}\n- clash_api_address: '0.0.0.0:{}'\n  secret: tun-controller-test\n",
             controller.port()
         ))

@@ -769,10 +769,10 @@ async fn heterogeneous_group_retries_truncated_udp_over_configured_tcp() {
 
 #[tokio::test]
 async fn dns_bootstrap_uses_live_quic_admission_before_activation() {
-    if std::env::var_os("SHOES_DNS_ADMISSION_TEST_CHILD").is_none() {
-        shoes_test_support::isolated::run_isolated(
+    if std::env::var_os("BLAZECORE_DNS_ADMISSION_TEST_CHILD").is_none() {
+        blazecore_test_support::isolated::run_isolated(
             "dns::builder::tests::dns_bootstrap_uses_live_quic_admission_before_activation",
-            "SHOES_DNS_ADMISSION_TEST_CHILD",
+            "BLAZECORE_DNS_ADMISSION_TEST_CHILD",
             "1",
         );
         return;
@@ -821,10 +821,10 @@ async fn dns_bootstrap_uses_live_quic_admission_before_activation() {
 
 #[tokio::test]
 async fn prepared_dns_chains_use_candidate_quic_windows() {
-    if std::env::var_os("SHOES_DNS_CANDIDATE_TEST_CHILD").is_none() {
-        shoes_test_support::isolated::run_isolated(
+    if std::env::var_os("BLAZECORE_DNS_CANDIDATE_TEST_CHILD").is_none() {
+        blazecore_test_support::isolated::run_isolated(
             "dns::builder::tests::prepared_dns_chains_use_candidate_quic_windows",
-            "SHOES_DNS_CANDIDATE_TEST_CHILD",
+            "BLAZECORE_DNS_CANDIDATE_TEST_CHILD",
             "1",
         );
         return;

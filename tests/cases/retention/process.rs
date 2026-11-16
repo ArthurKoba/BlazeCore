@@ -1,6 +1,6 @@
 use super::*;
-use shoes_test_support::measure::settle;
-use shoes_test_support::test_servers::start_tcp_stream_echo_server;
+use blazecore_test_support::measure::settle;
+use blazecore_test_support::test_servers::start_tcp_stream_echo_server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -23,7 +23,7 @@ fn sample() -> Snapshot {
     let resources = resources::snapshot();
     #[cfg(target_os = "linux")]
     let fds = Some(
-        shoes_test_support::measure::process_usage(std::process::id())
+        blazecore_test_support::measure::process_usage(std::process::id())
             .unwrap()
             .fds,
     );
@@ -44,7 +44,7 @@ async fn restored(label: &str, expected: &Snapshot) {
     let actual = settle(label, CLEANUP, sample, |value| value == expected).await;
     #[cfg(target_os = "linux")]
     let rss = Some(
-        shoes_test_support::measure::process_usage(std::process::id())
+        blazecore_test_support::measure::process_usage(std::process::id())
             .unwrap()
             .rss_kib,
     );
@@ -91,8 +91,8 @@ async fn closed(stream: &mut TcpStream) {
 fn repeated_setup_cancellation_reload_and_owner_drop_restore_resources() {
     // Global budgets and /proc/self/fd cannot be measured alongside other libtests.
     const NAME: &str = "process::retention_tests::repeated_setup_cancellation_reload_and_owner_drop_restore_resources";
-    if std::env::var_os("SHOES_RETENTION_CHILD").is_none() {
-        shoes_test_support::isolated::run_isolated(NAME, "SHOES_RETENTION_CHILD", "1");
+    if std::env::var_os("BLAZECORE_RETENTION_CHILD").is_none() {
+        blazecore_test_support::isolated::run_isolated(NAME, "BLAZECORE_RETENTION_CHILD", "1");
         return;
     }
     tokio::runtime::Builder::new_current_thread()

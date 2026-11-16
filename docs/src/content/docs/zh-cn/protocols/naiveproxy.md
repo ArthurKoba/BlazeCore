@@ -1,6 +1,6 @@
 ---
 title: "NaiveProxy"
-description: "shoes naiveproxy 配置。"
+description: "blazecore naiveproxy 配置。"
 ---
 
 **完整示例：** [naiveproxy.yaml](/zh-cn/examples/naiveproxy/)。在部署之前调整地址和机密。

@@ -18,9 +18,9 @@ thread_local! {
 
 #[test]
 fn prebuilt_acme_tls_configs_track_clock_publication() {
-    const CHILD: &str = "SHOES_ACME_TLS_CLOCK_CHILD";
+    const CHILD: &str = "BLAZECORE_ACME_TLS_CLOCK_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "certificates::acme::tests::prebuilt_acme_tls_configs_track_clock_publication",
             CHILD,
             "1",
@@ -231,7 +231,7 @@ impl Fixture {
         ];
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, "Shoes local ACME fixture");
+            .push(rcgen::DnType::CommonName, "BlazeCore local ACME fixture");
         let issuer =
             rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
                 .unwrap();

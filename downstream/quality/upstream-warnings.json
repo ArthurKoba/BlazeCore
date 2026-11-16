@@ -1,0 +1,2003 @@
+{
+  "schemaVersion": 1,
+  "upstreamCommit": "cce97a2c4c1c3bd0a07807f37a7caf3876c79110",
+  "toolchain": "1.99.1",
+  "observedTarget": "x86_64-pc-windows-msvc",
+  "exceptions": [
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/anytls_client_session.rs",
+      "line": 332,
+      "message": "unused variable: `result`",
+      "sha256": "3851ec7b7f13d4ed4ebb3b22195616f6576bd5a7545bbe528f7926be207e3f37"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/anytls_client_session.rs",
+      "line": 347,
+      "message": "unused variable: `result`",
+      "sha256": "3851ec7b7f13d4ed4ebb3b22195616f6576bd5a7545bbe528f7926be207e3f37"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/anytls_client_session.rs",
+      "line": 428,
+      "message": "unused variable: `m`",
+      "sha256": "3851ec7b7f13d4ed4ebb3b22195616f6576bd5a7545bbe528f7926be207e3f37"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/anytls_client_session.rs",
+      "line": 672,
+      "message": "unused variable: `res`",
+      "sha256": "3851ec7b7f13d4ed4ebb3b22195616f6576bd5a7545bbe528f7926be207e3f37"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/anytls_server_session.rs",
+      "line": 266,
+      "message": "unused variable: `result`",
+      "sha256": "56837895ad9c44831f1b9aa2a712a47a6f65e3d475a8bfffd0840a55b962aecf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/anytls_server_session.rs",
+      "line": 785,
+      "message": "unused variable: `result`",
+      "sha256": "56837895ad9c44831f1b9aa2a712a47a6f65e3d475a8bfffd0840a55b962aecf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/anytls_server_session.rs",
+      "line": 1005,
+      "message": "unused variable: `result`",
+      "sha256": "56837895ad9c44831f1b9aa2a712a47a6f65e3d475a8bfffd0840a55b962aecf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/pool_tests.rs",
+      "line": 1579,
+      "message": "unused variable: `result`",
+      "sha256": "8d38093f42aa118ab981bf051e7d7d7a3ef10e8b10c1a3ac590f54c3981ab5c1"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/pool_tests.rs",
+      "line": 1582,
+      "message": "unused variable: `frame`",
+      "sha256": "8d38093f42aa118ab981bf051e7d7d7a3ef10e8b10c1a3ac590f54c3981ab5c1"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/pool_tests/xhttp.rs",
+      "line": 97,
+      "message": "unused variable: `socket`",
+      "sha256": "fa6c3726a2209afaeb9cae459b156e6cf43ba2508f63293d36947520e6c2aab9"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/pool_tests/xhttp.rs",
+      "line": 109,
+      "message": "unused variable: `result`",
+      "sha256": "fa6c3726a2209afaeb9cae459b156e6cf43ba2508f63293d36947520e6c2aab9"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/pool_tests/xhttp.rs",
+      "line": 126,
+      "message": "unused variable: `socket`",
+      "sha256": "fa6c3726a2209afaeb9cae459b156e6cf43ba2508f63293d36947520e6c2aab9"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/pool_tests/xhttp.rs",
+      "line": 133,
+      "message": "unused variable: `result`",
+      "sha256": "fa6c3726a2209afaeb9cae459b156e6cf43ba2508f63293d36947520e6c2aab9"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/anytls/pool_tests/xhttp.rs",
+      "line": 195,
+      "message": "unused variable: `result`",
+      "sha256": "fa6c3726a2209afaeb9cae459b156e6cf43ba2508f63293d36947520e6c2aab9"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/acme_tests.rs",
+      "line": 281,
+      "message": "unused variable: `accepted`",
+      "sha256": "870b24103de7464dfcab8ed086e2467ad2e100e5d32d20e1ffef85126ed707be"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/acme_tests.rs",
+      "line": 830,
+      "message": "unused variable: `accepted`",
+      "sha256": "870b24103de7464dfcab8ed086e2467ad2e100e5d32d20e1ffef85126ed707be"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/acme_tests.rs",
+      "line": 1395,
+      "message": "unused variable: `result`",
+      "sha256": "870b24103de7464dfcab8ed086e2467ad2e100e5d32d20e1ffef85126ed707be"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/acme.rs",
+      "line": 349,
+      "message": "unused variable: `result`",
+      "sha256": "29c26412b34caa4ecd203238eb40962d221d9208ab38e5b99e040c801e0d88f6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/acme.rs",
+      "line": 350,
+      "message": "unused variable: `result`",
+      "sha256": "29c26412b34caa4ecd203238eb40962d221d9208ab38e5b99e040c801e0d88f6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/acme.rs",
+      "line": 443,
+      "message": "unused variable: `check_owner`",
+      "sha256": "29c26412b34caa4ecd203238eb40962d221d9208ab38e5b99e040c801e0d88f6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/challenge.rs",
+      "line": 78,
+      "message": "unused variable: `result`",
+      "sha256": "66ee771ac72afb8be4149ce0d6e6b30b1e87afe52b72356fcf250b367f096d5b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/certificates/runtime.rs",
+      "line": 262,
+      "message": "unused variable: `result`",
+      "sha256": "46ff4ae2507dd4eac03dca1a0fc6e92ce54c61a40400670b58c89ba3c3c1f81a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/clash_api/listener.rs",
+      "line": 77,
+      "message": "unused variable: `result`",
+      "sha256": "155594ab394ebe9cd1f6481ece85c0d7d86f9403264694505f2ec2bcb77186bf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/clash_api/streams.rs",
+      "line": 320,
+      "message": "unused variable: `data`",
+      "sha256": "c4104332ad867b819ea6cab737c12ee6709d11e151f6138149fc0f1e771fc33a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/clash_api/streams.rs",
+      "line": 328,
+      "message": "unused variable: `received`",
+      "sha256": "c4104332ad867b819ea6cab737c12ee6709d11e151f6138149fc0f1e771fc33a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/clash_api/streams.rs",
+      "line": 364,
+      "message": "unused variable: `data`",
+      "sha256": "c4104332ad867b819ea6cab737c12ee6709d11e151f6138149fc0f1e771fc33a"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/client_proxy_chain.rs",
+      "line": 212,
+      "message": "methods `record_carrier_demand` and `connect_tcp_pinned` are never used",
+      "sha256": "f91ba80e0a09f1b4ce4493886b5edc5265b0c20eafc4593cc9867d9eff341f40"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/client_proxy_chain.rs",
+      "line": 265,
+      "message": "methods `record_carrier_demand` and `connect_tcp_pinned` are never used",
+      "sha256": "f91ba80e0a09f1b4ce4493886b5edc5265b0c20eafc4593cc9867d9eff341f40"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/client_proxy_chain/composition.rs",
+      "line": 159,
+      "message": "method `record_demand` is never used",
+      "sha256": "05acb60573613db3eef4a998c2c1f12bf863145d44b371ff9074c489a7d8a447"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/client_proxy_chain/composition.rs",
+      "line": 424,
+      "message": "method `record_demand` is never used",
+      "sha256": "05acb60573613db3eef4a998c2c1f12bf863145d44b371ff9074c489a7d8a447"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/client_proxy_selector.rs",
+      "line": 385,
+      "message": "methods `with_dns_interception` and `judge` are never used",
+      "sha256": "0c418391b66dd673e22729108eed9981d7621bcdc77e57bef3f6ef65a0911207"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/client_proxy_selector.rs",
+      "line": 593,
+      "message": "methods `with_dns_interception` and `judge` are never used",
+      "sha256": "0c418391b66dd673e22729108eed9981d7621bcdc77e57bef3f6ef65a0911207"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/config/compiler.rs",
+      "line": 46,
+      "message": "method `resolved_mut` is never used",
+      "sha256": "3d8057d79add82f0c5289b3006cf28ef81bee58da5fab12755e7faeb09073e0f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/config/resolved.rs",
+      "line": 84,
+      "message": "field `endpoint_id` is never read",
+      "sha256": "f54f95b60d72740836b53c2c4ded676afb5308f9ca2dc2a0f56812d80440c0c0"
+    },
+    {
+      "code": "unused_imports",
+      "path": "src/config/resolved/tests.rs",
+      "line": 5,
+      "message": "unused import: `crate::control::catalog::CatalogNode`",
+      "sha256": "05061e1191c5fe268292135b0ac44cff2f2c0a70c66851907a67a045ccd7f2e1"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/config/types/wireguard.rs",
+      "line": 161,
+      "message": "method `device` is never used",
+      "sha256": "66a32218dc644f5480ee5b2c2fc75bebaf5c0af5c952b6baa6a7cb773fd1d181"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/config/types/wireguard.rs",
+      "line": 259,
+      "message": "method `device` is never used",
+      "sha256": "66a32218dc644f5480ee5b2c2fc75bebaf5c0af5c952b6baa6a7cb773fd1d181"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/config/types/wireguard.rs",
+      "line": 322,
+      "message": "field `private_key` is never read",
+      "sha256": "66a32218dc644f5480ee5b2c2fc75bebaf5c0af5c952b6baa6a7cb773fd1d181"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/config/validate.rs",
+      "line": 48,
+      "message": "method `validate_ffi_support` is never used",
+      "sha256": "6d096487a145995a0297122584e4e9397dd80b300ef7c0b5eabe774ccd80f662"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/probes.rs",
+      "line": 320,
+      "message": "unused variable: `permit`",
+      "sha256": "63fed342ad27179f6e92e75dfb4a12d344f0b07db72784fe0fc0ab01f6e3e99f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/probes.rs",
+      "line": 440,
+      "message": "unused variable: `result`",
+      "sha256": "63fed342ad27179f6e92e75dfb4a12d344f0b07db72784fe0fc0ab01f6e3e99f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/probes.rs",
+      "line": 563,
+      "message": "unused variable: `index`",
+      "sha256": "63fed342ad27179f6e92e75dfb4a12d344f0b07db72784fe0fc0ab01f6e3e99f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/probes.rs",
+      "line": 630,
+      "message": "unused variable: `permit`",
+      "sha256": "63fed342ad27179f6e92e75dfb4a12d344f0b07db72784fe0fc0ab01f6e3e99f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/probes.rs",
+      "line": 733,
+      "message": "unused variable: `response`",
+      "sha256": "63fed342ad27179f6e92e75dfb4a12d344f0b07db72784fe0fc0ab01f6e3e99f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/probes/tests.rs",
+      "line": 2418,
+      "message": "unused variable: `incoming`",
+      "sha256": "e9ef52cdc6f8923e8eb2f8e0c199c93da25abc6ecc23cced7382572ea873c956"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/runtime.rs",
+      "line": 152,
+      "message": "unused variable: `result`",
+      "sha256": "ff292ea7dc6fa1f648d508af2a8fa3828f777960c300d5bc0193f2cfb1b12f60"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/runtime.rs",
+      "line": 156,
+      "message": "unused variable: `result`",
+      "sha256": "ff292ea7dc6fa1f648d508af2a8fa3828f777960c300d5bc0193f2cfb1b12f60"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/runtime.rs",
+      "line": 251,
+      "message": "unused variable: `command`",
+      "sha256": "ff292ea7dc6fa1f648d508af2a8fa3828f777960c300d5bc0193f2cfb1b12f60"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/runtime.rs",
+      "line": 252,
+      "message": "unused variable: `result`",
+      "sha256": "ff292ea7dc6fa1f648d508af2a8fa3828f777960c300d5bc0193f2cfb1b12f60"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/tracked_stream.rs",
+      "line": 56,
+      "message": "unused variable: `result`",
+      "sha256": "8de78d1a105edc97fed9d2d5fde5acad29bbd14f6abce3a2f931a48fb613ce60"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/control/tracked_stream.rs",
+      "line": 91,
+      "message": "unused variable: `result`",
+      "sha256": "8de78d1a105edc97fed9d2d5fde5acad29bbd14f6abce3a2f931a48fb613ce60"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/desktop/mod.rs",
+      "line": 100,
+      "message": "associated function `with_test_events` is never used",
+      "sha256": "c6f60d4930254453d246e00c4f564237eb329090ac8abdc4feb7f8b0dc138b2c"
+    },
+    {
+      "code": "clippy::needless_update",
+      "path": "src/desktop/mod.rs",
+      "line": 106,
+      "message": "struct update has no effect, all the fields in the struct have already been specified",
+      "sha256": "c6f60d4930254453d246e00c4f564237eb329090ac8abdc4feb7f8b0dc138b2c"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/builder.rs",
+      "line": 145,
+      "message": "method `rule_bootstrap` is never used",
+      "sha256": "335126c44c4eced5a7635135a6a921d062d046a3fe8f2358a1e81208eb4ad2e0"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/dns/builder/tests.rs",
+      "line": 100,
+      "message": "unused variable: `result`",
+      "sha256": "3afb6c520c8ed62beec7308e6d5dc3a67bc1de2159ff0f24a8252c2d1840e0ce"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/dns/builder/tests.rs",
+      "line": 103,
+      "message": "unused variable: `call`",
+      "sha256": "3afb6c520c8ed62beec7308e6d5dc3a67bc1de2159ff0f24a8252c2d1840e0ce"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/dns/builder/tests.rs",
+      "line": 866,
+      "message": "unused variable: `result`",
+      "sha256": "3afb6c520c8ed62beec7308e6d5dc3a67bc1de2159ff0f24a8252c2d1840e0ce"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/dns/builder/tests.rs",
+      "line": 867,
+      "message": "unused variable: `result`",
+      "sha256": "3afb6c520c8ed62beec7308e6d5dc3a67bc1de2159ff0f24a8252c2d1840e0ce"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/system.rs",
+      "line": 30,
+      "message": "associated function `check_native_configuration` is never used",
+      "sha256": "7558d6239af0c2595f1ccd0cae1b79b2475414f3ebe7ac19775d1a3167afe483"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/system.rs",
+      "line": 175,
+      "message": "function `check_native_endpoints` is never used",
+      "sha256": "7558d6239af0c2595f1ccd0cae1b79b2475414f3ebe7ac19775d1a3167afe483"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 17,
+      "message": "struct `RawExchange` is never constructed",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 20,
+      "message": "associated function `response` is never used",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 61,
+      "message": "struct `TendnsResolver` is never constructed",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 78,
+      "message": "associated items `new` and `exchange_inner` are never used",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 101,
+      "message": "associated items `new` and `exchange_inner` are never used",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 211,
+      "message": "function `is_ip_literal` is never used",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 217,
+      "message": "function `check_deadline` is never used",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/dns/tendns_resolver.rs",
+      "line": 228,
+      "message": "function `map_error` is never used",
+      "sha256": "144f320990ad526365631292a27a6d07c563ccb3cd5956a4252343efe4007825"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 22,
+      "message": "static `LOG_FILE` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 23,
+      "message": "static `LOG_FILE_SETUP` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 24,
+      "message": "static `LOGGER_SETUP` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 27,
+      "message": "static `LOGGER_INITIALIZED` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 30,
+      "message": "static `TUN_SERVICE` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 33,
+      "message": "static `INITIALIZED` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 34,
+      "message": "static `SERVICE_LIFECYCLE` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 37,
+      "message": "struct `TunServiceHandle` is never constructed",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 47,
+      "message": "struct `ServiceRunGuard` is never constructed",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 61,
+      "message": "function `spawn_service` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 82,
+      "message": "struct `ServerTasks` is never constructed",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 85,
+      "message": "method `stop` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 106,
+      "message": "function `setup_log_file` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 131,
+      "message": "function `write_to_log_file` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 142,
+      "message": "function `flush_log_file` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 152,
+      "message": "function `stop_service` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 192,
+      "message": "function `is_lifecycle_thread` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 202,
+      "message": "function `is_service_running` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/ffi/common.rs",
+      "line": 217,
+      "message": "function `start_from_config` is never used",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/ffi/common.rs",
+      "line": 316,
+      "message": "unused variable: `tun_config`",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/ffi/common.rs",
+      "line": 324,
+      "message": "unused variable: `running`",
+      "sha256": "ab2a17876cd9b70b3c32347d4fc9b1d6f943fa2a34ee0195358ed9195429896f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/file_watcher.rs",
+      "line": 327,
+      "message": "unused variable: `event`",
+      "sha256": "827830551843971143f1d955bb1a4025f8749f589db1f62fdb77f5dba23c27a9"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/h2mux_client_session.rs",
+      "line": 131,
+      "message": "unused variable: `result`",
+      "sha256": "a3d38bfbb3246910126472e6dc71d3d4be440383e03f6a3a00d1d6a83ee9f5ea"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_client_session.rs",
+      "line": 212,
+      "message": "method `active_streams` is never used",
+      "sha256": "a3d38bfbb3246910126472e6dc71d3d4be440383e03f6a3a00d1d6a83ee9f5ea"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/h2mux_client_session.rs",
+      "line": 439,
+      "message": "unused variable: `tail`",
+      "sha256": "a3d38bfbb3246910126472e6dc71d3d4be440383e03f6a3a00d1d6a83ee9f5ea"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/h2mux_client_session.rs",
+      "line": 440,
+      "message": "unused variable: `accepted`",
+      "sha256": "a3d38bfbb3246910126472e6dc71d3d4be440383e03f6a3a00d1d6a83ee9f5ea"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_protocol.rs",
+      "line": 212,
+      "message": "associated items `success`, `is_success`, and `decode` are never used",
+      "sha256": "5d1e2cde86f1cc722b3a0ed751e180c6ee7b2f29b59cb3d67e5aa9969a7178ac"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_protocol.rs",
+      "line": 226,
+      "message": "associated items `success`, `is_success`, and `decode` are never used",
+      "sha256": "5d1e2cde86f1cc722b3a0ed751e180c6ee7b2f29b59cb3d67e5aa9969a7178ac"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_protocol.rs",
+      "line": 226,
+      "message": "method `is_success` is never used",
+      "sha256": "5d1e2cde86f1cc722b3a0ed751e180c6ee7b2f29b59cb3d67e5aa9969a7178ac"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_protocol.rs",
+      "line": 253,
+      "message": "associated items `success`, `is_success`, and `decode` are never used",
+      "sha256": "5d1e2cde86f1cc722b3a0ed751e180c6ee7b2f29b59cb3d67e5aa9969a7178ac"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_protocol.rs",
+      "line": 312,
+      "message": "function `decode_socks_address` is never used",
+      "sha256": "5d1e2cde86f1cc722b3a0ed751e180c6ee7b2f29b59cb3d67e5aa9969a7178ac"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_protocol.rs",
+      "line": 421,
+      "message": "function `read_error_length` is never used",
+      "sha256": "5d1e2cde86f1cc722b3a0ed751e180c6ee7b2f29b59cb3d67e5aa9969a7178ac"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/h2mux_server_session.rs",
+      "line": 186,
+      "message": "unused variable: `result`",
+      "sha256": "66b8943c53a15edc58488fb9ca9835928495dbd8c365e3675103ff757fb602f1"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/h2mux_server_session.rs",
+      "line": 222,
+      "message": "unused variable: `result`",
+      "sha256": "66b8943c53a15edc58488fb9ca9835928495dbd8c365e3675103ff757fb602f1"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_server_session.rs",
+      "line": 330,
+      "message": "method `is_closed` is never used",
+      "sha256": "66b8943c53a15edc58488fb9ca9835928495dbd8c365e3675103ff757fb602f1"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_server_session.rs",
+      "line": 354,
+      "message": "function `run_h2mux_server` is never used",
+      "sha256": "66b8943c53a15edc58488fb9ca9835928495dbd8c365e3675103ff757fb602f1"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/h2mux_server_session.rs",
+      "line": 365,
+      "message": "unused variable: `inbound`",
+      "sha256": "66b8943c53a15edc58488fb9ca9835928495dbd8c365e3675103ff757fb602f1"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/h2mux_server_session.rs",
+      "line": 410,
+      "message": "unused variable: `inbound`",
+      "sha256": "66b8943c53a15edc58488fb9ca9835928495dbd8c365e3675103ff757fb602f1"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/h2mux/h2mux_server_stream.rs",
+      "line": 42,
+      "message": "method `inner_mut` is never used",
+      "sha256": "94378560f5a50cd023ac1599c1f2ba1d189d41f015042d38ebb5fead4b61b405"
+    },
+    {
+      "code": "unused_imports",
+      "path": "src/h2mux/mod.rs",
+      "line": 42,
+      "message": "unused import: `h2mux_client_session::H2MuxClientSession`",
+      "sha256": "38497ac0c501dafe97f94fe433d1442135f6a3f6bed37574a24b8f5189440ff9"
+    },
+    {
+      "code": "unused_imports",
+      "path": "src/h2mux/mod.rs",
+      "line": 44,
+      "message": "unused import: `h2mux_padding::H2MuxPaddingStream`",
+      "sha256": "38497ac0c501dafe97f94fe433d1442135f6a3f6bed37574a24b8f5189440ff9"
+    },
+    {
+      "code": "unused_imports",
+      "path": "src/h2mux/mod.rs",
+      "line": 46,
+      "message": "unused import: `InboundStream`",
+      "sha256": "38497ac0c501dafe97f94fe433d1442135f6a3f6bed37574a24b8f5189440ff9"
+    },
+    {
+      "code": "unused_imports",
+      "path": "src/h2mux/mod.rs",
+      "line": 46,
+      "message": "unused imports: `H2MuxServerSession` and `InboundStream`",
+      "sha256": "38497ac0c501dafe97f94fe433d1442135f6a3f6bed37574a24b8f5189440ff9"
+    },
+    {
+      "code": "unused_imports",
+      "path": "src/h2mux/mod.rs",
+      "line": 48,
+      "message": "unused import: `h2mux_stream::H2MuxStream`",
+      "sha256": "38497ac0c501dafe97f94fe433d1442135f6a3f6bed37574a24b8f5189440ff9"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/singbox_interop_tests.rs",
+      "line": 78,
+      "message": "unused variable: `command`",
+      "sha256": "68d50a008b0662dd1d492311e716196faa7b6bc5a184e484b8699485af52bf68"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/singbox_interop_tests.rs",
+      "line": 84,
+      "message": "unused variable: `request`",
+      "sha256": "68d50a008b0662dd1d492311e716196faa7b6bc5a184e484b8699485af52bf68"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/singbox_interop_tests.rs",
+      "line": 99,
+      "message": "unused variable: `inbound`",
+      "sha256": "68d50a008b0662dd1d492311e716196faa7b6bc5a184e484b8699485af52bf68"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/singbox_interop_tests.rs",
+      "line": 116,
+      "message": "unused variable: `result`",
+      "sha256": "68d50a008b0662dd1d492311e716196faa7b6bc5a184e484b8699485af52bf68"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/singbox_interop_tests.rs",
+      "line": 164,
+      "message": "unused variable: `accepted`",
+      "sha256": "68d50a008b0662dd1d492311e716196faa7b6bc5a184e484b8699485af52bf68"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/h2mux/singbox_interop_tests.rs",
+      "line": 178,
+      "message": "unused variable: `result`",
+      "sha256": "68d50a008b0662dd1d492311e716196faa7b6bc5a184e484b8699485af52bf68"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/client_proxy_tests.rs",
+      "line": 80,
+      "message": "unused variable: `incoming`",
+      "sha256": "bd273ccdff5577f60ebb5b83ca96f535aaf3676dae512a8b6ef8992fccb40d7e"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/client_proxy_tests.rs",
+      "line": 166,
+      "message": "unused variable: `incoming`",
+      "sha256": "bd273ccdff5577f60ebb5b83ca96f535aaf3676dae512a8b6ef8992fccb40d7e"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/client.rs",
+      "line": 105,
+      "message": "unused variable: `result`",
+      "sha256": "41ef0809872be370d96a0002d1b8e4cd7dd3a59c058046135e2e0c9822c960b6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/client.rs",
+      "line": 107,
+      "message": "unused variable: `result`",
+      "sha256": "41ef0809872be370d96a0002d1b8e4cd7dd3a59c058046135e2e0c9822c960b6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/client.rs",
+      "line": 112,
+      "message": "unused variable: `result`",
+      "sha256": "41ef0809872be370d96a0002d1b8e4cd7dd3a59c058046135e2e0c9822c960b6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/client.rs",
+      "line": 371,
+      "message": "unused variable: `incoming`",
+      "sha256": "41ef0809872be370d96a0002d1b8e4cd7dd3a59c058046135e2e0c9822c960b6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/server.rs",
+      "line": 56,
+      "message": "unused variable: `accepted`",
+      "sha256": "cde1a4f5a90137d245a182a392adb222c377df6b38a561bc39718df991e87847"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/server.rs",
+      "line": 186,
+      "message": "unused variable: `result`",
+      "sha256": "cde1a4f5a90137d245a182a392adb222c377df6b38a561bc39718df991e87847"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/server.rs",
+      "line": 202,
+      "message": "unused variable: `result`",
+      "sha256": "cde1a4f5a90137d245a182a392adb222c377df6b38a561bc39718df991e87847"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/http2/server.rs",
+      "line": 244,
+      "message": "unused variable: `result`",
+      "sha256": "cde1a4f5a90137d245a182a392adb222c377df6b38a561bc39718df991e87847"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/hysteria2_server.rs",
+      "line": 313,
+      "message": "unused variable: `result`",
+      "sha256": "b70b42cc430dcc3c66b77b9b5b1926f33ff8b36880920f1ad132dbd16440515c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/hysteria2_server.rs",
+      "line": 442,
+      "message": "unused variable: `data`",
+      "sha256": "b70b42cc430dcc3c66b77b9b5b1926f33ff8b36880920f1ad132dbd16440515c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/hysteria2_server.rs",
+      "line": 514,
+      "message": "unused variable: `result`",
+      "sha256": "b70b42cc430dcc3c66b77b9b5b1926f33ff8b36880920f1ad132dbd16440515c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/hysteria2_server.rs",
+      "line": 872,
+      "message": "unused variable: `conn`",
+      "sha256": "b70b42cc430dcc3c66b77b9b5b1926f33ff8b36880920f1ad132dbd16440515c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/naiveproxy/h2_multi_stream.rs",
+      "line": 188,
+      "message": "unused variable: `result`",
+      "sha256": "11146f772510fe7cdbc21778b665248cba03bdbb2624fd5fcc745496fa5168e3"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/naiveproxy/naive_client_handler.rs",
+      "line": 506,
+      "message": "unused variable: `tail`",
+      "sha256": "1cb85e64a2c8f8b303f2ebda5c68e4781b9538a7cc9f69d2082851d8d25f012c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/naiveproxy/naive_client_handler.rs",
+      "line": 507,
+      "message": "unused variable: `accepted`",
+      "sha256": "1cb85e64a2c8f8b303f2ebda5c68e4781b9538a7cc9f69d2082851d8d25f012c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/naiveproxy/naive_client_session.rs",
+      "line": 78,
+      "message": "unused variable: `result`",
+      "sha256": "ab4d9fd5c444e7ef2818f97a9d2d6a1b1505db19fb3b0737077ae94da75a3611"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/naiveproxy/route_tests.rs",
+      "line": 54,
+      "message": "unused variable: `accepted`",
+      "sha256": "75d120838af73704a25ebfbd13c59559451b071a27c8a2786e82277314b1713e"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/naiveproxy/route_tests.rs",
+      "line": 81,
+      "message": "unused variable: `completed`",
+      "sha256": "75d120838af73704a25ebfbd13c59559451b071a27c8a2786e82277314b1713e"
+    },
+    {
+      "code": "unused_mut",
+      "path": "src/process.rs",
+      "line": 88,
+      "message": "variable does not need to be mutable",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_mut",
+      "path": "src/process.rs",
+      "line": 89,
+      "message": "variable does not need to be mutable",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 171,
+      "message": "unused variable: `memory`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 171,
+      "message": "unused variable: `snapshot`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 830,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 839,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 860,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 893,
+      "message": "unused variable: `error`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 920,
+      "message": "unused variable: `error`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 940,
+      "message": "unused variable: `error`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 944,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 988,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 996,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 1002,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/process.rs",
+      "line": 1030,
+      "message": "unused variable: `result`",
+      "sha256": "d4c932309407080af3b608205b189e12ecb07d0505d8cc848ae0f803aa57ab5a"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_client/interop_relay.rs",
+      "line": 55,
+      "message": "unused variable: `result`",
+      "sha256": "ae5ba80d626fe9d8cd49b310c232831857254bba815500cce6bc4b4078dfc24c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_client/interop_relay.rs",
+      "line": 63,
+      "message": "unused variable: `result`",
+      "sha256": "ae5ba80d626fe9d8cd49b310c232831857254bba815500cce6bc4b4078dfc24c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_client/interop.rs",
+      "line": 560,
+      "message": "unused variable: `result`",
+      "sha256": "5209b46361ec5d086b819cb14c93fe51581eecda4f349237d691ac09f082d18c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_client/tuic.rs",
+      "line": 108,
+      "message": "unused variable: `command`",
+      "sha256": "6b62845196565338720e1c5e0ca37eac0d35e1376e1c665ba8978fa638a3f405"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_client/udp.rs",
+      "line": 116,
+      "message": "unused variable: `packet`",
+      "sha256": "6097db5e8a21b8b7bc47922c90d6de8d6c421aae95d8b25c0ad9fedddcc4c73b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_client/udp.rs",
+      "line": 127,
+      "message": "unused variable: `stream`",
+      "sha256": "6097db5e8a21b8b7bc47922c90d6de8d6c421aae95d8b25c0ad9fedddcc4c73b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_client/udp.rs",
+      "line": 136,
+      "message": "unused variable: `packet`",
+      "sha256": "6097db5e8a21b8b7bc47922c90d6de8d6c421aae95d8b25c0ad9fedddcc4c73b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_server.rs",
+      "line": 41,
+      "message": "unused variable: `conn`",
+      "sha256": "0b6f31e831a2809763c7e4a94822c8a9d85ffe8ad5c485596eb2c5ab407b74a1"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_server.rs",
+      "line": 85,
+      "message": "unused variable: `result`",
+      "sha256": "0b6f31e831a2809763c7e4a94822c8a9d85ffe8ad5c485596eb2c5ab407b74a1"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/quic_server.rs",
+      "line": 267,
+      "message": "unused variable: `incoming`",
+      "sha256": "0b6f31e831a2809763c7e4a94822c8a9d85ffe8ad5c485596eb2c5ab407b74a1"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/routing/ingress.rs",
+      "line": 59,
+      "message": "function `connect_udp_packet` is never used",
+      "sha256": "ff11ef5ac9f6a575b263cbae092d9d8bb2946b3abc1aa587acbd0658de7b7cc0"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rule_set/mod.rs",
+      "line": 72,
+      "message": "type alias `ResolvedDownload` is never used",
+      "sha256": "8a61995181635efa94f833291de6f8fc22b8bf6cc51f9bfda63572728b4afa01"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rule_set/mod.rs",
+      "line": 77,
+      "message": "fields `identity`, `digest`, and `updated` are never read",
+      "sha256": "8a61995181635efa94f833291de6f8fc22b8bf6cc51f9bfda63572728b4afa01"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rule_set/mod.rs",
+      "line": 81,
+      "message": "fields `identity`, `digest`, and `updated` are never read",
+      "sha256": "8a61995181635efa94f833291de6f8fc22b8bf6cc51f9bfda63572728b4afa01"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rule_set/mod.rs",
+      "line": 82,
+      "message": "fields `identity`, `digest`, and `updated` are never read",
+      "sha256": "8a61995181635efa94f833291de6f8fc22b8bf6cc51f9bfda63572728b4afa01"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rule_set/mod.rs",
+      "line": 86,
+      "message": "method `matches` is never used",
+      "sha256": "8a61995181635efa94f833291de6f8fc22b8bf6cc51f9bfda63572728b4afa01"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rule_set/mod.rs",
+      "line": 736,
+      "message": "function `load_memory` is never used",
+      "sha256": "8a61995181635efa94f833291de6f8fc22b8bf6cc51f9bfda63572728b4afa01"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rule_set/mod.rs",
+      "line": 762,
+      "message": "variant `Memory` is never constructed",
+      "sha256": "8a61995181635efa94f833291de6f8fc22b8bf6cc51f9bfda63572728b4afa01"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/rules/compile.rs",
+      "line": 32,
+      "message": "method `charged_bytes` is never used",
+      "sha256": "99a0284910948d2ae8d3fcdead52f966eb9cd437ead5bced324d172d49d05249"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/shadow_tls/shadow_tls_server_handler.rs",
+      "line": 834,
+      "message": "unused variable: `server_read_result`",
+      "sha256": "d5aea44a07be1a0cab37aa91133f687eecb01238470762854f4bb7951a12f7c6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/shadow_tls/shadow_tls_server_handler.rs",
+      "line": 890,
+      "message": "unused variable: `client_read_result`",
+      "sha256": "d5aea44a07be1a0cab37aa91133f687eecb01238470762854f4bb7951a12f7c6"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/socket_policy.rs",
+      "line": 77,
+      "message": "function `bootstrap_endpoints` is never used",
+      "sha256": "a81b1f7628fc6d35ee13154de6455e5ce548f4100429361dcdc30398f6bada55"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/socket_util.rs",
+      "line": 267,
+      "message": "unused variable: `interface`",
+      "sha256": "9176f4ad605137ff27f1e46c1674dfb9bf83a9f76c756f41c0436befcfb0a9b3"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/socks_handler.rs",
+      "line": 521,
+      "message": "unused variable: `result`",
+      "sha256": "092964d960cf6a19b0a9bc7836475106a9f185e790eca65989d4683233d99b8b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tcp/socket_connector_impl.rs",
+      "line": 89,
+      "message": "unused variable: `address`",
+      "sha256": "d9deffaf1310f4e58c9cf834a074244e3d46dcf80f723453227179d0a9754806"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tcp/socket_connector_impl.rs",
+      "line": 89,
+      "message": "unused variable: `index`",
+      "sha256": "d9deffaf1310f4e58c9cf834a074244e3d46dcf80f723453227179d0a9754806"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tcp/socket_connector_impl.rs",
+      "line": 89,
+      "message": "unused variable: `result`",
+      "sha256": "d9deffaf1310f4e58c9cf834a074244e3d46dcf80f723453227179d0a9754806"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tcp/socket_connector_impl.rs",
+      "line": 106,
+      "message": "unused variable: `permit`",
+      "sha256": "d9deffaf1310f4e58c9cf834a074244e3d46dcf80f723453227179d0a9754806"
+    },
+    {
+      "code": "unused_imports",
+      "path": "src/tcp/tcp_server.rs",
+      "line": 12,
+      "message": "unused import: `super::tcp_server_handler_factory::create_tcp_server_handler`",
+      "sha256": "3ed58c29ce68d44f12ed158b8dd6ae1ebc6aca35044c994ba839e396f32e4276"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tcp/tcp_server.rs",
+      "line": 55,
+      "message": "unused variable: `result`",
+      "sha256": "3ed58c29ce68d44f12ed158b8dd6ae1ebc6aca35044c994ba839e396f32e4276"
+    },
+    {
+      "code": "dead_code",
+      "path": "src/tcp/tcp_server.rs",
+      "line": 443,
+      "message": "function `start_servers` is never used",
+      "sha256": "3ed58c29ce68d44f12ed158b8dd6ae1ebc6aca35044c994ba839e396f32e4276"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tcp/tcp_server.rs",
+      "line": 697,
+      "message": "unused variable: `path_buf`",
+      "sha256": "3ed58c29ce68d44f12ed158b8dd6ae1ebc6aca35044c994ba839e396f32e4276"
+    },
+    {
+      "code": "clippy::io_other_error",
+      "path": "src/tcp/tcp_server.rs",
+      "line": 724,
+      "message": "this can be `std::io::Error::other(_)`",
+      "sha256": "3ed58c29ce68d44f12ed158b8dd6ae1ebc6aca35044c994ba839e396f32e4276"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server.rs",
+      "line": 230,
+      "message": "unused variable: `result`",
+      "sha256": "fbc9bb05f9771019395bec7fdbd5729b23fbaf4ff1c85fea99050fe2ca45c5c2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server.rs",
+      "line": 572,
+      "message": "unused variable: `result`",
+      "sha256": "fbc9bb05f9771019395bec7fdbd5729b23fbaf4ff1c85fea99050fe2ca45c5c2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server.rs",
+      "line": 619,
+      "message": "unused variable: `result`",
+      "sha256": "fbc9bb05f9771019395bec7fdbd5729b23fbaf4ff1c85fea99050fe2ca45c5c2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server.rs",
+      "line": 750,
+      "message": "unused variable: `result`",
+      "sha256": "fbc9bb05f9771019395bec7fdbd5729b23fbaf4ff1c85fea99050fe2ca45c5c2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server.rs",
+      "line": 1169,
+      "message": "unused variable: `conn`",
+      "sha256": "fbc9bb05f9771019395bec7fdbd5729b23fbaf4ff1c85fea99050fe2ca45c5c2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server.rs",
+      "line": 1273,
+      "message": "unused variable: `stream`",
+      "sha256": "fbc9bb05f9771019395bec7fdbd5729b23fbaf4ff1c85fea99050fe2ca45c5c2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server.rs",
+      "line": 1274,
+      "message": "unused variable: `data`",
+      "sha256": "fbc9bb05f9771019395bec7fdbd5729b23fbaf4ff1c85fea99050fe2ca45c5c2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server/pre_auth.rs",
+      "line": 198,
+      "message": "unused variable: `chunk`",
+      "sha256": "b3842c0f89a6447eeb17852eaa4c1611b191b205b4a7db2e7cc45fecc55f81cf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server/pre_auth.rs",
+      "line": 369,
+      "message": "unused variable: `result`",
+      "sha256": "b3842c0f89a6447eeb17852eaa4c1611b191b205b4a7db2e7cc45fecc55f81cf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server/pre_auth.rs",
+      "line": 370,
+      "message": "unused variable: `result`",
+      "sha256": "b3842c0f89a6447eeb17852eaa4c1611b191b205b4a7db2e7cc45fecc55f81cf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server/pre_auth.rs",
+      "line": 374,
+      "message": "unused variable: `stream`",
+      "sha256": "b3842c0f89a6447eeb17852eaa4c1611b191b205b4a7db2e7cc45fecc55f81cf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/tuic_server/pre_auth.rs",
+      "line": 392,
+      "message": "unused variable: `stream`",
+      "sha256": "b3842c0f89a6447eeb17852eaa4c1611b191b205b4a7db2e7cc45fecc55f81cf"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/vless/encryption/handshake.rs",
+      "line": 241,
+      "message": "unused variable: `result`",
+      "sha256": "b99bc6f196285054d99fa13bdad9c94316090a51552adf354cce4b6589c4045d"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/vless/encryption/handshake.rs",
+      "line": 242,
+      "message": "unused variable: `received`",
+      "sha256": "b99bc6f196285054d99fa13bdad9c94316090a51552adf354cce4b6589c4045d"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/vless/encryption/handshake.rs",
+      "line": 248,
+      "message": "unused variable: `result`",
+      "sha256": "b99bc6f196285054d99fa13bdad9c94316090a51552adf354cce4b6589c4045d"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/vless/encryption/handshake.rs",
+      "line": 249,
+      "message": "unused variable: `result`",
+      "sha256": "b99bc6f196285054d99fa13bdad9c94316090a51552adf354cce4b6589c4045d"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/vless/encryption/tests/listeners.rs",
+      "line": 74,
+      "message": "unused variable: `result`",
+      "sha256": "3e8deb48d33c3b9d7efcf4f192cee9263574aa8481e4a181e51fb6ed843afa29"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/vless/encryption/tests/transports.rs",
+      "line": 43,
+      "message": "unused variable: `result`",
+      "sha256": "a975a30809bd4362eb8da428282ceb6d5b318ea9cc2ad61830fcce1eff9f6c65"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/carrier.rs",
+      "line": 103,
+      "message": "unused variable: `result`",
+      "sha256": "5a117a3643544f1c02260b282a0de6f4a8b58d72e0e77ea988e7ac5f68f6e87f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/carrier.rs",
+      "line": 425,
+      "message": "unused variable: `result`",
+      "sha256": "5a117a3643544f1c02260b282a0de6f4a8b58d72e0e77ea988e7ac5f68f6e87f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/carrier.rs",
+      "line": 502,
+      "message": "unused variable: `result`",
+      "sha256": "5a117a3643544f1c02260b282a0de6f4a8b58d72e0e77ea988e7ac5f68f6e87f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/carrier.rs",
+      "line": 675,
+      "message": "unused variable: `frame`",
+      "sha256": "5a117a3643544f1c02260b282a0de6f4a8b58d72e0e77ea988e7ac5f68f6e87f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/carrier.rs",
+      "line": 676,
+      "message": "unused variable: `reset`",
+      "sha256": "5a117a3643544f1c02260b282a0de6f4a8b58d72e0e77ea988e7ac5f68f6e87f"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 520,
+      "message": "unused variable: `error`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 522,
+      "message": "unused variable: `result`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 523,
+      "message": "unused variable: `result`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 534,
+      "message": "unused variable: `error`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 536,
+      "message": "unused variable: `result`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 537,
+      "message": "unused variable: `result`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 544,
+      "message": "unused variable: `error`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 656,
+      "message": "unused variable: `event`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 657,
+      "message": "unused variable: `done`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 702,
+      "message": "unused variable: `done`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 710,
+      "message": "unused variable: `event`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 726,
+      "message": "unused variable: `done`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 740,
+      "message": "unused variable: `done`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 757,
+      "message": "unused variable: `result`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 761,
+      "message": "unused variable: `done`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 815,
+      "message": "unused variable: `result`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/client.rs",
+      "line": 819,
+      "message": "unused variable: `done`",
+      "sha256": "4cb8593049d42efa7c529c5d0902e398a9835fcf9cdc65bbd933f648036e5060"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/lifecycle_tests.rs",
+      "line": 86,
+      "message": "unused variable: `accepted`",
+      "sha256": "6126acf1210a43d9b996136c5857f590e14002affbc9b1aaba1042286500d1c5"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/lifecycle_tests.rs",
+      "line": 124,
+      "message": "unused variable: `request`",
+      "sha256": "6126acf1210a43d9b996136c5857f590e14002affbc9b1aaba1042286500d1c5"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/lifecycle_tests.rs",
+      "line": 764,
+      "message": "unused variable: `request`",
+      "sha256": "6126acf1210a43d9b996136c5857f590e14002affbc9b1aaba1042286500d1c5"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/lifecycle_tests.rs",
+      "line": 2229,
+      "message": "unused variable: `accepted`",
+      "sha256": "6126acf1210a43d9b996136c5857f590e14002affbc9b1aaba1042286500d1c5"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 323,
+      "message": "unused variable: `result`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 646,
+      "message": "unused variable: `result`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 795,
+      "message": "unused variable: `result`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 956,
+      "message": "unused variable: `result`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 1057,
+      "message": "unused variable: `result`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 1220,
+      "message": "unused variable: `result`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 1221,
+      "message": "unused variable: `result`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 1247,
+      "message": "unused variable: `request`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/server.rs",
+      "line": 1298,
+      "message": "unused variable: `response`",
+      "sha256": "0d6ccee678670c5634a80930e5aded76b7a566c670250a681647f15d2ddcd649"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/stream.rs",
+      "line": 62,
+      "message": "unused variable: `result`",
+      "sha256": "df491f98c6a1560c571cdec4b62b09fd38e81b6a07ff9d5fb1bab7dbe43796c6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/stream.rs",
+      "line": 766,
+      "message": "unused variable: `result`",
+      "sha256": "df491f98c6a1560c571cdec4b62b09fd38e81b6a07ff9d5fb1bab7dbe43796c6"
+    },
+    {
+      "code": "unused_variables",
+      "path": "src/xhttp/tests.rs",
+      "line": 24,
+      "message": "unused variable: `result`",
+      "sha256": "dec9cf6ab85a1258984eadc2b94ccee8e360c664567ab40a861cf85676c589cc"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/h2mux_singbox.rs",
+      "line": 123,
+      "message": "unused variable: `result`",
+      "sha256": "d96dba5132400021d3fe039c0e5415a41e759279ae62f9c0170619f599d1a7ee"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/h2mux_singbox.rs",
+      "line": 200,
+      "message": "unused variable: `result`",
+      "sha256": "d96dba5132400021d3fe039c0e5415a41e759279ae62f9c0170619f599d1a7ee"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/http2_proxy.rs",
+      "line": 249,
+      "message": "unused variable: `incoming`",
+      "sha256": "251831fc251bc5c39b3e10f8f25976fa2beabc7caa1dee31646914d7259a6596"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/http2_proxy.rs",
+      "line": 269,
+      "message": "unused variable: `extra`",
+      "sha256": "251831fc251bc5c39b3e10f8f25976fa2beabc7caa1dee31646914d7259a6596"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/http2_proxy.rs",
+      "line": 273,
+      "message": "unused variable: `task`",
+      "sha256": "251831fc251bc5c39b3e10f8f25976fa2beabc7caa1dee31646914d7259a6596"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/http2_proxy.rs",
+      "line": 274,
+      "message": "unused variable: `result`",
+      "sha256": "251831fc251bc5c39b3e10f8f25976fa2beabc7caa1dee31646914d7259a6596"
+    },
+    {
+      "code": "unused_imports",
+      "path": "tests/cases/integration/resource_lifecycle_test.rs",
+      "line": 7,
+      "message": "unused import: `shoes_test_support::socks5::Socks5UdpAssociation`",
+      "sha256": "a3a2a225e8b25f74ad2c3ce36938e25a2fe2828d84c6563f11f107fb854bac85"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/resource_lifecycle_test.rs",
+      "line": 263,
+      "message": "unused variable: `result`",
+      "sha256": "a3a2a225e8b25f74ad2c3ce36938e25a2fe2828d84c6563f11f107fb854bac85"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/resource_lifecycle_test.rs",
+      "line": 268,
+      "message": "unused variable: `error`",
+      "sha256": "a3a2a225e8b25f74ad2c3ce36938e25a2fe2828d84c6563f11f107fb854bac85"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/udp_protocol_routing.rs",
+      "line": 132,
+      "message": "unused variable: `result`",
+      "sha256": "9fa65a6268a9e15d7f3282d0046a87622b383bb90d1a89e93ff6bff60227907b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/udp_protocol_routing.rs",
+      "line": 135,
+      "message": "unused variable: `result`",
+      "sha256": "9fa65a6268a9e15d7f3282d0046a87622b383bb90d1a89e93ff6bff60227907b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/udp_protocol_routing.rs",
+      "line": 136,
+      "message": "unused variable: `result`",
+      "sha256": "9fa65a6268a9e15d7f3282d0046a87622b383bb90d1a89e93ff6bff60227907b"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/xhttp_fixture.rs",
+      "line": 100,
+      "message": "unused variable: `result`",
+      "sha256": "25ad3fd1be7d0d4bfdae11f266a02b57e381a4a8e65cc461f48a2fa59d3e5ad2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/integration/xhttp_fixture.rs",
+      "line": 170,
+      "message": "unused variable: `accepted`",
+      "sha256": "25ad3fd1be7d0d4bfdae11f266a02b57e381a4a8e65cc461f48a2fa59d3e5ad2"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/naive_transport.rs",
+      "line": 138,
+      "message": "unused variable: `result`",
+      "sha256": "f167db7e2e20f2a0891a8a5f6858fb0b529a5913b2557af0a5d5709fafe0c317"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/naive_transport.rs",
+      "line": 139,
+      "message": "unused variable: `result`",
+      "sha256": "f167db7e2e20f2a0891a8a5f6858fb0b529a5913b2557af0a5d5709fafe0c317"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/naive_transport.rs",
+      "line": 223,
+      "message": "unused variable: `result`",
+      "sha256": "f167db7e2e20f2a0891a8a5f6858fb0b529a5913b2557af0a5d5709fafe0c317"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/naive_transport.rs",
+      "line": 224,
+      "message": "unused variable: `result`",
+      "sha256": "f167db7e2e20f2a0891a8a5f6858fb0b529a5913b2557af0a5d5709fafe0c317"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/naive_transport.rs",
+      "line": 261,
+      "message": "unused variable: `incoming`",
+      "sha256": "f167db7e2e20f2a0891a8a5f6858fb0b529a5913b2557af0a5d5709fafe0c317"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/naive_transport.rs",
+      "line": 270,
+      "message": "unused variable: `result`",
+      "sha256": "f167db7e2e20f2a0891a8a5f6858fb0b529a5913b2557af0a5d5709fafe0c317"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/reality_xray.rs",
+      "line": 148,
+      "message": "unused variable: `result`",
+      "sha256": "c69f9ecc73b5945cc8161c6ad30ba14f72324e747c7b07f8079fea002cc30506"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/reality_xray.rs",
+      "line": 234,
+      "message": "unused variable: `result`",
+      "sha256": "c69f9ecc73b5945cc8161c6ad30ba14f72324e747c7b07f8079fea002cc30506"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/vless_encryption.rs",
+      "line": 445,
+      "message": "unused variable: `result`",
+      "sha256": "1ebf57b9d75fe0f9b86dadd3fde6f54f26ea53d4821a2a8050c4eedfed68280c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/vless_encryption.rs",
+      "line": 484,
+      "message": "unused variable: `result`",
+      "sha256": "1ebf57b9d75fe0f9b86dadd3fde6f54f26ea53d4821a2a8050c4eedfed68280c"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/optional_peer/vless_encryption.rs",
+      "line": 738,
+      "message": "unused variable: `result`",
+      "sha256": "1ebf57b9d75fe0f9b86dadd3fde6f54f26ea53d4821a2a8050c4eedfed68280c"
+    },
+    {
+      "code": "dead_code",
+      "path": "tests/cases/optional_peer/vless_encryption/lifecycle.rs",
+      "line": 21,
+      "message": "function `roundtrip` is never used",
+      "sha256": "fffe2bbcca31f221ff652c3be8dd0d05e20946b9012da514e2a64bc91c987bad"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/cases/stress/vless_encryption.rs",
+      "line": 109,
+      "message": "unused variable: `result`",
+      "sha256": "447b0f0bbfdcf44c5eba920020cca2989cbd51cc1bc7af81d2b41d877b9ac4a2"
+    },
+    {
+      "code": "dead_code",
+      "path": "tests/process_contract.rs",
+      "line": 787,
+      "message": "function `forward` is never used",
+      "sha256": "7dfa8e342391444b28b949a338f2c80e92137692c7cb9ab39cafa8d13aab66ac"
+    },
+    {
+      "code": "dead_code",
+      "path": "tests/process_contract.rs",
+      "line": 793,
+      "message": "function `roundtrip` is never used",
+      "sha256": "7dfa8e342391444b28b949a338f2c80e92137692c7cb9ab39cafa8d13aab66ac"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 156,
+      "message": "unused variable: `result`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 170,
+      "message": "unused variable: `result`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 208,
+      "message": "unused variable: `accepted`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 217,
+      "message": "unused variable: `result`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 492,
+      "message": "unused variable: `accepted`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 512,
+      "message": "unused variable: `result`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 604,
+      "message": "unused variable: `accepted`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 631,
+      "message": "unused variable: `result`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 657,
+      "message": "unused variable: `accepted`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 670,
+      "message": "unused variable: `result`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 766,
+      "message": "unused variable: `accepted`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/support/src/test_servers.rs",
+      "line": 780,
+      "message": "unused variable: `result`",
+      "sha256": "d067179662860ab5e46c0fda18797db4892b9fd2dff97d75a7862e41760e3523"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/ws_early_data.rs",
+      "line": 299,
+      "message": "unused variable: `accepted`",
+      "sha256": "c3ad23973ceb8bac6e7839939c9174421a68b1ccaacc9b374d870cf7764da673"
+    },
+    {
+      "code": "unused_variables",
+      "path": "tests/ws_early_data.rs",
+      "line": 320,
+      "message": "unused variable: `result`",
+      "sha256": "c3ad23973ceb8bac6e7839939c9174421a68b1ccaacc9b374d870cf7764da673"
+    }
+  ]
+}

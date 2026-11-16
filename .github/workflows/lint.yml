@@ -11,6 +11,7 @@ env:
 
 jobs:
   msrv:
+    if: github.repository == 'cfal/shoes'
     name: Rust 1.99.1 minimum
     runs-on: ubuntu-latest
     env:
@@ -25,6 +26,7 @@ jobs:
       run: cargo check --workspace --all-targets --all-features --locked
 
   fmt:
+    if: github.repository == 'cfal/shoes'
     name: Format
     runs-on: ubuntu-latest
     steps:
@@ -39,6 +41,7 @@ jobs:
       run: cargo fmt --all -- --check
 
   clippy:
+    if: github.repository == 'cfal/shoes'
     name: Clippy
     runs-on: ubuntu-latest
     steps:

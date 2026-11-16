@@ -1,6 +1,6 @@
 ---
 title: "Client Config"
-description: shoes client config configuration.
+description: blazecore client config configuration.
 ---
 
 Used in rules to specify upstream proxies.
@@ -17,7 +17,7 @@ address: string                # Proxy server address (e.g., "proxy.example.com:
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
 transport: tcp | quic          # Default: tcp; WireGuard only: udp (default, required)
-bind_interface: string         # Optional, Linux/Android/Fuchsia only
+bind_interface: string         # Optional, Linux/Android/Fuchsia/Windows
 
 tcp_settings:
   no_delay: true
@@ -34,6 +34,10 @@ quic_settings:
 
 WireGuard clients use `address` for their peer endpoint and reject TCP/QUIC
 socket settings. See [WireGuard](/protocols/wireguard/) for their protocol fields.
+
+On Windows, `bind_interface` takes the network interface alias shown by
+`Get-NetIPInterface`, such as `Wi-Fi`. It selects the outgoing interface
+for sockets opened by the client.
 
 For QUIC, an omitted `sni_hostname` sends SNI for a hostname address; explicit
 `null` suppresses wire SNI. Certificate verification still uses the proxy

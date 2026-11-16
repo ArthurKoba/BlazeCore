@@ -1,5 +1,5 @@
 [package]
-name = "shoes"
+name = "blazecore"
 version = "0.3.7"
 publish = false # Cargo strips fork patches from crates.io packages.
 edition = "2024"
@@ -7,15 +7,16 @@ rust-version = "1.99.1"
 autotests = false
 autobenches = false
 license = "MIT"
-description = "A multi-protocol proxy server."
-homepage = "https://github.com/cfal/shoes/"
-repository = "https://github.com/cfal/shoes/"
+description = "BlazeCore, a multi-protocol proxy and VPN core."
+homepage = "https://github.com/ArthurKoba/BlazeCore/"
+repository = "https://github.com/ArthurKoba/BlazeCore/"
 readme = "README.md"
 keywords = ["proxy", "proxy-server", "shadowsocks", "v2ray", "vmess"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
 members = ["tests/support"]
+exclude = ["vendor/awgtun"]
 resolver = "3"
 
 [patch.crates-io]
@@ -37,14 +38,14 @@ nix = { git = "https://github.com/nix-rust/nix", rev = "3eae6d68ec6382fef7b38cd5
 smoltcp = { git = "https://github.com/cfal/smoltcp", rev = "7ef43e497f575cb0340a43e4f414f0f0b8760bf6" }
 
 [lib]
-name = "shoes"
+name = "blazecore"
 # rlib = Rust library (for Rust dependencies)
 # cdylib = C dynamic library (.so on Linux/Android, .dylib on macOS)
 # staticlib = C static library (.a) - required for iOS
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [[bin]]
-name = "shoes"
+name = "blazecore"
 path = "src/main.rs"
 
 [features]
@@ -207,12 +208,25 @@ zeroize = "*"
 [dev-dependencies]
 tokio = { version = "*", features = ["test-util"] }
 rcgen = { version = "*", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
-shoes-test-support = { path = "tests/support" }
+blazecore-test-support = { path = "tests/support" }
 tempfile = "*"
 tokio-rustls = "*"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(any(unix, windows))'.dependencies]
 gotatun = { version = "*", default-features = false, features = ["device", "aws-lc-rs"] }
+awgtun = { path = "vendor/awgtun", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+wintun-bindings = "0.7.40"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { version = "1", features = ["fallback"] }
@@ -234,6 +248,12 @@ tikv-jemallocator = "*"
 android_logger = "*"
 jni = "0.22"
 ndk-sys = "*"
+
+# Keep ordinary builds and the test profile small. Use an explicit debug
+# override when debugging BlazeCore with source-level symbols.
+[profile.dev]
+debug = 0
+incremental = false
 
 [profile.release]
 opt-level = 3

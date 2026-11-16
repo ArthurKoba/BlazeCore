@@ -1,8 +1,8 @@
 use crate::wireguard_support as config;
-use serde_json::json;
-use shoes_test_support::{
-    port_helper::PortHelper, test_fixture::start_shoes_server, wireguard::EchoTargets,
+use blazecore_test_support::{
+    port_helper::PortHelper, test_fixture::start_blazecore_server, wireguard::EchoTargets,
 };
+use serde_json::json;
 
 #[path = "wireguard/datagrams.rs"]
 mod datagrams;
@@ -31,7 +31,7 @@ async fn wireguard_server_client_tcp_udp_and_stream_chain() -> std::io::Result<(
              "rules": config::server(port)["rules"]}
         ]);
         drop(reservation);
-        let _server = start_shoes_server(&serde_yaml::to_string(&server).unwrap())?;
+        let _server = start_blazecore_server(&serde_yaml::to_string(&server).unwrap())?;
         for chain in [false, true] {
             let (_, entry) = ports.get_localhost_listener_port();
             let mut entry_config = config::socks(entry);
@@ -41,7 +41,7 @@ async fn wireguard_server_client_tcp_udp_and_stream_chain() -> std::io::Result<(
                     .unwrap()
                     .push(json!({"address": format!("127.0.0.1:{proxy}"), "protocol": protocol}));
             }
-            let _client = start_shoes_server(
+            let _client = start_blazecore_server(
                 &serde_yaml::to_string(&json!([config::client(port), entry_config])).unwrap(),
             )?;
             ports.wait_for_all_ports().await?;

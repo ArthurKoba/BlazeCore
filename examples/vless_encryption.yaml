@@ -1,5 +1,5 @@
 # Runnable loopback pair. These public demonstration credentials are not secrets.
-# Replace both strings using `shoes generate-vless-encryption` before deployment.
+# Replace both strings using `blazecore generate-vless-encryption` before deployment.
 # Native Vision belongs on VLESS; any outer TLS/REALITY vision flag stays false.
 - address: 0.0.0.0:18443
   protocol:

@@ -1277,9 +1277,9 @@ mod header_tests {
 
     #[tokio::test]
     async fn corrected_clock_drives_generation_and_preserves_replay_high_water() {
-        const CHILD: &str = "SHOES_VMESS_CLOCK_CHILD";
+        const CHILD: &str = "BLAZECORE_VMESS_CLOCK_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            shoes_test_support::isolated::run_isolated(
+            blazecore_test_support::isolated::run_isolated(
                 "vmess::vmess_handler::header_tests::corrected_clock_drives_generation_and_preserves_replay_high_water",
                 CHILD,
                 "1",

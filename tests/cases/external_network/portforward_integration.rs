@@ -1,9 +1,9 @@
 /// Integration tests for portforward protocol with TLS client connections
 ///
 /// This specifically tests the TLS client handler's ability to handle both TLS 1.2 and 1.3
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
-use common::test_fixture::start_shoes_server;
+use common::test_fixture::start_blazecore_server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -31,10 +31,10 @@ async fn test_portforward_through_tls12_httpbin() -> Result<(), Box<dyn std::err
         ip, port
     );
 
-    let (_guard, _config_file) = start_shoes_server(&config)?;
+    let (_guard, _config_file) = start_blazecore_server(&config)?;
     port_helper.wait_for_all_ports().await?;
 
-    // Connect to the shoes portforward server
+    // Connect to the blazecore portforward server
     let mut stream = TcpStream::connect(format!("{}:{}", ip, port)).await?;
 
     // Send a simple HTTP request through the TLS tunnel
@@ -93,10 +93,10 @@ async fn test_portforward_through_plain_tcp_google() -> Result<(), Box<dyn std::
         ip, port
     );
 
-    let (_guard, _config_file) = start_shoes_server(&config)?;
+    let (_guard, _config_file) = start_blazecore_server(&config)?;
     port_helper.wait_for_all_ports().await?;
 
-    // Connect to the shoes portforward server
+    // Connect to the blazecore portforward server
     let mut stream = TcpStream::connect(format!("{}:{}", ip, port)).await?;
 
     // Send a simple HTTP request
@@ -148,10 +148,10 @@ async fn test_portforward_through_tls13_cloudflare() -> Result<(), Box<dyn std::
         ip, port
     );
 
-    let (_guard, _config_file) = start_shoes_server(&config)?;
+    let (_guard, _config_file) = start_blazecore_server(&config)?;
     port_helper.wait_for_all_ports().await?;
 
-    // Connect to the shoes portforward server
+    // Connect to the blazecore portforward server
     let mut stream = TcpStream::connect(format!("{}:{}", ip, port)).await?;
 
     // Send a simple HTTP request through the TLS tunnel

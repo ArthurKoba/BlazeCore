@@ -1,8 +1,8 @@
 use std::io::Write;
 
-use shoes::rule_set::{Behavior, Format, RuleSource, YAML_PARSER_SCRATCH_BYTES};
-use shoes::rules::{Compiler, Expression};
-use shoes_test_support::measure::CountingAllocator;
+use blazecore::rule_set::{Behavior, Format, RuleSource, YAML_PARSER_SCRATCH_BYTES};
+use blazecore::rules::{Compiler, Expression};
+use blazecore_test_support::measure::CountingAllocator;
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator::new();
@@ -33,7 +33,7 @@ fn load_peak(bytes: &[u8], format: Format, precharged: usize) -> (std::io::Resul
     };
     let mut compiler = Compiler::default();
     compiler.charge(precharged, 0).unwrap();
-    peak(|| shoes::rule_set::load_source(&source, &mut compiler).map(|_| ()))
+    peak(|| blazecore::rule_set::load_source(&source, &mut compiler).map(|_| ()))
 }
 
 fn message(tag: u32, bytes: &[u8]) -> Vec<u8> {

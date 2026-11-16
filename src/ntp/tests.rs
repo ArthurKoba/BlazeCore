@@ -388,9 +388,9 @@ fn raw_timestamp_failure_is_latched_across_generator_copies() {
 
 #[tokio::test]
 async fn lifecycle_reuses_deadlines_retains_offsets_and_restores_publication() {
-    const CHILD: &str = "SHOES_NTP_LIFECYCLE_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_LIFECYCLE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::lifecycle_reuses_deadlines_retains_offsets_and_restores_publication",
             CHILD,
             "1",
@@ -447,9 +447,9 @@ async fn lifecycle_reuses_deadlines_retains_offsets_and_restores_publication() {
 
 #[tokio::test]
 async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
-    const CHILD: &str = "SHOES_NTP_WORKER_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_WORKER_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::worker_refreshes_on_retained_deadline_and_stops_on_drop",
             CHILD,
             "1",
@@ -545,9 +545,9 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
 #[cfg(all(unix, feature = "ffi"))]
 #[tokio::test]
 async fn ntp_protector_failure_sends_no_datagram() {
-    const CHILD: &str = "SHOES_NTP_PROTECTOR_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_PROTECTOR_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::ntp_protector_failure_sends_no_datagram",
             CHILD,
             "1",
@@ -614,9 +614,9 @@ async fn clock_steps_reject_samples_but_cannot_mask_correlated_refusals() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn ntp_managed_resolution_failure_does_not_fall_back_to_native() {
-    const CHILD: &str = "SHOES_NTP_BOOTSTRAP_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_BOOTSTRAP_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::ntp_managed_resolution_failure_does_not_fall_back_to_native",
             CHILD,
             "1",
@@ -660,9 +660,9 @@ async fn ntp_managed_resolution_failure_does_not_fall_back_to_native() {
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn ntp_deadline_cancels_pending_dns_resolution() {
-    const CHILD: &str = "SHOES_NTP_DNS_DEADLINE_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_DNS_DEADLINE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::ntp_deadline_cancels_pending_dns_resolution",
             CHILD,
             "1",
@@ -726,9 +726,9 @@ async fn ntp_deadline_cancels_pending_dns_resolution() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn ntp_resolved_tun_subnet_is_rejected_before_socket_creation() {
-    const CHILD: &str = "SHOES_NTP_TUN_GUARD_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_TUN_GUARD_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::ntp_resolved_tun_subnet_is_rejected_before_socket_creation",
             CHILD,
             "1",
@@ -778,9 +778,9 @@ async fn ntp_resolved_tun_subnet_is_rejected_before_socket_creation() {
 
 #[tokio::test]
 async fn ntp_changed_settings_inherit_the_last_active_sample() {
-    const CHILD: &str = "SHOES_NTP_INHERIT_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_INHERIT_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::ntp_changed_settings_inherit_the_last_active_sample",
             CHILD,
             "1",
@@ -855,9 +855,9 @@ async fn ntp_status_codes_control_address_failover() {
 
 #[tokio::test]
 async fn ntp_non_refusal_codes_retain_samples_and_retry_after_reload() {
-    const CHILD: &str = "SHOES_NTP_STATUS_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_STATUS_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::ntp_non_refusal_codes_retain_samples_and_retry_after_reload",
             CHILD,
             "1",
@@ -891,9 +891,9 @@ async fn ntp_non_refusal_codes_retain_samples_and_retry_after_reload() {
 
 #[tokio::test]
 async fn kiss_of_death_with_zero_timestamps_stops_polling_across_reload() {
-    const CHILD: &str = "SHOES_NTP_KOD_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_KOD_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "ntp::tests::kiss_of_death_with_zero_timestamps_stops_polling_across_reload",
             CHILD,
             "1",

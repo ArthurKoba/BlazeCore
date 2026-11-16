@@ -1,3 +1,4 @@
+use super::MAX_DATAGRAM;
 use crate::atomic::AtomicU64;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -27,8 +28,6 @@ use crate::{
 };
 
 const QUEUE_CAPACITY: usize = 64;
-// The supported inner MTU is at most 1420, plus WireGuard padding, header and tag.
-const MAX_DATAGRAM: usize = 2048;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -49,7 +48,7 @@ pub(super) struct Receiver {
 }
 
 impl Sender {
-    pub fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
+    pub fn send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<()> {
         let destination = self.destinations.get(&target).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
@@ -69,15 +68,18 @@ impl Sender {
 }
 
 impl Receiver {
+    pub async fn recv_datagram(&mut self) -> io::Result<(Vec<u8>, SocketAddr)> {
+        self.incoming
+            .recv()
+            .await
+            .ok_or(io::ErrorKind::BrokenPipe.into())
+    }
+
     pub async fn recv_from(
         &mut self,
         pool: &mut PacketBufPool,
     ) -> io::Result<(Packet, SocketAddr)> {
-        let (packet, source) = self
-            .incoming
-            .recv()
-            .await
-            .ok_or(io::ErrorKind::BrokenPipe)?;
+        let (packet, source) = self.recv_datagram().await?;
         Ok((pool.get().overwrite_with(packet.as_slice()), source))
     }
 }
@@ -117,8 +119,8 @@ pub(super) fn start(
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {},
-            result = workers.join_next() => {
-                log::error!("WireGuard endpoint {name} outer worker stopped unexpectedly: {result:?}");
+            _result = workers.join_next() => {
+                log::error!("WireGuard endpoint {name} outer worker stopped unexpectedly: {_result:?}");
             }
         }
         workers.shutdown().await;

@@ -253,7 +253,7 @@ impl instant_acme::HttpClient for HttpClient {
                 .await?;
                 let mut stream = None;
                 for address in addresses.into_iter().take(8) {
-                    let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
+                    let socket = crate::socket_util::new_tcp_socket_for(None, address)?;
                     if let Ok(Ok(connected)) =
                         tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await
                     {

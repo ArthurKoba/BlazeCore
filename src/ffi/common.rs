@@ -42,6 +42,28 @@ pub struct TunServiceHandle {
     /// Flag indicating if service is running.
     pub running: Arc<AtomicBool>,
     pub task: JoinHandle<std::io::Result<()>>,
+    #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+    pub packet_flow: Option<(std::ffi::c_long, crate::tun::PacketFlowInput)>,
+}
+
+pub(super) enum TunnelSource {
+    ConfiguredFd,
+    #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
+    AttachedFd(std::os::fd::OwnedFd),
+    #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+    PacketFlow(crate::tun::PacketFlowDevice),
+}
+
+impl TunnelSource {
+    fn check_config(&self, config: &crate::config::ResolvedTunConfig) -> std::io::Result<()> {
+        if matches!(self, Self::ConfiguredFd) && config.device_fd.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TUN config missing device_fd - must be injected by caller",
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct ServiceRunGuard {
@@ -58,11 +80,28 @@ impl Drop for ServiceRunGuard {
     }
 }
 
+#[cfg(test)]
 pub fn spawn_service(
     runtime: &tokio::runtime::Runtime,
     config: String,
     shutdown: oneshot::Receiver<()>,
     running: Arc<AtomicBool>,
+) -> JoinHandle<std::io::Result<()>> {
+    spawn_service_with_source(
+        runtime,
+        config,
+        shutdown,
+        running,
+        TunnelSource::ConfiguredFd,
+    )
+}
+
+pub(super) fn spawn_service_with_source(
+    runtime: &tokio::runtime::Runtime,
+    config: String,
+    shutdown: oneshot::Receiver<()>,
+    running: Arc<AtomicBool>,
+    source: TunnelSource,
 ) -> JoinHandle<std::io::Result<()>> {
     let guard = ServiceRunGuard {
         running,
@@ -71,9 +110,9 @@ pub fn spawn_service(
     };
     runtime.spawn(async move {
         let _guard = guard;
-        let result = start_from_config(&config, shutdown).await;
+        let result = start_from_source(&config, shutdown, source).await;
         if let Err(e) = &result {
-            log::error!("Shoes service failed: {e}");
+            log::error!("BlazeCore service failed: {e}");
         }
         result
     })
@@ -149,7 +188,12 @@ pub fn flush_log_file() {
 /// Stop the TUN service and wait for shutdown.
 ///
 /// This is the common shutdown logic used by both iOS and Android.
+#[cfg(any(target_os = "android", test))]
 pub fn stop_service() -> bool {
+    stop_service_if(|_| true)
+}
+
+pub(super) fn stop_service_if(should_stop: impl FnOnce(&TunServiceHandle) -> bool) -> bool {
     if !is_lifecycle_thread() {
         return false;
     }
@@ -157,7 +201,11 @@ pub fn stop_service() -> bool {
     info!("Stopping TUN service");
 
     let handle = if let Some(service) = TUN_SERVICE.get() {
-        service.lock().take()
+        let mut slot = service.lock();
+        if slot.as_ref().is_some_and(|handle| !should_stop(handle)) {
+            return false;
+        }
+        slot.take()
     } else {
         None
     };
@@ -214,9 +262,18 @@ pub fn is_service_running() -> bool {
 /// This parses the config YAML and starts both TUN and any Server configs
 /// (like mixed HTTP+SOCKS5 servers) that are defined in the config.
 /// The config YAML must already have device_fd set in the TUN config.
+#[cfg(test)]
 pub async fn start_from_config(
     config_yaml: &str,
+    shutdown: oneshot::Receiver<()>,
+) -> std::io::Result<()> {
+    start_from_source(config_yaml, shutdown, TunnelSource::ConfiguredFd).await
+}
+
+async fn start_from_source(
+    config_yaml: &str,
     mut shutdown_rx: oneshot::Receiver<()>,
+    source: TunnelSource,
 ) -> std::io::Result<()> {
     info!("Parsing config for TUN server");
 
@@ -247,6 +304,21 @@ pub async fn start_from_config(
         info!("Loaded {} PEM files", pem_count);
     }
 
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, unix, feature = "ffi")
+    ))]
+    let mut validated = if matches!(&source, TunnelSource::ConfiguredFd) {
+        crate::config::compile_configs(configs).await?
+    } else {
+        crate::config::compile_configs_with_attached_tun(configs).await?
+    };
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, unix, feature = "ffi")
+    )))]
     let mut validated = crate::config::compile_configs(configs).await?;
     validated.validate_ffi_support()?;
     crate::dns::check_interception(&validated.configs, &validated.dns_groups).await?;
@@ -278,7 +350,7 @@ pub async fn start_from_config(
     .await?;
     let dns_snapshots = dns_registry.snapshot_task();
 
-    // Separate TUN config from server configs, validate exactly one TUN with device_fd
+    // Separate the single mobile TUN from optional listener configurations.
     let mut tun_config = None;
     let mut server_configs = Vec::new();
 
@@ -291,19 +363,10 @@ pub async fn start_from_config(
                         "Multiple TUN configs found - only one is allowed for mobile",
                     ));
                 }
-                if tc.device_fd.is_none() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "TUN config missing device_fd - must be injected by caller",
-                    ));
-                }
+                source.check_config(&tc)?;
                 info!(
-                    "TUN config: fd={}, mtu={}, tcp={}, udp={}, icmp={}",
-                    tc.device_fd.unwrap(),
-                    tc.mtu,
-                    tc.tcp_enabled,
-                    tc.udp_enabled,
-                    tc.icmp_enabled
+                    "Mobile TUN config: mtu={}, tcp={}, udp={}, icmp={}",
+                    tc.mtu, tc.tcp_enabled, tc.udp_enabled, tc.icmp_enabled
                 );
                 tun_config = Some(tc);
             }
@@ -360,11 +423,23 @@ pub async fn start_from_config(
     }
 
     certificates.start().await;
-    // Run TUN server (blocks until shutdown). close_fd_on_drop = false because mobile owns the FD
+    // Run the shared stack until shutdown or a packet source failure.
     #[cfg(unix)]
     let result = {
         let resolver = dns_registry.get_for_server(tun_config.dns.as_ref());
-        run_tun_from_config(tun_config, shutdown_rx, false, resolver).await
+        match source {
+            TunnelSource::ConfiguredFd => {
+                run_tun_from_config(tun_config, shutdown_rx, false, resolver).await
+            }
+            #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
+            TunnelSource::AttachedFd(fd) => {
+                crate::tun::run_mobile_tun_fd(tun_config, fd, shutdown_rx, resolver).await
+            }
+            #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+            TunnelSource::PacketFlow(device) => {
+                crate::tun::run_packet_flow(tun_config, device, shutdown_rx, resolver).await
+            }
+        }
     };
     #[cfg(not(unix))]
     let result = Err(std::io::Error::new(
@@ -403,6 +478,23 @@ mod ntp_tests;
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attached_mobile_tun_rejects_conflicting_yaml_device_settings() {
+        for field in [
+            "device_fd: 42",
+            "packet_information: true",
+            "segmentation_offload: true",
+        ] {
+            let config =
+                crate::config::load_config_str(&format!("- device_name: Attached\n  {field}\n"))
+                    .unwrap();
+            let result = crate::config::compile_configs_with_attached_tun(config).await;
+            assert!(
+                matches!(result, Err(error) if error.kind() == std::io::ErrorKind::InvalidInput)
+            );
+        }
+    }
     use super::*;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
@@ -494,16 +586,18 @@ mod tests {
             shutdown_tx: Some(shutdown_tx),
             running: running.clone(),
             task,
+            #[cfg(unix)]
+            packet_flow: None,
         });
         (running, abort_handle)
     }
 
     #[test]
     fn timed_out_service_cannot_clear_replacement_socket_protector() {
-        if std::env::var_os("SHOES_FFI_RESTART_TEST_CHILD").is_none() {
-            shoes_test_support::isolated::run_isolated(
+        if std::env::var_os("BLAZECORE_FFI_RESTART_TEST_CHILD").is_none() {
+            blazecore_test_support::isolated::run_isolated(
                 "ffi::common::tests::timed_out_service_cannot_clear_replacement_socket_protector",
-                "SHOES_FFI_RESTART_TEST_CHILD",
+                "BLAZECORE_FFI_RESTART_TEST_CHILD",
                 "1",
             );
             return;
@@ -592,4 +686,56 @@ mod tests {
             std::io::ErrorKind::NotConnected,
         );
     }
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_mobile_fd_owns_its_duplicate_until_service_stops() {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UdpSocket, UnixStream as AsyncStream},
+        time::{Duration, timeout},
+    };
+    let (peer, original) = UnixStream::pair().unwrap();
+    assert!(crate::tun::duplicate_mobile_tun_fd(-1).is_err());
+    let duplicate = crate::tun::duplicate_mobile_tun_fd(original.as_raw_fd()).unwrap();
+    assert_ne!(
+        unsafe { libc::fcntl(duplicate.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+        0
+    );
+    drop(original);
+    peer.set_nonblocking(true).unwrap();
+    let mut peer = AsyncStream::from_std(peer).unwrap();
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = echo.local_addr().unwrap();
+    let source = "192.0.2.4:40001".parse().unwrap();
+    let (stop, shutdown) = oneshot::channel();
+    let service = tokio::spawn(start_from_source(
+        "- device_name: AndroidFd\n  rules: allow-all-direct\n",
+        shutdown,
+        TunnelSource::AttachedFd(duplicate),
+    ));
+    let result = timeout(Duration::from_secs(5), async {
+        let packet =
+            crate::ip_stack::udp_packet::build_udp_packet(b"request", source, target).unwrap();
+        peer.write_all(&packet).await.unwrap();
+        let mut buffer = [0; 64];
+        let (len, sender) = echo.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..len], b"request");
+        echo.send_to(b"reply", sender).await.unwrap();
+        let expected =
+            crate::ip_stack::udp_packet::build_udp_packet(b"reply", target, source).unwrap();
+        let mut received = vec![0; expected.len()];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received[..], &expected[..]);
+    })
+    .await;
+    let _ = stop.send(());
+    timeout(Duration::from_secs(5), service)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    result.unwrap();
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
 }

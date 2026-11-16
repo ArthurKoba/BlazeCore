@@ -2,18 +2,20 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use shoes_test_support::certs::generate_test_cert_files;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::test_fixture::{TEST_UUID, start_shoes_server, start_singbox_server};
-use shoes_test_support::test_servers::start_udp_asymmetric_echo_server;
-use shoes_test_support::vless::{VlessDestination, VlessUdpClient, parse_uuid};
+use blazecore_test_support::certs::generate_test_cert_files;
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::test_fixture::{
+    TEST_UUID, start_blazecore_server, start_singbox_server,
+};
+use blazecore_test_support::test_servers::start_udp_asymmetric_echo_server;
+use blazecore_test_support::vless::{VlessDestination, VlessUdpClient, parse_uuid};
 use tokio::net::TcpStream;
 
 #[tokio::test]
 async fn test_xudp_accepts_response_from_alternate_source() -> Result<(), Box<dyn std::error::Error>>
 {
     let mut ports = PortHelper::new();
-    let (shoes_ip, shoes_port) = ports.get_listener_port();
+    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
     let (singbox_ip, singbox_port) = ports.get_listener_port();
     let (primary_ip, primary_port) = ports.get_port();
     let (response_ip, response_port) = loop {
@@ -35,9 +37,9 @@ async fn test_xudp_accepts_response_from_alternate_source() -> Result<(), Box<dy
     assert_ne!(response_address.ip(), primary_address.ip());
 
     let (certificate, key) = generate_test_cert_files()?;
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
-- address: "{shoes_ip}:{shoes_port}"
+- address: "{blazecore_ip}:{blazecore_port}"
   protocol:
     type: tls
     tls_targets:
@@ -66,8 +68,8 @@ async fn test_xudp_accepts_response_from_alternate_source() -> Result<(), Box<dy
   "outbounds": [{{
     "type": "vless",
     "tag": "vless-out",
-    "server": "{shoes_ip}",
-    "server_port": {shoes_port},
+    "server": "{blazecore_ip}",
+    "server_port": {blazecore_port},
     "uuid": "{TEST_UUID}",
     "flow": "xtls-rprx-vision",
     "tls": {{
@@ -81,7 +83,7 @@ async fn test_xudp_accepts_response_from_alternate_source() -> Result<(), Box<dy
 }}"#,
     );
 
-    let (_shoes_guard, _shoes_config) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config) = start_blazecore_server(&blazecore_config)?;
     let (_singbox_guard, _singbox_config) = start_singbox_server(&singbox_config)?;
     ports.wait_for_all_ports().await?;
 

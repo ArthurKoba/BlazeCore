@@ -2,22 +2,22 @@
 ///
 /// Test Architecture:
 /// ==================
-/// These tests verify that shoes correctly implements UDP relay over Hysteria2 QUIC.
+/// These tests verify that blazecore correctly implements UDP relay over Hysteria2 QUIC.
 ///
 /// Test Chain:
-/// UDP Client -> sing-box SOCKS5 (UDP ASSOCIATE) -> Hysteria2 client -> shoes Hysteria2 server -> UDP echo server
+/// UDP Client -> sing-box SOCKS5 (UDP ASSOCIATE) -> Hysteria2 client -> blazecore Hysteria2 server -> UDP echo server
 ///
 /// Key Protocol Points:
 /// 1. Client establishes SOCKS5 UDP ASSOCIATE with sing-box
-/// 2. sing-box forwards UDP packets via Hysteria2 to shoes
-/// 3. shoes Hysteria2 server relays UDP to the target (echo server)
+/// 2. sing-box forwards UDP packets via Hysteria2 to blazecore
+/// 3. blazecore Hysteria2 server relays UDP to the target (echo server)
 /// 4. Response flows back through the same path
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::certs::generate_test_cert_files;
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::{ProcessGuard, start_shoes_server, start_singbox_server};
+use common::test_fixture::{ProcessGuard, start_blazecore_server, start_singbox_server};
 use common::test_servers::start_udp_echo_server;
 
 use std::net::SocketAddr;
@@ -66,19 +66,19 @@ fn start_singbox_hysteria2_socks_client(
 // HYSTERIA2 UDP RELAY TESTS
 
 /// Test basic UDP relay through Hysteria2
-/// Chain: UDP client -> sing-box SOCKS5 -> Hysteria2 -> shoes Hysteria2 server -> UDP echo
+/// Chain: UDP client -> sing-box SOCKS5 -> Hysteria2 -> blazecore Hysteria2 server -> UDP echo
 #[tokio::test]
 async fn test_hysteria2_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
     let password = "test_hysteria2_udp_password";
 
     eprintln!(
-        "[TEST] Hysteria2 UDP relay: shoes={}:{}, socks={}:{}, echo={}:{}",
-        shoes_ip, shoes_port, socks_ip, socks_port, echo_ip, echo_port
+        "[TEST] Hysteria2 UDP relay: blazecore={}:{}, socks={}:{}, echo={}:{}",
+        blazecore_ip, blazecore_port, socks_ip, socks_port, echo_ip, echo_port
     );
 
     // Start UDP echo server
@@ -87,8 +87,8 @@ async fn test_hysteria2_udp_relay_basic() -> Result<(), Box<dyn std::error::Erro
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes Hysteria2 server
-    let shoes_config = format!(
+    // Start blazecore Hysteria2 server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -103,17 +103,21 @@ async fn test_hysteria2_udp_relay_basic() -> Result<(), Box<dyn std::error::Erro
     password: "{}"
     udp_enabled: true
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> Hysteria2 client
     let (_singbox_guard, _temp_dir) = start_singbox_hysteria2_socks_client(
-        &socks_ip, socks_port, &shoes_ip, shoes_port, password,
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
     )?;
 
     // Wait for servers to start
@@ -147,7 +151,7 @@ async fn test_hysteria2_udp_relay_basic() -> Result<(), Box<dyn std::error::Erro
 async fn test_hysteria2_udp_relay_multiple_packets()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
@@ -161,8 +165,8 @@ async fn test_hysteria2_udp_relay_multiple_packets()
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes Hysteria2 server
-    let shoes_config = format!(
+    // Start blazecore Hysteria2 server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -177,17 +181,21 @@ async fn test_hysteria2_udp_relay_multiple_packets()
     password: "{}"
     udp_enabled: true
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> Hysteria2 client
     let (_singbox_guard, _temp_dir) = start_singbox_hysteria2_socks_client(
-        &socks_ip, socks_port, &shoes_ip, shoes_port, password,
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
     )?;
 
     // Wait for servers to start
@@ -218,7 +226,7 @@ async fn test_hysteria2_udp_relay_multiple_packets()
 async fn test_hysteria2_udp_relay_various_sizes()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
@@ -232,8 +240,8 @@ async fn test_hysteria2_udp_relay_various_sizes()
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes Hysteria2 server
-    let shoes_config = format!(
+    // Start blazecore Hysteria2 server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -248,17 +256,21 @@ async fn test_hysteria2_udp_relay_various_sizes()
     password: "{}"
     udp_enabled: true
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> Hysteria2 client
     let (_singbox_guard, _temp_dir) = start_singbox_hysteria2_socks_client(
-        &socks_ip, socks_port, &shoes_ip, shoes_port, password,
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
     )?;
 
     // Wait for servers to start
@@ -299,7 +311,7 @@ async fn test_hysteria2_udp_relay_various_sizes()
 async fn test_hysteria2_udp_relay_multi_destination()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip1, echo_port1) = port_helper.get_port();
     let (echo_ip2, echo_port2) = port_helper.get_port();
@@ -315,8 +327,8 @@ async fn test_hysteria2_udp_relay_multi_destination()
     // Generate certificates
     let (cert, key) = generate_test_cert_files()?;
 
-    // Start shoes Hysteria2 server
-    let shoes_config = format!(
+    // Start blazecore Hysteria2 server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   transport: quic
@@ -331,17 +343,21 @@ async fn test_hysteria2_udp_relay_multi_destination()
     password: "{}"
     udp_enabled: true
 "#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         cert.to_str().unwrap(),
         key.to_str().unwrap(),
         password
     );
-    let (_shoes_guard, _shoes_cfg) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box SOCKS5 -> Hysteria2 client
     let (_singbox_guard, _temp_dir) = start_singbox_hysteria2_socks_client(
-        &socks_ip, socks_port, &shoes_ip, shoes_port, password,
+        &socks_ip,
+        socks_port,
+        &blazecore_ip,
+        blazecore_port,
+        password,
     )?;
 
     // Wait for servers to start

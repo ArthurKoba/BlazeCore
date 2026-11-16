@@ -1,10 +1,10 @@
 use std::net::SocketAddr;
 
-use shoes_test_support::certs::generate_test_cert_files;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::socks5::Socks5UdpAssociation;
-use shoes_test_support::test_fixture::{start_shoes_server, start_singbox_server};
-use shoes_test_support::test_servers::start_udp_echo_server;
+use blazecore_test_support::certs::generate_test_cert_files;
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::socks5::Socks5UdpAssociation;
+use blazecore_test_support::test_fixture::{start_blazecore_server, start_singbox_server};
+use blazecore_test_support::test_servers::start_udp_echo_server;
 
 const UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 
@@ -61,7 +61,7 @@ async fn check_proxy_routing(
         cert.display(),
         key.display(),
     );
-    let (_shoes, _config) = start_shoes_server(&config)?;
+    let (_blazecore, _config) = start_blazecore_server(&config)?;
     let mut outbound = serde_json::json!({
         "type": protocol,
         "tag": "quic-out",

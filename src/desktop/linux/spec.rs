@@ -73,7 +73,7 @@ impl Spec {
         }
         if tun.device_fd.is_some() || tun.packet_information == Some(true) {
             return Err(invalid(
-                "auto_route requires a Shoes-created Linux TUN without packet information",
+                "auto_route requires a BlazeCore-created Linux TUN without packet information",
             ));
         }
         let name = tun.device_name.as_deref().unwrap_or_default();

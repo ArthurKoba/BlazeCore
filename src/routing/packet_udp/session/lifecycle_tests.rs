@@ -126,10 +126,10 @@ async fn manager_replies_survive_tun_queue_backpressure() {
     const COUNT: u16 = 128;
     let (_input, from_tun) = mpsc::channel(1);
     let (to_tun, output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
+    let (wake, _receiver) = crate::ip_stack::wake::Wake::new().unwrap();
     let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake.clone()).split();
-    let manager = TunUdpManager::new(
+        super::super::channel::UdpHandler::new(from_tun, to_tun, wake.clone()).split();
+    let manager = PacketUdpManager::new(
         reader,
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
@@ -137,8 +137,7 @@ async fn manager_replies_survive_tun_queue_backpressure() {
         TunResourceLimits::default(),
     );
     let (unused, _) = mpsc::channel(1);
-    let (mut received, _) =
-        super::super::udp_handler::UdpHandler::new(output, unused, wake).split();
+    let (mut received, _) = super::super::channel::UdpHandler::new(output, unused, wake).split();
     let responses = manager.response_tx.clone();
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(manager.run());
@@ -254,10 +253,9 @@ async fn buffered_reply_bursts_share_capacity_without_losing_other_flows() {
 async fn closed_tun_output_stops_the_udp_manager() {
     let (_input, from_tun) = mpsc::channel(1);
     let (to_tun, output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let manager = TunUdpManager::new(
+    let (wake, _receiver) = crate::ip_stack::wake::Wake::new().unwrap();
+    let (reader, writer) = super::super::channel::UdpHandler::new(from_tun, to_tun, wake).split();
+    let manager = PacketUdpManager::new(
         reader,
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
@@ -422,10 +420,9 @@ fn rejected_queue_packets_release_their_payload_permits() {
 async fn default_session_admission_does_not_evict_at_the_old_limit() {
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
+    let (wake, _receiver) = crate::ip_stack::wake::Wake::new().unwrap();
+    let (reader, writer) = super::super::channel::UdpHandler::new(from_tun, to_tun, wake).split();
+    let mut manager = PacketUdpManager::new(
         reader,
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
@@ -452,10 +449,9 @@ fn session_limit_does_not_preallocate_entries() {
     limits.validate().unwrap();
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let manager = TunUdpManager::new(
+    let (wake, _receiver) = crate::ip_stack::wake::Wake::new().unwrap();
+    let (reader, writer) = super::super::channel::UdpHandler::new(from_tun, to_tun, wake).split();
+    let manager = PacketUdpManager::new(
         reader,
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
@@ -550,10 +546,9 @@ async fn empty_udp_reply_does_not_close_destination() {
 async fn reply_only_sessions_expire_only_after_inactivity() {
     let (_input, from_tun) = mpsc::channel(1);
     let (to_tun, mut output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
+    let (wake, _receiver) = crate::ip_stack::wake::Wake::new().unwrap();
+    let (reader, writer) = super::super::channel::UdpHandler::new(from_tun, to_tun, wake).split();
+    let mut manager = PacketUdpManager::new(
         reader,
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),

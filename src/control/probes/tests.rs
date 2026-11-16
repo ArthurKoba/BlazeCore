@@ -897,7 +897,7 @@ async fn url_test_late_admission_has_a_full_automatic_timeout_but_a_shared_api_d
 
 #[test]
 fn url_test_quic_budget_rejection_preserves_health_in_a_fresh_process() {
-    const CHILD: &str = "SHOES_URL_TEST_QUIC_BUDGET_CHILD";
+    const CHILD: &str = "BLAZECORE_URL_TEST_QUIC_BUDGET_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "control::probes::tests::url_test_quic_budget_rejection_preserves_health_in_a_fresh_process", "--nocapture"])

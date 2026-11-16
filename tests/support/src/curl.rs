@@ -183,7 +183,7 @@ pub async fn run_curl(url: &str, options: CurlOptions) -> std::io::Result<Output
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
-    let curl = std::env::var_os("SHOES_TEST_CURL_BIN").unwrap_or_else(|| {
+    let curl = std::env::var_os("BLAZECORE_TEST_CURL_BIN").unwrap_or_else(|| {
         if std::path::Path::new("/usr/bin/curl").is_file() {
             "/usr/bin/curl".into()
         } else {
@@ -466,8 +466,8 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(marker, "1")
-            .env("SHOES_TEST_CURL_BIN", script)
-            .env("SHOES_TEST_CURL_PID", directory.path().join("pid"))
+            .env("BLAZECORE_TEST_CURL_BIN", script)
+            .env("BLAZECORE_TEST_CURL_PID", directory.path().join("pid"))
             .output()
             .unwrap();
         crate::isolated::assert_one_test_passed(&output);
@@ -506,13 +506,13 @@ mod tests {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         use std::time::Duration;
 
-        const CHILD: &str = "SHOES_CURL_CANCEL_CHILD";
-        const PID: &str = "SHOES_TEST_CURL_PID";
+        const CHILD: &str = "BLAZECORE_CURL_CANCEL_CHILD";
+        const PID: &str = "BLAZECORE_TEST_CURL_PID";
         if std::env::var_os(CHILD).is_none() {
             run_fake_curl_child(
                 "curl::tests::cancellation_terminates_curl_during_output_and_stdin_waits",
                 CHILD,
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$SHOES_TEST_CURL_PID\"\nexec sleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$BLAZECORE_TEST_CURL_PID\"\nexec sleep 30\n",
             );
             return;
         }
@@ -606,13 +606,13 @@ mod tests {
     fn post_stdin_failure_terminates_and_reaps_curl() {
         use std::time::{Duration, Instant};
 
-        const CHILD: &str = "SHOES_CURL_STDIN_FAILURE_CHILD";
-        const PID: &str = "SHOES_TEST_CURL_PID";
+        const CHILD: &str = "BLAZECORE_CURL_STDIN_FAILURE_CHILD";
+        const PID: &str = "BLAZECORE_TEST_CURL_PID";
         if std::env::var_os(CHILD).is_none() {
             run_fake_curl_child(
                 "curl::tests::post_stdin_failure_terminates_and_reaps_curl",
                 CHILD,
-                "#!/bin/sh\nprintf '%s' \"$$\" > \"$SHOES_TEST_CURL_PID\"\nexec 0<&-\nexec sleep 30\n",
+                "#!/bin/sh\nprintf '%s' \"$$\" > \"$BLAZECORE_TEST_CURL_PID\"\nexec 0<&-\nexec sleep 30\n",
             );
             return;
         }

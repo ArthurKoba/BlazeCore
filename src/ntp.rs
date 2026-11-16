@@ -205,7 +205,7 @@ fn timed_out() -> QueryError {
 }
 
 async fn exchange(peer: SocketAddr) -> Result<i64, QueryError> {
-    let socket = crate::socket_util::new_udp_socket(peer.is_ipv6(), None)?;
+    let socket = crate::socket_util::new_udp_socket_for(peer, None)?;
     socket.connect(peer).await?;
     let socket = Socket { socket, peer };
     let invalid = AtomicBool::new(false);

@@ -13,6 +13,7 @@
 //! - [`groups`]: Top-level configuration groups and the Config enum
 //! - [`dns`]: DNS server configuration
 
+pub mod amnezia;
 pub mod clash_api;
 pub mod client;
 pub mod common;

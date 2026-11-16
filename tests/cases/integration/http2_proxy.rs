@@ -1,10 +1,10 @@
 use std::{io, sync::Arc, time::Duration};
 
-use serde_json::json;
-use shoes_test_support::{
-    port_helper::PortHelper, test_fixture::start_shoes_server,
+use blazecore_test_support::{
+    port_helper::PortHelper, test_fixture::start_blazecore_server,
     test_servers::start_tcp_stream_echo_server,
 };
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -44,7 +44,7 @@ async fn h2_and_h1_through_http_and_mixed_with_optional_auth_and_tls() -> io::Re
                         {"address": format!("0.0.0.0:{server}"), "protocol": inbound},
                         support::relay_config(entry, server, outbound)
                     ]);
-                    let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+                    let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
                     ports.wait_for_all_ports().await?;
                     let target = format!("127.0.0.1:{}", echo.local_addr().port());
                     // Open the first tunnel before concurrent warm opens.
@@ -81,7 +81,7 @@ async fn h2_tls_alpn_mismatch_fails_instead_of_falling_back() -> io::Result<()> 
                     "alpn_protocols": alpn, "protocol": {"type": "http", "http_version": "h2"}
                 }))
             ]);
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
             ports.wait_for_all_ports().await?;
             let result = tokio::time::timeout(Duration::from_secs(2),
                 support::connect(entry, &format!("127.0.0.1:{}", echo.local_addr().port())),
@@ -116,7 +116,7 @@ async fn default_and_explicit_h1_preserve_permissive_tls_alpn() -> io::Result<()
                         "alpn_protocols": alpn, "protocol": outbound
                     }))
                 ]);
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
                 ports.wait_for_all_ports().await?;
                 support::exchange(support::connect(entry,
                     &format!("127.0.0.1:{}", echo.local_addr().port()),
@@ -155,7 +155,7 @@ async fn named_tls_target_routing_and_h2_proxy_chaining() -> io::Result<()> {
                         "protocol": {"type": "http", "http_version": "h2", "resolve_hostname": true}}}
                 ]}}]}
         ]);
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
         ports.wait_for_all_ports().await?;
         for _ in 0..2 {
             support::exchange(support::connect(entry, "localhost:1").await?).await?;
@@ -203,7 +203,7 @@ async fn pooled_prefixes_do_not_share_a_subsequent_h2_carrier() -> io::Result<()
                     {"pool": [hop(prefix_a, "h1"), hop(prefix_b, "h1")]}, hop(h2_a, "h2")
                 ]}}]}
         ]);
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
         ports.wait_for_all_ports().await?;
         for expected in b"ABAB" {
             let mut stream = support::connect(entry, "example.test:443").await?;
@@ -234,7 +234,7 @@ async fn h2_tls_tunnels_share_one_socket_and_handshake() -> io::Result<()> {
             "type": "tls", "sni_hostname": "localhost", "verify": false, "alpn_protocols": ["h2"],
             "protocol": {"type": "http", "http_version": "h2", "username": "user", "password": "pass"}
         }))]);
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
         ports.wait_for_all_ports().await?;
         let (finished, mut done) = tokio::sync::oneshot::channel();
         let server = async {
@@ -307,7 +307,7 @@ async fn legacy_http_forwarding_and_mixed_socks_remain_compatible() -> io::Resul
                     protocol["password"] = json!("pass");
                 }
                 let config = json!([{"address": format!("0.0.0.0:{entry}"), "protocol": protocol}]);
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
                 ports.wait_for_all_ports().await?;
                 for version in ["HTTP/1.0", "HTTP/1.1"] {
                     let origin = TcpListener::bind("0.0.0.0:0").await?;

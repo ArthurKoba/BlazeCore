@@ -268,10 +268,10 @@ mod tests {
     #[tokio::test]
     async fn quic_reload_disconnects_connections_and_accepts_new_peers() {
         // Concurrent harness forks can retain even CLOEXEC sockets until exec completes.
-        if std::env::var_os("SHOES_QUIC_RETIREMENT_TEST_CHILD").is_none() {
-            shoes_test_support::isolated::run_isolated(
+        if std::env::var_os("BLAZECORE_QUIC_RETIREMENT_TEST_CHILD").is_none() {
+            blazecore_test_support::isolated::run_isolated(
                 "listener_tasks::tests::quic_reload_disconnects_connections_and_accepts_new_peers",
-                "SHOES_QUIC_RETIREMENT_TEST_CHILD",
+                "BLAZECORE_QUIC_RETIREMENT_TEST_CHILD",
                 "1",
             );
             return;

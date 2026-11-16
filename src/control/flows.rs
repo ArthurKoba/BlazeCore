@@ -71,7 +71,7 @@ pub struct FlowMetadata {
     pub process: String,
     pub process_path: String,
     pub remote_destination: String,
-    pub shoes_original_destination: String,
+    pub blazecore_original_destination: String,
 }
 
 #[derive(Debug)]
@@ -99,7 +99,7 @@ pub struct ConnectionSnapshot {
     pub rule_payload: String,
     pub upload: u64,
     pub download: u64,
-    pub shoes_generation: u64,
+    pub blazecore_generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<Note>>,
 }
@@ -178,7 +178,7 @@ impl FlowContext {
                 sniff_host: info.sniff_host.unwrap_or_default(),
                 sniff_protocol: info.sniff_protocol.map_or("", |p| p.as_str()).into(),
                 remote_destination: destination.to_string(),
-                shoes_original_destination: info
+                blazecore_original_destination: info
                     .original
                     .as_ref()
                     .map(ToString::to_string)
@@ -274,11 +274,11 @@ impl FlowRegistry {
                     metadata: entry.metadata.clone(),
                     chains: entry.chains.clone(),
                     provider_chains: Vec::new(),
-                    rule: "Shoes",
+                    rule: "BlazeCore",
                     rule_payload: entry.rule_payload.clone(),
                     upload,
                     download,
-                    shoes_generation: entry.generation,
+                    blazecore_generation: entry.generation,
                     notes: entry.notes.as_ref().map(|notes| notes.snapshot()),
                 }
             })
@@ -363,7 +363,7 @@ mod tests {
             let snapshot = serde_json::to_value(registry.snapshot(0)).unwrap();
             let connection = &snapshot["connections"][0];
             assert_eq!(connection["id"], guard.entry.id);
-            assert_eq!(connection["shoesGeneration"], 7);
+            assert_eq!(connection["blazecoreGeneration"], 7);
             assert_eq!(connection["chains"], serde_json::json!(["DIRECT"]));
             assert_eq!(connection.get("notes").is_some(), enabled);
             if enabled {
@@ -479,7 +479,7 @@ mod tests {
         let metadata = &guard.entry.metadata;
         assert_eq!(metadata.source_ip, "192.0.2.1");
         assert_eq!(metadata.source_port, "1234");
-        assert_eq!(metadata.shoes_original_destination, "198.18.0.1:443");
+        assert_eq!(metadata.blazecore_original_destination, "198.18.0.1:443");
         assert_eq!(metadata.host, "restored.example");
         assert_eq!(metadata.sniff_host, "sniffed.example");
         assert_eq!(metadata.remote_destination, "override.example:8443");

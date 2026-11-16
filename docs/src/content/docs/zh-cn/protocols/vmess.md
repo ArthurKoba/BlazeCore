@@ -1,6 +1,6 @@
 ---
 title: "VMess"
-description: "shoes vmess 配置。"
+description: "blazecore vmess 配置。"
 ---
 
 **完整示例：** [vmess.yaml](/zh-cn/examples/vmess/)。在部署之前调整地址和机密。

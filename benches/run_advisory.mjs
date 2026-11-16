@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { hash, caseKey, readMeasurement } from './advisory_report.mjs';
 
 const [selectorPath, serverPath, output] = process.argv.slice(2);
-if (!output) throw Error('usage: node benches/run_advisory.mjs SELECTOR_TEST_BINARY SHOES_BINARY NEW_OUTPUT_DIR');
+if (!output) throw Error('usage: node benches/run_advisory.mjs SELECTOR_TEST_BINARY BLAZECORE_BINARY NEW_OUTPUT_DIR');
 const selector = path.resolve(selectorPath);
 const server = path.resolve(serverPath);
 const build = {

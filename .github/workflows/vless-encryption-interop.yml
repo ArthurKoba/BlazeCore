@@ -8,6 +8,7 @@ on:
 
 jobs:
   pinned-peers:
+    if: github.repository == 'cfal/shoes'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -41,7 +42,7 @@ jobs:
         with:
           repository: cfal/shoes
           ref: 001495285ac16e2121a539682d1a1f6a7c07c5ed
-          path: peers/shoes-baseline
+          path: peers/blazecore-baseline
       - uses: actions/cache@v6
         with:
           path: |
@@ -50,12 +51,12 @@ jobs:
             target
           key: ${{ runner.os }}-vless-encryption-${{ hashFiles('Cargo.lock') }}
       - name: Build frozen Shoes baseline
-        working-directory: peers/shoes-baseline
+        working-directory: peers/blazecore-baseline
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo build --locked --bin shoes
-          cp "$CARGO_TARGET_DIR/debug/shoes" "$RUNNER_TEMP/shoes-baseline"
+          cp "$CARGO_TARGET_DIR/debug/shoes" "$RUNNER_TEMP/blazecore-baseline"
       - name: Build pinned Xray
         working-directory: peers/xray
         run: go build -p 1 -o "$RUNNER_TEMP/xray" ./main
@@ -69,7 +70,7 @@ jobs:
         env:
           XRAY_BINARY: ${{ runner.temp }}/xray
           MIHOMO_BINARY: ${{ runner.temp }}/mihomo
-          SHOES_TEST_SING_BOX_BIN: ${{ runner.temp }}/sing-box
+          BLAZECORE_TEST_SING_BOX_BIN: ${{ runner.temp }}/sing-box
         run: .github/require-tests.sh cargo test --locked --features optional-peer-tests --test vless_encryption_interop -- --test-threads=1
       - name: Sudoku cross-language wire vectors
         run: |
@@ -88,11 +89,11 @@ jobs:
       - name: Legacy baseline comparison
         env:
           XRAY_BINARY: ${{ runner.temp }}/xray
-          SHOES_BASELINE_BINARY: ${{ runner.temp }}/shoes-baseline
+          BLAZECORE_BASELINE_BINARY: ${{ runner.temp }}/blazecore-baseline
         run: .github/require-tests.sh cargo test --locked --features optional-peer-tests --test vless_encryption_interop legacy_baseline_matches_backpressure_and_half_close -- --ignored --test-threads=1
       - name: Legacy VLESS regression
         env:
-          SHOES_TEST_SING_BOX_BIN: ${{ runner.temp }}/sing-box
+          BLAZECORE_TEST_SING_BOX_BIN: ${{ runner.temp }}/sing-box
         run: .github/require-tests.sh cargo test --locked --features integration-tests --test integration vless -- --test-threads=1
       - name: Legacy REALITY regression
         env:
@@ -100,9 +101,9 @@ jobs:
         run: cargo test --locked --features optional-peer-tests --test reality_interop -- --test-threads=1
       - name: XHTTP transport regression
         env:
-          SHOES_TEST_XRAY_BIN: ${{ runner.temp }}/xray
-          SHOES_TEST_MIHOMO_BIN: ${{ runner.temp }}/mihomo
+          BLAZECORE_TEST_XRAY_BIN: ${{ runner.temp }}/xray
+          BLAZECORE_TEST_MIHOMO_BIN: ${{ runner.temp }}/mihomo
         run: |
-          .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop shoes_to_shoes_modes_and_transports -- --test-threads=1
+          .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop blazecore_to_blazecore_modes_and_transports -- --test-threads=1
           .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop all_modes_and_versions -- --test-threads=1
           .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop mihomo_alpha -- --test-threads=1

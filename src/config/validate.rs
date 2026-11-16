@@ -44,7 +44,7 @@ pub struct ValidatedConfigs {
 }
 
 impl ValidatedConfigs {
-    #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub(crate) fn validate_ffi_support(&self) -> std::io::Result<()> {
         if self
             .configs
@@ -81,12 +81,13 @@ impl ValidatedConfigs {
 /// - Validates all ServerConfigs and TunConfigs against the groups and PEMs
 /// - Returns ValidatedConfigs containing configs and expanded DNS groups
 pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<ValidatedConfigs> {
-    create_server_configs_with_memory(all_configs, None)
+    create_server_configs_with_memory(all_configs, None, false)
 }
 
 pub(super) fn create_server_configs_with_memory(
     mut all_configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,
+    attached_tun: bool,
 ) -> std::io::Result<ValidatedConfigs> {
     crate::rule_set::validate_remote_paths(&mut all_configs, &[])?;
     let rule_cache_dir = crate::rule_set::cache_directory(&all_configs)?;
@@ -249,77 +250,12 @@ pub(super) fn create_server_configs_with_memory(
 
     // Extract inline DNS configs from server/tun configs into dns_groups.
     // This replaces inline specs with group name references.
-    let mut inline_dns_counter = 0u32;
-    let mut default_dns_groups = HashSet::new();
-    #[cfg(unix)]
-    let mut wireguard_server_ids = HashSet::new();
-    for config in server_configs.iter_mut() {
-        let identity = match &config.protocol {
-            #[cfg(unix)]
-            ServerProxyConfig::Wireguard(protocol) => {
-                let id = protocol.server_id();
-                if !wireguard_server_ids.insert(id.clone()) {
-                    return Err(super::types::wireguard::invalid(
-                        "duplicate WireGuard server identity; set a distinct wireguard_name for each server",
-                    ));
-                }
-                format!("wireguard:{id}")
-            }
-            _ => {
-                let bind = match &config.bind_location {
-                    BindLocation::Path(path) => format!(
-                        "path:{}",
-                        URL_SAFE_NO_PAD.encode(path.as_os_str().as_encoded_bytes())
-                    ),
-                    BindLocation::Address(_) => format!(
-                        "address:{}",
-                        URL_SAFE_NO_PAD.encode(config.bind_location.to_string())
-                    ),
-                    BindLocation::Unspecified {} => "no-listener".into(),
-                };
-                format!("server:{:?}:{bind}", config.transport)
-            }
-        };
-        extract_inline_dns(
-            &mut config.dns,
-            &mut dns_groups,
-            &mut inline_dns_counter,
-            &identity,
-            &mut default_dns_groups,
-        )?;
-    }
-    for config in tun_configs.iter_mut() {
-        let identity = format!(
-            "tun:{}",
-            URL_SAFE_NO_PAD.encode(config.device_name.as_deref().unwrap_or("default"))
-        );
-        extract_inline_dns(
-            &mut config.dns,
-            &mut dns_groups,
-            &mut inline_dns_counter,
-            &identity,
-            &mut default_dns_groups,
-        )?;
-    }
-
-    // Runs after inbound extraction to preserve inline numbering. Normalizing once
-    // gives inherited fake DNS a shared, stable persisted pool owner.
-    extract_inline_dns(
+    let default_dns_groups = extract_inbound_dns(
+        &mut server_configs,
+        &mut tun_configs,
         &mut global_default_dns,
         &mut dns_groups,
-        &mut inline_dns_counter,
-        "global_settings",
-        &mut default_dns_groups,
     )?;
-    for dns in server_configs
-        .iter_mut()
-        .map(|server| &mut server.dns)
-        .chain(tun_configs.iter_mut().map(|tun| &mut tun.dns))
-    {
-        if dns.is_none() {
-            *dns = global_default_dns.clone();
-        }
-    }
 
     // Expand DNS group composition references for ALL groups (named + inline).
     let mut fake_policies = HashMap::new();
@@ -427,6 +363,7 @@ pub(super) fn create_server_configs_with_memory(
             &rule_groups,
             &named_pems,
             global_limits,
+            attached_tun,
         )?;
         validate_dns_group_ref(&dns, &group_names, "server config")?;
         result.push(ResolvedConfig::TunServer(config));
@@ -484,7 +421,7 @@ pub(super) fn create_server_configs_with_memory(
         rule_cache_dir,
     };
     validate_wireguard_dns(&validated)?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     super::wireguard_devices::collect_devices(&mut validated, &mut client_groups, &mut catalog)?;
     super::fake_dns::validate(
         &mut validated,
@@ -967,6 +904,86 @@ fn topological_sort_dns_groups_by_bootstrap(
     })
 }
 
+fn extract_inbound_dns(
+    server_configs: &mut [ServerConfig],
+    tun_configs: &mut [TunConfig],
+    global_default_dns: &mut Option<DnsConfig>,
+    dns_groups: &mut HashMap<String, DnsConfigGroup>,
+) -> std::io::Result<HashSet<String>> {
+    let mut inline_dns_counter = 0u32;
+    let mut default_dns_groups = HashSet::new();
+    #[cfg(any(unix, windows))]
+    let mut wireguard_server_ids = HashSet::new();
+    for config in server_configs.iter_mut() {
+        let identity = match &config.protocol {
+            #[cfg(any(unix, windows))]
+            ServerProxyConfig::Wireguard(protocol) => {
+                let id = protocol.server_id();
+                if !wireguard_server_ids.insert(id.clone()) {
+                    return Err(super::types::wireguard::invalid(
+                        "duplicate WireGuard server identity; set a distinct wireguard_name for each server",
+                    ));
+                }
+                format!("wireguard:{id}")
+            }
+            _ => {
+                let bind = match &config.bind_location {
+                    BindLocation::Path(path) => format!(
+                        "path:{}",
+                        URL_SAFE_NO_PAD.encode(path.as_os_str().as_encoded_bytes())
+                    ),
+                    BindLocation::Address(_) => format!(
+                        "address:{}",
+                        URL_SAFE_NO_PAD.encode(config.bind_location.to_string())
+                    ),
+                    BindLocation::Unspecified {} => "no-listener".into(),
+                };
+                format!("server:{:?}:{bind}", config.transport)
+            }
+        };
+        extract_inline_dns(
+            &mut config.dns,
+            dns_groups,
+            &mut inline_dns_counter,
+            &identity,
+            &mut default_dns_groups,
+        )?;
+    }
+    for config in tun_configs.iter_mut() {
+        let identity = format!(
+            "tun:{}",
+            URL_SAFE_NO_PAD.encode(config.device_name.as_deref().unwrap_or("default"))
+        );
+        extract_inline_dns(
+            &mut config.dns,
+            dns_groups,
+            &mut inline_dns_counter,
+            &identity,
+            &mut default_dns_groups,
+        )?;
+    }
+
+    // Runs after inbound extraction to preserve inline numbering. Normalizing once
+    // gives inherited fake DNS a shared, stable persisted pool owner.
+    extract_inline_dns(
+        global_default_dns,
+        dns_groups,
+        &mut inline_dns_counter,
+        "global_settings",
+        &mut default_dns_groups,
+    )?;
+    for dns in server_configs
+        .iter_mut()
+        .map(|server| &mut server.dns)
+        .chain(tun_configs.iter_mut().map(|tun| &mut tun.dns))
+    {
+        if dns.is_none() {
+            *dns = global_default_dns.clone();
+        }
+    }
+    Ok(default_dns_groups)
+}
+
 /// Extracts inline DNS specs from a config into dns_groups with a generated name.
 /// Replaces config.dns.servers with a single group name reference.
 /// Normalizes empty selections to None so they use the default resolver.
@@ -1250,6 +1267,7 @@ fn resolve_server_config(
                 resource_limits: config.resource_limits,
                 bind_interface: config.bind_interface,
                 peer_client_chain,
+                amnezia: config.amnezia,
             }));
         return Ok(ResolvedServerConfig {
             name: server_config.name,
@@ -1701,11 +1719,16 @@ pub(super) fn resolve_client_config(
         validate_client_certificates(cert.as_deref(), key.as_deref())?;
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux"
+    )))]
     if client_config.bind_interface.is_one() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "bind_interface is only available on Android, Fuchsia, or Linux.",
+            "bind_interface is only available on Android, Fuchsia, Linux or Windows.",
         ));
     }
 
@@ -2563,10 +2586,12 @@ fn resolve_tun_config(
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
     named_pems: &HashMap<String, String>,
     global_limits: GlobalLimits,
+    attached: bool,
 ) -> std::io::Result<ResolvedTunConfig> {
     config.resource_limits.validate()?;
     if config.segmentation_offload == Some(true)
         && (!cfg!(target_os = "linux")
+            || attached
             || config.device_fd.is_some()
             || config.packet_information == Some(true))
     {
@@ -2583,37 +2608,7 @@ fn resolve_tun_config(
         ));
     }
 
-    // Validate that we have either Linux config (device_name/address) or mobile config (device_fd)
-    #[cfg(target_os = "linux")]
-    {
-        if !config.auto_route
-            && config.device_fd.is_none()
-            && (config.device_name.is_none() || config.address.is_none())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "TUN on Linux requires either 'device_fd' or both 'device_name' and 'address'",
-            ));
-        }
-    }
-    #[cfg(target_os = "android")]
-    {
-        if config.device_fd.is_none() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "TUN on Android requires 'device_fd' from VpnService.Builder.establish()",
-            ));
-        }
-    }
-    #[cfg(target_os = "ios")]
-    {
-        if config.device_fd.is_none() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "TUN on iOS requires 'device_fd' from NEPacketTunnelProvider.packetFlow",
-            ));
-        }
-    }
+    validate_tun_device(&config, attached)?;
 
     let rules = resolve_rules(
         config.rules,
@@ -2649,6 +2644,37 @@ fn resolve_tun_config(
         rules,
         dns: resolve_dns_binding(config.dns),
     })
+}
+
+fn validate_tun_device(config: &TunConfig, attached: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if attached {
+        if config.device_fd.is_some() || config.packet_information == Some(true) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "attached mobile TUN requires unframed packets without device_fd",
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if !config.auto_route
+        && config.device_fd.is_none()
+        && (config.device_name.is_none() || config.address.is_none())
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "TUN on Linux requires either 'device_fd' or both 'device_name' and 'address'",
+        ));
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if config.device_fd.is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "descriptor-based mobile TUN requires device_fd",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn resolve_rule_config(

@@ -12,9 +12,9 @@
 /// Test Architecture:
 /// ==================
 /// sing-box client (DoH request)
-///   -> shoes VLESS+VISION Server
+///   -> blazecore VLESS+VISION Server
 ///      -> Cloudflare DNS (1.1.1.1 or cloudflare-dns.com)
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::test_fixture::{ProcessGuard, find_singbox_binary};
 use std::path::Path;
@@ -27,9 +27,9 @@ const TEST_UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 /// Test DoH request to cloudflare-dns.com through VISION
 ///
 /// This test uses sing-box as a client to make a DoH request through
-/// a shoes VLESS+VISION server to Cloudflare's DNS over HTTPS endpoint.
+/// a blazecore VLESS+VISION server to Cloudflare's DNS over HTTPS endpoint.
 #[tokio::test]
-async fn test_shoes_vless_vision_doh_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_vless_vision_doh_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
     use common::test_servers::*;
 
     // Allocate random ports
@@ -44,8 +44,8 @@ async fn test_shoes_vless_vision_doh_cloudflare() -> Result<(), Box<dyn std::err
     // Generate certificates for VLESS VISION
     let (vless_cert, vless_key) = generate_test_cert()?;
 
-    // shoes VLESS+VISION server
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -67,18 +67,18 @@ async fn test_shoes_vless_vision_doh_cloudflare() -> Result<(), Box<dyn std::err
         TEST_UUID
     );
 
-    let shoes_config_path = std::env::temp_dir().join("shoes_vision_doh_test.yaml");
-    std::fs::write(&shoes_config_path, shoes_config)?;
+    let blazecore_config_path = std::env::temp_dir().join("blazecore_vision_doh_test.yaml");
+    std::fs::write(&blazecore_config_path, blazecore_config)?;
 
-    // Start shoes server
-    eprintln!("[DEBUG] Starting shoes VLESS+VISION server...");
-    let shoes_process = Command::new(env!("CARGO_BIN_EXE_shoes"))
-        .arg(shoes_config_path.to_str().unwrap())
+    // Start blazecore server
+    eprintln!("[DEBUG] Starting blazecore VLESS+VISION server...");
+    let blazecore_process = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .arg(blazecore_config_path.to_str().unwrap())
         .env("RUST_LOG", "debug")
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
-    let _shoes_guard = ProcessGuard::new(shoes_process, "shoes".to_string());
+    let _blazecore_guard = ProcessGuard::new(blazecore_process, "blazecore".to_string());
 
     // sing-box client configuration with DoH outbound through VLESS+VISION
     let singbox_config = format!(
@@ -181,7 +181,7 @@ async fn test_shoes_vless_vision_doh_cloudflare() -> Result<(), Box<dyn std::err
 /// This test uses the IP address directly instead of hostname,
 /// which may trigger different code paths.
 #[tokio::test]
-async fn test_shoes_vless_vision_doh_1_1_1_1() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_vless_vision_doh_1_1_1_1() -> Result<(), Box<dyn std::error::Error>> {
     use common::test_servers::*;
 
     // Allocate random ports
@@ -196,8 +196,8 @@ async fn test_shoes_vless_vision_doh_1_1_1_1() -> Result<(), Box<dyn std::error:
     // Generate certificates for VLESS VISION
     let (vless_cert, vless_key) = generate_test_cert()?;
 
-    // shoes VLESS+VISION server
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -219,17 +219,17 @@ async fn test_shoes_vless_vision_doh_1_1_1_1() -> Result<(), Box<dyn std::error:
         TEST_UUID
     );
 
-    let shoes_config_path = std::env::temp_dir().join("shoes_vision_doh_1111_test.yaml");
-    std::fs::write(&shoes_config_path, shoes_config)?;
+    let blazecore_config_path = std::env::temp_dir().join("blazecore_vision_doh_1111_test.yaml");
+    std::fs::write(&blazecore_config_path, blazecore_config)?;
 
-    // Start shoes server
-    eprintln!("[DEBUG] Starting shoes VLESS+VISION server...");
-    let shoes_process = Command::new(env!("CARGO_BIN_EXE_shoes"))
-        .arg(shoes_config_path.to_str().unwrap())
+    // Start blazecore server
+    eprintln!("[DEBUG] Starting blazecore VLESS+VISION server...");
+    let blazecore_process = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .arg(blazecore_config_path.to_str().unwrap())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let _shoes_guard = ProcessGuard::new(shoes_process, "shoes".to_string());
+    let _blazecore_guard = ProcessGuard::new(blazecore_process, "blazecore".to_string());
 
     // sing-box client configuration with DoH outbound through VLESS+VISION
     let singbox_config = format!(

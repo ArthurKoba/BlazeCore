@@ -1,6 +1,6 @@
 ---
 title: "配置模型"
-description: "shoes 如何组织 YAML 配置条目。"
+description: "blazecore 如何组织 YAML 配置条目。"
 ---
 
 参考页面中的字段示意片段会使用 `string` 和 `...` 等占位符，不是完整的可运行配置。请从[完整示例](/zh-cn/start/examples/)复制文件并按需修改。

@@ -1,6 +1,6 @@
 ---
 title: "Direct"
-description: shoes direct configuration.
+description: blazecore direct configuration.
 ---
 
 ## Client

@@ -1,8 +1,8 @@
-# Renew these files with an external ACME client. No shoes reload is required.
+# Renew these files with an external ACME client. No blazecore reload is required.
 - certificate_source: public
   type: files
-  cert: /etc/shoes/certs/fullchain.pem
-  key: /etc/shoes/certs/privkey.pem
+  cert: /etc/blazecore/certs/fullchain.pem
+  key: /etc/blazecore/certs/privkey.pem
 
 - address: "0.0.0.0:8443"
   protocol:

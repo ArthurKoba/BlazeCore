@@ -26,10 +26,10 @@ from a binary. Build commands must describe the actual binaries, not desired one
 export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
 export BENCH_PROFILE=release
 export BENCH_SELECTOR_BUILD_COMMAND='cargo test --locked --release --lib measurement_bench --no-run --message-format=json'
-export BENCH_BUILD_COMMAND='cargo build --locked --release --bin shoes'
+export BENCH_BUILD_COMMAND='cargo build --locked --release --bin blazecore'
 cargo test --locked --release --lib measurement_bench --no-run --message-format=json
-cargo build --locked --release --bin shoes
-node benches/run_advisory.mjs SELECTOR_TEST_BINARY SHOES_BINARY NEW_OUTPUT_DIRECTORY
+cargo build --locked --release --bin blazecore
+node benches/run_advisory.mjs SELECTOR_TEST_BINARY BLAZECORE_BINARY NEW_OUTPUT_DIRECTORY
 ```
 
 Use `debug` and the actual debug build commands for a tooling smoke only. Do not

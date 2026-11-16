@@ -1,7 +1,7 @@
 //! AnyTLS integration tests using sing-box as a peer.
 use std::time::Duration;
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 use tokio::time::timeout;
 
 use common::curl::CurlOptions;
@@ -9,12 +9,12 @@ use common::test_fixture::ProxyTestFixture;
 
 // Basic TCP Tests
 
-/// Test basic AnyTLS connectivity (sing-box client -> shoes server)
+/// Test basic AnyTLS connectivity (sing-box client -> blazecore server)
 #[tokio::test]
 async fn test_anytls_basic() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .test_local_http_hostname(1024)
         .await
 }
@@ -24,7 +24,7 @@ async fn test_anytls_basic() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_anytls_https() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -37,7 +37,7 @@ async fn test_anytls_https() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_anytls_multiplex() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -58,7 +58,7 @@ async fn test_anytls_multiplex() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_anytls_wrong_password() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client_with_params("wrongpassword", "test.anytls.local")
-        .with_shoes_anytls_server_with_params("correctpassword", "test.anytls.local")
+        .with_blazecore_anytls_server_with_params("correctpassword", "test.anytls.local")
         .with_local_http_server()
         .build()
         .await?;
@@ -83,7 +83,7 @@ async fn test_anytls_wrong_password() -> Result<(), Box<dyn std::error::Error>> 
 async fn test_anytls_wrong_sni() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client_with_params("testpassword123", "wrong.sni.local")
-        .with_shoes_anytls_server_with_params("testpassword123", "correct.sni.local")
+        .with_blazecore_anytls_server_with_params("testpassword123", "correct.sni.local")
         .with_local_http_server()
         .build()
         .await?;
@@ -110,7 +110,7 @@ async fn test_anytls_wrong_sni() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_anytls_local_http() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -129,7 +129,7 @@ async fn test_anytls_local_http() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_anytls_local_https_tls13() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -148,7 +148,7 @@ async fn test_anytls_local_https_tls13() -> Result<(), Box<dyn std::error::Error
 async fn test_anytls_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -177,7 +177,7 @@ async fn test_anytls_large_transfer() -> Result<(), Box<dyn std::error::Error>> 
 async fn test_anytls_streaming_10mb() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -199,14 +199,14 @@ async fn test_anytls_streaming_10mb() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-// Shoes-to-Shoes Tests (shoes client -> shoes server)
+// BlazeCore-to-BlazeCore Tests (blazecore client -> blazecore server)
 
-/// Test shoes AnyTLS client -> shoes AnyTLS server (basic connectivity)
+/// Test blazecore AnyTLS client -> blazecore AnyTLS server (basic connectivity)
 #[tokio::test]
-async fn test_anytls_shoes_to_shoes_basic() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_blazecore_basic() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_client()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -214,12 +214,12 @@ async fn test_anytls_shoes_to_shoes_basic() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Test shoes AnyTLS client -> shoes AnyTLS server (HTTPS)
+/// Test blazecore AnyTLS client -> blazecore AnyTLS server (HTTPS)
 #[tokio::test]
-async fn test_anytls_shoes_to_shoes_https() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_blazecore_https() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_client()
+        .with_blazecore_anytls_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -227,12 +227,12 @@ async fn test_anytls_shoes_to_shoes_https() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Test shoes AnyTLS client -> shoes AnyTLS server with local HTTP server
+/// Test blazecore AnyTLS client -> blazecore AnyTLS server with local HTTP server
 #[tokio::test]
-async fn test_anytls_shoes_to_shoes_local() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_blazecore_local() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_client()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -246,12 +246,12 @@ async fn test_anytls_shoes_to_shoes_local() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Test shoes AnyTLS client -> shoes AnyTLS server (1MB transfer)
+/// Test blazecore AnyTLS client -> blazecore AnyTLS server (1MB transfer)
 #[tokio::test]
-async fn test_anytls_shoes_to_shoes_1mb() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_blazecore_1mb() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_client()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -263,7 +263,7 @@ async fn test_anytls_shoes_to_shoes_1mb() -> Result<(), Box<dyn std::error::Erro
 
     let mb_per_sec = 1.0 / elapsed.as_secs_f64();
     eprintln!(
-        "[TEST] Shoes-to-Shoes AnyTLS 1MB transfer completed in {:.2}s ({:.2} MB/s)",
+        "[TEST] BlazeCore-to-BlazeCore AnyTLS 1MB transfer completed in {:.2}s ({:.2} MB/s)",
         elapsed.as_secs_f64(),
         mb_per_sec
     );
@@ -271,23 +271,23 @@ async fn test_anytls_shoes_to_shoes_1mb() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-// Bidirectional Interop Tests (shoes client -> sing-box server)
+// Bidirectional Interop Tests (blazecore client -> sing-box server)
 
-/// Test shoes AnyTLS client connecting to sing-box AnyTLS server
+/// Test blazecore AnyTLS client connecting to sing-box AnyTLS server
 #[tokio::test]
-async fn test_anytls_shoes_to_singbox_basic() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_singbox_basic() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_anytls_client()
+        .with_blazecore_anytls_client()
         .with_singbox_anytls_server()
         .test_local_http_hostname(1024)
         .await
 }
 
-/// Test shoes AnyTLS client to sing-box server with HTTPS
+/// Test blazecore AnyTLS client to sing-box server with HTTPS
 #[tokio::test]
-async fn test_anytls_shoes_to_singbox_https() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_singbox_https() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
+        .with_blazecore_anytls_client()
         .with_singbox_anytls_server()
         .with_local_https_tls13_server()
         .build()
@@ -296,11 +296,11 @@ async fn test_anytls_shoes_to_singbox_https() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Test shoes AnyTLS client to sing-box server with local HTTP server
+/// Test blazecore AnyTLS client to sing-box server with local HTTP server
 #[tokio::test]
-async fn test_anytls_shoes_to_singbox_local() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_singbox_local() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
+        .with_blazecore_anytls_client()
         .with_singbox_anytls_server()
         .with_local_http_server()
         .build()
@@ -315,11 +315,11 @@ async fn test_anytls_shoes_to_singbox_local() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Test shoes AnyTLS client to sing-box server - 1MB transfer
+/// Test blazecore AnyTLS client to sing-box server - 1MB transfer
 #[tokio::test]
-async fn test_anytls_shoes_to_singbox_1mb() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_anytls_blazecore_to_singbox_1mb() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
+        .with_blazecore_anytls_client()
         .with_singbox_anytls_server()
         .with_local_http_server()
         .build()
@@ -332,7 +332,7 @@ async fn test_anytls_shoes_to_singbox_1mb() -> Result<(), Box<dyn std::error::Er
 
     let mb_per_sec = 1.0 / elapsed.as_secs_f64();
     eprintln!(
-        "[TEST] Shoes-to-Singbox AnyTLS 1MB transfer completed in {:.2}s ({:.2} MB/s)",
+        "[TEST] BlazeCore-to-Singbox AnyTLS 1MB transfer completed in {:.2}s ({:.2} MB/s)",
         elapsed.as_secs_f64(),
         mb_per_sec
     );
@@ -348,8 +348,8 @@ async fn test_anytls_shoes_to_singbox_1mb() -> Result<(), Box<dyn std::error::Er
 #[tokio::test]
 async fn test_anytls_rapid_stream_cycles() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_client()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -385,8 +385,8 @@ async fn test_anytls_rapid_stream_cycles() -> Result<(), Box<dyn std::error::Err
 #[tokio::test]
 async fn test_anytls_concurrent_stream_cleanup() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_anytls_client()
-        .with_shoes_anytls_server()
+        .with_blazecore_anytls_client()
+        .with_blazecore_anytls_server()
         .with_local_http_server()
         .build()
         .await?;

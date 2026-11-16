@@ -22,10 +22,10 @@ pub(super) struct Record {
 
 impl Record {
     pub(super) fn table(&self) -> String {
-        format!("shoes_{}", self.token)
+        format!("blazecore_{}", self.token)
     }
     pub(super) fn alias(&self) -> String {
-        format!("shoes:{}", self.token)
+        format!("blazecore:{}", self.token)
     }
 }
 

@@ -6,9 +6,9 @@ description: Native VLESS encryption, Vision composition, and resumption limits.
 Generate matching client `encryption` and server `decryption` strings:
 
 ```sh
-shoes generate-vless-encryption
-shoes generate-vless-encryption --auth x25519 --auth mlkem768 --mode random
-shoes generate-vless-encryption --auth x25519 --rtt 1rtt --lifetime 0s
+blazecore generate-vless-encryption
+blazecore generate-vless-encryption --auth x25519 --auth mlkem768 --mode random
+blazecore generate-vless-encryption --auth x25519 --rtt 1rtt --lifetime 0s
 ```
 
 The default uses ML-KEM-768 authentication, `native` appearance, and resumable
@@ -52,7 +52,7 @@ Ticket state is shared across addresses of one logical listener, not across
 different protocol targets. Reloads reset ticket state; existing streams retain
 their cryptographic state. TLS/REALITY/QUIC resumption is independent.
 
-Rollback requires rolling back configuration as well as the binary: older shoes
+Rollback requires rolling back configuration as well as the binary: older blazecore
 versions silently ignore native encryption fields. Conversely, a previously
 ignored VLESS-level `vision: true` without native encryption now produces a
 migration error instead of silently disabling Vision.

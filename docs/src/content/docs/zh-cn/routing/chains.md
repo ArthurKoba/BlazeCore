@@ -1,6 +1,6 @@
 ---
 title: "代理链"
-description: "shoes 代理链接配置。"
+description: "blazecore 代理链接配置。"
 ---
 
 **完整示例：** [多跳链](/zh-cn/examples/multi_hop_chain/)和[完整路径客户端组](/zh-cn/examples/chain_groups/)。部署前请调整地址和凭据。以下片段仅作说明。

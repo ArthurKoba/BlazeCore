@@ -1,6 +1,6 @@
 ---
 title: "mTLS (Mutual TLS)"
-description: shoes mtls (mutual tls) configuration.
+description: blazecore mtls (mutual tls) configuration.
 ---
 
 Require client certificates for authentication:

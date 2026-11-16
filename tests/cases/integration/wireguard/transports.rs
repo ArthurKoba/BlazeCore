@@ -1,7 +1,7 @@
 use super::support::{start, target};
 use crate::wireguard_support as config;
+use blazecore_test_support::{port_helper::PortHelper, wireguard::EchoTargets};
 use serde_json::json;
-use shoes_test_support::{port_helper::PortHelper, wireguard::EchoTargets};
 use std::{io, time::Duration};
 
 #[tokio::test]
@@ -17,7 +17,7 @@ async fn named_outer_chains_carry_wireguard_over_each_supported_stream_protocol(
             let (_, outer) = ports.get_localhost_listener_port();
             let protocol = match mode {
                 "tls-vless" => config::vless_protocol(),
-                "vmess" => json!({"type": "vmess", "user_id": shoes_test_support::test_fixture::TEST_UUID, "cipher": "aes-128-gcm"}),
+                "vmess" => json!({"type": "vmess", "user_id": blazecore_test_support::test_fixture::TEST_UUID, "cipher": "aes-128-gcm"}),
                 "shadowsocks" => json!({"type": "shadowsocks", "cipher": "aes-256-gcm", "password": "wireguard-test"}),
                 "tls-anytls" => json!({"type": "anytls", "password": "wireguard-test"}),
                 _ => unreachable!(),
@@ -88,7 +88,7 @@ async fn nested_endpoints_start_in_dependency_order_in_a_real_process() -> io::R
 async fn outer_pool_reconnects_through_an_alternate_member_without_restarting_flows()
 -> io::Result<()> {
     use super::support::{exchange, udp_echo};
-    use shoes_test_support::{socks5::Socks5UdpAssociation, wireguard::connect};
+    use blazecore_test_support::{socks5::Socks5UdpAssociation, wireguard::connect};
     tokio::time::timeout(Duration::from_secs(90), async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let port = reservation.local_addr()?.port();

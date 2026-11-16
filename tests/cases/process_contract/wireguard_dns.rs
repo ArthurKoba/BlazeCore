@@ -1,14 +1,14 @@
 use crate::{Process, wireguard_support as config};
+use blazecore_test_support::{
+    port_helper::PortHelper,
+    socks5::{Socks5UdpAssociation, SocksDestination},
+    wireguard::EchoTargets,
+};
 use hickory_resolver::proto::{
     op::{Message, MessageType},
     rr::{RData, Record, rdata::A},
 };
 use serde_json::json;
-use shoes_test_support::{
-    port_helper::PortHelper,
-    socks5::{Socks5UdpAssociation, SocksDestination},
-    wireguard::EchoTargets,
-};
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

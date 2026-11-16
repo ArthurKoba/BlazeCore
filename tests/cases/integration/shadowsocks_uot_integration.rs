@@ -4,12 +4,12 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 use tempfile::NamedTempFile;
 
 use common::process::ProcessGuard;
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{start_blazecore_server, start_singbox_server};
 use common::test_servers::{TestServer, start_udp_echo_server};
 
 const TEST_PASSWORD: &str = "test-shadowsocks-uot-password";
@@ -22,8 +22,8 @@ struct UotFixture {
     association: Socks5UdpAssociation,
     destination: SocketAddr,
     _echo: TestServer,
-    _shoes: ProcessGuard,
-    _shoes_config: NamedTempFile,
+    _blazecore: ProcessGuard,
+    _blazecore_config: NamedTempFile,
     _singbox: ProcessGuard,
     _singbox_config: NamedTempFile,
 }
@@ -52,7 +52,7 @@ async fn start_uot_fixture_with_server_udp(
     udp_enabled: Option<bool>,
 ) -> TestResult<UotFixture> {
     let mut ports = common::port_helper::PortHelper::new();
-    let (shoes_ip, shoes_port) = ports.get_listener_port();
+    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
     let (singbox_ip, singbox_port) = ports.get_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
     let destination = echo.local_addr();
@@ -60,9 +60,9 @@ async fn start_uot_fixture_with_server_udp(
     let udp_enabled = udp_enabled
         .map(|enabled| format!("    udp_enabled: {enabled}\n"))
         .unwrap_or_default();
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
-- address: "{shoes_ip}:{shoes_port}"
+- address: "{blazecore_ip}:{blazecore_port}"
   protocol:
     type: shadowsocks
     cipher: {method}
@@ -82,8 +82,8 @@ async fn start_uot_fixture_with_server_udp(
   "outbounds": [{{
     "type": "shadowsocks",
     "tag": "ss-out",
-    "server": "{shoes_ip}",
-    "server_port": {shoes_port},
+    "server": "{blazecore_ip}",
+    "server_port": {blazecore_port},
     "method": "{method}",
     "password": "{password}",
     "udp_over_tcp": {{
@@ -95,7 +95,7 @@ async fn start_uot_fixture_with_server_udp(
 }}"#
     );
 
-    let (shoes, shoes_config) = start_shoes_server(&shoes_config)?;
+    let (blazecore, blazecore_config) = start_blazecore_server(&blazecore_config)?;
     let (singbox, singbox_config) = start_singbox_server(&singbox_config)?;
     ports.wait_for_all_ports().await?;
     let association = Socks5UdpAssociation::connect(&singbox_ip, singbox_port).await?;
@@ -104,8 +104,8 @@ async fn start_uot_fixture_with_server_udp(
         association,
         destination,
         _echo: echo,
-        _shoes: shoes,
-        _shoes_config: shoes_config,
+        _blazecore: blazecore,
+        _blazecore_config: blazecore_config,
         _singbox: singbox,
         _singbox_config: singbox_config,
     })
@@ -203,7 +203,7 @@ async fn test_shadowsocks_uot_config_parses() -> TestResult {
     password: "{TEST_PASSWORD}"
 "#
     );
-    let (_shoes, _config) = start_shoes_server(&config)?;
+    let (_blazecore, _config) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
     Ok(())
 }

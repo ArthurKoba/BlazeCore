@@ -1,4 +1,4 @@
-//! Compares the Shoes TLS stream with a direct tokio-rustls stream.
+//! Compares the BlazeCore TLS stream with a direct tokio-rustls stream.
 
 use std::error::Error;
 use std::io;
@@ -6,12 +6,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use blazecore_test_support as common;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
-use shoes_test_support as common;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use common::test_fixture::start_shoes_server;
+use common::test_fixture::start_blazecore_server;
 use common::test_servers::{
     TlsVersion, generate_test_cert, start_tcp_stream_echo_server, start_tls_stream_echo_server,
 };
@@ -88,7 +88,7 @@ where
     })
 }
 
-async fn benchmark_shoes(size: usize) -> TestResult<BenchmarkResult> {
+async fn benchmark_blazecore(size: usize) -> TestResult<BenchmarkResult> {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
     let (cert_path, key_path) = generate_test_cert()?;
     let mut ports = common::port_helper::PortHelper::new();
@@ -110,7 +110,7 @@ async fn benchmark_shoes(size: usize) -> TestResult<BenchmarkResult> {
         AsRef::<Path>::as_ref(&key_path).display(),
         echo.local_addr(),
     );
-    let (_shoes, _config) = start_shoes_server(&config)?;
+    let (_blazecore, _config) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     let address = format!("{proxy_ip}:{proxy_port}").parse()?;
@@ -128,15 +128,16 @@ async fn benchmark_tokio_rustls(size: usize) -> TestResult<BenchmarkResult> {
 #[tokio::test]
 #[ignore = "manual throughput benchmark"]
 async fn test_tls_throughput_comparison() -> TestResult {
-    eprintln!("size_bytes,shoes_mbps,tokio_rustls_mbps,difference_percent");
+    eprintln!("size_bytes,blazecore_mbps,tokio_rustls_mbps,difference_percent");
     for &size in TEST_SIZES {
-        let shoes = benchmark_shoes(size).await?;
+        let blazecore = benchmark_blazecore(size).await?;
         let tokio = benchmark_tokio_rustls(size).await?;
-        let difference =
-            (shoes.throughput_mbps() - tokio.throughput_mbps()) / tokio.throughput_mbps() * 100.0;
+        let difference = (blazecore.throughput_mbps() - tokio.throughput_mbps())
+            / tokio.throughput_mbps()
+            * 100.0;
         eprintln!(
             "{size},{:.2},{:.2},{difference:.1}",
-            shoes.throughput_mbps(),
+            blazecore.throughput_mbps(),
             tokio.throughput_mbps(),
         );
     }

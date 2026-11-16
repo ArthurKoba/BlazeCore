@@ -1,6 +1,6 @@
-use shoes_test_support::curl::CurlOptions;
-use shoes_test_support::test_fixture::ProxyTestFixture;
-use shoes_test_support::test_servers::start_reality_tls_template;
+use blazecore_test_support::curl::CurlOptions;
+use blazecore_test_support::test_fixture::ProxyTestFixture;
+use blazecore_test_support::test_servers::start_reality_tls_template;
 
 #[tokio::test]
 async fn separate_mode_downloads() -> Result<(), Box<dyn std::error::Error>> {
@@ -8,7 +8,7 @@ async fn separate_mode_downloads() -> Result<(), Box<dyn std::error::Error>> {
     let dest = format!("localhost:{}", template.local_addr().port());
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_vless_client()
-        .with_shoes_reality_vless_server_for_dest("localhost", &dest)
+        .with_blazecore_reality_vless_server_for_dest("localhost", &dest)
         .with_local_http_server()
         .build()
         .await?;
@@ -28,7 +28,7 @@ async fn separate_mode_uploads() -> Result<(), Box<dyn std::error::Error>> {
     let dest = format!("localhost:{}", template.local_addr().port());
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_vless_client()
-        .with_shoes_reality_vless_server_for_dest("localhost", &dest)
+        .with_blazecore_reality_vless_server_for_dest("localhost", &dest)
         .with_local_http_server()
         .build()
         .await?;

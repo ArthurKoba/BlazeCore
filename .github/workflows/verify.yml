@@ -1,0 +1,67 @@
+name: BlazeCore verification
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blazecore-verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Initialize pinned toolchain and hooks
+        run: ./downstream/scripts/initialize.ps1 -InstallToolchain -ExpectedHostTarget '${{ matrix.target }}'
+      - name: Verify the complete changed commit range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_REVISION: ${{ github.event.before }}
+          PR_BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $baseRevision = 'cce97a2c4c1c3bd0a07807f37a7caf3876c79110'
+          if ($env:EVENT_NAME -eq 'pull_request') { $baseRevision = $env:PR_BASE_REVISION }
+          elseif ($env:BEFORE_REVISION -and $env:BEFORE_REVISION -notmatch '^0+$') { $baseRevision = $env:BEFORE_REVISION }
+          ./downstream/scripts/verify.ps1 -BaseRevision $baseRevision
+      - name: Retain build artifacts and diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blazecore-${{ matrix.target }}
+          path: downstream/artifacts/
+          if-no-files-found: error

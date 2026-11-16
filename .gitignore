@@ -3,3 +3,8 @@
 /.workstream-evidence/
 /*.yaml
 *.pem
+
+# Downstream build outputs and local configuration
+/downstream/artifacts/
+/.env
+/.env.*

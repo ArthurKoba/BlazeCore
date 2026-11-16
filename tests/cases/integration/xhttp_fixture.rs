@@ -5,12 +5,12 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{Value, json};
-use shoes_test_support::{
+use blazecore_test_support::{
     process::{ProcessGuard, start_mihomo_server_with_env},
-    test_fixture::{generate_reality_keypair, start_shoes_server},
+    test_fixture::{generate_reality_keypair, start_blazecore_server},
     xray,
 };
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -19,14 +19,14 @@ pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Peer {
-    Shoes,
+    BlazeCore,
     Xray,
     Mihomo,
 }
 
 pub struct Case<'a> {
     pub peer: Peer,
-    pub shoes_client: bool,
+    pub blazecore_client: bool,
     pub protocol: &'a str,
     pub version: &'a str,
     pub mode: &'a str,
@@ -42,10 +42,10 @@ impl Case<'_> {
     }
 
     fn path(&self) -> &str {
-        // Mihomo treats query syntax as literal path text, unlike Xray and Shoes.
+        // Mihomo treats query syntax as literal path text, unlike Xray and BlazeCore.
         match self.peer {
             Peer::Mihomo => "/tunnel",
-            Peer::Shoes | Peer::Xray => "/tunnel%2Freserved?test=a%2Bb",
+            Peer::BlazeCore | Peer::Xray => "/tunnel%2Freserved?test=a%2Bb",
         }
     }
 }
@@ -82,7 +82,7 @@ impl PortReservation {
     }
 }
 
-async fn wait_shoes_ready(process: &mut ProcessGuard, port: u16) -> io::Result<()> {
+async fn wait_blazecore_ready(process: &mut ProcessGuard, port: u16) -> io::Result<()> {
     let address = ([127, 0, 0, 1], port).into();
     let readiness = xray::wait_socks(address);
     tokio::pin!(readiness);
@@ -92,14 +92,14 @@ async fn wait_shoes_ready(process: &mut ProcessGuard, port: u16) -> io::Result<(
             _ = poll.tick() => {
                 if let Some(status) = process.try_wait()? {
                     return Err(io::Error::other(format!(
-                        "Shoes PID {} exited before SOCKS readiness at {address}: {status}",
+                        "BlazeCore PID {} exited before SOCKS readiness at {address}: {status}",
                         process.id()
                     )));
                 }
             }
             result = &mut readiness => {
                 return result.map_err(|error| io::Error::new(
-                    error.kind(), format!("Shoes SOCKS readiness at {address}: {error}")
+                    error.kind(), format!("BlazeCore SOCKS readiness at {address}: {error}")
                 ));
             }
         }
@@ -128,7 +128,7 @@ pub struct Fixture {
 
 pub struct Pair {
     pub socks: SocketAddr,
-    _shoes: Option<(ProcessGuard, tempfile::NamedTempFile)>,
+    _blazecore: Option<(ProcessGuard, tempfile::NamedTempFile)>,
     _xray: Option<xray::Peer>,
     _mihomo: Option<(ProcessGuard, tempfile::NamedTempFile)>,
     _reference: Option<xray::Peer>,
@@ -137,7 +137,7 @@ pub struct Pair {
 
 impl Pair {
     pub fn pids(&self) -> Vec<u32> {
-        self._shoes
+        self._blazecore
             .iter()
             .map(|process| process.0.id())
             .chain(self._xray.iter().map(xray::Peer::id))
@@ -259,8 +259,8 @@ impl Fixture {
         // Keep ports reserved through config construction; callers may bind new
         // destinations as soon as this constructor returns.
         drop((destination_reservation, readiness_reservation));
-        let mut server = start_shoes_server(&config)?;
-        wait_shoes_ready(&mut server.0, destination_ready).await?;
+        let mut server = start_blazecore_server(&config)?;
+        wait_blazecore_ready(&mut server.0, destination_ready).await?;
         Ok(Self {
             post_bytes: POST_BYTES,
             post_interval_ms: 1,
@@ -282,7 +282,7 @@ impl Fixture {
         })
     }
 
-    pub fn shoes_endpoint(
+    pub fn blazecore_endpoint(
         &self,
         client: bool,
         remote: u16,
@@ -340,7 +340,7 @@ impl Fixture {
     pub async fn start(
         &self,
         peer: Peer,
-        shoes_client: bool,
+        blazecore_client: bool,
         protocol: &str,
         version: &str,
         mode: &str,
@@ -348,7 +348,7 @@ impl Fixture {
         self.start_with_client_patch(
             Case {
                 peer,
-                shoes_client,
+                blazecore_client,
                 protocol,
                 version,
                 mode,
@@ -358,10 +358,16 @@ impl Fixture {
         .await
     }
 
-    fn shoes_config(&self, case: &Case<'_>, remote: u16, socks_port: u16, readiness: u16) -> Value {
+    fn blazecore_config(
+        &self,
+        case: &Case<'_>,
+        remote: u16,
+        socks_port: u16,
+        readiness: u16,
+    ) -> Value {
         let Case {
             peer,
-            shoes_client,
+            blazecore_client,
             protocol,
             version,
             mode,
@@ -381,31 +387,32 @@ impl Fixture {
         let xhttp = json!({"type":"xhttp","path":path,"host":"front.test:8443",
             "http_version":xhttp_version,"mode":mode,"sc_max_each_post_bytes":self.post_bytes,
             "protocol":inner});
-        let mut shoes_endpoint = self.shoes_endpoint(shoes_client, remote, version, xhttp.clone());
+        let mut blazecore_endpoint =
+            self.blazecore_endpoint(blazecore_client, remote, version, xhttp.clone());
         // Pacing is a client-only setting.
-        if shoes_client {
-            shoes_xhttp(&mut shoes_endpoint)["sc_min_posts_interval_ms"] =
+        if blazecore_client {
+            blazecore_xhttp(&mut blazecore_endpoint)["sc_min_posts_interval_ms"] =
                 json!(self.post_interval_ms);
         }
-        let mut shoes_config = if shoes_client {
+        let mut blazecore_config = if blazecore_client {
             json!([{"address":format!("0.0.0.0:{socks_port}"),"protocol":{"type":"socks","udp_enabled":true},
-                "rules":[{"masks":"0.0.0.0/0","client_chain":shoes_endpoint}]}])
+                "rules":[{"masks":"0.0.0.0/0","client_chain":blazecore_endpoint}]}])
         } else {
-            json!([shoes_endpoint,{"address":format!("0.0.0.0:{readiness}"),"protocol":{"type":"socks"}}])
+            json!([blazecore_endpoint,{"address":format!("0.0.0.0:{readiness}"),"protocol":{"type":"socks"}}])
         };
-        if peer == Peer::Shoes {
-            assert!(shoes_client);
-            shoes_config
+        if peer == Peer::BlazeCore {
+            assert!(blazecore_client);
+            blazecore_config
                 .as_array_mut()
                 .unwrap()
-                .insert(0, self.shoes_endpoint(false, remote, version, xhttp));
+                .insert(0, self.blazecore_endpoint(false, remote, version, xhttp));
         }
-        shoes_config
+        blazecore_config
     }
 
     fn xray_config(&self, case: &Case<'_>, remote: u16, socks_port: u16) -> Value {
         let Case {
-            shoes_client,
+            blazecore_client,
             protocol,
             version,
             mode,
@@ -417,7 +424,7 @@ impl Fixture {
             "network":"xhttp",
             "xhttpSettings":{
                 "path":path,
-                "host":if shoes_client {"front.test"} else {"front.test:8443"},
+                "host":if blazecore_client {"front.test"} else {"front.test:8443"},
                 "mode":mode,
                 "extra":{"scMaxEachPostBytes":self.post_bytes,"scMinPostsIntervalMs":self.post_interval_ms}
             },
@@ -428,7 +435,7 @@ impl Fixture {
                 "certificates":[{"certificateFile":self.cert,"keyFile":self.key}]
             }
         });
-        if !shoes_client {
+        if !blazecore_client {
             stream["tlsSettings"]["pinnedPeerCertSha256"] = json!(self.pin);
         }
         if matches!(version, "plain" | "h2c" | "reality") {
@@ -440,7 +447,7 @@ impl Fixture {
             });
         }
         if version == "reality" {
-            stream["realitySettings"] = if shoes_client {
+            stream["realitySettings"] = if blazecore_client {
                 json!({"target":format!("127.0.0.1:{}",self.destination),"serverNames":["localhost"],
                     "privateKey":self.private_key,"shortIds":["0123456789abcdef"]})
             } else {
@@ -448,7 +455,7 @@ impl Fixture {
                     "shortId":"0123456789abcdef","fingerprint":"chrome"})
             };
         }
-        if shoes_client {
+        if blazecore_client {
             let settings = if protocol == "vless" {
                 json!({"clients":[{"id":UUID}],"decryption":"none"})
             } else {
@@ -471,23 +478,23 @@ impl Fixture {
 
     fn mihomo_config(&self, case: &Case<'_>, remote: u16, socks_port: u16) -> Result<Value> {
         let Case {
-            shoes_client,
+            blazecore_client,
             version,
             mode,
             ..
         } = *case;
         let path = case.path();
         let alpn = case.alpn();
-        let binary = shoes_test_support::process::find_mihomo_binary()?;
+        let binary = blazecore_test_support::process::find_mihomo_binary()?;
         let version_output = std::process::Command::new(binary).arg("-v").output()?;
         if !String::from_utf8_lossy(&version_output.stdout).contains("alpha-94b13aed") {
             return Err(
-                "XHTTP tests require Mihomo Alpha 94b13aed; set SHOES_TEST_MIHOMO_BIN".into(),
+                "XHTTP tests require Mihomo Alpha 94b13aed; set BLAZECORE_TEST_MIHOMO_BIN".into(),
             );
         }
         let mut config = json!({"mode":"rule","log-level":"warning","ipv6":false,
             "allow-lan":true,"bind-address":"0.0.0.0"});
-        if shoes_client {
+        if blazecore_client {
             let mut listener = json!({"name":"xhttp","type":"vless","listen":"0.0.0.0","port":remote,
                 "users":[{"username":"test","uuid":UUID}],
                 "xhttp-config":{"path":path,"host":"front.test:8443","mode":mode,
@@ -528,14 +535,14 @@ impl Fixture {
     ) -> Result<Pair> {
         let Case {
             peer,
-            shoes_client,
+            blazecore_client,
             protocol,
             version,
             mode,
         } = case;
         xray::wait_socks(([127, 0, 0, 1], self.destination_ready).into()).await?;
         assert!(peer != Peer::Mihomo || protocol == "vless");
-        assert!(peer != Peer::Mihomo || !shoes_client || version != "h3");
+        assert!(peer != Peer::Mihomo || !blazecore_client || version != "h3");
         let remote_reservation = PortReservation::new()?;
         let remote = remote_reservation.port();
         let mut remote_reservation = Some(remote_reservation);
@@ -544,7 +551,7 @@ impl Fixture {
             "latency relay is TCP-only"
         );
         assert!(
-            peer != Peer::Shoes || self.latency_ms == 0,
+            peer != Peer::BlazeCore || self.latency_ms == 0,
             "latency qualification requires a separate peer process"
         );
         let (client_remote, relay) = LatencyRelay::start(remote, self.latency_ms).await?;
@@ -554,54 +561,70 @@ impl Fixture {
         let readiness_reservation = PortReservation::new()?;
         let readiness = readiness_reservation.port();
         let socks = ([127, 0, 0, 1], socks_port).into();
-        let mut shoes_config = self.shoes_config(
+        let mut blazecore_config = self.blazecore_config(
             &case,
-            if shoes_client { client_remote } else { remote },
+            if blazecore_client {
+                client_remote
+            } else {
+                remote
+            },
             socks_port,
             readiness,
         );
         let mut peer_config = match peer {
-            Peer::Shoes => Value::Null,
+            Peer::BlazeCore => Value::Null,
             Peer::Xray => self.xray_config(
                 &case,
-                if shoes_client { remote } else { client_remote },
+                if blazecore_client {
+                    remote
+                } else {
+                    client_remote
+                },
                 socks_port,
             ),
             Peer::Mihomo => self.mihomo_config(
                 &case,
-                if shoes_client { remote } else { client_remote },
+                if blazecore_client {
+                    remote
+                } else {
+                    client_remote
+                },
                 socks_port,
             )?,
         };
-        if shoes_client {
-            let index = usize::from(peer == Peer::Shoes);
-            patch(&mut shoes_config[index]["rules"][0]["client_chain"]);
+        if blazecore_client {
+            let index = usize::from(peer == Peer::BlazeCore);
+            patch(&mut blazecore_config[index]["rules"][0]["client_chain"]);
         } else {
             patch(&mut peer_config);
         }
         if version == "h3" && mode == "stream-one" {
-            shoes_config.as_array_mut().unwrap().insert(
+            blazecore_config.as_array_mut().unwrap().insert(
                 0,
                 json!({"global_settings":{"max_streams_per_connection":1}}),
             );
         }
-        let shoes_config = serde_yaml::to_string(&shoes_config)?;
-        if !shoes_client || peer == Peer::Shoes {
+        let blazecore_config = serde_yaml::to_string(&blazecore_config)?;
+        if !blazecore_client || peer == Peer::BlazeCore {
             drop(remote_reservation.take());
         }
-        if shoes_client {
+        if blazecore_client {
             drop(socks_reservation.take());
         }
         drop(readiness_reservation);
-        let mut shoes = start_shoes_server(&shoes_config)?;
-        wait_shoes_ready(
-            &mut shoes.0,
-            if shoes_client { socks_port } else { readiness },
+        let mut blazecore = start_blazecore_server(&blazecore_config)?;
+        wait_blazecore_ready(
+            &mut blazecore.0,
+            if blazecore_client {
+                socks_port
+            } else {
+                readiness
+            },
         )
         .await?;
         let mut pair = Pair {
             socks,
-            _shoes: Some(shoes),
+            _blazecore: Some(blazecore),
             _xray: None,
             _mihomo: None,
             _reference: None,
@@ -609,7 +632,7 @@ impl Fixture {
         };
         drop((remote_reservation, socks_reservation));
         match peer {
-            Peer::Shoes => {}
+            Peer::BlazeCore => {}
             Peer::Xray => pair._xray = Some(xray::start(peer_config).await?),
             Peer::Mihomo => {
                 // Independent loopback connections can share source IP/port across
@@ -637,7 +660,7 @@ impl Fixture {
         let (client_remote, relay) = LatencyRelay::start(remote, self.latency_ms).await?;
         let mut case = Case {
             peer: Peer::Xray,
-            shoes_client: true,
+            blazecore_client: true,
             protocol: "vless",
             version: "h2",
             mode: "packet-up",
@@ -645,7 +668,7 @@ impl Fixture {
         let server_config = self.xray_config(&case, remote, socks_port);
         drop(remote_reservation);
         let server = xray::start(server_config).await?;
-        case.shoes_client = false;
+        case.blazecore_client = false;
         let client_config = self.xray_config(&case, client_remote, socks_port);
         drop(socks_reservation);
         let client = xray::start(client_config).await?;
@@ -653,7 +676,7 @@ impl Fixture {
         xray::wait_socks(socks).await?;
         Ok(Pair {
             socks,
-            _shoes: None,
+            _blazecore: None,
             _xray: Some(client),
             _mihomo: None,
             _reference: Some(server),
@@ -662,7 +685,7 @@ impl Fixture {
     }
 }
 
-pub fn shoes_xhttp(endpoint: &mut Value) -> &mut Value {
+pub fn blazecore_xhttp(endpoint: &mut Value) -> &mut Value {
     let protocol = &mut endpoint["protocol"];
     if protocol["type"] == "xhttp" {
         protocol
@@ -695,7 +718,7 @@ mod startup_tests {
 
     #[tokio::test]
     async fn constructor_returns_with_destination_listeners_ready() -> Result {
-        let fixture = Fixture::new(Peer::Shoes).await?;
+        let fixture = Fixture::new(Peer::BlazeCore).await?;
         let _destination =
             tokio::net::TcpStream::connect(("127.0.0.1", fixture.destination)).await?;
         let mut readiness =
@@ -717,11 +740,13 @@ mod startup_tests {
         let config = serde_yaml::to_string(&json!([
             {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks"}}
         ]))?;
-        let (mut process, _config) = start_shoes_server(&config)?;
-        let error =
-            tokio::time::timeout(Duration::from_secs(2), wait_shoes_ready(&mut process, port))
-                .await?
-                .unwrap_err();
+        let (mut process, _config) = start_blazecore_server(&config)?;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_blazecore_ready(&mut process, port),
+        )
+        .await?
+        .unwrap_err();
         assert!(
             error.to_string().contains("exited before SOCKS readiness"),
             "{error}"

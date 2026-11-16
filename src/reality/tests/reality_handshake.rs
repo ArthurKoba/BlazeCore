@@ -355,9 +355,9 @@ fn client_hello_carries_authenticated_reality_metadata() {
 
 #[test]
 fn corrected_clock_reaches_authenticated_wire_timestamp_and_server_policy() {
-    const CHILD: &str = "SHOES_REALITY_CLOCK_CHILD";
+    const CHILD: &str = "BLAZECORE_REALITY_CLOCK_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "reality::tests::reality_handshake::corrected_clock_reaches_authenticated_wire_timestamp_and_server_policy",
             CHILD,
             "1",

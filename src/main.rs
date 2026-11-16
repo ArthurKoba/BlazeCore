@@ -6,5 +6,5 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 fn main() {
-    shoes::cli::main();
+    blazecore::cli::main();
 }

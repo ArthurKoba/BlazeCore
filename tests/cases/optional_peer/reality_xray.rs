@@ -10,12 +10,12 @@ use aws_lc_rs::{
     signature::{self, KeyPair},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::{Value, json};
-use shoes_test_support::{
+use blazecore_test_support::{
     curl::{CurlOptions, run_curl},
     process::ProcessGuard,
     test_servers::start_local_http_server,
 };
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -49,8 +49,8 @@ async fn start_peer(xray: bool, port: u16, config: Value) -> Peer {
         std::env::var_os("XRAY_BINARY")
             .expect("XRAY_BINARY must name the pinned Xray peer; this test never silently skips")
     } else {
-        std::env::var_os("SHOES_TEST_SHOES_BIN")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_shoes").into())
+        std::env::var_os("BLAZECORE_TEST_BLAZECORE_BIN")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_blazecore").into())
     };
     let mut command = Command::new(binary);
     if xray {
@@ -61,7 +61,7 @@ async fn start_peer(xray: bool, port: u16, config: Value) -> Peer {
     let child = command
         .arg(file.path())
         .env("GOMAXPROCS", "1")
-        .env("RUST_LOG", "shoes=debug")
+        .env("RUST_LOG", "blazecore=debug")
         .stdin(Stdio::null())
         .stdout(log.reopen().unwrap())
         .stderr(log.reopen().unwrap())
@@ -73,7 +73,7 @@ async fn start_peer(xray: bool, port: u16, config: Value) -> Peer {
             if xray {
                 "xray-reality"
             } else {
-                "shoes-reality"
+                "blazecore-reality"
             },
         ),
         _config: file,

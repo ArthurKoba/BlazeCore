@@ -51,11 +51,11 @@ impl Builder {
             }
             self.rules.push(serde_json::json!({
                 "index": self.rules.len(),
-                "type": "Shoes",
+                "type": "BlazeCore",
                 "payload": format!("{inbound} ({scope}): {}", description.payload),
                 "proxy": description.proxy,
                 "size": -1,
-                "shoes": {"inbound": inbound, "scope": scope},
+                "blazecore": {"inbound": inbound, "scope": scope},
             }));
             rule.criteria.description = Some(Arc::new(description));
         }
@@ -75,7 +75,7 @@ impl Builder {
             let first = self.rules.len();
             self.project_rules(&mut effective, inbound, scope, inbound_type(protocol));
             for rule in &mut self.rules[first..] {
-                rule["shoes"]["inherited"] = serde_json::json!(true);
+                rule["blazecore"]["inherited"] = serde_json::json!(true);
             }
             self.project_protocol(protocol, inbound, scope, &effective);
         } else {
@@ -185,7 +185,7 @@ pub fn inbound_type(protocol: &ResolvedServerProxyConfig) -> &'static str {
         ResolvedServerProxyConfig::Websocket { .. } => "WebSocket",
         ResolvedServerProxyConfig::SudokuMask(config) => inbound_type(&config.protocol),
         ResolvedServerProxyConfig::Xhttp(_) => "XHTTP",
-        _ => "Shoes",
+        _ => "BlazeCore",
     }
 }
 
@@ -402,10 +402,13 @@ mod tests {
         let registry = Arc::new(FlowRegistry::default());
         let rules = attach(&mut validated, 7, Some(registry.clone())).unwrap();
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0]["shoes"]["scope"], "root");
+        assert_eq!(rules[0]["blazecore"]["scope"], "root");
         assert_eq!(rules[0]["proxy"], "DIRECT");
-        assert_eq!(rules[1]["shoes"]["inbound"], "masked");
-        assert_eq!(rules[1]["shoes"]["scope"], "root/sudoku_mask/tls/default");
+        assert_eq!(rules[1]["blazecore"]["inbound"], "masked");
+        assert_eq!(
+            rules[1]["blazecore"]["scope"],
+            "root/sudoku_mask/tls/default"
+        );
         assert_eq!(rules[1]["proxy"], "REJECT");
 
         let ResolvedConfig::Server(server) = &validated.configs[0] else {
@@ -479,8 +482,8 @@ mod tests {
         let mut validated = crate::config::create_server_configs(configs).unwrap();
         let rules = attach(&mut validated, 1, Some(Arc::new(FlowRegistry::default()))).unwrap();
         assert_eq!(rules.len(), 3);
-        assert_eq!(rules[1]["shoes"]["scope"], "root/websocket/0");
-        assert_eq!(rules[1]["shoes"]["inherited"], true);
+        assert_eq!(rules[1]["blazecore"]["scope"], "root/websocket/0");
+        assert_eq!(rules[1]["blazecore"]["inherited"], true);
         assert_eq!(rules[1]["proxy"], "DIRECT");
         assert_eq!(rules[2]["proxy"], "REJECT");
         let ResolvedConfig::Server(server) = &validated.configs[0] else {

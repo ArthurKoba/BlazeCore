@@ -11,21 +11,22 @@ ENV CARGO_BUILD_JOBS=1
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY tests/support/ tests/support/
 COPY src/ src/
+COPY vendor/awgtun/ vendor/awgtun/
 
-ARG SHOES_RELEASE_TAG=
-ARG SHOES_BUILD_REVISION=
-RUN cargo build --locked --release --bin shoes
+ARG BLAZECORE_RELEASE_TAG=
+ARG BLAZECORE_BUILD_REVISION=
+RUN cargo build --locked --release --bin blazecore
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /build/target/release/shoes /usr/local/bin/shoes
-COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/shoes/
-COPY licenses/ /usr/share/doc/shoes/licenses/
+COPY --from=build /build/target/release/blazecore /usr/local/bin/blazecore
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/blazecore/
+COPY licenses/ /usr/share/doc/blazecore/licenses/
 
-WORKDIR /etc/shoes
+WORKDIR /etc/blazecore
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/shoes"]
-CMD ["/etc/shoes/config.yaml"]
+ENTRYPOINT ["/usr/local/bin/blazecore"]
+CMD ["/etc/blazecore/config.yaml"]

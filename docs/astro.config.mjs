@@ -3,18 +3,18 @@ import starlight from '@astrojs/starlight';
 import { sourceRef } from './metadata.mjs';
 
 export default defineConfig({
-  site: 'https://shoes-rs.github.io',
+  site: process.env.BLAZECORE_DOCS_SITE,
   base: '/',
   trailingSlash: 'always',
   integrations: [starlight({
-    title: 'shoes',
-    description: 'Configuration and operation of shoes',
+    title: 'BlazeCore',
+    description: 'Configuration and operation of BlazeCore',
     locales: {
       root: { label: 'English', lang: 'en' },
       'zh-cn': { label: '简体中文', lang: 'zh-CN' },
     },
     components: { SiteTitle: './src/components/SiteTitle.astro' },
-    head: [{ tag: 'meta', attrs: { name: 'shoes-source-ref', content: sourceRef } }],
+    head: [{ tag: 'meta', attrs: { name: 'blazecore-source-ref', content: sourceRef } }],
     sidebar: [
       { label: 'Start', translations: { 'zh-CN': '入门' }, items: ['index', 'start/installation', 'start/first-config', 'start/configuration-model', 'start/examples'] },
       { label: 'Configuration', translations: { 'zh-CN': '配置' }, items: ['config/server', 'config/client', 'config/tun', 'config/global-settings', 'config/quic-sockets'] },

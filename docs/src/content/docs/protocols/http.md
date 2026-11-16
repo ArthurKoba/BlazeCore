@@ -1,6 +1,6 @@
 ---
 title: "HTTP"
-description: shoes http configuration.
+description: blazecore http configuration.
 ---
 
 **Complete example:** [http_proxy_basic.yaml](/examples/http_proxy_basic/). Adapt addresses and secrets before deployment.

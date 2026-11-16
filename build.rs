@@ -64,15 +64,15 @@ fn input(name: &str) -> Option<String> {
 fn main() {
     env::set_current_dir(env::var_os("CARGO_MANIFEST_DIR").unwrap()).unwrap();
     println!("cargo:rerun-if-changed=build.rs");
-    let release_tag = input("SHOES_RELEASE_TAG");
-    let supplied_revision = input("SHOES_BUILD_REVISION");
+    let release_tag = input("BLAZECORE_RELEASE_TAG");
+    let supplied_revision = input("BLAZECORE_BUILD_REVISION");
     let checkout = checkout_revision();
     let revision = supplied_revision.as_ref().or(checkout.as_ref());
     if let Some(revision) = revision {
         let hash = revision.strip_suffix(".dirty").unwrap_or(revision);
         assert!(
             (12..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "SHOES_BUILD_REVISION must be a 12-64 digit Git hash, optionally followed by .dirty"
+            "BLAZECORE_BUILD_REVISION must be a 12-64 digit Git hash, optionally followed by .dirty"
         );
     }
     let dirty = [revision, checkout.as_ref()]
@@ -105,10 +105,18 @@ fn main() {
         "Cannot query Rust compiler version"
     );
     let compiler = String::from_utf8(compiler.stdout).unwrap();
-    println!("cargo:rustc-env=SHOES_VERSION={version}");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The executable's import library would otherwise overwrite the static library.
+        let import_library = Path::new(&env::var_os("OUT_DIR").unwrap()).join("blazecore-exe.lib");
+        println!(
+            "cargo:rustc-link-arg-bin=blazecore=/IMPLIB:{}",
+            import_library.display()
+        );
+    }
+    println!("cargo:rustc-env=BLAZECORE_VERSION={version}");
     println!(
-        "cargo:rustc-env=SHOES_TARGET={}",
+        "cargo:rustc-env=BLAZECORE_TARGET={}",
         env::var("TARGET").unwrap()
     );
-    println!("cargo:rustc-env=SHOES_COMPILER={}", compiler.trim());
+    println!("cargo:rustc-env=BLAZECORE_COMPILER={}", compiler.trim());
 }

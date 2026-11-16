@@ -37,8 +37,8 @@ async fn live_reload_resets_tickets_preserves_active_streams_and_rotates_keys() 
             let (encryption, decryption, _) = credentials(mode, &["x25519"]);
             let (target, count, mut target_task) = echo().await;
             let port = free_port().await;
-            let mut config = server_config(Kind::Shoes, port, &decryption, false);
-            let server = start(Kind::Shoes, port, config.clone()).await;
+            let mut config = server_config(Kind::BlazeCore, port, &decryption, false);
+            let server = start(Kind::BlazeCore, port, config.clone()).await;
             let client_port = free_port().await;
             let client = start(
                 peer,
@@ -121,13 +121,13 @@ async fn expired_tickets_use_a_fresh_handshake_without_losing_the_request() {
                     .await
                     .unwrap();
             }
-            let shoes = if peer_client { &server } else { &client };
-            shoes.assert_handshakes(&["fresh", "resumed"]);
+            let blazecore = if peer_client { &server } else { &client };
+            blazecore.assert_handshakes(&["fresh", "resumed"]);
             tokio::time::sleep(Duration::from_millis(5200)).await;
             exchange(proxy, target, b"fresh after expiry")
                 .await
                 .unwrap();
-            shoes.assert_handshakes(&["fresh", "resumed", "fresh"]);
+            blazecore.assert_handshakes(&["fresh", "resumed", "fresh"]);
             assert_eq!(count.load(Ordering::SeqCst), 3);
             drop((client, server));
             task.stop().await;
@@ -136,7 +136,7 @@ async fn expired_tickets_use_a_fresh_handshake_without_losing_the_request() {
 }
 
 #[tokio::test]
-async fn shoes_client_rejects_stale_peer_ticket_without_replaying_application_data() {
+async fn blazecore_client_rejects_stale_peer_ticket_without_replaying_application_data() {
     for peer in [Kind::Xray, Kind::Mihomo] {
         for mode in ["native", "xorpub", "random"] {
             let (encryption, decryption, _) = credentials(mode, &["x25519"]);
@@ -146,9 +146,9 @@ async fn shoes_client_rejects_stale_peer_ticket_without_replaying_application_da
             let server = start(peer, port, config.clone()).await;
             let proxy = free_port().await;
             let client = start(
-                Kind::Shoes,
+                Kind::BlazeCore,
                 proxy,
-                client_config(Kind::Shoes, proxy, port, &encryption, false),
+                client_config(Kind::BlazeCore, proxy, port, &encryption, false),
             )
             .await;
             for _ in 0..2 {
@@ -182,9 +182,9 @@ async fn live_chacha_peer_clients_complete_fresh_and_resumed_handshakes() {
             let (target, _, mut task) = echo().await;
             let port = free_port().await;
             let server = start(
-                Kind::Shoes,
+                Kind::BlazeCore,
                 port,
-                server_config(Kind::Shoes, port, &decryption, false),
+                server_config(Kind::BlazeCore, port, &decryption, false),
             )
             .await;
             let proxy = free_port().await;

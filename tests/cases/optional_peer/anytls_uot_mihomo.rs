@@ -5,13 +5,13 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 use tempfile::NamedTempFile;
 
 use common::certs::generate_test_cert_files;
 use common::process::{ProcessGuard, start_mihomo_server};
 use common::socks5::{Socks5UdpAssociation, SocksDestination};
-use common::test_fixture::start_shoes_server;
+use common::test_fixture::start_blazecore_server;
 use common::test_servers::{TestServer, start_udp_echo_server};
 
 const PASSWORD: &str = "testpassword123";
@@ -21,8 +21,8 @@ struct MihomoFixture {
     association: Socks5UdpAssociation,
     destination: SocketAddr,
     _echo: TestServer,
-    _shoes: ProcessGuard,
-    _shoes_config: NamedTempFile,
+    _blazecore: ProcessGuard,
+    _blazecore_config: NamedTempFile,
     _mihomo: ProcessGuard,
     _mihomo_config: NamedTempFile,
 }
@@ -42,14 +42,14 @@ impl MihomoFixture {
 
 async fn start_fixture() -> TestResult<MihomoFixture> {
     let mut ports = common::port_helper::PortHelper::new();
-    let (shoes_ip, shoes_port) = ports.get_listener_port();
+    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
     let (mihomo_ip, mihomo_port) = ports.get_localhost_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
     let destination = echo.local_addr();
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    let shoes_config = format!(
-        r#"- address: "{shoes_ip}:{shoes_port}"
+    let blazecore_config = format!(
+        r#"- address: "{blazecore_ip}:{blazecore_port}"
   protocol:
     type: tls
     tls_targets:
@@ -74,8 +74,8 @@ ipv6: false
 proxies:
   - name: anytls-proxy
     type: anytls
-    server: {shoes_ip}
-    port: {shoes_port}
+    server: {blazecore_ip}
+    port: {blazecore_port}
     password: {PASSWORD}
     udp: true
     sni: test.local
@@ -85,7 +85,7 @@ rules:
 "#
     );
 
-    let (shoes, shoes_config) = start_shoes_server(&shoes_config)?;
+    let (blazecore, blazecore_config) = start_blazecore_server(&blazecore_config)?;
     let (mihomo, mihomo_config) = start_mihomo_server(&mihomo_config).await?;
     ports.wait_for_all_ports().await?;
     let association = Socks5UdpAssociation::connect(&mihomo_ip, mihomo_port).await?;
@@ -94,8 +94,8 @@ rules:
         association,
         destination,
         _echo: echo,
-        _shoes: shoes,
-        _shoes_config: shoes_config,
+        _blazecore: blazecore,
+        _blazecore_config: blazecore_config,
         _mihomo: mihomo,
         _mihomo_config: mihomo_config,
     })

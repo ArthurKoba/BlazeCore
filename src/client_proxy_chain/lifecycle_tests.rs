@@ -1,7 +1,7 @@
 use super::*;
 use crate::control::runtime::{ControlService, Generation};
+use blazecore_test_support::measure::{process_usage, settle};
 use serde_json::json;
-use shoes_test_support::measure::{process_usage, settle};
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -134,10 +134,10 @@ fn sample() -> (usize, usize, usize, usize) {
 #[test]
 fn path_lifecycle_churn_releases_generations_tasks_and_sockets() {
     const NAME: &str = "client_proxy_chain::lifecycle_tests::path_lifecycle_churn_releases_generations_tasks_and_sockets";
-    if std::env::var_os("SHOES_PATH_CHILD").is_none() {
+    if std::env::var_os("BLAZECORE_PATH_CHILD").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture"])
-            .env("SHOES_PATH_CHILD", "1")
+            .env("BLAZECORE_PATH_CHILD", "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

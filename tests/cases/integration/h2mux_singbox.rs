@@ -1,13 +1,13 @@
-use serde_json::{Value, json};
-use shoes_test_support::certs::generate_test_cert_files;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::socks5::Socks5UdpAssociation;
-use shoes_test_support::test_fixture::{
-    SingBoxCapability, generate_reality_keypair, start_shoes_server, start_singbox_server_with,
+use blazecore_test_support::certs::generate_test_cert_files;
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::socks5::Socks5UdpAssociation;
+use blazecore_test_support::test_fixture::{
+    SingBoxCapability, generate_reality_keypair, start_blazecore_server, start_singbox_server_with,
 };
-use shoes_test_support::test_servers::{
+use blazecore_test_support::test_servers::{
     start_reality_tls_template, start_tcp_stream_echo_server, start_udp_echo_server,
 };
+use serde_json::{Value, json};
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -93,7 +93,7 @@ async fn sing_box_reality_padded_single_carrier_survives_concurrency_and_idle()
         "utls": {"enabled": true, "fingerprint": "chrome"},
         "reality": {"enabled": true, "public_key": public_key, "short_id": short_id}
     });
-    // Exceeds Shoes' 60s idle timeout and its 10s check interval. Sing-box PINGs
+    // Exceeds BlazeCore' 60s idle timeout and its 10s check interval. Sing-box PINGs
     // must keep the original carrier reusable without application traffic.
     exercise_single_carrier(protocol, tls, Duration::from_secs(75)).await
 }
@@ -105,12 +105,13 @@ async fn exercise_single_carrier(
 ) -> Result<(), Box<dyn std::error::Error>> {
     timeout(Duration::from_secs(60) + idle, async {
         let mut ports = PortHelper::new();
-        let (_, shoes_port) = ports.get_localhost_listener_port();
+        let (_, blazecore_port) = ports.get_localhost_listener_port();
         let (_, socks_port) = ports.get_localhost_listener_port();
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         let udp_echo = start_udp_echo_server("0.0.0.0", 0).await?;
-        let config = json!([{"address": format!("0.0.0.0:{shoes_port}"), "protocol": protocol}]);
-        let (_shoes, _shoes_config) = start_shoes_server(&config.to_string())?;
+        let config =
+            json!([{"address": format!("0.0.0.0:{blazecore_port}"), "protocol": protocol}]);
+        let (_blazecore, _blazecore_config) = start_blazecore_server(&config.to_string())?;
 
         // A second carrier fails the test instead of hiding broken stream isolation.
         let listener = TcpListener::bind("0.0.0.0:0").await?;
@@ -118,7 +119,7 @@ async fn exercise_single_carrier(
         let mut carrier = JoinSet::new();
         carrier.spawn(async move {
             let (mut client, _) = listener.accept().await?;
-            let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, shoes_port)).await?;
+            let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, blazecore_port)).await?;
             tokio::select! {
                 result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
                     result?;

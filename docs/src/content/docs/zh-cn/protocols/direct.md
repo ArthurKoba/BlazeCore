@@ -1,6 +1,6 @@
 ---
 title: "直连"
-description: "shoes直接配置。"
+description: "blazecore直接配置。"
 ---
 
 <a id="client"></a>

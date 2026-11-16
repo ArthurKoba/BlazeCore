@@ -19,7 +19,7 @@ fn tun_routes_tcp_and_udp_through_wireguard_to_a_kernel_peer() -> io::Result<()>
                          "client_chain": "wg"},
                     ],
                 });
-                let (_process, _config) = start_shoes_server(
+                let (_process, _config) = start_blazecore_server(
                     &serde_yaml::to_string(&json!([config::client(kernel.port()?), tun,])).unwrap(),
                 )?;
                 timeout(Duration::from_secs(10), async {
@@ -89,7 +89,7 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
     isolated_test(
         "wireguard_kernel::network::native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles",
         async {
-            for shoes_server in [false, true] {
+            for blazecore_server in [false, true] {
                 let reservation = std::net::UdpSocket::bind("[::1]:0")?;
                 let port = reservation.local_addr()?.port();
                 let kernel = KernelPeer::configured(
@@ -97,28 +97,28 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
                     true,
                     KernelConfig {
                         name: "wg0",
-                        local_key_seed: if shoes_server { 42 } else { 41 },
-                        peer_key_seed: if shoes_server { 41 } else { 42 },
-                        addresses: if shoes_server {
+                        local_key_seed: if blazecore_server { 42 } else { 41 },
+                        peer_key_seed: if blazecore_server { 41 } else { 42 },
+                        addresses: if blazecore_server {
                             ["10.77.0.2/32", "fd77::2/128"]
                         } else {
                             ["10.77.0.1/32", "fd77::1/128"]
                         },
-                        routes: if shoes_server {
+                        routes: if blazecore_server {
                             ["10.88.0.1/32", "fd88::1/128"]
                         } else {
                             ["10.77.0.2/32", "fd77::2/128"]
                         },
-                        endpoint: shoes_server
+                        endpoint: blazecore_server
                             .then(|| SocketAddr::new("::1".parse().unwrap(), port)),
                     },
                 )?;
-                let mut endpoint = if shoes_server {
+                let mut endpoint = if blazecore_server {
                     config::server(port)
                 } else {
                     config::client(kernel.port()?)
                 };
-                if shoes_server {
+                if blazecore_server {
                     endpoint["address"] = json!(format!("[::1]:{port}"));
                 } else {
                     endpoint["client_chains"][0]["address"] =
@@ -127,17 +127,18 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
                 let mut ports = PortHelper::new();
                 let (_, entry) = ports.get_localhost_listener_port();
                 let mut socks = config::socks(entry);
-                if shoes_server {
+                if blazecore_server {
                     socks["rules"] = json!("allow-all-direct");
                 }
                 drop(reservation);
-                let (_process, _config) =
-                    start_shoes_server(&serde_yaml::to_string(&json!([endpoint, socks])).unwrap())?;
+                let (_process, _config) = start_blazecore_server(
+                    &serde_yaml::to_string(&json!([endpoint, socks])).unwrap(),
+                )?;
                 ports.wait_for_all_ports().await?;
                 for ipv6 in [false, true] {
                     let echo = EchoTargets::new(ipv6).await?;
                     let before = kernel.counters()?;
-                    if shoes_server {
+                    if blazecore_server {
                         let target: IpAddr =
                             if ipv6 { "fd88::1" } else { "10.88.0.1" }.parse().unwrap();
                         timeout(Duration::from_secs(20), async {

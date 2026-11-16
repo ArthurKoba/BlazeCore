@@ -80,7 +80,7 @@ fn composition_validation_preserves_fixed_and_variable_prefixes() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wireguard(carrier: Value) -> Value {
     let mut group = crate::wireguard::test_support::client(51820);
     group["client_chains"][0]["protocol"]["peer_client_chain"] = carrier;
@@ -115,7 +115,7 @@ fn naive_choice_entries_and_shared_variable_suffixes_are_supported() {
     .unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn health_review5_dynamic_wireguard_allowed_in_unused_groups_and_all_policies() {
     for kind in ["round-robin", "selector", "url-test"] {
@@ -133,7 +133,7 @@ fn health_review5_dynamic_wireguard_allowed_in_unused_groups_and_all_policies() 
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn health_review5_wireguard_health_covers_recursive_and_separate_hops() {
     let carrier = json!({"client_group":"carrier", "type":"selector", "client_chains":[{"chain": ["direct"]}, {"chain": [proxy("tcp-only")]}]});
@@ -221,7 +221,7 @@ fn naive_acceptance_covers_prefixes_wrappers_and_dns() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn health_review5_inline_carriers_are_expanded_without_route_health_restrictions() {
     let mut inner = wireguard(json!("carrier"))["client_chains"][0].clone();
@@ -239,7 +239,7 @@ fn health_review5_inline_carriers_are_expanded_without_route_health_restrictions
     validate(json!([outer, carrier, selector(json!(["direct"]))])).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn health_review7_peer_chains_accept_dynamic_carriers_with_group_health() {
     let carrier = json!({"client_group":"carrier", "type":"selector",
@@ -302,7 +302,7 @@ fn naive_allows_fixed_and_shared_variable_prefixes() {
     .unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn health_review5_static_wireguard_and_resolver_only_dynamics_remain_supported() {
     validate(json!([

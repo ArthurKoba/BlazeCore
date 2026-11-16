@@ -1,15 +1,15 @@
 use std::{io, io::Write, process::Command, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use serde_json::{Value, json};
-use shoes_test_support::{
+use blazecore_test_support::{
     port_helper::PortHelper,
     process::{ProcessGuard, start_singbox_server},
     socks5::Socks5UdpAssociation,
-    test_fixture::start_shoes_server,
+    test_fixture::start_blazecore_server,
     test_servers::{start_tcp_stream_echo_server, start_udp_echo_server},
     xray,
 };
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -121,7 +121,7 @@ async fn xray_single_key_multiuser_and_ordered_identity_relay() -> TestResult {
                 eprintln!("{method}: {label}");
                 let (_, entry) = ports.get_localhost_listener_port();
                 let config = [client_config(entry, server, method, &password)];
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&config)?)?;
+                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
                 ports.wait_for_all_ports().await?;
                 check_tcp(entry, Shutdown::BeforeReply).await?;
             }
@@ -139,7 +139,7 @@ async fn xray_single_key_multiuser_and_ordered_identity_relay() -> TestResult {
                 let target = TcpListener::bind("0.0.0.0:0").await?;
                 let (_, entry) = ports.get_localhost_listener_port();
                 let config = [client_config(entry, server, method, &password)];
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&config)?)?;
+                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
                 ports.wait_for_all_ports().await?;
                 let attempt = async {
                     let mut stream = support::connect(entry, &format!("127.0.0.1:{}", target.local_addr()?.port())).await?;
@@ -176,14 +176,14 @@ async fn shadowsocks_rust_multiuser_both_aes_ciphers() -> TestResult {
             let mut file = tempfile::NamedTempFile::new()?;
             serde_json::to_writer(&mut file, &config)?;
             file.flush()?;
-            let binary = std::env::var_os("SHOES_TEST_SSSERVER_BIN").unwrap_or_else(|| "ssserver".into());
+            let binary = std::env::var_os("BLAZECORE_TEST_SSSERVER_BIN").unwrap_or_else(|| "ssserver".into());
             let process = Command::new(binary).arg("-c").arg(file.path()).spawn()?;
             let _peer = ProcessGuard::new(process, "ssserver");
             let configs = [
                 client_config(entry, server, method, &format!("{server_key}:{user_key}")),
                 client_config(second_entry, server, method, &format!("{server_key}:{second_user}")),
             ];
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&configs)?)?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&configs)?)?;
             ports.wait_for_all_ports().await?;
             tokio::try_join!(
                 check_tcp(entry, Shutdown::BeforeReply),
@@ -240,7 +240,7 @@ async fn check_singbox_tcp_and_udp(through_http: bool) -> TestResult {
                 );
             }
             configs.push(config);
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&configs)?)?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&configs)?)?;
             ports.wait_for_all_ports().await?;
             // sing-box 1.14.1 also truncates early-half-close replies without identity headers.
             check_tcp(entry, Shutdown::AfterReply).await?;

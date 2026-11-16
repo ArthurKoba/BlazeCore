@@ -199,7 +199,9 @@ async fn udp_receive_saturation_is_bounded_and_counted() {
         for byte in 0..32 {
             stack
                 .input
-                .send(crate::tun::udp_handler::build_udp_packet(&[byte], remote, local).unwrap())
+                .send(
+                    crate::ip_stack::udp_packet::build_udp_packet(&[byte], remote, local).unwrap(),
+                )
                 .await
                 .unwrap();
             stack.handle.wake.notify();
@@ -241,7 +243,7 @@ async fn udp_admission_and_remote_tuple_isolation() {
             stack
                 .input
                 .send(
-                    crate::tun::udp_handler::build_udp_packet(
+                    crate::ip_stack::udp_packet::build_udp_packet(
                         b"spoofed",
                         source.parse().unwrap(),
                         local,
@@ -259,7 +261,7 @@ async fn udp_admission_and_remote_tuple_isolation() {
         );
         stack
             .input
-            .send(crate::tun::udp_handler::build_udp_packet(b"valid", remote, local).unwrap())
+            .send(crate::ip_stack::udp_packet::build_udp_packet(b"valid", remote, local).unwrap())
             .await
             .unwrap();
         stack.handle.wake.notify();

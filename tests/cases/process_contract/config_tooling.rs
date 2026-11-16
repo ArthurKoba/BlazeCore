@@ -17,7 +17,7 @@ fn legacy_global_limits_warns_but_canonical_settings_do_not() {
     for name in ["global_settings", "global_limits"] {
         std::fs::write(&path, format!("- {name}: {{max_connections: 42}}\n")).unwrap();
         for mode in ["check", "--dry-run"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .env("RUST_LOG", "warn")
                 .args([mode, "-t", "1"])
                 .arg(&path)
@@ -52,7 +52,7 @@ fn conditions_and_existing_mask_forms_validate_without_deprecation_warnings() {
     )
     .unwrap();
     for mode in ["check", "--dry-run"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .env("RUST_LOG", "warn")
             .args([mode, "-t", "1"])
             .arg(&path)
@@ -95,7 +95,7 @@ fn check_warns_for_legacy_proxy_aliases_without_changing_alternatives() {
             ),
         ] {
             std::fs::write(&path, legacy).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .env("RUST_LOG", "warn")
                 .args(["check", "-t", "1"])
                 .arg(&path)
@@ -185,7 +185,7 @@ fn check_diagnostics_include_file_and_nested_context_without_credentials() {
     ] {
         std::fs::write(&path, format!("{valid}{config}")).unwrap();
         for mode in ["check", "--dry-run", "--no-reload"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
                 .output()
@@ -232,7 +232,7 @@ fn removed_fallback_groups_fail_before_runtime_side_effects() {
         };
         std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
         for mode in ["check", "--dry-run", "--no-reload"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
                 .output()
@@ -291,7 +291,7 @@ fn check_dry_run_validates_all_files_without_forwarding_or_state_writes() {
                 ),
             )
             .unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .args([&groups, &server])
                 .output()
@@ -353,7 +353,7 @@ fn managed_check_requires_literal_listener_addresses() {
             (unix.as_str(), true),
         ] {
             std::fs::write(&path, format!("{example}\n{listener}")).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
                 .output()
@@ -374,7 +374,7 @@ fn managed_check_requires_literal_listener_addresses() {
                     "{diagnostic}"
                 );
                 std::fs::write(&path, listener).unwrap();
-                let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+                let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                     .args([mode, "-t", "1"])
                     .arg(&path)
                     .output()
@@ -408,9 +408,9 @@ fn check_dry_run_does_not_dispatch_cleanup() {
                 .args([
                     "-n", "--", "unshare", "--net", "--mount", "--propagation", "private",
                     "--", "/bin/sh", "-ec",
-                    "mount -t tmpfs -o size=1m,mode=755 tmpfs /run\nstatus=0\n\"$@\" || status=$?\ntest ! -e /run/shoes || exit 99\nexit \"$status\"",
+                    "mount -t tmpfs -o size=1m,mode=755 tmpfs /run\nstatus=0\n\"$@\" || status=$?\ntest ! -e /run/blazecore || exit 99\nexit \"$status\"",
                     "sh",
-                    env!("CARGO_BIN_EXE_shoes"), mode, "-t", "1", "cleanup-tun",
+                    env!("CARGO_BIN_EXE_blazecore"), mode, "-t", "1", "cleanup-tun",
                 ])
                 .output()
                 .unwrap();
@@ -460,7 +460,7 @@ async fn check_dry_run_keeps_default_signal_actions() {
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     for mode in ["check", "--dry-run"] {
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
                 .stdout(std::process::Stdio::piped())

@@ -1,11 +1,11 @@
 use std::{io, io::Write, process::Command, time::Duration};
 
+use blazecore_test_support::{
+    certs::generate_test_cert_files, port_helper::PortHelper, process::ProcessGuard,
+    test_fixture::start_blazecore_server, test_servers::start_tcp_stream_echo_server,
+};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::json;
-use shoes_test_support::{
-    certs::generate_test_cert_files, port_helper::PortHelper, process::ProcessGuard,
-    test_fixture::start_shoes_server, test_servers::start_tcp_stream_echo_server,
-};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -14,7 +14,7 @@ use tokio::{
 pub(super) fn start_xray(
     config: serde_json::Value,
 ) -> io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
-    let binary = std::env::var_os("SHOES_TEST_XRAY_BIN").unwrap_or_else(|| "xray".into());
+    let binary = std::env::var_os("BLAZECORE_TEST_XRAY_BIN").unwrap_or_else(|| "xray".into());
     let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
     file.write_all(config.to_string().as_bytes())?;
     file.flush()?;
@@ -68,13 +68,13 @@ async fn xray_both_native_hybrids_in_both_directions() -> Result<(), Box<dyn std
             .collect();
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         for group in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
-            for shoes_is_server in [false, true] {
+            for blazecore_is_server in [false, true] {
                 let mut ports = PortHelper::new();
                 let (_, server_port) = ports.get_localhost_listener_port();
                 let (_, client_port) = ports.get_localhost_listener_port();
                 // Xray's "unsafe" fingerprint selects native Go TLS, not a uTLS preset
                 // that can override curve preferences. Certificate pinning stays enabled.
-                let (shoes_config, xray_config) = if shoes_is_server {
+                let (blazecore_config, xray_config) = if blazecore_is_server {
                     (
                         json!([{
                             "address": format!("0.0.0.0:{server_port}"),
@@ -114,7 +114,8 @@ async fn xray_both_native_hybrids_in_both_directions() -> Result<(), Box<dyn std
                         }),
                     )
                 };
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes_config)?)?;
+                let _blazecore =
+                    start_blazecore_server(&serde_yaml::to_string(&blazecore_config)?)?;
                 let _xray = start_xray(xray_config)?;
                 ports.wait_for_all_ports().await?;
                 echo_through_http(client_port, echo.local_addr().port()).await?;
@@ -139,7 +140,7 @@ async fn singbox_hybrid_quic_tuic_and_hysteria2() -> Result<(), Box<dyn std::err
             if protocol == "tuic" {
                 inner["uuid"] = uuid.into();
             }
-            let shoes = json!([{
+            let blazecore = json!([{
                 "address": format!("0.0.0.0:{server_port}"), "transport": "quic", "protocol": inner,
                 "quic_settings": {"cert": cert_path.to_str().unwrap(), "key": key_path.to_str().unwrap(),
                     "alpn_protocols": ["h3"], "num_endpoints": 1, "key_exchange_groups": ["X25519MLKEM768"]}
@@ -151,9 +152,9 @@ async fn singbox_hybrid_quic_tuic_and_hysteria2() -> Result<(), Box<dyn std::err
             }
             let singbox = json!({"log": {"level": "warn"}, "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": client_port}],
                 "outbounds": [outbound], "route": {"final": "peer"}});
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes)?)?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
             let _singbox =
-                shoes_test_support::test_fixture::start_singbox_server(&singbox.to_string())?;
+                blazecore_test_support::test_fixture::start_singbox_server(&singbox.to_string())?;
             ports.wait_for_all_ports().await?;
             echo_through_http(client_port, echo.local_addr().port()).await?;
         }

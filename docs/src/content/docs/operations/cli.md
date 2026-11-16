@@ -1,10 +1,10 @@
 ---
 title: "Command Line"
-description: shoes command line configuration.
+description: blazecore command line configuration.
 ---
 
 ```bash
-shoes [OPTIONS] <config.yaml> [config.yaml...]
+blazecore [OPTIONS] <config.yaml> [config.yaml...]
 
 OPTIONS:
   -t, --threads NUM    Worker threads (default: CPU count)
@@ -36,15 +36,15 @@ listeners without waiting for the TCP reload drain.
 
 ### Build Information
 
-Include `shoes --version` (or `shoes version`) output in bug reports. For example:
+Include `blazecore --version` (or `blazecore version`) output in bug reports. For example:
 
 ```text
-shoes 0.3.6+gabc123456789
+BlazeCore 0.3.6+gabc123456789
 target: x86_64-unknown-linux-musl
 compiler: rustc 1.99.1 (58cf8f9c3 2026-10-13)
 ```
 
-`shoes -V` prints only the first line. Official release builds omit the commit
+`blazecore -V` prints only the first line. Official release builds omit the commit
 suffix; other builds include the first 12 hexadecimal digits of the source
 commit. `.dirty` indicates staged or unstaged changes to tracked files at build
 time; untracked files are not counted. `+unknown` means no revision was available.
@@ -63,13 +63,13 @@ A tendns-aware resolver uses a shared discovery key to decrypt them and resolve
 the published names.
 
 `generate-tendns-txt` creates an encrypted TXT publication offline, without a
-Shoes configuration file or DNS-provider access. Supply an existing 32-byte
+BlazeCore configuration file or DNS-provider access. Supply an existing 32-byte
 unpadded base64url discovery key through `TENDNS_KEY`, not a command-line option.
 
 ```bash
 read -r -s -p 'Tendns key: ' TENDNS_KEY
 export TENDNS_KEY
-shoes generate-tendns-txt \
+blazecore generate-tendns-txt \
   --name example.com \
   --entry nas:A:192.0.2.10 \
   --entry nas:AAAA:2001:db8::10 \
@@ -93,14 +93,14 @@ The value represents a whole publication, not an update to an existing one.
 Replace or remove the old `td1.` value when updating; merely adding the new value
 alongside it leaves both active. An invalid or expired value makes the lookup
 fail even when another value at the same owner is valid. Generation does not
-enable tendns resolution in Shoes; runtime activation is not available yet.
+enable tendns resolution in BlazeCore; runtime activation is not available yet.
 
 ### Configuration Diagnostics
 
 Check the same set of files that will be used at startup:
 
 ```bash
-shoes check groups.yaml listeners.yaml
+blazecore check groups.yaml listeners.yaml
 ```
 
 Configuration decoding failures identify the input file and the entry's

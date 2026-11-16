@@ -1,9 +1,9 @@
 use super::support::{Pair, exchange, target, udp_echo};
-use serde_json::json;
-use shoes_test_support::{
+use blazecore_test_support::{
     socks5::Socks5UdpAssociation,
     wireguard::{EchoTargets, connect},
 };
+use serde_json::json;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

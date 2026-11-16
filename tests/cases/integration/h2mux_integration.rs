@@ -1,6 +1,6 @@
 /// Integration tests for H2MUX protocol
 ///
-/// Tests h2mux multiplexing with sing-box client and shoes server.
+/// Tests h2mux multiplexing with sing-box client and blazecore server.
 ///
 /// H2MUX is sing-box's HTTP/2-based multiplexing protocol that allows
 /// multiple proxy streams over a single connection.
@@ -8,15 +8,15 @@
 /// Test Architecture:
 /// ==================
 /// sing-box SOCKS inbound (with vless+h2mux outbound)
-///   -> shoes VLESS server (with h2mux handler)
+///   -> blazecore VLESS server (with h2mux handler)
 ///      -> target destination
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::certs::generate_test_cert_files;
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
 use common::test_fixture::{
-    ProcessGuard, SingBoxCapability, start_shoes_server, start_singbox_server_with,
+    ProcessGuard, SingBoxCapability, start_blazecore_server, start_singbox_server_with,
 };
 use common::test_servers::{
     start_tcp_eof_echo_server, start_tcp_stream_echo_server, start_udp_echo_server,
@@ -137,19 +137,19 @@ async fn send_tcp_stream_via_socks5(
 
 // H2MUX TCP Integration Tests
 
-/// Test h2mux TCP with VLESS: sing-box client -> shoes server
+/// Test h2mux TCP with VLESS: sing-box client -> blazecore server
 ///
 /// This tests basic TCP proxying through h2mux multiplexed connection.
 #[tokio::test]
 async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] H2MUX VLESS TCP: shoes={}, sing-box SOCKS={}, TCP echo={}",
-        shoes_port, singbox_socks_port, tcp_echo_port
+        "[TEST] H2MUX VLESS TCP: blazecore={}, sing-box SOCKS={}, TCP echo={}",
+        blazecore_port, singbox_socks_port, tcp_echo_port
     );
 
     // Start TCP echo server
@@ -158,8 +158,8 @@ async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> 
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server (TLS + VLESS inner with UDP enabled for h2mux)
-    let shoes_config = format!(
+    // Start blazecore VLESS server (TLS + VLESS inner with UDP enabled for h2mux)
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -171,13 +171,13 @@ async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> 
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> VLESS outbound with h2mux multiplexing
     // Using insecure: true to skip certificate verification for self-signed certs
@@ -220,7 +220,7 @@ async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> 
     "final": "vless-out"
   }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -251,7 +251,7 @@ async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> 
 #[tokio::test]
 async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_port();
 
@@ -263,8 +263,8 @@ async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Err
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server
-    let shoes_config = format!(
+    // Start blazecore VLESS server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -276,13 +276,13 @@ async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Err
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux (max_connections=1 to force multiplexing)
     let singbox_config = format!(
@@ -300,7 +300,7 @@ async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Err
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -341,7 +341,7 @@ async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Err
 #[tokio::test]
 async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_port();
 
@@ -353,8 +353,8 @@ async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error:
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server
-    let shoes_config = format!(
+    // Start blazecore VLESS server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -366,13 +366,13 @@ async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error:
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux
     let singbox_config = format!(
@@ -390,7 +390,7 @@ async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error:
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -429,19 +429,19 @@ async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error:
 
 // H2MUX UDP Integration Tests
 
-/// Test h2mux UDP with VLESS: sing-box client -> shoes server
+/// Test h2mux UDP with VLESS: sing-box client -> blazecore server
 ///
 /// This tests UDP proxying through h2mux multiplexed connection.
 #[tokio::test]
 async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] H2MUX VLESS UDP: shoes={}, sing-box SOCKS={}, UDP echo={}",
-        shoes_port, singbox_socks_port, udp_echo_port
+        "[TEST] H2MUX VLESS UDP: blazecore={}, sing-box SOCKS={}, UDP echo={}",
+        blazecore_port, singbox_socks_port, udp_echo_port
     );
 
     // Start UDP echo server
@@ -450,8 +450,8 @@ async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> 
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server with UDP enabled
-    let shoes_config = format!(
+    // Start blazecore VLESS server with UDP enabled
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -463,13 +463,13 @@ async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> 
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> VLESS outbound with h2mux
     let singbox_config = format!(
@@ -487,7 +487,7 @@ async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> 
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -517,7 +517,7 @@ async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> 
 #[tokio::test]
 async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -529,8 +529,8 @@ async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::erro
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server
-    let shoes_config = format!(
+    // Start blazecore VLESS server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -542,13 +542,13 @@ async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::erro
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux
     let singbox_config = format!(
@@ -566,7 +566,7 @@ async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::erro
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -596,7 +596,7 @@ async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::erro
 #[tokio::test]
 async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let udp_echo_port = port_helper.get_port().1;
 
@@ -607,7 +607,7 @@ async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::
 
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -619,13 +619,13 @@ async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     let singbox_config = format!(
         r#"{{
@@ -642,7 +642,7 @@ async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -666,7 +666,7 @@ async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::
 #[tokio::test]
 async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip1, udp_echo_port1) = port_helper.get_port();
     let (udp_echo_ip2, udp_echo_port2) = port_helper.get_port();
@@ -680,8 +680,8 @@ async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::err
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server
-    let shoes_config = format!(
+    // Start blazecore VLESS server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -693,13 +693,13 @@ async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::err
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux
     let singbox_config = format!(
@@ -717,7 +717,7 @@ async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::err
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -752,7 +752,7 @@ async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::err
 #[tokio::test]
 async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
@@ -766,8 +766,8 @@ async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Erro
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server
-    let shoes_config = format!(
+    // Start blazecore VLESS server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -779,13 +779,13 @@ async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Erro
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux (force single connection)
     let singbox_config = format!(
@@ -803,7 +803,7 @@ async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Erro
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -856,7 +856,7 @@ async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Erro
 #[tokio::test]
 async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
@@ -868,8 +868,8 @@ async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server with udp_enabled: false
-    let shoes_config = format!(
+    // Start blazecore VLESS server with udp_enabled: false
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -881,13 +881,13 @@ async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error
           type: vless
           user_id: "{}"
           udp_enabled: false"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux
     let singbox_config = format!(
@@ -905,7 +905,7 @@ async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -921,7 +921,7 @@ async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error
         Ok(association) => {
             let target: SocketAddr = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
 
-            // Try to send - should timeout because shoes rejected UDP
+            // Try to send - should timeout because blazecore rejected UDP
             let send_result =
                 timeout(Duration::from_secs(3), association.send_to(target, b"Test")).await;
 
@@ -947,33 +947,33 @@ async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error
 
 const TEST_SS_PASSWORD: &str = "test-shadowsocks-password";
 
-/// Test h2mux TCP with Shadowsocks: sing-box client -> shoes server
+/// Test h2mux TCP with Shadowsocks: sing-box client -> blazecore server
 #[tokio::test]
 async fn test_h2mux_shadowsocks_tcp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] H2MUX Shadowsocks TCP: shoes={}, sing-box SOCKS={}, TCP echo={}",
-        shoes_port, singbox_socks_port, tcp_echo_port
+        "[TEST] H2MUX Shadowsocks TCP: blazecore={}, sing-box SOCKS={}, TCP echo={}",
+        blazecore_port, singbox_socks_port, tcp_echo_port
     );
 
     // Start TCP echo server
     let _tcp_echo_server = start_tcp_eof_echo_server(&tcp_echo_ip, tcp_echo_port).await?;
 
-    // Start shoes Shadowsocks server (no TLS needed)
-    let shoes_config = format!(
+    // Start blazecore Shadowsocks server (no TLS needed)
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: shadowsocks
     cipher: aes-128-gcm
     password: "{}"
     udp_enabled: true"#,
-        shoes_ip, shoes_port, TEST_SS_PASSWORD,
+        blazecore_ip, blazecore_port, TEST_SS_PASSWORD,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> Shadowsocks outbound with h2mux multiplexing
     let singbox_config = format!(
@@ -991,7 +991,7 @@ async fn test_h2mux_shadowsocks_tcp_basic() -> Result<(), Box<dyn std::error::Er
   }}],
   "route": {{ "final": "ss-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_SS_PASSWORD
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_SS_PASSWORD
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -1018,33 +1018,33 @@ async fn test_h2mux_shadowsocks_tcp_basic() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Test h2mux UDP with Shadowsocks: sing-box client -> shoes server
+/// Test h2mux UDP with Shadowsocks: sing-box client -> blazecore server
 #[tokio::test]
 async fn test_h2mux_shadowsocks_udp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] H2MUX Shadowsocks UDP: shoes={}, sing-box SOCKS={}, UDP echo={}",
-        shoes_port, singbox_socks_port, udp_echo_port
+        "[TEST] H2MUX Shadowsocks UDP: blazecore={}, sing-box SOCKS={}, UDP echo={}",
+        blazecore_port, singbox_socks_port, udp_echo_port
     );
 
     // Start UDP echo server
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    // Start shoes Shadowsocks server with UDP enabled
-    let shoes_config = format!(
+    // Start blazecore Shadowsocks server with UDP enabled
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: shadowsocks
     cipher: aes-128-gcm
     password: "{}"
     udp_enabled: true"#,
-        shoes_ip, shoes_port, TEST_SS_PASSWORD,
+        blazecore_ip, blazecore_port, TEST_SS_PASSWORD,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> Shadowsocks outbound with h2mux
     let singbox_config = format!(
@@ -1062,7 +1062,7 @@ async fn test_h2mux_shadowsocks_udp_basic() -> Result<(), Box<dyn std::error::Er
   }}],
   "route": {{ "final": "ss-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_SS_PASSWORD
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_SS_PASSWORD
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -1092,17 +1092,17 @@ async fn test_h2mux_shadowsocks_udp_basic() -> Result<(), Box<dyn std::error::Er
 
 const TEST_TROJAN_PASSWORD: &str = "test-trojan-password";
 
-/// Test h2mux TCP with Trojan: sing-box client -> shoes server
+/// Test h2mux TCP with Trojan: sing-box client -> blazecore server
 #[tokio::test]
 async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] H2MUX Trojan TCP: shoes={}, sing-box SOCKS={}, TCP echo={}",
-        shoes_port, singbox_socks_port, tcp_echo_port
+        "[TEST] H2MUX Trojan TCP: blazecore={}, sing-box SOCKS={}, TCP echo={}",
+        blazecore_port, singbox_socks_port, tcp_echo_port
     );
 
     // Start TCP echo server
@@ -1111,8 +1111,8 @@ async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>>
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes Trojan server (TLS + Trojan inner)
-    let shoes_config = format!(
+    // Start blazecore Trojan server (TLS + Trojan inner)
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -1123,13 +1123,13 @@ async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>>
         protocol:
           type: trojan
           password: "{}""#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_TROJAN_PASSWORD,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config: SOCKS inbound -> Trojan outbound with h2mux multiplexing
     let singbox_config = format!(
@@ -1147,7 +1147,7 @@ async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>>
   }}],
   "route": {{ "final": "trojan-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_TROJAN_PASSWORD
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_TROJAN_PASSWORD
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -1181,17 +1181,17 @@ async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>>
 /// This tests that the padding layer correctly wraps the first 16 read/write
 /// operations with random padding data.
 ///
-/// sing-box client sends padding request, shoes server applies padding layer.
+/// sing-box client sends padding request, blazecore server applies padding layer.
 #[tokio::test]
 async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] H2MUX VLESS TCP with padding: shoes={}, sing-box SOCKS={}, TCP echo={}",
-        shoes_port, singbox_socks_port, tcp_echo_port
+        "[TEST] H2MUX VLESS TCP with padding: blazecore={}, sing-box SOCKS={}, TCP echo={}",
+        blazecore_port, singbox_socks_port, tcp_echo_port
     );
 
     // Start TCP echo server
@@ -1200,8 +1200,8 @@ async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::E
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server
-    let shoes_config = format!(
+    // Start blazecore VLESS server
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -1213,13 +1213,13 @@ async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::E
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux and padding enabled
     let singbox_config = format!(
@@ -1244,7 +1244,7 @@ async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::E
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -1281,17 +1281,17 @@ async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::E
 
 /// Test h2mux UDP with padding enabled
 ///
-/// sing-box client sends padding request, shoes server applies padding layer.
+/// sing-box client sends padding request, blazecore server applies padding layer.
 #[tokio::test]
 async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
 
     eprintln!(
-        "[TEST] H2MUX VLESS UDP with padding: shoes={}, sing-box SOCKS={}, UDP echo={}",
-        shoes_port, singbox_socks_port, udp_echo_port
+        "[TEST] H2MUX VLESS UDP with padding: blazecore={}, sing-box SOCKS={}, UDP echo={}",
+        blazecore_port, singbox_socks_port, udp_echo_port
     );
 
     // Start UDP echo server
@@ -1300,8 +1300,8 @@ async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::E
     // Generate self-signed test certificate
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    // Start shoes VLESS server with UDP enabled
-    let shoes_config = format!(
+    // Start blazecore VLESS server with UDP enabled
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: tls
@@ -1313,13 +1313,13 @@ async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::E
           type: vless
           user_id: "{}"
           udp_enabled: true"#,
-        shoes_ip,
-        shoes_port,
+        blazecore_ip,
+        blazecore_port,
         AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
         TEST_UUID,
     );
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // sing-box config with h2mux and padding enabled
     let singbox_config = format!(
@@ -1344,7 +1344,7 @@ async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::E
   }}],
   "route": {{ "final": "vless-out" }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_ip, shoes_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port, TEST_UUID
     );
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
 
@@ -1372,9 +1372,9 @@ async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::E
 
 // H2MUX Client-Side Tests
 //
-// These tests verify shoes acting as an h2mux CLIENT connecting to an h2mux-enabled server.
+// These tests verify blazecore acting as an h2mux CLIENT connecting to an h2mux-enabled server.
 // Architecture:
-//   test client -> shoes (socks5 + h2mux outbound) -> shoes (vless + h2mux server) -> echo server
+//   test client -> blazecore (socks5 + h2mux outbound) -> blazecore (vless + h2mux server) -> echo server
 
 /// Test h2mux config parsing
 #[test]
@@ -1400,11 +1400,12 @@ fn test_h2mux_client_config_parsing() {
                 padding: true
 "#;
 
-    use shoes::config::{
+    use blazecore::config::{
         ClientChainHop, ClientProxyConfig, Config, ConfigSelection, RuleActionConfig,
     };
 
-    let configs: Vec<Config> = serde_yaml::from_str(yaml).expect("Failed to parse Shoes config");
+    let configs: Vec<Config> =
+        serde_yaml::from_str(yaml).expect("Failed to parse BlazeCore config");
     let [Config::Server(server)] = configs.as_slice() else {
         panic!("expected one server config")
     };
@@ -1434,9 +1435,10 @@ fn test_h2mux_client_config_parsing() {
     assert!(h2mux.padding);
 }
 
-/// Test shoes as h2mux client connecting to shoes h2mux server
+/// Test blazecore as h2mux client connecting to blazecore h2mux server
 #[tokio::test]
-async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_h2mux_blazecore_client_to_blazecore_server() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut port_helper = PortHelper::new();
     // Server A: VLESS + h2mux server (the upstream)
     let (server_a_ip, server_a_port) = port_helper.get_localhost_listener_port();
@@ -1445,7 +1447,7 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
     // Echo server (the final destination)
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_localhost_listener_port();
 
-    eprintln!("[TEST] H2MUX shoes client to shoes server");
+    eprintln!("[TEST] H2MUX blazecore client to blazecore server");
     eprintln!("  Server A (upstream): {}:{}", server_a_ip, server_a_port);
     eprintln!(
         "  Server B (h2mux client proxy): {}:{}",
@@ -1504,10 +1506,10 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
     );
 
     // Start Server A (upstream)
-    let (_server_a_guard, _server_a_config_file) = start_shoes_server(&server_a_config)?;
+    let (_server_a_guard, _server_a_config_file) = start_blazecore_server(&server_a_config)?;
 
     // Start Server B (h2mux client proxy)
-    let (_server_b_guard, _server_b_config_file) = start_shoes_server(&server_b_config)?;
+    let (_server_b_guard, _server_b_config_file) = start_blazecore_server(&server_b_config)?;
 
     // Wait for servers
     port_helper.wait_for_all_ports().await?;
@@ -1528,7 +1530,7 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
     assert!(response_str.contains("H2MUX Client Test Message"));
     assert!(response_str.ends_with(" [ECHO]"));
 
-    eprintln!("[TEST] H2MUX shoes client to shoes server test passed!");
+    eprintln!("[TEST] H2MUX blazecore client to blazecore server test passed!");
     Ok(())
 }
 
@@ -1592,8 +1594,8 @@ async fn test_h2mux_client_concurrent_streams() -> Result<(), Box<dyn std::error
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
 
-    let (_server_a_guard, _server_a_config_file) = start_shoes_server(&server_a_config)?;
-    let (_server_b_guard, _server_b_config_file) = start_shoes_server(&server_b_config)?;
+    let (_server_a_guard, _server_a_config_file) = start_blazecore_server(&server_a_config)?;
+    let (_server_b_guard, _server_b_config_file) = start_blazecore_server(&server_b_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(500)).await;
@@ -1637,16 +1639,16 @@ async fn test_h2mux_client_concurrent_streams() -> Result<(), Box<dyn std::error
 
 // Additional coverage tests for all client/server combinations
 
-/// Test shoes h2mux client connecting to shoes h2mux server WITH padding enabled
+/// Test blazecore h2mux client connecting to blazecore h2mux server WITH padding enabled
 #[tokio::test]
-async fn test_h2mux_shoes_client_to_shoes_server_with_padding()
+async fn test_h2mux_blazecore_client_to_blazecore_server_with_padding()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
     let (server_a_ip, server_a_port) = port_helper.get_localhost_listener_port();
     let (server_b_ip, server_b_port) = port_helper.get_localhost_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_localhost_listener_port();
 
-    eprintln!("[TEST] H2MUX shoes client to shoes server WITH padding");
+    eprintln!("[TEST] H2MUX blazecore client to blazecore server WITH padding");
 
     let _tcp_echo_server = start_tcp_eof_echo_server(&tcp_echo_ip, tcp_echo_port).await?;
     let (cert_path, key_path) = generate_test_cert_files()?;
@@ -1694,15 +1696,15 @@ async fn test_h2mux_shoes_client_to_shoes_server_with_padding()
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
 
-    let (_server_a_guard, _server_a_config_file) = start_shoes_server(&server_a_config)?;
-    let (_server_b_guard, _server_b_config_file) = start_shoes_server(&server_b_config)?;
+    let (_server_a_guard, _server_a_config_file) = start_blazecore_server(&server_a_config)?;
+    let (_server_b_guard, _server_b_config_file) = start_blazecore_server(&server_b_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(500)).await;
 
     // Send multiple requests to exercise padding layer (first 16 ops are padded)
     for i in 0..20 {
-        let msg = format!("Shoes-to-Shoes Padding Test #{}", i);
+        let msg = format!("BlazeCore-to-BlazeCore Padding Test #{}", i);
         let response = send_tcp_via_socks5(
             &server_b_ip,
             server_b_port,
@@ -1721,26 +1723,26 @@ async fn test_h2mux_shoes_client_to_shoes_server_with_padding()
         );
     }
 
-    eprintln!("[TEST] H2MUX shoes client to shoes server with padding test passed!");
+    eprintln!("[TEST] H2MUX blazecore client to blazecore server with padding test passed!");
     Ok(())
 }
 
-/// Test shoes h2mux client connecting to sing-box h2mux server (without padding)
+/// Test blazecore h2mux client connecting to sing-box h2mux server (without padding)
 #[tokio::test]
-async fn test_h2mux_shoes_client_to_singbox_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_h2mux_blazecore_client_to_singbox_server() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
     let (singbox_server_ip, singbox_server_port) = port_helper.get_localhost_listener_port();
-    let (shoes_proxy_ip, shoes_proxy_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_proxy_ip, blazecore_proxy_port) = port_helper.get_localhost_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_localhost_listener_port();
 
-    eprintln!("[TEST] H2MUX shoes client to sing-box server");
+    eprintln!("[TEST] H2MUX blazecore client to sing-box server");
     eprintln!(
         "  sing-box server: {}:{}",
         singbox_server_ip, singbox_server_port
     );
     eprintln!(
-        "  shoes proxy (h2mux client): {}:{}",
-        shoes_proxy_ip, shoes_proxy_port
+        "  blazecore proxy (h2mux client): {}:{}",
+        blazecore_proxy_ip, blazecore_proxy_port
     );
     eprintln!("  Echo server: {}:{}", tcp_echo_ip, tcp_echo_port);
 
@@ -1778,8 +1780,8 @@ async fn test_h2mux_shoes_client_to_singbox_server() -> Result<(), Box<dyn std::
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
 
-    // shoes as SOCKS5 proxy using h2mux client to connect to sing-box
-    let shoes_config = format!(
+    // blazecore as SOCKS5 proxy using h2mux client to connect to sing-box
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: socks
@@ -1797,19 +1799,19 @@ async fn test_h2mux_shoes_client_to_singbox_server() -> Result<(), Box<dyn std::
               user_id: "{}"
               h2mux: {{}}
 "#,
-        shoes_proxy_ip, shoes_proxy_port, singbox_server_ip, singbox_server_port, TEST_UUID,
+        blazecore_proxy_ip, blazecore_proxy_port, singbox_server_ip, singbox_server_port, TEST_UUID,
     );
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(500)).await;
 
-    let msg = b"Hello from shoes client to sing-box server!";
+    let msg = b"Hello from blazecore client to sing-box server!";
     let response = send_tcp_stream_via_socks5(
-        &shoes_proxy_ip,
-        shoes_proxy_port,
+        &blazecore_proxy_ip,
+        blazecore_proxy_port,
         &tcp_echo_ip,
         tcp_echo_port,
         msg,
@@ -1818,20 +1820,20 @@ async fn test_h2mux_shoes_client_to_singbox_server() -> Result<(), Box<dyn std::
 
     assert_eq!(response, msg);
 
-    eprintln!("[TEST] H2MUX shoes client to sing-box server test passed!");
+    eprintln!("[TEST] H2MUX blazecore client to sing-box server test passed!");
     Ok(())
 }
 
-/// Test shoes h2mux client connecting to sing-box h2mux server WITH padding
+/// Test blazecore h2mux client connecting to sing-box h2mux server WITH padding
 #[tokio::test]
-async fn test_h2mux_shoes_client_to_singbox_server_with_padding()
+async fn test_h2mux_blazecore_client_to_singbox_server_with_padding()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
     let (singbox_server_ip, singbox_server_port) = port_helper.get_localhost_listener_port();
-    let (shoes_proxy_ip, shoes_proxy_port) = port_helper.get_localhost_listener_port();
+    let (blazecore_proxy_ip, blazecore_proxy_port) = port_helper.get_localhost_listener_port();
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_localhost_listener_port();
 
-    eprintln!("[TEST] H2MUX shoes client to sing-box server WITH padding");
+    eprintln!("[TEST] H2MUX blazecore client to sing-box server WITH padding");
 
     let _tcp_echo_server = start_tcp_stream_echo_server(&tcp_echo_ip, tcp_echo_port).await?;
     let (cert_path, key_path) = generate_test_cert_files()?;
@@ -1867,8 +1869,8 @@ async fn test_h2mux_shoes_client_to_singbox_server_with_padding()
         AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
     );
 
-    // shoes as SOCKS5 proxy using h2mux client with padding
-    let shoes_config = format!(
+    // blazecore as SOCKS5 proxy using h2mux client with padding
+    let blazecore_config = format!(
         r#"- address: "{}:{}"
   protocol:
     type: socks
@@ -1887,21 +1889,21 @@ async fn test_h2mux_shoes_client_to_singbox_server_with_padding()
               h2mux:
                 padding: true
 "#,
-        shoes_proxy_ip, shoes_proxy_port, singbox_server_ip, singbox_server_port, TEST_UUID,
+        blazecore_proxy_ip, blazecore_proxy_port, singbox_server_ip, singbox_server_port, TEST_UUID,
     );
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(500)).await;
 
     // Send multiple requests to exercise padding (first 16 ops are padded)
     for i in 0..20 {
-        let msg = format!("Shoes-to-Singbox Padding Test #{}", i);
+        let msg = format!("BlazeCore-to-Singbox Padding Test #{}", i);
         let response = send_tcp_stream_via_socks5(
-            &shoes_proxy_ip,
-            shoes_proxy_port,
+            &blazecore_proxy_ip,
+            blazecore_proxy_port,
             &tcp_echo_ip,
             tcp_echo_port,
             msg.as_bytes(),
@@ -1911,6 +1913,6 @@ async fn test_h2mux_shoes_client_to_singbox_server_with_padding()
         assert_eq!(response, msg.as_bytes());
     }
 
-    eprintln!("[TEST] H2MUX shoes client to sing-box server with padding test passed!");
+    eprintln!("[TEST] H2MUX blazecore client to sing-box server with padding test passed!");
     Ok(())
 }

@@ -1,17 +1,17 @@
 use std::{io, net::SocketAddr, time::Duration};
 
+use blazecore_test_support::{
+    process::ProcessGuard,
+    test_fixture::start_blazecore_server,
+    test_servers::{TestServer, start_tcp_stream_echo_server},
+    xray,
+};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use serde_json::json;
-use shoes_test_support::{
-    process::ProcessGuard,
-    test_fixture::start_shoes_server,
-    test_servers::{TestServer, start_tcp_stream_echo_server},
-    xray,
-};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     task::JoinSet,
@@ -30,7 +30,7 @@ impl WireServer {
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         let remote = port();
         let ready = port();
-        let process = start_shoes_server(&serde_yaml::to_string(&json!([
+        let process = start_blazecore_server(&serde_yaml::to_string(&json!([
             {"address":format!("0.0.0.0:{remote}"),"protocol":{"type":"xhttp",
                 "path":"/wire","host":"front.test","mode":"packet-up",
                 "sc_max_each_post_bytes":POST_BYTES,

@@ -1,10 +1,14 @@
-//! UDP routing module for per-destination routing.
+//! TCP and UDP routing through outbound proxy chains.
 //!
 //! This module provides the `UdpRouter` which handles multi-destination UDP streams
 //! (both `AsyncTargetedMessageStream` and `AsyncSessionMessageStream`) by creating
 //! per-destination sessions that each route through the appropriate upstream chain
 //! based on routing rules.
 
+#[cfg(any(unix, windows))]
+pub(crate) mod packet_tcp;
+#[cfg(any(unix, windows))]
+pub(crate) mod packet_udp;
 pub(crate) mod udp_relay;
 mod udp_router;
 

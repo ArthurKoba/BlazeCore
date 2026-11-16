@@ -1,39 +1,39 @@
-use common::test_fixture::ProxyTestFixture;
 /// Integration tests for SOCKS protocol
 ///
 /// Tests SOCKS5 server/client implementations
 /// Tests interoperability with sing-box
-use shoes_test_support as common;
+use blazecore_test_support as common;
+use common::test_fixture::ProxyTestFixture;
 
-// SOCKS Server Tests (shoes as server, sing-box as client)
+// SOCKS Server Tests (blazecore as server, sing-box as client)
 
 #[tokio::test]
-async fn test_shoes_socks_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_socks_server() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_socks_client()
-        .with_shoes_socks_server()
+        .with_blazecore_socks_server()
         .test_local_http_hostname(1024)
         .await
 }
 
-// SOCKS Client Tests (shoes as client, sing-box as server)
+// SOCKS Client Tests (blazecore as client, sing-box as server)
 
 #[tokio::test]
-async fn test_shoes_socks_client() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_socks_client() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_socks_client()
+        .with_blazecore_socks_client()
         .with_singbox_socks_server()
         .test_local_http_hostname(1024)
         .await
 }
 
-// SOCKS to SOCKS Tests (shoes client -> shoes server)
+// SOCKS to SOCKS Tests (blazecore client -> blazecore server)
 
 #[tokio::test]
-async fn test_shoes_socks_to_socks() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_socks_to_socks() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_socks_client()
-        .with_shoes_socks_server()
+        .with_blazecore_socks_client()
+        .with_blazecore_socks_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -48,7 +48,7 @@ async fn test_shoes_socks_to_socks() -> Result<(), Box<dyn std::error::Error>> {
 
 const SOCKS_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Opens a tunnel through a shoes SOCKS inbound to an echo server and checks the echo.
+/// Opens a tunnel through a blazecore SOCKS inbound to an echo server and checks the echo.
 async fn echo_through_socks_inbound(
     inbound_port: u16,
     echo_port: u16,
@@ -93,7 +93,8 @@ fn socks_chain_listener(inbound_port: u16, upstream_port: u16, protocol: &str) -
 }
 
 #[tokio::test]
-async fn test_shoes_socks_client_with_auth_to_singbox() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_socks_client_with_auth_to_singbox() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut ports = common::port_helper::PortHelper::new();
     let (_, singbox_port) = ports.get_localhost_listener_port();
     let (_, inbound_port) = ports.get_localhost_listener_port();
@@ -115,11 +116,12 @@ async fn test_shoes_socks_client_with_auth_to_singbox() -> Result<(), Box<dyn st
   "route": {{ "final": "direct" }}
 }}"#
     ))?;
-    let (_shoes, _shoes_config) = common::test_fixture::start_shoes_server(&socks_chain_listener(
-        inbound_port,
-        singbox_port,
-        "{ type: socks, username: user, password: pass }",
-    ))?;
+    let (_blazecore, _blazecore_config) =
+        common::test_fixture::start_blazecore_server(&socks_chain_listener(
+            inbound_port,
+            singbox_port,
+            "{ type: socks, username: user, password: pass }",
+        ))?;
     ports.wait_for_all_ports().await?;
 
     tokio::time::timeout(
@@ -130,7 +132,7 @@ async fn test_shoes_socks_client_with_auth_to_singbox() -> Result<(), Box<dyn st
 }
 
 #[tokio::test]
-async fn test_shoes_socks_to_socks_with_auth() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_socks_to_socks_with_auth() -> Result<(), Box<dyn std::error::Error>> {
     let mut ports = common::port_helper::PortHelper::new();
     let (_, server_port) = ports.get_localhost_listener_port();
     let (_, inbound_port) = ports.get_localhost_listener_port();
@@ -150,7 +152,7 @@ async fn test_shoes_socks_to_socks_with_auth() -> Result<(), Box<dyn std::error:
             "{ type: socks, username: user, password: pass }",
         )
     );
-    let (_shoes, _shoes_config) = common::test_fixture::start_shoes_server(&config)?;
+    let (_blazecore, _blazecore_config) = common::test_fixture::start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
 
     tokio::time::timeout(
@@ -161,9 +163,9 @@ async fn test_shoes_socks_to_socks_with_auth() -> Result<(), Box<dyn std::error:
 }
 
 /// The configuration that regressed when the client first waited for each reply: the
-/// shoes SOCKS server did not flush its replies inside ShadowTLS.
+/// blazecore SOCKS server did not flush its replies inside ShadowTLS.
 #[tokio::test]
-async fn test_shoes_socks_over_shadowtls() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_socks_over_shadowtls() -> Result<(), Box<dyn std::error::Error>> {
     let (cert_path, key_path) = common::certs::generate_test_cert_files()?;
     for credentials in ["", ", username: user, password: pass"] {
         let mut ports = common::port_helper::PortHelper::new();
@@ -196,7 +198,8 @@ async fn test_shoes_socks_over_shadowtls() -> Result<(), Box<dyn std::error::Err
                 ),
             )
         );
-        let (_shoes, _shoes_config) = common::test_fixture::start_shoes_server(&config)?;
+        let (_blazecore, _blazecore_config) =
+            common::test_fixture::start_blazecore_server(&config)?;
         ports.wait_for_all_ports().await?;
 
         tokio::time::timeout(

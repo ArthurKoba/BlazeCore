@@ -3,12 +3,14 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use shoes_test_support::certs::generate_test_cert_files;
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::process::ProcessGuard;
-use shoes_test_support::test_fixture::{TEST_UUID, start_shoes_server, start_singbox_server};
-use shoes_test_support::test_servers::{TestServer, start_udp_echo_server_with_suffix};
-use shoes_test_support::vless::{VlessDestination, VlessUdpClient, parse_uuid};
+use blazecore_test_support::certs::generate_test_cert_files;
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::process::ProcessGuard;
+use blazecore_test_support::test_fixture::{
+    TEST_UUID, start_blazecore_server, start_singbox_server,
+};
+use blazecore_test_support::test_servers::{TestServer, start_udp_echo_server_with_suffix};
+use blazecore_test_support::vless::{VlessDestination, VlessUdpClient, parse_uuid};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
@@ -16,8 +18,8 @@ use tokio::time::sleep;
 struct StressFixture {
     client: VlessUdpClient<TcpStream>,
     _echo_server: TestServer,
-    _shoes_guard: ProcessGuard,
-    _shoes_config: NamedTempFile,
+    _blazecore_guard: ProcessGuard,
+    _blazecore_config: NamedTempFile,
     _singbox_guard: ProcessGuard,
     _singbox_config: NamedTempFile,
     _certificate: TempPath,
@@ -27,7 +29,7 @@ struct StressFixture {
 impl StressFixture {
     async fn start(echo_suffix: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         let mut ports = PortHelper::new();
-        let (shoes_ip, shoes_port) = ports.get_listener_port();
+        let (blazecore_ip, blazecore_port) = ports.get_listener_port();
         let (singbox_ip, singbox_port) = ports.get_listener_port();
         let (echo_ip, echo_port) = ports.get_port();
         let echo_address: SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
@@ -35,9 +37,9 @@ impl StressFixture {
             start_udp_echo_server_with_suffix(&echo_ip, echo_port, echo_suffix).await?;
         let (certificate, key) = generate_test_cert_files()?;
 
-        let shoes_config = format!(
+        let blazecore_config = format!(
             r#"
-- address: "{shoes_ip}:{shoes_port}"
+- address: "{blazecore_ip}:{blazecore_port}"
   protocol:
     type: tls
     tls_targets:
@@ -66,8 +68,8 @@ impl StressFixture {
   "outbounds": [{{
     "type": "vless",
     "tag": "vless-out",
-    "server": "{shoes_ip}",
-    "server_port": {shoes_port},
+    "server": "{blazecore_ip}",
+    "server_port": {blazecore_port},
     "uuid": "{TEST_UUID}",
     "flow": "xtls-rprx-vision",
     "tls": {{
@@ -81,7 +83,7 @@ impl StressFixture {
 }}"#,
         );
 
-        let (shoes_guard, shoes_config) = start_shoes_server(&shoes_config)?;
+        let (blazecore_guard, blazecore_config) = start_blazecore_server(&blazecore_config)?;
         let (singbox_guard, singbox_config) = start_singbox_server(&singbox_config)?;
         ports.wait_for_all_ports().await?;
 
@@ -96,8 +98,8 @@ impl StressFixture {
         Ok(Self {
             client,
             _echo_server: echo_server,
-            _shoes_guard: shoes_guard,
-            _shoes_config: shoes_config,
+            _blazecore_guard: blazecore_guard,
+            _blazecore_config: blazecore_config,
             _singbox_guard: singbox_guard,
             _singbox_config: singbox_config,
             _certificate: certificate,

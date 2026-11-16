@@ -1,8 +1,8 @@
+use blazecore_test_support::port_helper::PortHelper;
+use blazecore_test_support::test_fixture::start_blazecore_server;
 use hickory_resolver::proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::rdata::opt::EdnsOption;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
-use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::test_fixture::start_shoes_server;
 use std::{io, net::SocketAddrV4, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -102,7 +102,7 @@ async fn nested_tls_connect_inherits_fake_dns_and_sniff_but_uses_child_rules() -
                      "override_rules":[{"mask":"sniff.invalid", "client_chain":"exit"}]
                  }}}}
             ]);
-            let (_process, _config) = start_shoes_server(&config.to_string())?;
+            let (_process, _config) = start_blazecore_server(&config.to_string())?;
             ports.wait_for_all_ports().await?;
             let target = if fake {
                 let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
@@ -235,7 +235,7 @@ async fn fake_dns_sniff_case(
     } else {
         ("client_chain: exit", "action: block")
     };
-    let (_process, _config) = start_shoes_server(&format!(
+    let (_process, _config) = start_blazecore_server(&format!(
         r#"
 - client_group: exit
   client_chains:
@@ -450,7 +450,7 @@ async fn listener_config_case(
     let setting = sniff
         .map(|value| format!("  sniff: {value}\n"))
         .unwrap_or_default();
-    let (_process, _config) = start_shoes_server(&format!(
+    let (_process, _config) = start_blazecore_server(&format!(
         "- address: '0.0.0.0:{port}'\n  protocol: {{type: {protocol}}}\n{setting}  rules:\n    - masks: sniff.invalid\n      action: allow\n",
     ))?;
     ports.wait_for_all_ports().await?;

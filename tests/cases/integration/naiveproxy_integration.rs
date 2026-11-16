@@ -1,18 +1,18 @@
-use common::test_fixture::ProxyTestFixture;
-use futures::future::join_all;
 /// Integration tests for NaiveProxy protocol
 ///
 /// Tests NaiveProxy server/client implementations
 /// Tests interoperability with sing-box (when libcronet is available)
-use shoes_test_support as common;
+use blazecore_test_support as common;
+use common::test_fixture::ProxyTestFixture;
+use futures::future::join_all;
 
-// Shoes-to-Shoes Tests (NaiveProxy client -> NaiveProxy server)
+// BlazeCore-to-BlazeCore Tests (NaiveProxy client -> NaiveProxy server)
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_to_naiveproxy() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_to_naiveproxy() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -23,10 +23,10 @@ async fn test_shoes_naiveproxy_to_naiveproxy() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -37,12 +37,13 @@ async fn test_shoes_naiveproxy_large_transfer() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-// Sing-box Server Tests (shoes as client, sing-box as server)
+// Sing-box Server Tests (blazecore as client, sing-box as server)
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_client_singbox_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_client_singbox_server() -> Result<(), Box<dyn std::error::Error>>
+{
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
+        .with_blazecore_naiveproxy_client()
         .with_singbox_naive_server()
         .with_local_http_server()
         .build()
@@ -53,17 +54,18 @@ async fn test_shoes_naiveproxy_client_singbox_server() -> Result<(), Box<dyn std
     Ok(())
 }
 
-// Sing-box Client Tests (sing-box as client, shoes as server)
+// Sing-box Client Tests (sing-box as client, blazecore as server)
 // Note: These tests require libcronet which may not be available
 
 #[tokio::test]
 #[ignore = "Requires libcronet for sing-box naive client and sudo for CA installation"]
-async fn test_singbox_naiveproxy_client_shoes_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_singbox_naiveproxy_client_blazecore_server() -> Result<(), Box<dyn std::error::Error>>
+{
     // sing-box naive client uses cronet which requires proper TLS cert verification
     // Use system CA version which installs our test CA (requires sudo)
     let fixture = ProxyTestFixture::new()
         .with_singbox_naive_client()
-        .with_shoes_naiveproxy_server_system_ca()
+        .with_blazecore_naiveproxy_server_system_ca()
         .with_local_http_server()
         .build()
         .await?;
@@ -76,10 +78,10 @@ async fn test_singbox_naiveproxy_client_shoes_server() -> Result<(), Box<dyn std
 // Edge Case Size Tests
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_tiny_transfer() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_tiny_transfer() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -91,10 +93,10 @@ async fn test_shoes_naiveproxy_tiny_transfer() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_boundary_sizes() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_boundary_sizes() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -112,10 +114,10 @@ async fn test_shoes_naiveproxy_boundary_sizes() -> Result<(), Box<dyn std::error
 // Concurrent Connection Tests
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_concurrent_requests() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_concurrent_requests() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -145,10 +147,14 @@ async fn test_shoes_naiveproxy_concurrent_requests() -> Result<(), Box<dyn std::
 // Authentication Failure Tests
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_wrong_password() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_wrong_password() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client_with_params("naiveuser", "wrongpassword", "test.naive.local")
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client_with_params(
+            "naiveuser",
+            "wrongpassword",
+            "test.naive.local",
+        )
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -176,10 +182,14 @@ async fn test_shoes_naiveproxy_wrong_password() -> Result<(), Box<dyn std::error
 }
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_wrong_username() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_wrong_username() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client_with_params("wronguser", "naivepass123", "test.naive.local")
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client_with_params(
+            "wronguser",
+            "naivepass123",
+            "test.naive.local",
+        )
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -209,10 +219,10 @@ async fn test_shoes_naiveproxy_wrong_username() -> Result<(), Box<dyn std::error
 // IPv6 and Hostname Destination Tests
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_ipv6_destination() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_ipv6_destination() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server_ipv6()
         .build()
         .await?;
@@ -223,10 +233,11 @@ async fn test_shoes_naiveproxy_ipv6_destination() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_hostname_destination() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_hostname_destination() -> Result<(), Box<dyn std::error::Error>>
+{
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server_on_localhost()
         .build()
         .await?;
@@ -252,8 +263,8 @@ async fn test_shoes_naiveproxy_hostname_destination() -> Result<(), Box<dyn std:
 // - Clones the SendRequest handle for each new CONNECT request
 // - Multiple concurrent requests share the same underlying TLS connection
 // - Session is reused until the connection is closed
-// - Verified by test_shoes_naiveproxy_concurrent_requests and
-//   test_shoes_naiveproxy_rapid_sequential
+// - Verified by test_blazecore_naiveproxy_concurrent_requests and
+//   test_blazecore_naiveproxy_rapid_sequential
 //
 // **Server-side multiplexing (NaiveServerSession):**
 // - Accepts streams in a loop via connection.accept()
@@ -268,10 +279,10 @@ async fn test_shoes_naiveproxy_hostname_destination() -> Result<(), Box<dyn std:
 
 /// Test that empty responses work correctly
 #[tokio::test]
-async fn test_shoes_naiveproxy_empty_response() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_empty_response() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -286,10 +297,10 @@ async fn test_shoes_naiveproxy_empty_response() -> Result<(), Box<dyn std::error
 
 /// Test rapid sequential requests to verify connection reuse
 #[tokio::test]
-async fn test_shoes_naiveproxy_rapid_sequential() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_rapid_sequential() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -308,10 +319,10 @@ async fn test_shoes_naiveproxy_rapid_sequential() -> Result<(), Box<dyn std::err
 
 /// Test very large transfer to stress test the proxy
 #[tokio::test]
-async fn test_shoes_naiveproxy_very_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_very_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -328,7 +339,8 @@ async fn test_shoes_naiveproxy_very_large_transfer() -> Result<(), Box<dyn std::
 
 /// Test fallback to static file serving
 #[tokio::test]
-async fn test_shoes_naiveproxy_fallback_static_files() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_naiveproxy_fallback_static_files() -> Result<(), Box<dyn std::error::Error>>
+{
     use std::fs;
     use tempfile::tempdir;
 
@@ -351,7 +363,7 @@ async fn test_shoes_naiveproxy_fallback_static_files() -> Result<(), Box<dyn std
 
     // Build fixture with fallback
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
@@ -464,7 +476,7 @@ async fn test_shoes_naiveproxy_fallback_static_files() -> Result<(), Box<dyn std
 
 /// Test that valid proxy requests still work when fallback is configured
 #[tokio::test]
-async fn test_shoes_naiveproxy_with_fallback_proxy_still_works()
+async fn test_blazecore_naiveproxy_with_fallback_proxy_still_works()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::fs;
     use tempfile::tempdir;
@@ -476,8 +488,8 @@ async fn test_shoes_naiveproxy_with_fallback_proxy_still_works()
 
     // Build fixture with both fallback and local server
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_client()
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
@@ -510,7 +522,7 @@ async fn test_naiveproxy_probe_resistance_http11_connect() -> Result<(), Box<dyn
     let fallback_path = temp_dir.path().to_str().unwrap();
 
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
@@ -551,7 +563,7 @@ async fn test_naiveproxy_probe_resistance_http11_post() -> Result<(), Box<dyn st
     let fallback_path = temp_dir.path().to_str().unwrap();
 
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
@@ -593,7 +605,7 @@ async fn test_naiveproxy_probe_resistance_http11_options() -> Result<(), Box<dyn
     let fallback_path = temp_dir.path().to_str().unwrap();
 
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
@@ -634,7 +646,7 @@ async fn test_naiveproxy_probe_resistance_http2_post() -> Result<(), Box<dyn std
     let fallback_path = temp_dir.path().to_str().unwrap();
 
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
@@ -676,7 +688,7 @@ async fn test_naiveproxy_probe_resistance_http2_options() -> Result<(), Box<dyn 
     let fallback_path = temp_dir.path().to_str().unwrap();
 
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",
@@ -711,7 +723,7 @@ async fn test_naiveproxy_probe_resistance_http2_options() -> Result<(), Box<dyn 
 async fn test_naiveproxy_no_fallback_returns_401() -> Result<(), Box<dyn std::error::Error>> {
     // Server without fallback path
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server()
+        .with_blazecore_naiveproxy_server()
         .build()
         .await?;
 
@@ -746,7 +758,7 @@ async fn test_naiveproxy_head_request() -> Result<(), Box<dyn std::error::Error>
     let fallback_path = temp_dir.path().to_str().unwrap();
 
     let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_server_with_fallback(
+        .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
             "test.naive.local",

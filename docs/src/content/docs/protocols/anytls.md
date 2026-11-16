@@ -1,6 +1,6 @@
 ---
 title: "AnyTLS"
-description: shoes anytls configuration.
+description: blazecore anytls configuration.
 ---
 
 **Complete example:** [anytls.yaml](/examples/anytls/). Adapt addresses and secrets before deployment.

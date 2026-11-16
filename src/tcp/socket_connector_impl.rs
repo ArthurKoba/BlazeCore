@@ -23,7 +23,9 @@ use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses, resolve_location};
 use crate::rustls_config_util::try_create_client_config;
-use crate::socket_util::{new_tcp_socket, new_udp_socket, set_tcp_keepalive};
+use crate::socket_util::{
+    new_tcp_socket_for, new_udp_socket, new_udp_socket_for, set_tcp_keepalive,
+};
 use crate::thread_util::get_num_threads;
 
 use super::socket_connector::SocketConnector;
@@ -167,7 +169,7 @@ impl HoppingEndpoint {
         let obfs = self.obfs.clone();
         let socket_buffer = self.socket_buffer;
         let factory = Arc::new(move || {
-            let socket = new_udp_socket(address.is_ipv6(), bind_interface.clone())?.into_std()?;
+            let socket = new_udp_socket_for(address, bind_interface.clone())?.into_std()?;
             wrap_quic_socket(socket, socket_buffer, obfs.as_ref())
         });
         let socket = crate::quic_client::hop::HoppingSocket::new(factory, address, &self.settings)?;
@@ -522,7 +524,7 @@ impl SocketConnector for SocketConnectorImpl {
                 };
 
                 let stream = connect_tcp_candidates(target_addrs, |address| {
-                    let socket = new_tcp_socket(self.bind_interface.clone(), address.is_ipv6())?;
+                    let socket = new_tcp_socket_for(self.bind_interface.clone(), address)?;
                     Ok(socket.connect(address))
                 })
                 .await?;
@@ -563,7 +565,7 @@ impl SocketConnector for SocketConnectorImpl {
         );
 
         let remote_addr = resolve_location(&mut target, resolver).await?;
-        let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
+        let client_socket = new_udp_socket_for(remote_addr, self.bind_interface.clone())?;
 
         // Don't use connect() - wrap in UnconnectedUdpSocket instead.
         // A connected UDP socket filters incoming packets by source address,

@@ -86,7 +86,7 @@ fn ipv6_first_peer_hostname_falls_back_when_ipv6_udp_is_unavailable() -> io::Res
             endpoint["client_chains"][0]["address"] = json!(format!("peer.wireguard.test:{port}"));
             let mut ports = PortHelper::new();
             let (_, entry) = ports.get_localhost_listener_port();
-            let (_process, _config) = start_shoes_server(
+            let (_process, _config) = start_blazecore_server(
                 &serde_yaml::to_string(&json!([endpoint, config::socks(entry)])).unwrap(),
             )?;
             ports.wait_for_all_ports().await?;
@@ -114,15 +114,16 @@ fn peer_hostname_is_resolved_again_on_process_reload() -> io::Result<()> {
             let mut server = config::server(port);
             server["address"] = json!(format!("127.0.0.1:{port}"));
             drop(reservation);
-            let first = start_shoes_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
+            let first = start_blazecore_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
             server["address"] = json!(format!("127.0.0.2:{port}"));
             drop(second);
-            let _second = start_shoes_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
+            let _second =
+                start_blazecore_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
             let mut endpoint = config::client(port);
             endpoint["client_chains"][0]["address"] = json!(format!("peer.wireguard.test:{port}"));
             let mut ports = PortHelper::new();
             let (_, entry) = ports.get_localhost_listener_port();
-            let (process, _config) = start_shoes_server(
+            let (process, _config) = start_blazecore_server(
                 &serde_yaml::to_string(&json!([endpoint, config::socks(entry)])).unwrap(),
             )?;
             ports.wait_for_all_ports().await?;

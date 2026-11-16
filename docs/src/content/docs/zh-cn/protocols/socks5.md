@@ -1,6 +1,6 @@
 ---
 title: "SOCKS5"
-description: "shoes socks5 配置。"
+description: "blazecore socks5 配置。"
 ---
 
 **完整示例：** [socks_basic.yaml](/zh-cn/examples/socks_basic/)。在部署之前调整地址和机密。

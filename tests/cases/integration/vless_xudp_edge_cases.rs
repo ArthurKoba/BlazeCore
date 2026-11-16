@@ -5,13 +5,13 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use shoes_test_support as common;
+use blazecore_test_support as common;
 use tempfile::NamedTempFile;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 use common::process::ProcessGuard;
-use common::test_fixture::{TEST_UUID, start_shoes_server};
+use common::test_fixture::{TEST_UUID, start_blazecore_server};
 use common::test_servers::{TestServer, start_udp_echo_server_with_suffix};
 use common::vless::{
     VlessDestination, XUDP_OPTION_DATA, XUDP_OPTION_ERROR, XUDP_STATUS_END, XUDP_STATUS_KEEP,
@@ -32,7 +32,7 @@ async fn start_xudp_client() -> TestResult<(XudpClient<TcpStream>, ProcessGuard,
     udp_enabled: true
 "#
     );
-    let (guard, config_file) = start_shoes_server(&config)?;
+    let (guard, config_file) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
     let stream = TcpStream::connect((ip.as_str(), port)).await?;
     let client = XudpClient::connect(stream, parse_uuid(TEST_UUID)?).await?;
@@ -123,7 +123,7 @@ async fn session_end_is_isolated_from_other_sessions() -> TestResult {
     let echo_b = start_echo(b" [B]").await?;
     let destination_a = socket_a.local_addr()?;
     let destination_b = echo_b.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&new_frame(10, destination_a, b"establish-a"))
@@ -171,7 +171,7 @@ async fn one_wire_session_routes_each_packet_to_its_destination() -> TestResult 
     let echo_b = start_echo(b" [B]").await?;
     let destination_a = echo_a.local_addr();
     let destination_b = echo_b.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&new_frame(0, destination_a, b"new-a"))
@@ -199,7 +199,7 @@ async fn control_only_new_establishes_the_default_destination() -> TestResult {
     let echo_b = start_echo(b" [B]").await?;
     let destination_a = echo_a.local_addr();
     let destination_b = echo_b.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&XudpFrame {
@@ -226,7 +226,7 @@ async fn duplicate_new_replaces_the_previous_session_generation() -> TestResult 
     let echo_b = start_echo(b" [B]").await?;
     let destination_a = socket_a.local_addr()?;
     let destination_b = echo_b.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&new_frame(10, destination_a, b"old-generation"))
@@ -249,7 +249,7 @@ async fn duplicate_new_replaces_the_previous_session_generation() -> TestResult 
 async fn keepalive_frames_preserve_following_frame_boundaries() -> TestResult {
     let echo = start_echo(b" [ECHO]").await?;
     let destination = echo.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&new_frame(1, destination, b"initial"))
@@ -278,7 +278,7 @@ async fn error_end_is_isolated_from_other_sessions() -> TestResult {
     let echo_b = start_echo(b" [B]").await?;
     let destination_a = echo_a.local_addr();
     let destination_b = echo_b.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&new_frame(1, destination_a, b"session-a"))
@@ -301,7 +301,7 @@ async fn error_end_is_isolated_from_other_sessions() -> TestResult {
 async fn realistic_large_datagrams_round_trip_without_framing_drift() -> TestResult {
     let echo = start_echo(b"").await?;
     let destination = echo.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     for (index, size) in [1024, 3072, 6144].into_iter().enumerate() {
         let payload: Vec<u8> = (0..size).map(|offset| (offset % 251) as u8).collect();
@@ -323,7 +323,7 @@ async fn realistic_large_datagrams_round_trip_without_framing_drift() -> TestRes
 async fn ipv6_destination_round_trips() -> TestResult {
     let echo = start_udp_echo_server_with_suffix("::1", 0, b" [IPV6]").await?;
     let destination = echo.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&new_frame(6, destination, b"ipv6"))
@@ -336,7 +336,7 @@ async fn ipv6_destination_round_trips() -> TestResult {
 async fn unknown_session_does_not_poison_a_valid_session() -> TestResult {
     let echo = start_echo(b" [ECHO]").await?;
     let destination = echo.local_addr();
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     client
         .send_frame(&new_frame(1, destination, b"initial"))
@@ -378,7 +378,7 @@ async fn one_connection_multiplexes_explicit_session_ids() -> TestResult {
             b"first-c [C]".as_slice(),
         ),
     ];
-    let (mut client, _shoes, _config) = start_xudp_client().await?;
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
 
     for (session_id, destination, request, _) in sessions {
         client

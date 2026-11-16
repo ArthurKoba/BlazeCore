@@ -4,8 +4,8 @@ use crate::{
     ip_stack::{driver::PacketStack, packet::PacketBuffer},
     wireguard::test_support as config,
 };
+use blazecore_test_support::wireguard::EchoTargets;
 use serde_json::json;
-use shoes_test_support::wireguard::EchoTargets;
 use std::{
     io,
     net::SocketAddr,
@@ -85,7 +85,7 @@ async fn bridge(wire: UnixDatagram, framed: bool) -> io::Result<(PacketStack, Jo
 
 #[test]
 fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
-    const CHILD: &str = "SHOES_FFI_WIREGUARD_LIFECYCLE_CHILD";
+    const CHILD: &str = "BLAZECORE_FFI_WIREGUARD_LIFECYCLE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

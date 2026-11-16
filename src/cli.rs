@@ -124,13 +124,13 @@ fn run() -> i32 {
             "--dry-run" | "-d" => dry_run = true,
             "--no-reload" => no_reload = true,
             "-V" => {
-                println!("shoes {}", env!("SHOES_VERSION"));
+                println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
                 return 0;
             }
             "--version" => {
-                println!("shoes {}", env!("SHOES_VERSION"));
-                println!("target: {}", env!("SHOES_TARGET"));
-                println!("compiler: {}", env!("SHOES_COMPILER"));
+                println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
+                println!("target: {}", env!("BLAZECORE_TARGET"));
+                println!("compiler: {}", env!("BLAZECORE_COMPILER"));
                 return 0;
             }
             other => {
@@ -297,8 +297,8 @@ fn run() -> i32 {
     }
 
     if args.is_empty() {
-        println!("No config specified, assuming loading from file config.shoes.yaml");
-        args.push("config.shoes.yaml".to_string())
+        println!("No config specified, assuming loading from file config.blazecore.yaml");
+        args.push("config.blazecore.yaml".to_string())
     }
 
     if dry_run {
@@ -345,7 +345,7 @@ fn run() -> i32 {
     let code = match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("shoes: {error}");
+            eprintln!("blazecore: {error}");
             1
         }
     };

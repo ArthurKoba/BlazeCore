@@ -286,7 +286,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
         let source: SocketAddr = "[fd77::2]:40000".parse().unwrap();
         let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
         let barrier =
-            crate::tun::udp_handler::build_udp_packet(b"barrier", source, target).unwrap();
+            crate::ip_stack::udp_packet::build_udp_packet(b"barrier", source, target).unwrap();
 
         for mapped in ["::ffff:0.0.0.0", "::ffff:224.0.0.251", "::ffff:127.0.0.1"] {
             let mapped = mapped.parse().unwrap();
@@ -302,7 +302,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
                 stack
                     .input
                     .send(
-                        crate::tun::udp_handler::build_udp_packet(b"rejected", source, target)
+                        crate::ip_stack::udp_packet::build_udp_packet(b"rejected", source, target)
                             .unwrap(),
                     )
                     .await
@@ -370,7 +370,10 @@ async fn full_accept_queue_drops_syn_before_sending_synack() {
         // The UDP sentinel is delivered only after the preceding SYN has been processed.
         stack
             .input
-            .send(crate::tun::udp_handler::build_udp_packet(b"barrier", overflow, target).unwrap())
+            .send(
+                crate::ip_stack::udp_packet::build_udp_packet(b"barrier", overflow, target)
+                    .unwrap(),
+            )
             .await
             .unwrap();
         stack.handle.wake.notify();
@@ -1151,7 +1154,8 @@ fn classification_tracks_transport_offset_and_length() {
     ] {
         let source = source.parse().unwrap();
         let target = target.parse().unwrap();
-        let packet = crate::tun::udp_handler::build_udp_packet(b"data", source, target).unwrap();
+        let packet =
+            crate::ip_stack::udp_packet::build_udp_packet(b"data", source, target).unwrap();
         let info = packet_info(&packet).unwrap();
         assert_eq!(info.protocol, IpProtocol::Udp);
         assert_eq!(info.source, source);
@@ -1181,7 +1185,7 @@ fn classification_tracks_transport_offset_and_length() {
 #[test]
 fn classification_rejects_fragments_extensions_and_bad_checksums() {
     let packet = || {
-        crate::tun::udp_handler::build_udp_packet(
+        crate::ip_stack::udp_packet::build_udp_packet(
             b"data",
             "10.0.0.1:1".parse().unwrap(),
             "10.0.0.2:2".parse().unwrap(),
@@ -1203,7 +1207,7 @@ fn classification_rejects_fragments_extensions_and_bad_checksums() {
     let mut bytes = packet();
     bytes[10] ^= 1;
     assert!(packet_info(&bytes).is_none());
-    let mut bytes = crate::tun::udp_handler::build_udp_packet(
+    let mut bytes = crate::ip_stack::udp_packet::build_udp_packet(
         b"data",
         "[fd77::1]:1".parse().unwrap(),
         "[fd77::2]:2".parse().unwrap(),

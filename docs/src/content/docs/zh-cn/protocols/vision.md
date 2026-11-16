@@ -1,6 +1,6 @@
 ---
 title: "Vision (XTLS-Vision)"
-description: "shoes vision（xtls-vision）配置。"
+description: "blazecore vision（xtls-vision）配置。"
 ---
 
 Vision 通过检测内部 TLS 流量并切换到直接模式以实现零复制性能，优化 TLS-in-TLS 场景。

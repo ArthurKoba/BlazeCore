@@ -13,9 +13,9 @@
 /// ==================
 /// Test client (raw TCP + TLS)
 ///   -> sing-box SOCKS5 proxy
-///      -> shoes VLESS+VISION Server
+///      -> blazecore VLESS+VISION Server
 ///         -> Cloudflare DNS (1.1.1.1:853)
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
 use common::test_fixture::{ProcessGuard, find_singbox_binary};
 
@@ -236,7 +236,7 @@ async fn test_dot_direct_no_proxy() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Test DNS over TLS to 1.1.1.1:853 through VISION
 #[tokio::test]
-async fn test_shoes_vless_vision_dot_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_vless_vision_dot_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
     use common::test_servers::*;
 
     // Allocate random ports
@@ -251,8 +251,8 @@ async fn test_shoes_vless_vision_dot_cloudflare() -> Result<(), Box<dyn std::err
     // Generate certificates for VLESS VISION
     let (vless_cert, vless_key) = generate_test_cert()?;
 
-    // shoes VLESS+VISION server
-    let shoes_config = format!(
+    // blazecore VLESS+VISION server
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -274,18 +274,18 @@ async fn test_shoes_vless_vision_dot_cloudflare() -> Result<(), Box<dyn std::err
         TEST_UUID
     );
 
-    let shoes_config_path = std::env::temp_dir().join("shoes_vision_dot_test.yaml");
-    std::fs::write(&shoes_config_path, shoes_config)?;
+    let blazecore_config_path = std::env::temp_dir().join("blazecore_vision_dot_test.yaml");
+    std::fs::write(&blazecore_config_path, blazecore_config)?;
 
-    // Start shoes server
-    eprintln!("[DEBUG] Starting shoes VLESS+VISION server...");
-    let shoes_process = Command::new(env!("CARGO_BIN_EXE_shoes"))
-        .arg(shoes_config_path.to_str().unwrap())
+    // Start blazecore server
+    eprintln!("[DEBUG] Starting blazecore VLESS+VISION server...");
+    let blazecore_process = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .arg(blazecore_config_path.to_str().unwrap())
         .env("RUST_LOG", "debug")
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
-    let _shoes_guard = ProcessGuard::new(shoes_process, "shoes".to_string());
+    let _blazecore_guard = ProcessGuard::new(blazecore_process, "blazecore".to_string());
 
     // sing-box client configuration with SOCKS5 inbound through VLESS+VISION
     let singbox_config = format!(

@@ -1,30 +1,30 @@
 use std::{io, path::PathBuf, time::Duration};
 
-use serde_json::json;
-use shoes_test_support::{
+use blazecore_test_support::{
     certs::generate_test_cert_files,
     port_helper::PortHelper,
     process::{start_mihomo_server, start_singbox_server_with_binary},
-    test_fixture::start_shoes_server,
+    test_fixture::start_blazecore_server,
     test_servers::start_tcp_stream_echo_server,
 };
+use serde_json::json;
 
 use crate::http_proxy_support as support;
 
 #[tokio::test]
-#[ignore = "Requires sing-box >=1.15.0-alpha.7; set SHOES_TEST_HTTP2_SING_BOX_BIN"]
+#[ignore = "Requires sing-box >=1.15.0-alpha.7; set BLAZECORE_TEST_HTTP2_SING_BOX_BIN"]
 async fn singbox_h2_both_directions_without_fallback() -> Result<(), Box<dyn std::error::Error>> {
-    let binary = PathBuf::from(std::env::var_os("SHOES_TEST_HTTP2_SING_BOX_BIN").expect(
-        "set SHOES_TEST_HTTP2_SING_BOX_BIN to a sing-box build with native H2 HTTP proxy support",
+    let binary = PathBuf::from(std::env::var_os("BLAZECORE_TEST_HTTP2_SING_BOX_BIN").expect(
+        "set BLAZECORE_TEST_HTTP2_SING_BOX_BIN to a sing-box build with native H2 HTTP proxy support",
     ));
     tokio::time::timeout(Duration::from_secs(30), async {
         let (cert, key) = generate_test_cert_files()?;
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-        for shoes_is_server in [false, true] {
+        for blazecore_is_server in [false, true] {
             let mut ports = PortHelper::new();
             let (_, server) = ports.get_localhost_listener_port();
             let (_, entry) = ports.get_localhost_listener_port();
-            let (shoes, singbox) = if shoes_is_server {
+            let (blazecore, singbox) = if blazecore_is_server {
                 (
                     json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
                         "type": "tls", "default_tls_target": {
@@ -55,7 +55,7 @@ async fn singbox_h2_both_directions_without_fallback() -> Result<(), Box<dyn std
                     }),
                 )
             };
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes)?)?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
             let _singbox = start_singbox_server_with_binary(&singbox.to_string(), &binary, &[("GOMAXPROCS", "1")])?;
             ports.wait_for_all_ports().await?;
             let target = format!("127.0.0.1:{}", echo.local_addr().port());
@@ -75,7 +75,7 @@ async fn mihomo_h1_http_remains_compatible_with_dual_alpn_listener() -> io::Resu
         let mut ports = PortHelper::new();
         let (_, server) = ports.get_localhost_listener_port();
         let (_, entry) = ports.get_localhost_listener_port();
-        let shoes = json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
+        let blazecore = json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
             "type": "tls", "default_tls_target": {
                 "cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(),
                 "alpn_protocols": ["h2", "http/1.1"],
@@ -90,7 +90,7 @@ async fn mihomo_h1_http_remains_compatible_with_dual_alpn_listener() -> io::Resu
                 "skip-cert-verify": true}],
             "rules": ["MATCH,proxy"]
         });
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes).unwrap())?;
+        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore).unwrap())?;
         let _mihomo = start_mihomo_server(&serde_yaml::to_string(&mihomo).unwrap()).await?;
         ports.wait_for_all_ports().await?;
         support::exchange(

@@ -1,6 +1,6 @@
 ---
 title: "Server Config"
-description: shoes server config configuration.
+description: blazecore server config configuration.
 ---
 
 WireGuard servers require one literal UDP address with a nonzero port, or omit
@@ -26,7 +26,7 @@ addresses:
   - "172.17.0.1:22223-22225"
 
 # OR bind to Unix socket (TCP only)
-path: "/tmp/shoes.sock"
+path: "/tmp/blazecore.sock"
 
 # Protocol configuration (required)
 protocol: ServerProxyConfig

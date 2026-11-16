@@ -9,9 +9,9 @@ use std::{
     time::Duration,
 };
 
+use blazecore_test_support::process::ProcessGuard;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::{Value, json};
-use shoes_test_support::process::ProcessGuard;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
@@ -40,7 +40,7 @@ mod sudoku_mask;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    Shoes,
+    BlazeCore,
     Xray,
     Mihomo,
     SingBox,
@@ -49,9 +49,9 @@ enum Kind {
 impl Kind {
     fn binary(self) -> PathBuf {
         match self {
-            Self::Shoes => std::env::var_os("SHOES_TEST_SHOES_BIN")
+            Self::BlazeCore => std::env::var_os("BLAZECORE_TEST_BLAZECORE_BIN")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_shoes").into()),
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_blazecore").into()),
             Self::Xray => std::env::var_os("XRAY_BINARY")
                 .expect("XRAY_BINARY must name the pinned Xray binary; no silent skips")
                 .into(),
@@ -59,10 +59,10 @@ impl Kind {
                 .expect("MIHOMO_BINARY must name the pinned Mihomo binary; no silent skips")
                 .into(),
             Self::SingBox => {
-                std::env::var_os("SHOES_TEST_SING_BOX_BIN").expect(
-                    "SHOES_TEST_SING_BOX_BIN must name the pinned sing-box binary; no silent skips",
+                std::env::var_os("BLAZECORE_TEST_SING_BOX_BIN").expect(
+                    "BLAZECORE_TEST_SING_BOX_BIN must name the pinned sing-box binary; no silent skips",
                 );
-                shoes_test_support::process::find_singbox_binary().unwrap()
+                blazecore_test_support::process::find_singbox_binary().unwrap()
             }
         }
     }
@@ -111,9 +111,9 @@ fn pair_logs(client: &Peer, server: &Peer) -> String {
 
 fn peer_roles(peer: Kind, peer_is_client: bool) -> (Kind, Kind) {
     if peer_is_client {
-        (Kind::Shoes, peer)
+        (Kind::BlazeCore, peer)
     } else {
-        (peer, Kind::Shoes)
+        (peer, Kind::BlazeCore)
     }
 }
 
@@ -169,7 +169,7 @@ async fn start_options(
     let log = std::fs::File::create(directory.path().join("peer.log")).unwrap();
     let mut command = Command::new(binary);
     match kind {
-        Kind::Shoes => {
+        Kind::BlazeCore => {
             command.args(["--threads", "1", "--no-reload"]);
             command.arg(&path);
         }
@@ -185,7 +185,7 @@ async fn start_options(
     }
     command
         .env("GOMAXPROCS", "1")
-        .env("RUST_LOG", "shoes=debug")
+        .env("RUST_LOG", "blazecore=debug")
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
@@ -318,7 +318,7 @@ async fn allocated_peer_ports_stay_reserved_during_readiness_setup() {
 }
 
 fn credentials(mode: &str, auth: &[&str]) -> (String, String, usize) {
-    let mut command = Command::new(Kind::Shoes.binary());
+    let mut command = Command::new(Kind::BlazeCore.binary());
     command.args(["generate-vless-encryption", "--mode", mode]);
     for key in auth {
         command.args(["--auth", key]);
@@ -350,7 +350,7 @@ fn credentials(mode: &str, auth: &[&str]) -> (String, String, usize) {
 fn server_config(kind: Kind, port: u16, decryption: &str, vision: bool) -> Value {
     let flow = if vision { "xtls-rprx-vision" } else { "" };
     match kind {
-        Kind::Shoes => json!([{"address": format!("0.0.0.0:{port}"), "protocol": {
+        Kind::BlazeCore => json!([{"address": format!("0.0.0.0:{port}"), "protocol": {
             "type": "vless", "user_id": USER, "decryption": decryption, "vision": vision,
         }}]),
         Kind::Xray => json!({
@@ -376,12 +376,14 @@ fn server_config(kind: Kind, port: u16, decryption: &str, vision: bool) -> Value
 fn client_config(kind: Kind, port: u16, server_port: u16, encryption: &str, vision: bool) -> Value {
     let flow = if vision { "xtls-rprx-vision" } else { "" };
     match kind {
-        Kind::Shoes => json!([{"address": format!("0.0.0.0:{port}"), "protocol": {"type": "socks"},
-            "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": {
-                "address": format!("127.0.0.1:{server_port}"),
-                "protocol": {"type": "vless", "user_id": USER, "encryption": encryption, "vision": vision},
-            }}],
-        }]),
+        Kind::BlazeCore => {
+            json!([{"address": format!("0.0.0.0:{port}"), "protocol": {"type": "socks"},
+                "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": {
+                    "address": format!("127.0.0.1:{server_port}"),
+                    "protocol": {"type": "vless", "user_id": USER, "encryption": encryption, "vision": vision},
+                }}],
+            }])
+        }
         Kind::Xray => json!({
             "log": {"loglevel": "debug"},
             "inbounds": [{"listen": "0.0.0.0", "port": port, "protocol": "socks", "settings": {"auth": "noauth", "udp": true}}],
@@ -582,7 +584,7 @@ async fn run_case(peer: Kind, peer_client: bool, mode: &str, auth: &[&str], visi
             "abbreviated wire proof: {lengths:?}, fresh minimum {fresh_min}"
         );
     }
-    if server_kind == Kind::Shoes {
+    if server_kind == Kind::BlazeCore {
         let replay = captures.lock().unwrap()[1].clone();
         let mut attacker = TcpStream::connect(("127.0.0.1", server_port))
             .await
@@ -772,7 +774,7 @@ enum Transport {
     Reality,
 }
 
-fn shoes_protocol_mut(config: &mut Value, server: bool) -> &mut Value {
+fn blazecore_protocol_mut(config: &mut Value, server: bool) -> &mut Value {
     if server {
         &mut config[0]["protocol"]
     } else {
@@ -850,7 +852,7 @@ fn wrap(
                 cover_port,
             );
         }
-        (Kind::Shoes, Transport::Quic) => {
+        (Kind::BlazeCore, Transport::Quic) => {
             let endpoint = if server {
                 &mut config[0]
             } else {
@@ -870,10 +872,10 @@ fn wrap(
                     .push(json!({"address":address,"protocol":{"type":"socks"}}));
             }
         }
-        (_, Transport::Quic) => unreachable!("raw QUIC is a Shoes transport"),
+        (_, Transport::Quic) => unreachable!("raw QUIC is a BlazeCore transport"),
         (_, Transport::Raw) => {}
-        (Kind::Shoes, Transport::Tls) => {
-            let field = shoes_protocol_mut(&mut config, server);
+        (Kind::BlazeCore, Transport::Tls) => {
+            let field = blazecore_protocol_mut(&mut config, server);
             let inner = field.take();
             *field = if server {
                 json!({"type": "tls", "default_target": {"cert": cert, "key": key, "protocol": inner}})
@@ -881,8 +883,8 @@ fn wrap(
                 json!({"type": "tls", "verify": false, "sni_hostname": "localhost", "protocol": inner})
             };
         }
-        (Kind::Shoes, Transport::Websocket) => {
-            let field = shoes_protocol_mut(&mut config, server);
+        (Kind::BlazeCore, Transport::Websocket) => {
+            let field = blazecore_protocol_mut(&mut config, server);
             let inner = field.take();
             *field = if server {
                 json!({"type": "websocket", "targets": [{"matching_path": "/native", "protocol": inner}]})
@@ -926,8 +928,8 @@ fn wrap(
                 config["proxies"][0]["ws-opts"] = json!({"path": "/native"});
             }
         }
-        (Kind::Shoes, Transport::Xhttp) => {
-            let field = shoes_protocol_mut(&mut config, server);
+        (Kind::BlazeCore, Transport::Xhttp) => {
+            let field = blazecore_protocol_mut(&mut config, server);
             let inner = field.take();
             *field = json!({"type": "xhttp", "path": "/native", "host": "localhost", "mode": "packet-up", "http_version": "h1", "protocol": inner});
         }
@@ -935,10 +937,10 @@ fn wrap(
             let field = xray_endpoint_mut(&mut config, server);
             field["streamSettings"] = json!({"network": "xhttp", "security": "none", "xhttpSettings": {"path": "/native", "host": "localhost", "mode": "packet-up"}});
         }
-        (Kind::Shoes | Kind::Xray, Transport::Reality) => {
+        (Kind::BlazeCore | Kind::Xray, Transport::Reality) => {
             let (private, public) = reality_keys();
-            if kind == Kind::Shoes {
-                let field = shoes_protocol_mut(&mut config, server);
+            if kind == Kind::BlazeCore {
+                let field = blazecore_protocol_mut(&mut config, server);
                 let inner = field.take();
                 *field = if server {
                     json!({"type": "tls", "reality_targets": {"localhost": {"private_key": private, "short_ids": ["0123456789abcdef"], "dest": format!("localhost:{cover_port}"), "protocol": inner}}})
@@ -1063,16 +1065,16 @@ async fn direct_case(peer: Kind, peer_client: bool, transport: Transport, mode: 
     if !matches!(result, Ok(Ok(()))) {
         panic!("{result:?}\n{}", pair_logs(&client, &server));
     }
-    let shoes = if peer_client { &server } else { &client };
-    shoes.assert_handshakes(&["fresh", "resumed"]);
+    let blazecore = if peer_client { &server } else { &client };
+    blazecore.assert_handshakes(&["fresh", "resumed"]);
     for direction in ["READ", "WRITE"] {
         assert_eq!(
-            shoes.logs().contains(&format!(
+            blazecore.logs().contains(&format!(
                 "VISION {direction}: Switching to direct copy mode"
             )),
             !tls12,
             "{}",
-            shoes.logs()
+            blazecore.logs()
         );
     }
     drop((client, server));
@@ -1112,10 +1114,10 @@ async fn peer_clients_recover_after_ticket_capacity_and_server_restart() {
             let (encryption, decryption, fresh_min) = credentials(mode, &["x25519"]);
             let (target, connections, mut target_task) = echo().await;
             let server_port = free_port().await;
-            let mut config = server_config(Kind::Shoes, server_port, &decryption, false);
+            let mut config = server_config(Kind::BlazeCore, server_port, &decryption, false);
             config[0]["protocol"]["encryption_limits"] =
                 json!({"max_sessions": 100, "max_replays": 100, "max_replays_per_session": 1});
-            let mut server = start(Kind::Shoes, server_port, config.clone()).await;
+            let mut server = start(Kind::BlazeCore, server_port, config.clone()).await;
             let (tap_port, captures, mut tap_task) = tap(server_port).await;
             let client_port = free_port().await;
             let client = start(
@@ -1144,7 +1146,7 @@ async fn peer_clients_recover_after_ticket_capacity_and_server_restart() {
                 "{lengths:?}"
             );
             drop(server);
-            server = start(Kind::Shoes, server_port, config).await;
+            server = start(Kind::BlazeCore, server_port, config).await;
             assert!(
                 exchange(client_port, target, b"stale after restart")
                     .await
@@ -1217,17 +1219,17 @@ async fn native_h2mux_preserves_concurrent_connections() {
         let (target, connections, mut target_task) = echo().await;
         let server_port = free_port().await;
         let server = start(
-            Kind::Shoes,
+            Kind::BlazeCore,
             server_port,
-            server_config(Kind::Shoes, server_port, &decryption, false),
+            server_config(Kind::BlazeCore, server_port, &decryption, false),
         )
         .await;
         let (tap_port, captures, mut tap_task) = tap(server_port).await;
         let client_port = free_port().await;
-        let mut config = client_config(Kind::Shoes, client_port, tap_port, &encryption, false);
+        let mut config = client_config(Kind::BlazeCore, client_port, tap_port, &encryption, false);
         config[0]["rules"][0]["client_chain"]["protocol"]["h2mux"] =
             json!({"max_connections": 1, "min_streams": 16, "padding": true});
-        let client = start(Kind::Shoes, client_port, config).await;
+        let client = start(Kind::BlazeCore, client_port, config).await;
         let mut tasks = JoinSet::new();
         for _ in 0..16 {
             tasks.spawn(async move { exchange(client_port, target, &vec![42; 131072]).await });
@@ -1242,7 +1244,7 @@ async fn native_h2mux_preserves_concurrent_connections() {
         .await
         .unwrap();
         assert_eq!(connections.load(Ordering::SeqCst), 16);
-        // Shoes intentionally creates one H2MUX session per supplied transport.
+        // BlazeCore intentionally creates one H2MUX session per supplied transport.
         assert_eq!(captures.lock().unwrap().len(), 16);
         drop((client, server));
         tap_task.stop().await;
@@ -1270,7 +1272,9 @@ async fn wrong_uuid_and_key_order_have_no_destination_side_effects() {
                     client_config(client_kind, client_port, server_port, &encryption, false);
                 if wrong_uuid {
                     let user = match client_kind {
-                        Kind::Shoes => &mut shoes_protocol_mut(&mut config, false)["user_id"],
+                        Kind::BlazeCore => {
+                            &mut blazecore_protocol_mut(&mut config, false)["user_id"]
+                        }
                         Kind::Xray => {
                             &mut xray_endpoint_mut(&mut config, false)["settings"]["vnext"][0]["users"]
                                 [0]["id"]
@@ -1308,7 +1312,7 @@ async fn wrong_uuid_and_key_order_have_no_destination_side_effects() {
 
 #[tokio::test]
 async fn encrypted_command_two_and_xudp_roundtrip_multiple_destinations() {
-    use shoes_test_support::{
+    use blazecore_test_support::{
         socks5::Socks5UdpAssociation, test_servers::start_udp_echo_server_with_suffix,
     };
     for peer in [Kind::Xray, Kind::Mihomo] {

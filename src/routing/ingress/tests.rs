@@ -503,7 +503,7 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
             assert_eq!(flow.metadata.protocol, "Socks5");
             assert_eq!(flow.metadata.sniff_protocol, label);
             assert_eq!(
-                flow.metadata.shoes_original_destination,
+                flow.metadata.blazecore_original_destination,
                 original.to_string()
             );
             assert_eq!(flow.metadata.remote_destination, destination.to_string());

@@ -15,7 +15,7 @@ struct CaState {
 static CA_STATE: OnceLock<CaState> = OnceLock::new();
 
 /// Path where we store our test CA cert for system trust
-pub const TEST_CA_SYSTEM_PATH: &str = "/usr/local/share/ca-certificates/shoes-test-ca.crt";
+pub const TEST_CA_SYSTEM_PATH: &str = "/usr/local/share/ca-certificates/blazecore-test-ca.crt";
 
 /// Initialize the test CA and install it to the system trust store.
 /// This only runs once per test run.
@@ -75,12 +75,12 @@ fn generate_test_ca() -> io::Result<(CaState, String)> {
     let ca_key_pair = rcgen::KeyPair::generate().map_err(io::Error::other)?;
 
     // Create CA certificate parameters with proper CN
-    let mut ca_params = rcgen::CertificateParams::new(vec!["Shoes Test CA".to_string()])
+    let mut ca_params = rcgen::CertificateParams::new(vec!["BlazeCore Test CA".to_string()])
         .map_err(io::Error::other)?;
 
     // Set a proper distinguished name for the CA
     let mut ca_dn = rcgen::DistinguishedName::new();
-    ca_dn.push(rcgen::DnType::CommonName, "Shoes Test CA");
+    ca_dn.push(rcgen::DnType::CommonName, "BlazeCore Test CA");
     ca_params.distinguished_name = ca_dn;
 
     // Make it a CA certificate

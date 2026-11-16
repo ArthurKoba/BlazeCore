@@ -1,10 +1,10 @@
 use crate::wireguard_support as config;
+use blazecore_test_support::{
+    port_helper::PortHelper, process::start_singbox_server_with_binary,
+    test_fixture::start_blazecore_server, wireguard::EchoTargets,
+};
 use gotatun::packet::{Packet, WgKind};
 use serde_json::{Value, json};
-use shoes_test_support::{
-    port_helper::PortHelper, process::start_singbox_server_with_binary,
-    test_fixture::start_shoes_server, wireguard::EchoTargets,
-};
 use std::{io, path::PathBuf, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -29,15 +29,15 @@ fn singbox_server(port: u16) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "Requires Xray 26.10.31; set SHOES_TEST_XRAY_BIN"]
+#[ignore = "Requires Xray 26.10.31; set BLAZECORE_TEST_XRAY_BIN"]
 async fn wireguard_xray_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(90), async {
-        for shoes_is_server in [false, true] {
+        for blazecore_is_server in [false, true] {
             let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
             let port = reservation.local_addr()?.port();
             let mut ports = PortHelper::new();
             let (_, entry) = ports.get_localhost_listener_port();
-            let (shoes, peer) = if shoes_is_server {
+            let (blazecore, peer) = if blazecore_is_server {
                 let peer = json!({
                     "log": {"loglevel": "warning"},
                     "inbounds": [{
@@ -84,19 +84,19 @@ async fn wireguard_xray_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
                 });
                 (json!([config::client(port), config::socks(entry)]), peer)
             };
-            let peer_reservation = if shoes_is_server {
+            let peer_reservation = if blazecore_is_server {
                 drop(reservation);
                 None
             } else {
                 Some(reservation)
             };
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes).unwrap())?;
-            if !shoes_is_server {
-                // Xray allocates a readiness listener; bind Shoes' SOCKS port first.
-                shoes_test_support::xray::wait_socks(([127, 0, 0, 1], entry).into()).await?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore).unwrap())?;
+            if !blazecore_is_server {
+                // Xray allocates a readiness listener; bind BlazeCore' SOCKS port first.
+                blazecore_test_support::xray::wait_socks(([127, 0, 0, 1], entry).into()).await?;
             }
             drop(peer_reservation);
-            let _peer = shoes_test_support::xray::start(peer).await?;
+            let _peer = blazecore_test_support::xray::start(peer).await?;
             ports.wait_for_all_ports().await?;
             for ipv6 in [false, true] {
                 let target = Some(if ipv6 { "fd88::1" } else { "198.18.0.1" }.parse().unwrap());
@@ -108,18 +108,18 @@ async fn wireguard_xray_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "Requires sing-box with WireGuard and gVisor; set SHOES_TEST_SING_BOX_BIN"]
+#[ignore = "Requires sing-box with WireGuard and gVisor; set BLAZECORE_TEST_SING_BOX_BIN"]
 async fn wireguard_singbox_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
     let binary = PathBuf::from(
-        std::env::var_os("SHOES_TEST_SING_BOX_BIN").expect("set SHOES_TEST_SING_BOX_BIN"),
+        std::env::var_os("BLAZECORE_TEST_SING_BOX_BIN").expect("set BLAZECORE_TEST_SING_BOX_BIN"),
     );
     tokio::time::timeout(Duration::from_secs(90), async {
-        for shoes_is_server in [false, true] {
+        for blazecore_is_server in [false, true] {
             let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
             let port = reservation.local_addr()?.port();
             let mut ports = PortHelper::new();
             let (_, entry) = ports.get_localhost_listener_port();
-            let (shoes, peer) = if shoes_is_server {
+            let (blazecore, peer) = if blazecore_is_server {
                 let peer = json!({
                     "log": {"level": "warn"},
                     "inbounds": [{"type": "socks", "listen": "0.0.0.0", "listen_port": entry}],
@@ -143,7 +143,7 @@ async fn wireguard_singbox_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
                 )
             };
             drop(reservation);
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes).unwrap())?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore).unwrap())?;
             let _peer = start_singbox_server_with_binary(
                 &peer.to_string(),
                 &binary,
@@ -161,17 +161,17 @@ async fn wireguard_singbox_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "Requires sing-box with WireGuard and gVisor; set SHOES_TEST_SING_BOX_BIN"]
+#[ignore = "Requires sing-box with WireGuard and gVisor; set BLAZECORE_TEST_SING_BOX_BIN"]
 async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects() -> io::Result<()>
 {
+    use blazecore_test_support::socks5::{Socks5UdpAssociation, SocksDestination};
+    use blazecore_test_support::test_servers::{
+        start_tcp_stream_echo_server, start_udp_response_server,
+    };
     use bytes::Bytes;
     use http_body_util::Empty;
     use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
     use hyper_util::rt::TokioIo;
-    use shoes_test_support::socks5::{Socks5UdpAssociation, SocksDestination};
-    use shoes_test_support::test_servers::{
-        start_tcp_stream_echo_server, start_udp_response_server,
-    };
     use tokio::{
         net::{TcpListener, TcpStream},
         sync::{mpsc, oneshot, watch},
@@ -241,7 +241,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
 
     timeout(Duration::from_secs(300), async {
         let binary = PathBuf::from(
-            std::env::var_os("SHOES_TEST_SING_BOX_BIN").expect("set SHOES_TEST_SING_BOX_BIN"),
+            std::env::var_os("BLAZECORE_TEST_SING_BOX_BIN").expect("set BLAZECORE_TEST_SING_BOX_BIN"),
         );
         for udp in [true, false] {
             let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
@@ -249,7 +249,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
             let mut ports = PortHelper::new();
             let (_, prefix_port) = ports.get_localhost_listener_port();
             let (_, exit_port) = ports.get_localhost_listener_port();
-            let _proxies = start_shoes_server(&serde_yaml::to_string(&json!([
+            let _proxies = start_blazecore_server(&serde_yaml::to_string(&json!([
                 {"address":format!("0.0.0.0:{prefix_port}"), "protocol":{"type":"socks"}},
                 {"address":format!("0.0.0.0:{exit_port}"), "protocol":config::vless_protocol(),
                  "rules":[
@@ -326,7 +326,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
             let mut client = config::client(peer_port);
             client["client_chains"][0]["address"] = json!(format!("192.0.2.200:{peer_port}"));
             client["client_chains"][0]["protocol"]["peer_client_chain"] = json!("carrier");
-            let _client = start_shoes_server(&serde_yaml::to_string(&json!([
+            let _client = start_blazecore_server(&serde_yaml::to_string(&json!([
                 {"client_group":"carrier", "type":"url-test", "lazy":true, "interval":3, "timeout":1000,
                  "url":format!("http://192.0.2.1:{probe_port}/lazy"), "client_chains":[{"name":"via-exit", "chain":[
                     {"address":format!("127.0.0.1:{carrier_port}"), "protocol":{"type":"socks"}},
@@ -352,7 +352,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                 }).await?;
                 let target = |port| std::net::SocketAddr::new("198.18.0.1".parse().unwrap(), port);
                 let mut tcp = if udp { None } else {
-                    Some(timeout(Duration::from_secs(10), shoes_test_support::wireguard::connect(
+                    Some(timeout(Duration::from_secs(10), blazecore_test_support::wireguard::connect(
                         entry, target(tcp_echo.local_addr().port()),
                     )).await??)
                 };
@@ -437,7 +437,7 @@ async fn wireguard_singbox_detoured_tcp_survives_real_rekey_without_psk() -> io:
 async fn run_rekey(detour: bool) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(180), async {
         let binary = PathBuf::from(
-            std::env::var_os("SHOES_TEST_SING_BOX_BIN").expect("set SHOES_TEST_SING_BOX_BIN"),
+            std::env::var_os("BLAZECORE_TEST_SING_BOX_BIN").expect("set BLAZECORE_TEST_SING_BOX_BIN"),
         );
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let peer_port = reservation.local_addr()?.port();
@@ -485,35 +485,35 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
         let mut client = config::client(relay_port);
         client["client_chains"][0]["protocol"]["mtu"] = json!(1280);
         client["client_chains"][0]["protocol"].as_object_mut().unwrap().remove("pre_shared_key");
-        let mut shoes_config = Vec::new();
+        let mut blazecore_config = Vec::new();
         if detour {
             let (_, outer_port) = ports.get_localhost_listener_port();
             let protocol = config::vless_protocol();
             client["client_chains"][0]["address"] = json!(format!("192.0.2.200:{relay_port}"));
             client["client_chains"][0]["protocol"]["peer_client_chain"] = json!([{"address": format!("127.0.0.1:{outer_port}"), "protocol": protocol}]);
-            shoes_config.push(json!({
+            blazecore_config.push(json!({
                 "address": format!("0.0.0.0:{outer_port}"), "protocol": protocol,
                 "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}],
             }));
         }
-        shoes_config.extend([client, config::socks(entry)]);
+        blazecore_config.extend([client, config::socks(entry)]);
         let mut peer = singbox_server(peer_port);
         peer["endpoints"][0]["mtu"] = json!(1280);
         peer["endpoints"][0]["peers"][0].as_object_mut().unwrap().remove("pre_shared_key");
         drop(reservation);
         let _peer = start_singbox_server_with_binary(&peer.to_string(), &binary, &[("GOMAXPROCS", "1")])?;
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes_config).unwrap())?;
+        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore_config).unwrap())?;
         ports.wait_for_all_ports().await?;
         let echoes = EchoTargets::new(false).await?;
         let mut target = echoes.tcp();
         target.set_ip("198.18.0.1".parse().unwrap());
         let mut stream = tokio::select! {
-            result = shoes_test_support::wireguard::connect(entry, target) => result?,
+            result = blazecore_test_support::wireguard::connect(entry, target) => result?,
             result = tasks.join_next() => {
                 return Err(io::Error::other(format!("WireGuard observer stopped before connection: {result:?}")));
             }
         };
-        let udp = shoes_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
+        let udp = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
         let udp_target = std::net::SocketAddr::new(target.ip(), echoes.udp().port());
         assert_eq!(udp.send_to(udp_target, b"before rekey").await?, b"before rekey");
         let mut tick = tokio::time::interval(Duration::from_secs(1));

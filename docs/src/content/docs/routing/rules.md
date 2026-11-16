@@ -1,6 +1,6 @@
 ---
 title: "Rules System"
-description: shoes rules system configuration.
+description: blazecore rules system configuration.
 ---
 
 Rules determine how incoming connections are routed.
@@ -61,7 +61,7 @@ These are spoofable protocol hints, not proof of WebRTC or authenticated identit
 Encrypted TURN-over-TLS, unrelated peer flows, and flows observed midstream can
 remain unclassified. Separate STUN/peer destinations do not gain shared NAT mappings
 or exit affinity. For calls, prefer one nearby UDP-capable exit; a TCP carrier can
-introduce head-of-line blocking under loss. Traffic must enter shoes for these rules
+introduce head-of-line blocking under loss. Traffic must enter blazecore for these rules
 to apply. This is not a complete WebRTC blocking or IP-leak prevention policy.
 
 Connection metadata exposes the detected label as `sniffProtocol`, independently
@@ -445,7 +445,7 @@ label. Literal labels are case-insensitive. Classical providers accept `DOMAIN`,
 may end with `,no-resolve`; destination ports accept `80/443/8000-9000`.
 Other operators/options fail validation. Classical keywords and regexes are
 case-insensitive, with inline regex case overrides preserved. Unlike some Mihomo
-classical paths, shoes normalizes incoming query names to lowercase.
+classical paths, blazecore normalizes incoming query names to lowercase.
 
 Xray geodata uses explicit `format: geosite_dat` or `format: geoip_dat`, with a
 required case-insensitive `code: CN` category selector. GeoSite optionally accepts

@@ -1,6 +1,6 @@
 ---
 title: "VMess"
-description: shoes vmess configuration.
+description: blazecore vmess configuration.
 ---
 
 **Complete example:** [vmess.yaml](/examples/vmess/). Adapt addresses and secrets before deployment.

@@ -2,9 +2,9 @@ use super::*;
 
 #[tokio::test]
 async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
-    const CHILD: &str = "SHOES_NTP_DEFERRED_BIND_CHILD";
+    const CHILD: &str = "BLAZECORE_NTP_DEFERRED_BIND_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        shoes_test_support::isolated::run_isolated(
+        blazecore_test_support::isolated::run_isolated(
             "process::tests::ntp_initial_sync_precedes_deferred_certificate_binds",
             CHILD,
             "1",

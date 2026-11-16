@@ -248,7 +248,7 @@ pub struct TunRecord<R, D> {
 
     /// Raw file descriptor for the TUN device (iOS/Android).
     /// - **Android**: from `VpnService.Builder.establish()`
-    /// - **iOS**: from `NEPacketTunnelProvider.packetFlow`
+    /// - **iOS**: legacy descriptor-based embedding
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_fd: Option<i32>,
 

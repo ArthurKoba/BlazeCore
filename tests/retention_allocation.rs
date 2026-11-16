@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use shoes::rules::{Compiler, Expression, Outcome, Predicate};
-use shoes_test_support::measure::{Allocations, CountingAllocator};
+use blazecore::rules::{Compiler, Expression, Outcome, Predicate};
+use blazecore_test_support::measure::{Allocations, CountingAllocator};
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator::new();

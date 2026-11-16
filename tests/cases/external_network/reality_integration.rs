@@ -1,7 +1,7 @@
 /// Integration tests for REALITY protocol
 ///
 /// This module provides comprehensive testing of REALITY protocol implementation
-/// in shoes, testing both client and server scenarios against sing-box and shoes itself.
+/// in blazecore, testing both client and server scenarios against sing-box and blazecore itself.
 ///
 /// Test Architecture:
 /// ==================
@@ -11,22 +11,22 @@
 /// Test Scenarios Covered:
 /// =======================
 ///
-/// 1. **shoes REALITY SERVER** (with sing-box client):
-///    HTTP Client (curl) -> sing-box HTTP Proxy -> shoes REALITY+Protocol Server -> Internet
+/// 1. **blazecore REALITY SERVER** (with sing-box client):
+///    HTTP Client (curl) -> sing-box HTTP Proxy -> blazecore REALITY+Protocol Server -> Internet
 ///    - Tests: VLESS, Trojan inner protocols
 ///    - Data sizes: 1 byte (small), 200KB (large)
 ///    - Endpoints: HTTP and HTTPS/TLS 1.3
 ///    - Operations: GET and POST
 ///
-/// 2. **shoes REALITY CLIENT** (with sing-box server):
-///    HTTP Client (curl) -> shoes HTTP Proxy -> sing-box REALITY+VLESS Server -> Internet
+/// 2. **blazecore REALITY CLIENT** (with sing-box server):
+///    HTTP Client (curl) -> blazecore HTTP Proxy -> sing-box REALITY+VLESS Server -> Internet
 ///    - Tests: VLESS inner protocol
 ///    - Data sizes: 1 byte (small), 200KB (large)
 ///    - Endpoints: HTTP and HTTPS/TLS 1.3
 ///    - Operations: GET and POST
 ///
-/// 3. **shoes-to-shoes REALITY** (shoes client + shoes server):
-///    HTTP Client (curl) -> shoes HTTP Proxy (REALITY client) -> shoes REALITY Server -> Internet
+/// 3. **blazecore-to-blazecore REALITY** (blazecore client + blazecore server):
+///    HTTP Client (curl) -> blazecore HTTP Proxy (REALITY client) -> blazecore REALITY Server -> Internet
 ///    - Tests: VLESS inner protocol
 ///    - Data sizes: 1 byte (small), 200KB (large)
 ///    - Endpoints: HTTP and HTTPS/TLS 1.3
@@ -42,33 +42,33 @@
 /// - POST uploads (to test write path)
 /// - Both HTTP and HTTPS final destinations
 /// - Multiple inner protocols (VLESS, Trojan)
-/// - shoes-to-shoes compatibility
-use shoes_test_support as common;
+/// - blazecore-to-blazecore compatibility
+use blazecore_test_support as common;
 
 use common::test_fixture::ProxyTestFixture;
 
-// REALITY Server Tests (shoes server, sing-box client)
+// REALITY Server Tests (blazecore server, sing-box client)
 
-/// Test shoes REALITY server with VLESS inner protocol
-/// Chain: curl -> sing-box HTTP proxy -> shoes REALITY+VLESS server -> internet
+/// Test blazecore REALITY server with VLESS inner protocol
+/// Chain: curl -> sing-box HTTP proxy -> blazecore REALITY+VLESS server -> internet
 #[tokio::test]
-async fn test_shoes_reality_server_vless() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_reality_server_vless() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_reality_vless_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_vless_server()
         .build()
         .await?
         .test_http("https://www.google.com")
         .await
 }
 
-/// Test shoes REALITY server with Trojan inner protocol
-/// Chain: curl -> sing-box HTTP proxy -> shoes REALITY+Trojan server -> internet
+/// Test blazecore REALITY server with Trojan inner protocol
+/// Chain: curl -> sing-box HTTP proxy -> blazecore REALITY+Trojan server -> internet
 #[tokio::test]
-async fn test_shoes_reality_server_trojan() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_reality_server_trojan() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_reality_trojan_client("password123")
-        .with_shoes_reality_trojan_server("password123")
+        .with_blazecore_reality_trojan_server("password123")
         .build()
         .await?
         .test_http("https://www.google.com")
@@ -77,14 +77,14 @@ async fn test_shoes_reality_server_trojan() -> Result<(), Box<dyn std::error::Er
 
 // REALITY Server Tests - GET operations with local test servers
 
-/// Test shoes REALITY+VLESS server with small data (1 byte) over local HTTP server
+/// Test blazecore REALITY+VLESS server with small data (1 byte) over local HTTP server
 /// Tests basic functionality with minimal data transfer
 #[tokio::test]
-async fn test_shoes_reality_server_vless_local_http_small() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_reality_server_vless_local_http_small()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_vless_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_vless_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -94,14 +94,14 @@ async fn test_shoes_reality_server_vless_local_http_small() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Test shoes REALITY+VLESS server with large data (200KB) over local HTTP server
+/// Test blazecore REALITY+VLESS server with large data (200KB) over local HTTP server
 /// Tests substantial data transfer through REALITY protocol
 #[tokio::test]
-async fn test_shoes_reality_server_vless_local_http_large() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_reality_server_vless_local_http_large()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_vless_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_vless_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -111,14 +111,14 @@ async fn test_shoes_reality_server_vless_local_http_large() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Test shoes REALITY+VLESS server with small data (1 byte) over local HTTPS/TLS 1.3 server
+/// Test blazecore REALITY+VLESS server with small data (1 byte) over local HTTPS/TLS 1.3 server
 /// Tests REALITY with TLS-encrypted final destination
 #[tokio::test]
-async fn test_shoes_reality_server_vless_local_https_tls13_small()
+async fn test_blazecore_reality_server_vless_local_https_tls13_small()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_vless_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_vless_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -128,14 +128,14 @@ async fn test_shoes_reality_server_vless_local_https_tls13_small()
     Ok(())
 }
 
-/// Test shoes REALITY+VLESS server with large data (200KB) over local HTTPS/TLS 1.3 server
+/// Test blazecore REALITY+VLESS server with large data (200KB) over local HTTPS/TLS 1.3 server
 /// Tests substantial data transfer through REALITY to TLS-encrypted destination
 #[tokio::test]
-async fn test_shoes_reality_server_vless_local_https_tls13_large()
+async fn test_blazecore_reality_server_vless_local_https_tls13_large()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_vless_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_vless_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -145,14 +145,14 @@ async fn test_shoes_reality_server_vless_local_https_tls13_large()
     Ok(())
 }
 
-/// Test shoes REALITY+Trojan server with small data (1 byte) over local HTTP server
+/// Test blazecore REALITY+Trojan server with small data (1 byte) over local HTTP server
 /// Tests Trojan inner protocol with minimal data transfer
 #[tokio::test]
-async fn test_shoes_reality_server_trojan_local_http_small()
+async fn test_blazecore_reality_server_trojan_local_http_small()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_trojan_client("password123")
-        .with_shoes_reality_trojan_server("password123")
+        .with_blazecore_reality_trojan_server("password123")
         .with_local_http_server()
         .build()
         .await?;
@@ -162,14 +162,14 @@ async fn test_shoes_reality_server_trojan_local_http_small()
     Ok(())
 }
 
-/// Test shoes REALITY+Trojan server with large data (200KB) over local HTTP server
+/// Test blazecore REALITY+Trojan server with large data (200KB) over local HTTP server
 /// Tests Trojan inner protocol with substantial data transfer
 #[tokio::test]
-async fn test_shoes_reality_server_trojan_local_http_large()
+async fn test_blazecore_reality_server_trojan_local_http_large()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
         .with_singbox_reality_trojan_client("password123")
-        .with_shoes_reality_trojan_server("password123")
+        .with_blazecore_reality_trojan_server("password123")
         .with_local_http_server()
         .build()
         .await?;
@@ -182,13 +182,13 @@ async fn test_shoes_reality_server_trojan_local_http_large()
 // // REALITY Server Tests - POST operations
 // // ============================================================================
 //
-// /// Test shoes REALITY+VLESS server with small HTTP POST upload (1KB) to local server
+// /// Test blazecore REALITY+VLESS server with small HTTP POST upload (1KB) to local server
 // /// Tests write path with minimal data transfer
 // #[tokio::test]
-// async fn test_shoes_reality_server_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_server_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
 //         .with_singbox_reality_vless_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_http_server()
 //         .build()
 //         .await?;
@@ -213,13 +213,13 @@ async fn test_shoes_reality_server_trojan_local_http_large()
 //     Ok(())
 // }
 //
-// /// Test shoes REALITY+VLESS server with large HTTP POST upload (200KB) to local server
+// /// Test blazecore REALITY+VLESS server with large HTTP POST upload (200KB) to local server
 // /// Tests write path with substantial data transfer
 // #[tokio::test]
-// async fn test_shoes_reality_server_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_server_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
 //         .with_singbox_reality_vless_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_http_server()
 //         .build()
 //         .await?;
@@ -240,13 +240,13 @@ async fn test_shoes_reality_server_trojan_local_http_large()
 //     Ok(())
 // }
 //
-// /// Test shoes REALITY+VLESS server with small HTTPS/TLS 1.3 POST upload (1KB) to local server
+// /// Test blazecore REALITY+VLESS server with small HTTPS/TLS 1.3 POST upload (1KB) to local server
 // /// Tests write path with TLS-encrypted final destination
 // #[tokio::test]
-// async fn test_shoes_reality_server_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_server_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
 //         .with_singbox_reality_vless_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_https_tls13_server()
 //         .build()
 //         .await?;
@@ -271,13 +271,13 @@ async fn test_shoes_reality_server_trojan_local_http_large()
 //     Ok(())
 // }
 //
-// /// Test shoes REALITY+VLESS server with large HTTPS/TLS 1.3 POST upload (200KB) to local server
+// /// Test blazecore REALITY+VLESS server with large HTTPS/TLS 1.3 POST upload (200KB) to local server
 // /// Tests write path with substantial data transfer to TLS-encrypted destination
 // #[tokio::test]
-// async fn test_shoes_reality_server_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_server_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
 //         .with_singbox_reality_vless_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_https_tls13_server()
 //         .build()
 //         .await?;
@@ -299,15 +299,15 @@ async fn test_shoes_reality_server_trojan_local_http_large()
 // }
 //
 // // ============================================================================
-// // REALITY Client Tests (shoes client, sing-box server)
+// // REALITY Client Tests (blazecore client, sing-box server)
 // // ============================================================================
 
-/// Test shoes REALITY client with VLESS inner protocol
-/// Chain: curl -> shoes HTTP proxy (REALITY client) -> sing-box REALITY+VLESS server -> internet
+/// Test blazecore REALITY client with VLESS inner protocol
+/// Chain: curl -> blazecore HTTP proxy (REALITY client) -> sing-box REALITY+VLESS server -> internet
 #[tokio::test]
-async fn test_shoes_reality_client_vless() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_reality_client_vless() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_reality_client()
+        .with_blazecore_reality_client()
         .with_singbox_reality_vless_server()
         .build()
         .await?
@@ -317,13 +317,13 @@ async fn test_shoes_reality_client_vless() -> Result<(), Box<dyn std::error::Err
 
 // REALITY Client Tests - GET operations with local test servers
 
-/// Test shoes REALITY client with small data (1 byte) over local HTTP server
+/// Test blazecore REALITY client with small data (1 byte) over local HTTP server
 /// Tests basic functionality with minimal data transfer
 #[tokio::test]
-async fn test_shoes_reality_client_vless_local_http_small() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_reality_client_vless_local_http_small()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
+        .with_blazecore_reality_client()
         .with_singbox_reality_vless_server()
         .with_local_http_server()
         .build()
@@ -334,13 +334,13 @@ async fn test_shoes_reality_client_vless_local_http_small() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Test shoes REALITY client with large data (200KB) over local HTTP server
+/// Test blazecore REALITY client with large data (200KB) over local HTTP server
 /// Tests substantial data transfer through REALITY protocol
 #[tokio::test]
-async fn test_shoes_reality_client_vless_local_http_large() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_reality_client_vless_local_http_large()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
+        .with_blazecore_reality_client()
         .with_singbox_reality_vless_server()
         .with_local_http_server()
         .build()
@@ -351,13 +351,13 @@ async fn test_shoes_reality_client_vless_local_http_large() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Test shoes REALITY client with small data (1 byte) over local HTTPS/TLS 1.3 server
+/// Test blazecore REALITY client with small data (1 byte) over local HTTPS/TLS 1.3 server
 /// Tests REALITY with TLS-encrypted final destination
 #[tokio::test]
-async fn test_shoes_reality_client_vless_local_https_tls13_small()
+async fn test_blazecore_reality_client_vless_local_https_tls13_small()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
+        .with_blazecore_reality_client()
         .with_singbox_reality_vless_server()
         .with_local_https_tls13_server()
         .build()
@@ -368,13 +368,13 @@ async fn test_shoes_reality_client_vless_local_https_tls13_small()
     Ok(())
 }
 
-/// Test shoes REALITY client with large data (200KB) over local HTTPS/TLS 1.3 server
+/// Test blazecore REALITY client with large data (200KB) over local HTTPS/TLS 1.3 server
 /// Tests substantial data transfer through REALITY to TLS-encrypted destination
 #[tokio::test]
-async fn test_shoes_reality_client_vless_local_https_tls13_large()
+async fn test_blazecore_reality_client_vless_local_https_tls13_large()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
+        .with_blazecore_reality_client()
         .with_singbox_reality_vless_server()
         .with_local_https_tls13_server()
         .build()
@@ -388,12 +388,12 @@ async fn test_shoes_reality_client_vless_local_https_tls13_large()
 // // REALITY Client Tests - POST operations
 // // ============================================================================
 //
-// /// Test shoes REALITY client with small HTTP POST upload (1KB) to local server
+// /// Test blazecore REALITY client with small HTTP POST upload (1KB) to local server
 // /// Tests write path with minimal data transfer
 // #[tokio::test]
-// async fn test_shoes_reality_client_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_client_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
+//         .with_blazecore_reality_client()
 //         .with_singbox_reality_vless_server()
 //         .with_local_http_server()
 //         .build()
@@ -419,12 +419,12 @@ async fn test_shoes_reality_client_vless_local_https_tls13_large()
 //     Ok(())
 // }
 //
-// /// Test shoes REALITY client with large HTTP POST upload (200KB) to local server
+// /// Test blazecore REALITY client with large HTTP POST upload (200KB) to local server
 // /// Tests write path with substantial data transfer
 // #[tokio::test]
-// async fn test_shoes_reality_client_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_client_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
+//         .with_blazecore_reality_client()
 //         .with_singbox_reality_vless_server()
 //         .with_local_http_server()
 //         .build()
@@ -446,12 +446,12 @@ async fn test_shoes_reality_client_vless_local_https_tls13_large()
 //     Ok(())
 // }
 //
-// /// Test shoes REALITY client with small HTTPS/TLS 1.3 POST upload (1KB) to local server
+// /// Test blazecore REALITY client with small HTTPS/TLS 1.3 POST upload (1KB) to local server
 // /// Tests write path with TLS-encrypted final destination
 // #[tokio::test]
-// async fn test_shoes_reality_client_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_client_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
+//         .with_blazecore_reality_client()
 //         .with_singbox_reality_vless_server()
 //         .with_local_https_tls13_server()
 //         .build()
@@ -477,12 +477,12 @@ async fn test_shoes_reality_client_vless_local_https_tls13_large()
 //     Ok(())
 // }
 //
-// /// Test shoes REALITY client with large HTTPS/TLS 1.3 POST upload (200KB) to local server
+// /// Test blazecore REALITY client with large HTTPS/TLS 1.3 POST upload (200KB) to local server
 // /// Tests write path with substantial data transfer to TLS-encrypted destination
 // #[tokio::test]
-// async fn test_shoes_reality_client_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_reality_client_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
+//         .with_blazecore_reality_client()
 //         .with_singbox_reality_vless_server()
 //         .with_local_https_tls13_server()
 //         .build()
@@ -505,30 +505,30 @@ async fn test_shoes_reality_client_vless_local_https_tls13_large()
 // }
 //
 // // ============================================================================
-// // shoes-to-shoes REALITY Tests (shoes client + shoes server)
+// // blazecore-to-blazecore REALITY Tests (blazecore client + blazecore server)
 
-/// Test shoes REALITY client to shoes REALITY server with VLESS
-/// Chain: curl -> shoes HTTP proxy (REALITY client) -> shoes REALITY+VLESS server -> internet
-/// This tests full shoes-to-shoes compatibility
+/// Test blazecore REALITY client to blazecore REALITY server with VLESS
+/// Chain: curl -> blazecore HTTP proxy (REALITY client) -> blazecore REALITY+VLESS server -> internet
+/// This tests full blazecore-to-blazecore compatibility
 #[tokio::test]
-async fn test_shoes_to_shoes_reality_vless() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_to_blazecore_reality_vless() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_reality_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_client()
+        .with_blazecore_reality_vless_server()
         .build()
         .await?
         .test_http("https://www.google.com")
         .await
 }
 
-/// Test shoes-to-shoes REALITY with small data (1 byte) over local HTTP server
-/// Tests basic shoes-to-shoes compatibility with minimal data transfer
+/// Test blazecore-to-blazecore REALITY with small data (1 byte) over local HTTP server
+/// Tests basic blazecore-to-blazecore compatibility with minimal data transfer
 #[tokio::test]
-async fn test_shoes_to_shoes_reality_vless_local_http_small()
+async fn test_blazecore_to_blazecore_reality_vless_local_http_small()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_client()
+        .with_blazecore_reality_vless_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -538,14 +538,14 @@ async fn test_shoes_to_shoes_reality_vless_local_http_small()
     Ok(())
 }
 
-/// Test shoes-to-shoes REALITY with large data (200KB) over local HTTP server
-/// Tests shoes-to-shoes compatibility with substantial data transfer
+/// Test blazecore-to-blazecore REALITY with large data (200KB) over local HTTP server
+/// Tests blazecore-to-blazecore compatibility with substantial data transfer
 #[tokio::test]
-async fn test_shoes_to_shoes_reality_vless_local_http_large()
+async fn test_blazecore_to_blazecore_reality_vless_local_http_large()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_client()
+        .with_blazecore_reality_vless_server()
         .with_local_http_server()
         .build()
         .await?;
@@ -555,14 +555,14 @@ async fn test_shoes_to_shoes_reality_vless_local_http_large()
     Ok(())
 }
 
-/// Test shoes-to-shoes REALITY with small data (1 byte) over local HTTPS server
-/// Tests shoes-to-shoes compatibility with TLS-encrypted final destination
+/// Test blazecore-to-blazecore REALITY with small data (1 byte) over local HTTPS server
+/// Tests blazecore-to-blazecore compatibility with TLS-encrypted final destination
 #[tokio::test]
-async fn test_shoes_to_shoes_reality_vless_local_https_tls13_small()
+async fn test_blazecore_to_blazecore_reality_vless_local_https_tls13_small()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_client()
+        .with_blazecore_reality_vless_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -572,14 +572,14 @@ async fn test_shoes_to_shoes_reality_vless_local_https_tls13_small()
     Ok(())
 }
 
-/// Test shoes-to-shoes REALITY with large data (200KB) over local HTTPS server
-/// Tests shoes-to-shoes compatibility with substantial data to TLS-encrypted destination
+/// Test blazecore-to-blazecore REALITY with large data (200KB) over local HTTPS server
+/// Tests blazecore-to-blazecore compatibility with substantial data to TLS-encrypted destination
 #[tokio::test]
-async fn test_shoes_to_shoes_reality_vless_local_https_tls13_large()
+async fn test_blazecore_to_blazecore_reality_vless_local_https_tls13_large()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_client()
+        .with_blazecore_reality_vless_server()
         .with_local_https_tls13_server()
         .build()
         .await?;
@@ -589,19 +589,19 @@ async fn test_shoes_to_shoes_reality_vless_local_https_tls13_large()
     Ok(())
 }
 
-// /// Test shoes-to-shoes REALITY with small HTTP POST upload (1KB)
-// /// Tests shoes-to-shoes write path with minimal data transfer
+// /// Test blazecore-to-blazecore REALITY with small HTTP POST upload (1KB)
+// /// Tests blazecore-to-blazecore write path with minimal data transfer
 // #[tokio::test]
-// async fn test_shoes_to_shoes_reality_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_to_blazecore_reality_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_client()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_http_server()
 //         .build()
 //         .await?;
 //
 //     // Test small HTTP POST upload (1KB)
-//     let upload_data = vec![b'2'; 1024]; // '2' for shoes-to-shoes
+//     let upload_data = vec![b'2'; 1024]; // '2' for blazecore-to-blazecore
 //     let output = fixture
 //         .test_local_server_with_options(
 //             "/post",
@@ -620,19 +620,19 @@ async fn test_shoes_to_shoes_reality_vless_local_https_tls13_large()
 //     Ok(())
 // }
 //
-// /// Test shoes-to-shoes REALITY with large HTTP POST upload (200KB)
-// /// Tests shoes-to-shoes write path with substantial data transfer
+// /// Test blazecore-to-blazecore REALITY with large HTTP POST upload (200KB)
+// /// Tests blazecore-to-blazecore write path with substantial data transfer
 // #[tokio::test]
-// async fn test_shoes_to_shoes_reality_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_to_blazecore_reality_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_client()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_http_server()
 //         .build()
 //         .await?;
 //
 //     // Test large HTTP POST upload (200KB)
-//     let upload_data = vec![b'2'; 200_000]; // '2' for shoes-to-shoes
+//     let upload_data = vec![b'2'; 200_000]; // '2' for blazecore-to-blazecore
 //     let output = fixture
 //         .test_local_server_with_options(
 //             "/post",
@@ -647,19 +647,19 @@ async fn test_shoes_to_shoes_reality_vless_local_https_tls13_large()
 //     Ok(())
 // }
 //
-// /// Test shoes-to-shoes REALITY with small HTTPS POST upload (1KB)
-// /// Tests shoes-to-shoes write path with TLS-encrypted final destination
+// /// Test blazecore-to-blazecore REALITY with small HTTPS POST upload (1KB)
+// /// Tests blazecore-to-blazecore write path with TLS-encrypted final destination
 // #[tokio::test]
-// async fn test_shoes_to_shoes_reality_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_to_blazecore_reality_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_client()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_https_tls13_server()
 //         .build()
 //         .await?;
 //
 //     // Test small HTTPS POST upload (1KB)
-//     let upload_data = vec![b'Z'; 1024]; // 'Z' for shoes-to-shoes HTTPS
+//     let upload_data = vec![b'Z'; 1024]; // 'Z' for blazecore-to-blazecore HTTPS
 //     let output = fixture
 //         .test_local_server_with_options(
 //             "/post",
@@ -678,19 +678,19 @@ async fn test_shoes_to_shoes_reality_vless_local_https_tls13_large()
 //     Ok(())
 // }
 //
-// /// Test shoes-to-shoes REALITY with large HTTPS POST upload (200KB)
-// /// Tests shoes-to-shoes write path with substantial data to TLS-encrypted destination
+// /// Test blazecore-to-blazecore REALITY with large HTTPS POST upload (200KB)
+// /// Tests blazecore-to-blazecore write path with substantial data to TLS-encrypted destination
 // #[tokio::test]
-// async fn test_shoes_to_shoes_reality_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
+// async fn test_blazecore_to_blazecore_reality_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
 //     let fixture = ProxyTestFixture::new()
-//         .with_shoes_reality_client()
-//         .with_shoes_reality_vless_server()
+//         .with_blazecore_reality_client()
+//         .with_blazecore_reality_vless_server()
 //         .with_local_https_tls13_server()
 //         .build()
 //         .await?;
 //
 //     // Test large HTTPS POST upload (200KB)
-//     let upload_data = vec![b'Z'; 200_000]; // 'Z' for shoes-to-shoes HTTPS
+//     let upload_data = vec![b'Z'; 200_000]; // 'Z' for blazecore-to-blazecore HTTPS
 //     let output = fixture
 //         .test_local_server_with_options(
 //             "/post",
@@ -705,7 +705,7 @@ async fn test_shoes_to_shoes_reality_vless_local_https_tls13_large()
 //     Ok(())
 // }
 
-/// Test shoes REALITY server fallback mechanism with invalid authentication
+/// Test blazecore REALITY server fallback mechanism with invalid authentication
 /// When a client connects with invalid Reality credentials (or plain TLS),
 /// the server should transparently forward the connection to the dest server
 /// instead of dropping it, making it indistinguishable from a normal reverse proxy.
@@ -717,7 +717,7 @@ async fn test_shoes_to_shoes_reality_vless_local_https_tls13_large()
 /// - Server should fail authentication and trigger fallback to dest
 /// - We should get google.com's response back
 #[tokio::test]
-async fn test_shoes_reality_fallback_to_dest() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_reality_fallback_to_dest() -> Result<(), Box<dyn std::error::Error>> {
     use common::curl::{CurlOptions, run_curl};
     use common::test_fixture::{RealityConfig, RealityInnerProtocol, generate_reality_keypair};
 
@@ -761,7 +761,7 @@ async fn test_shoes_reality_fallback_to_dest() -> Result<(), Box<dyn std::error:
     );
 
     // Start the server directly
-    let (_guard, _config_file) = common::test_fixture::start_shoes_server(&server_config)?;
+    let (_guard, _config_file) = common::test_fixture::start_blazecore_server(&server_config)?;
     port_helper.wait_for_all_ports().await?;
 
     // Make a direct HTTPS request (plain TLS, no Reality auth) to the Reality server
@@ -801,27 +801,27 @@ async fn test_shoes_reality_fallback_to_dest() -> Result<(), Box<dyn std::error:
 
 // REALITY+Vision Tests (Vision flow control with REALITY)
 
-/// Test shoes REALITY+Vision server with sing-box client
-/// Chain: curl -> sing-box HTTP proxy (Vision client) -> shoes REALITY+Vision server -> internet
-/// This tests shoes server with Vision flow control
+/// Test blazecore REALITY+Vision server with sing-box client
+/// Chain: curl -> sing-box HTTP proxy (Vision client) -> blazecore REALITY+Vision server -> internet
+/// This tests blazecore server with Vision flow control
 #[tokio::test]
-async fn test_shoes_reality_vision_server() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_reality_vision_server() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
         .with_singbox_reality_vision_client()
-        .with_shoes_reality_vision_server()
+        .with_blazecore_reality_vision_server()
         .build()
         .await?
         .test_http("https://www.google.com")
         .await
 }
 
-/// Test shoes REALITY+Vision client with sing-box server
-/// Chain: curl -> shoes HTTP proxy (Vision client) -> sing-box REALITY+Vision server -> internet
-/// This tests shoes client with Vision flow control
+/// Test blazecore REALITY+Vision client with sing-box server
+/// Chain: curl -> blazecore HTTP proxy (Vision client) -> sing-box REALITY+Vision server -> internet
+/// This tests blazecore client with Vision flow control
 #[tokio::test]
-async fn test_shoes_reality_vision_client() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_reality_vision_client() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_reality_vision_client()
+        .with_blazecore_reality_vision_client()
         .with_singbox_reality_vision_server()
         .build()
         .await?
@@ -829,14 +829,14 @@ async fn test_shoes_reality_vision_client() -> Result<(), Box<dyn std::error::Er
         .await
 }
 
-/// Test shoes-to-shoes REALITY+Vision
-/// Chain: curl -> shoes HTTP proxy (Vision client) -> shoes REALITY+Vision server -> internet
-/// This tests full shoes-to-shoes compatibility with Vision flow control
+/// Test blazecore-to-blazecore REALITY+Vision
+/// Chain: curl -> blazecore HTTP proxy (Vision client) -> blazecore REALITY+Vision server -> internet
+/// This tests full blazecore-to-blazecore compatibility with Vision flow control
 #[tokio::test]
-async fn test_shoes_to_shoes_reality_vision() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_to_blazecore_reality_vision() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
-        .with_shoes_reality_vision_client()
-        .with_shoes_reality_vision_server()
+        .with_blazecore_reality_vision_client()
+        .with_blazecore_reality_vision_server()
         .build()
         .await?
         .test_http("https://www.google.com")
@@ -845,15 +845,15 @@ async fn test_shoes_to_shoes_reality_vision() -> Result<(), Box<dyn std::error::
 
 // TLS Record Fragmentation Tests (500KB to trigger TLS record splitting)
 
-/// Test shoes-to-shoes REALITY with 500KB data to verify TLS record fragmentation
+/// Test blazecore-to-blazecore REALITY with 500KB data to verify TLS record fragmentation
 /// 500KB >> 16KB TLS record limit, so this MUST fragment into ~31 TLS records
 /// This specifically tests the encrypt_plaintext_to_records() fragmentation code path
 #[tokio::test]
-async fn test_shoes_to_shoes_reality_500kb_fragmentation() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_blazecore_to_blazecore_reality_500kb_fragmentation()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = ProxyTestFixture::new()
-        .with_shoes_reality_client()
-        .with_shoes_reality_vless_server()
+        .with_blazecore_reality_client()
+        .with_blazecore_reality_vless_server()
         .with_local_http_server()
         .build()
         .await?;

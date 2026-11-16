@@ -34,7 +34,7 @@ mod tests {
 
     #[test]
     fn runs_exact_child() {
-        const CHILD: &str = "SHOES_ISOLATED_RUNNER_CHILD";
+        const CHILD: &str = "BLAZECORE_ISOLATED_RUNNER_CHILD";
         if std::env::var_os(CHILD).is_none() {
             run_isolated("isolated::tests::runs_exact_child", CHILD, "present");
             return;
@@ -47,14 +47,14 @@ mod tests {
     fn rejects_empty_filter() {
         run_isolated(
             "isolated::tests::nonexistent_test",
-            "SHOES_ISOLATED_EMPTY_CHILD",
+            "BLAZECORE_ISOLATED_EMPTY_CHILD",
             "1",
         );
     }
 
     #[test]
     fn rejects_failed_child() {
-        const CHILD: &str = "SHOES_ISOLATED_FAILURE_CHILD";
+        const CHILD: &str = "BLAZECORE_ISOLATED_FAILURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             panic!("intentional child failure");
         }

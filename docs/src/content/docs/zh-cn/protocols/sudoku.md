@@ -1,6 +1,6 @@
 ---
 title: "Sudoku TCP 掩码"
-description: "shoes 数独 tcp 掩码配置。"
+description: "blazecore 数独 tcp 掩码配置。"
 ---
 
 `sudoku_mask` 是 TCP 客户端和服务器的外部协议包装器。它实现 Xray FinalMask Sudoku，而不是独立的 Sudoku 隧道协议。它转换 TCP 承载层字节而不更改内部代理协议。掩码必须形成每个客户端跃点或服务器监听器的连续最外层前缀。在配置验证期间，任何非掩码协议下的掩码都会被拒绝。本机 UDP 和 QUIC 跳拒绝其协议树中任何位置的掩码，包括 XHTTP 内部。在受支持的 TCP 代理流内转发的 UDP/XUDP 仍受支持。
@@ -40,7 +40,7 @@ protocol:
 - `mask -> TLS/REALITY -> VLESS`、`mask -> WebSocket -> VLESS` 和 `mask -> TLS/REALITY -> XHTTP -> VLESS` 与 Xray 的线外放置相匹配。
 - `TLS -> mask -> VLESS`、`TLS -> mask -> XHTTP` 和 `XHTTP -> mask -> VLESS` 被拒绝。掩码不能插入 TLS、WebSocket 或 XHTTP 逻辑会话内部。
 - XHTTP 掩码在 TLS/REALITY 之前包裹每个 TCP 承载层（如果已配置）。掩码状态在载体的生命周期内跨池请求持续存在；新的承载层以新的状态开始。
-- 连续的外部掩码按嵌套顺序组成，包括在后面的链跳和池中。 Xray的公共掩码列表`[A, B]`对应于包含`A`的shoes根`B`。为每个阶段使用不同的匹配选项。
+- 连续的外部掩码按嵌套顺序组成，包括在后面的链跳和池中。 Xray的公共掩码列表`[A, B]`对应于包含`A`的blazecore根`B`。为每个阶段使用不同的匹配选项。
 
 现有的 Vision 和 NaiveProxy 直接子约束仍然适用于外部掩码内部。掩码在 Vision DIRECT 期间保持活动状态并禁用原始 TCP 熔接。 REALITY 外部的遮罩也可以防止未遮罩的探测器达到其通常的伪装后备状态。屏蔽的 TLS 监听器无法处理未屏蔽的 ACME TLS-ALPN-01 挑战。
 

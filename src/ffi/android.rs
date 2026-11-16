@@ -1,4 +1,4 @@
-//! Android JNI bindings for shoes TUN service.
+//! Android JNI bindings for blazecore TUN service.
 //!
 //! This module provides JNI-compatible functions for Android integration.
 //!
@@ -9,15 +9,15 @@
 //!
 //! For example, if your Kotlin class is:
 //! ```kotlin
-//! package com.shoesproxy
+//! package com.blazecore
 //!
-//! class ShoesNative {
+//! class BlazeCoreNative {
 //!     external fun init(logLevel: String): Int
 //! }
 //! ```
 //!
 //! The JNI function would be:
-//! `Java_com_shoesproxy_ShoesNative_init`
+//! `Java_com_blazecore_BlazeCoreNative_init`
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -44,7 +44,7 @@ impl LogWriter for LogcatWriter {
         #[cfg(target_os = "android")]
         {
             use std::ffi::CString;
-            let tag = CString::new("shoes").unwrap_or_default();
+            let tag = CString::new("blazecore").unwrap_or_default();
             let msg = CString::new(format!("{}", record.args())).unwrap_or_default();
             let priority = match record.level() {
                 log::Level::Error => 6, // ANDROID_LOG_ERROR
@@ -64,7 +64,7 @@ impl LogWriter for LogcatWriter {
     fn flush(&self) {}
 }
 
-/// Initialize the shoes library.
+/// Initialize the blazecore library.
 ///
 /// # Arguments
 /// * `unowned` - JNI environment
@@ -75,7 +75,7 @@ impl LogWriter for LogcatWriter {
 /// * 0 on success
 /// * -1 on error
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_shoesproxy_ShoesNative_init<'local>(
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_init<'local>(
     mut unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
     log_level: JString<'local>,
@@ -110,16 +110,16 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_init<'local>(
         LOGGER_INITIALIZED.store(true, Ordering::SeqCst);
     }
 
-    info!("shoes initialized with log level: {}", level_str);
+    info!("blazecore initialized with log level: {}", level_str);
     0
 }
 
-/// Get the shoes library version.
+/// Get the blazecore library version.
 ///
 /// # Returns
 /// * Version string from Cargo.toml (e.g., "0.1.0")
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_shoesproxy_ShoesNative_getVersion<'local>(
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_getVersion<'local>(
     mut unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
@@ -145,7 +145,7 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_getVersion<'local>(
 /// * 0 on success
 /// * -1 on error
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_shoesproxy_ShoesNative_setLogFile<'local>(
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_setLogFile<'local>(
     mut unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
     log_path: JString<'local>,
@@ -165,7 +165,7 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_setLogFile<'local>(
     setup_log_file(&path_str)
 }
 
-/// Start the shoes service.
+/// Start the blazecore service.
 ///
 /// # Arguments
 /// * `unowned` - JNI environment
@@ -177,11 +177,33 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_setLogFile<'local>(
 /// * Handle (> 0) on success
 /// * -1 on error
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_shoesproxy_ShoesNative_start<'local>(
-    mut unowned: EnvUnowned<'local>,
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_start<'local>(
+    unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
     config_yaml: JString<'local>,
     protect_callback: JObject<'local>,
+) -> jlong {
+    start_android(unowned, config_yaml, protect_callback, None)
+}
+
+/// Start with a descriptor borrowed from the Android VPN service.
+/// BlazeCore duplicates it before this call returns.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_startWithFd<'local>(
+    unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    config_yaml: JString<'local>,
+    fd: jint,
+    protect_callback: JObject<'local>,
+) -> jlong {
+    start_android(unowned, config_yaml, protect_callback, Some(fd))
+}
+
+fn start_android<'local>(
+    mut unowned: EnvUnowned<'local>,
+    config_yaml: JString<'local>,
+    protect_callback: JObject<'local>,
+    fd: Option<jint>,
 ) -> jlong {
     if !common::is_lifecycle_thread() {
         return -1;
@@ -191,10 +213,10 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_start<'local>(
         .get()
         .is_some_and(|service| service.lock().is_some())
     {
-        error!("Stop the previous shoes service before starting another");
+        error!("Stop the previous blazecore service before starting another");
         return -1;
     }
-    info!("Starting shoes service");
+    info!("Starting blazecore service");
 
     let result = unowned
         .with_env(
@@ -214,6 +236,16 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_start<'local>(
             return -1;
         }
         Outcome::Panic(_) => return -1,
+    };
+    let source = match fd {
+        Some(fd) => match crate::tun::duplicate_mobile_tun_fd(fd) {
+            Ok(fd) => common::TunnelSource::AttachedFd(fd),
+            Err(error) => {
+                error!("Invalid Android TUN descriptor: {error}");
+                return -1;
+            }
+        },
+        None => common::TunnelSource::ConfiguredFd,
     };
     let jvm: Arc<jni::JavaVM> = Arc::new(jvm);
 
@@ -263,7 +295,13 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_start<'local>(
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let task = common::spawn_service(&runtime, config_str, shutdown_rx, running.clone());
+    let task = common::spawn_service_with_source(
+        &runtime,
+        config_str,
+        shutdown_rx,
+        running.clone(),
+        source,
+    );
 
     let handle = TunServiceHandle {
         runtime,
@@ -286,7 +324,7 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_start<'local>(
 /// * `_class` - Java class (unused)
 /// * `handle` - Handle returned by start (currently unused, we use global state)
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_shoesproxy_ShoesNative_stop(
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_stop(
     _env: EnvUnowned,
     _class: JClass,
     _handle: jlong,
@@ -300,7 +338,7 @@ pub extern "system" fn Java_com_shoesproxy_ShoesNative_stop(
 /// * JNI_TRUE if running
 /// * JNI_FALSE if not running
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_shoesproxy_ShoesNative_isRunning(
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_isRunning(
     _env: EnvUnowned,
     _class: JClass,
 ) -> jboolean {

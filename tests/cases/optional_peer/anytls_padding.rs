@@ -1,18 +1,18 @@
 use std::{path::Path, time::Duration};
 
-use serde_json::json;
-use shoes_test_support::{
+use blazecore_test_support::{
     certs::generate_test_cert_files,
     port_helper::PortHelper,
-    test_fixture::{find_singbox_binary, start_shoes_server, start_singbox_server_with_binary},
+    test_fixture::{find_singbox_binary, start_blazecore_server, start_singbox_server_with_binary},
     test_servers::start_tcp_stream_echo_server,
 };
+use serde_json::json;
 
 #[tokio::test]
 async fn large_server_scheme_interoperates_in_both_directions()
 -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let sing_binary = match std::env::var_os("SHOES_TEST_ANYTLS_SING_BOX_BIN") {
+        let sing_binary = match std::env::var_os("BLAZECORE_TEST_ANYTLS_SING_BOX_BIN") {
             Some(path) => path.into(),
             None => find_singbox_binary()?,
         };
@@ -21,11 +21,11 @@ async fn large_server_scheme_interoperates_in_both_directions()
         let key: &Path = key.as_ref();
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         let scheme = ["stop=8", "0=40000-40000", "1=200000-200000", "2=1048576-1048576", "3=65536-65536"];
-        for shoes_server in [false, true] {
+        for blazecore_server in [false, true] {
             let mut ports = PortHelper::new();
             let (_, server) = ports.get_localhost_listener_port();
             let (_, client) = ports.get_localhost_listener_port();
-            let (shoes, sing) = if shoes_server {
+            let (blazecore, sing) = if blazecore_server {
                 (json!([{
                     "address": format!("0.0.0.0:{server}"), "protocol": {"type": "tls", "default_tls_target": {
                         "cert": cert, "key": key, "protocol": {"type": "anytls",
@@ -52,7 +52,7 @@ async fn large_server_scheme_interoperates_in_both_directions()
                     "outbounds": [{"type": "direct"}]
                 }))
             };
-            let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes)?)?;
+            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
             let _sing = start_singbox_server_with_binary(&sing.to_string(), &sing_binary, &[("GOMAXPROCS", "1")])?;
             ports.wait_for_all_ports().await?;
             for _ in 0..3 {

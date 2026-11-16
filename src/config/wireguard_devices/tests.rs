@@ -567,6 +567,7 @@ fn conflicting_copies_reject_every_device_setting_without_disclosing_keys() {
         ("persistent_keepalive", json!(25)),
         ("pre_shared_key", json!(key(99))),
         ("resource_limits", json!({"max_udp_sessions": 2})),
+        ("amnezia", json!({"version": "3.1", "h1": 101})),
         (
             "peer_client_chain",
             json!([{"protocol": {"type": "direct"}}]),

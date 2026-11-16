@@ -12,6 +12,8 @@ def expected_notices():
     names = (
         "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/dependencies.txt",
         "licenses/MPL-2.0.txt", "licenses/gotatun-CLOUDFLARE.txt",
+        "licenses/awgtun-BSD-3-Clause.txt",
+        "licenses/curve25519-dalek-4.1.3-BSD-3-Clause.txt",
         "licenses/musl-1.2.5.txt",
         "licenses/rust-1.99.1-COPYRIGHT-library.html",
         "licenses/rust-1.99.1-compiler-builtins.txt",

@@ -108,7 +108,7 @@ async fn connection_notes_tcp_udp_setup_and_failures_have_no_history() {
             let check_active = || {
                 let snapshot = serde_json::to_value(registry.snapshot(0)).unwrap();
                 let connection = &snapshot["connections"][0];
-                assert_eq!(connection["shoesGeneration"], 11);
+                assert_eq!(connection["blazecoreGeneration"], 11);
                 let notes = connection["notes"].as_array().unwrap();
                 let text = serde_json::to_string(notes).unwrap();
                 assert!(text.contains("DNS answer"));

@@ -299,7 +299,8 @@ mod tests {
     #[test]
     fn clash_api_unix_socket_roundtrips() {
         let config: ClashApiConfig =
-            serde_yaml::from_str("clash_api_path: /run/shoes/clash.sock\nsecret: hidden").unwrap();
+            serde_yaml::from_str("clash_api_path: /run/blazecore/clash.sock\nsecret: hidden")
+                .unwrap();
         let yaml = serde_yaml::to_string(&config).unwrap();
         assert_eq!(
             serde_yaml::from_str::<ClashApiConfig>(&yaml).unwrap(),

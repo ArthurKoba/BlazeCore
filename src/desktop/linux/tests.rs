@@ -13,7 +13,7 @@ const KERNEL_TEST_ARGS: [&str; 5] = [
 
 fn configuration(redirect: bool) -> crate::config::TunConfig {
     serde_json::from_value(json!({
-        "device_name":"shoes0", "auto_route":true, "auto_redirect":redirect,
+        "device_name":"blazecore0", "auto_route":true, "auto_redirect":redirect,
         "auto_dns":false, "dns_hijack":false, "addresses":["10.233.0.1/30", "fd73::1/126"],
         "bootstrap_dns":["192.0.2.53:53"], "rules":"allow-all-direct"
     }))
@@ -158,7 +158,7 @@ fn managed_configuration_accepts_at_most_one_address_per_family() {
 #[test]
 fn managed_firewall_omits_unavailable_redirect_families_not_capture() {
     for ports in [[Some(12345), None], [None, Some(12346)], [None, None]] {
-        let policy = nft::install(&spec(true), "shoes_test", "token", &[], ports, true);
+        let policy = nft::install(&spec(true), "blazecore_test", "token", &[], ports, true);
         let rules: Vec<_> = policy["nftables"]
             .as_array()
             .unwrap()
@@ -196,7 +196,7 @@ fn managed_firewall_schema_preserves_masks_and_reply_exemption() {
     spec.dns_hijack = true;
     let policy = nft::install(
         &spec,
-        "shoes_test",
+        "blazecore_test",
         "token",
         &[
             "192.0.2.0/24".parse().unwrap(),
@@ -240,16 +240,17 @@ fn managed_firewall_batches_preserve_json_and_match_schema() {
                 [None, Some(12346)],
                 [Some(12345), Some(12346)],
             ] {
-                let policy = nft::install(&spec, "shoes_test", "token", &on_link, ports, active);
+                let policy =
+                    nft::install(&spec, "blazecore_test", "token", &on_link, ports, active);
                 checked_nft_bytes(policy.clone());
-                checked_nft_bytes(nft::replace("shoes_test", policy));
+                checked_nft_bytes(nft::replace("blazecore_test", policy));
             }
         }
     }
     for networks in [&[][..], &on_link[..1], &on_link[1..], &on_link[..]] {
-        checked_nft_bytes(nft::update_onlink("shoes_test", networks));
+        checked_nft_bytes(nft::update_onlink("blazecore_test", networks));
     }
-    checked_nft_bytes(nft::remove("shoes_test"));
+    checked_nft_bytes(nft::remove("blazecore_test"));
 }
 
 #[test]
@@ -456,10 +457,10 @@ fn run(program: &str, arguments: &[&str]) -> io::Result<String> {
 #[test]
 #[ignore = "requires sudo, nft, iproute2, util-linux and /dev/net/tun; runs only inside disposable namespaces"]
 fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
-    const PARENT: &str = "SHOES_MANAGED_PARENT_NETNS";
-    const MOUNT: &str = "SHOES_MANAGED_PARENT_MOUNTNS";
+    const PARENT: &str = "BLAZECORE_MANAGED_PARENT_NETNS";
+    const MOUNT: &str = "BLAZECORE_MANAGED_PARENT_MOUNTNS";
     let namespace = std::fs::read_link("/proc/self/ns/net")?;
-    if std::env::var_os("SHOES_ORPHAN_HELPER").is_some() {
+    if std::env::var_os("BLAZECORE_ORPHAN_HELPER").is_some() {
         assert_ne!(namespace.as_os_str(), std::env::var_os(PARENT).unwrap());
         return tokio::runtime::Builder::new_current_thread().enable_all().build()?
             .block_on(async {
@@ -473,7 +474,7 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
                 Ok(())
             });
     }
-    if let Some(config) = std::env::var_os("SHOES_MANAGED_PROCESS_CONFIG") {
+    if let Some(config) = std::env::var_os("BLAZECORE_MANAGED_PROCESS_CONFIG") {
         assert_ne!(namespace.as_os_str(), std::env::var_os(PARENT).unwrap());
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -484,7 +485,7 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
                 true,
             ));
     }
-    if std::env::var_os("SHOES_RESOLVED_FOREIGN").is_some() {
+    if std::env::var_os("BLAZECORE_RESOLVED_FOREIGN").is_some() {
         assert_ne!(namespace.as_os_str(), std::env::var_os(PARENT).unwrap());
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -512,7 +513,7 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|link| link["ifname"] == "shoes0")
+                        .any(|link| link["ifname"] == "blazecore0")
                 );
                 drop(retained);
                 Ok(())
@@ -580,9 +581,9 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
             args.extend(arguments);
             run("ip", &args)?;
         }
-        let disabled = std::env::var("SHOES_MANAGED_IPV6_DEFAULT_DISABLED").unwrap();
+        let disabled = std::env::var("BLAZECORE_MANAGED_IPV6_DEFAULT_DISABLED").unwrap();
         std::fs::write("/proc/sys/net/ipv6/conf/default/disable_ipv6", disabled)?;
-        let loopback_disabled = std::env::var("SHOES_MANAGED_IPV6_LOOPBACK_DISABLED").unwrap();
+        let loopback_disabled = std::env::var("BLAZECORE_MANAGED_IPV6_LOOPBACK_DISABLED").unwrap();
         std::fs::write(
             "/proc/sys/net/ipv6/conf/lo/disable_ipv6",
             &loopback_disabled,
@@ -606,7 +607,8 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
                 readonly_ipv6_configuration().await?;
                 owned_tun_ipv6_setting().await?;
                 redirect_loopback_changes().await?;
-                let missing = std::env::var("SHOES_MANAGED_IPV6_LOOPBACK_MISSING").unwrap() == "1";
+                let missing =
+                    std::env::var("BLAZECORE_MANAGED_IPV6_LOOPBACK_MISSING").unwrap() == "1";
                 let nonlocal = std::fs::read_to_string("/proc/sys/net/ipv6/ip_nonlocal_bind")?;
                 if missing {
                     std::fs::write("/proc/sys/net/ipv6/ip_nonlocal_bind", "1")?;
@@ -663,19 +665,21 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
                 "env",
             ])
             .arg(format!("{PARENT}={}", namespace.display()))
-            .arg(format!("SHOES_MANAGED_IPV6_DEFAULT_DISABLED={disabled}"))
             .arg(format!(
-                "SHOES_MANAGED_IPV6_LOOPBACK_DISABLED={loopback_disabled}"
+                "BLAZECORE_MANAGED_IPV6_DEFAULT_DISABLED={disabled}"
             ))
-            .arg(format!("SHOES_MANAGED_IPV6_LOOPBACK_MISSING={missing}"))
+            .arg(format!(
+                "BLAZECORE_MANAGED_IPV6_LOOPBACK_DISABLED={loopback_disabled}"
+            ))
+            .arg(format!("BLAZECORE_MANAGED_IPV6_LOOPBACK_MISSING={missing}"))
             .arg(format!(
                 "{MOUNT}={}",
                 std::fs::read_link("/proc/self/ns/mnt")?.display()
             ))
             .args(
-                std::env::var("SHOES_RESOLVED_ROOT")
+                std::env::var("BLAZECORE_RESOLVED_ROOT")
                     .ok()
-                    .map(|root| format!("SHOES_RESOLVED_ROOT={root}")),
+                    .map(|root| format!("BLAZECORE_RESOLVED_ROOT={root}")),
             )
             .arg(std::env::current_exe()?)
             .args(KERNEL_TEST_ARGS)
@@ -733,11 +737,11 @@ async fn owned_tun_ipv6_setting() -> io::Result<()> {
         let mut session = Session::prepare(spec).await?;
         session.prepare_network().await?;
         assert_eq!(
-            std::fs::read_to_string("/proc/sys/net/ipv6/conf/shoes0/disable_ipv6")?.trim(),
+            std::fs::read_to_string("/proc/sys/net/ipv6/conf/blazecore0/disable_ipv6")?.trim(),
             if ipv6 { "0" } else { inherited.trim() },
         );
         session.close().await?;
-        assert!(!std::path::Path::new("/proc/sys/net/ipv6/conf/shoes0").exists());
+        assert!(!std::path::Path::new("/proc/sys/net/ipv6/conf/blazecore0").exists());
     }
     Ok(())
 }
@@ -957,7 +961,7 @@ async fn kernel_capture() -> io::Result<()> {
         assert_eq!(
             session.redirect_ports[1].is_some(),
             redirect
-                && std::env::var("SHOES_MANAGED_IPV6_LOOPBACK_MISSING").unwrap() != "1"
+                && std::env::var("BLAZECORE_MANAGED_IPV6_LOOPBACK_MISSING").unwrap() != "1"
                 && std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6")?.trim()
                     == "0",
         );
@@ -1095,7 +1099,7 @@ async fn kernel_capture() -> io::Result<()> {
         drop(session);
         let (connection, handle, _) = rtnetlink::new_connection().map_err(io::Error::other)?;
         let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
-        assert!(routes::link(&handle, "shoes0").await?.is_none());
+        assert!(routes::link(&handle, "blazecore0").await?.is_none());
         for ipv6 in [false, true] {
             assert!(!routes::rules(&handle, ipv6).await?.iter().any(|rule| {
                 rule.attributes
@@ -1124,7 +1128,7 @@ async fn kernel_capture() -> io::Result<()> {
     ownership_failures().await?;
     route_ownership_failures().await?;
     interception_validation().await?;
-    if std::env::var_os("SHOES_RESOLVED_ROOT").is_some() {
+    if std::env::var_os("BLAZECORE_RESOLVED_ROOT").is_some() {
         for redirect in [false, true] {
             for limit in [1, 2] {
                 resolved_integration(limit, redirect).await?;
@@ -1243,7 +1247,7 @@ async fn dns_ready(record: &journal::Record) -> io::Result<()> {
 }
 
 async fn resolved_fixture() -> io::Result<Vec<tokio::process::Child>> {
-    let Some(root) = std::env::var_os("SHOES_RESOLVED_ROOT") else {
+    let Some(root) = std::env::var_os("BLAZECORE_RESOLVED_ROOT") else {
         return Ok(Vec::new());
     };
     let root = std::path::PathBuf::from(root);
@@ -1361,7 +1365,7 @@ async fn resolved_failures() -> io::Result<()> {
             cleanup().await?;
         } else {
             session.close().await?;
-            assert!(routes::link(&session.handle, "shoes0").await?.is_none());
+            assert!(routes::link(&session.handle, "blazecore0").await?.is_none());
             assert!(session.journal.load()?.is_none());
             drop(session);
         }
@@ -1373,7 +1377,7 @@ async fn resolved_failures() -> io::Result<()> {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|link| link["ifname"] == "shoes0")
+                .any(|link| link["ifname"] == "blazecore0")
         );
         drop(retained);
     }
@@ -1490,11 +1494,11 @@ async fn resolved_foreign_namespace() -> io::Result<()> {
         .args(["netns", "exec", "peer"])
         .arg(std::env::current_exe()?)
         .args(KERNEL_TEST_ARGS)
-        .env("SHOES_RESOLVED_FOREIGN", "1")
+        .env("BLAZECORE_RESOLVED_FOREIGN", "1")
         .kill_on_drop(true)
         .output()
         .await?;
-    shoes_test_support::isolated::assert_one_test_passed(&output);
+    blazecore_test_support::isolated::assert_one_test_passed(&output);
     assert_eq!(resolved_link_settings(3)?, before);
     Ok(())
 }
@@ -1837,7 +1841,7 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
 
 async fn orphan_helper_recovery() -> io::Result<()> {
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
-        .env("SHOES_ORPHAN_HELPER", "1")
+        .env("BLAZECORE_ORPHAN_HELPER", "1")
         .args(KERNEL_TEST_ARGS)
         .kill_on_drop(true)
         .spawn()?;
@@ -2246,7 +2250,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
     }
 
     let mut config = serde_json::to_value(configuration(redirect))?;
-    if std::env::var_os("SHOES_RESOLVED_ROOT").is_some() {
+    if std::env::var_os("BLAZECORE_RESOLVED_ROOT").is_some() {
         config["auto_dns"] = json!(true);
         config["dns_hijack"] = json!(true);
     }
@@ -2310,7 +2314,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
     }
     fn identity() -> io::Result<serde_json::Value> {
         let links: serde_json::Value =
-            serde_json::from_str(&run("ip", &["-j", "link", "show", "shoes0"])?)?;
+            serde_json::from_str(&run("ip", &["-j", "link", "show", "blazecore0"])?)?;
         let tables: serde_json::Value =
             serde_json::from_str(&run("nft", &["-j", "list", "tables"])?)?;
         let tables: Vec<_> = tables["nftables"]
@@ -2318,7 +2322,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
             .unwrap()
             .iter()
             .filter_map(|entry| entry["table"]["name"].as_str())
-            .filter(|name| name.starts_with("shoes_"))
+            .filter(|name| name.starts_with("blazecore_"))
             .collect();
         assert_eq!(tables.len(), 1);
         let firewall: serde_json::Value =
@@ -2359,7 +2363,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
     for shutdown_signal in [libc::SIGTERM, libc::SIGKILL] {
         write(&config)?;
         let mut child = tokio::process::Command::new(std::env::current_exe()?)
-            .env("SHOES_MANAGED_PROCESS_CONFIG", path)
+            .env("BLAZECORE_MANAGED_PROCESS_CONFIG", path)
             .args(KERNEL_TEST_ARGS)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -2376,7 +2380,11 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
             .await??;
             return Err(io::Error::other(format!("{error}: {diagnostic}")));
         }
-        let index = routes::link(&handle, "shoes0").await?.unwrap().header.index;
+        let index = routes::link(&handle, "blazecore0")
+            .await?
+            .unwrap()
+            .header
+            .index;
         let original_identity = identity()?;
         captured(port, b"process").await?;
         let mut changed = config.clone();
@@ -2400,7 +2408,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         line(&mut stderr, "Reload rejected; previous servers restored").await?;
         // Both the failed candidate and rollback must start the retained TUN.
         for _ in 0..2 {
-            line(&mut stdout, "Starting TUN server on device shoes0").await?;
+            line(&mut stdout, "Starting TUN server on device blazecore0").await?;
         }
         assert!(child.try_wait()?.is_none());
         assert_eq!(identity()?, original_identity);
@@ -2414,7 +2422,11 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         signal(&child, libc::SIGHUP);
         line(&mut stdout, "Servers ready").await?;
         assert_eq!(
-            routes::link(&handle, "shoes0").await?.unwrap().header.index,
+            routes::link(&handle, "blazecore0")
+                .await?
+                .unwrap()
+                .header
+                .index,
             index
         );
         assert_eq!(identity()?, original_identity);
@@ -2422,7 +2434,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         signal(&child, shutdown_signal);
         let status = tokio::time::timeout(Duration::from_secs(15), child.wait()).await??;
         assert_eq!(status.success(), shutdown_signal == libc::SIGTERM);
-        assert!(routes::link(&handle, "shoes0").await?.is_none());
+        assert!(routes::link(&handle, "blazecore0").await?.is_none());
         if shutdown_signal == libc::SIGTERM {
             assert!(Journal::lock()?.load()?.is_none());
             assert_no_owned_firewall()?;
@@ -3123,7 +3135,7 @@ async fn route_ownership_failures() -> io::Result<()> {
                     session.close().await.unwrap_err().to_string(),
                     expected_errors
                 );
-                assert!(routes::link(&session.handle, "shoes0").await?.is_none());
+                assert!(routes::link(&session.handle, "blazecore0").await?.is_none());
                 assert!(session.ingress.is_none());
                 assert!(session.journal.load()?.is_some());
                 drop(retained);
@@ -3152,7 +3164,7 @@ fn assert_no_owned_firewall() -> io::Result<()> {
         !listing["nftables"].as_array().unwrap().iter().any(|entry| {
             entry["table"]["name"]
                 .as_str()
-                .is_some_and(|name| name.starts_with("shoes_"))
+                .is_some_and(|name| name.starts_with("blazecore_"))
         }),
         "owned firewall survived cleanup: {listing}"
     );

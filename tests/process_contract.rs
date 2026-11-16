@@ -83,7 +83,7 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
             (json!({"type": "socks"}), false),
             (json!({"type": "trojan", "password": "test"}), false),
             (
-                json!({"type": "vless", "user_id": shoes_test_support::test_fixture::TEST_UUID, "udp_enabled": false}),
+                json!({"type": "vless", "user_id": blazecore_test_support::test_fixture::TEST_UUID, "udp_enabled": false}),
                 false,
             ),
             (wireguard_support::vless_protocol(), true),
@@ -98,11 +98,11 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
                 target_os = "linux"
             )) {
                 endpoint["client_chains"][0]["protocol"]["peer_client_chain"][0]["bind_interface"] =
-                    json!("shoes-missing-interface");
+                    json!("blazecore-missing-interface");
             }
             let config = json!([server, endpoint]);
             std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
                 .output()
@@ -116,7 +116,7 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
         let mut invalid = wireguard_support::server(51820);
         invalid["protocol"]["addresses"] = json!(["255.255.255.255/32"]);
         std::fs::write(&path, serde_yaml::to_string(&json!([invalid])).unwrap()).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args([mode, "-t", "1"])
             .arg(&path)
             .output()
@@ -129,15 +129,15 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
 #[cfg(unix)]
 #[tokio::test]
 async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
+    use blazecore_test_support::socks5::Socks5UdpAssociation;
+    use blazecore_test_support::wireguard::{EchoTargets, connect};
     use serde_json::json;
-    use shoes_test_support::socks5::Socks5UdpAssociation;
-    use shoes_test_support::wireguard::{EchoTargets, connect};
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = socket.local_addr().unwrap().port();
-    let mut ports = shoes_test_support::port_helper::PortHelper::new();
+    let mut ports = blazecore_test_support::port_helper::PortHelper::new();
     let (_, entry) = ports.get_localhost_listener_port();
     let first = wireguard_support::client(port);
     let mut second = first.clone();
@@ -182,7 +182,7 @@ async fn wireguard_reload(detour: bool) {
     let client_path = directory.path().join("client.yaml");
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = socket.local_addr().unwrap().port();
-    let mut ports = shoes_test_support::port_helper::PortHelper::new();
+    let mut ports = blazecore_test_support::port_helper::PortHelper::new();
     let (_, entry) = ports.get_localhost_listener_port();
     let mut servers = vec![wireguard_support::server(port)];
     let mut endpoint = wireguard_support::client(port);
@@ -207,10 +207,10 @@ async fn wireguard_reload(detour: bool) {
     let mut client = Process::start(&client_path, &["--no-reload"]);
     server.wait_for("Servers ready").await;
     client.wait_for("Servers ready").await;
-    let echo = shoes_test_support::wireguard::EchoTargets::new(false)
+    let echo = blazecore_test_support::wireguard::EchoTargets::new(false)
         .await
         .unwrap();
-    let mut active = shoes_test_support::wireguard::connect(entry, echo.tcp())
+    let mut active = blazecore_test_support::wireguard::connect(entry, echo.tcp())
         .await
         .unwrap();
     roundtrip(&mut active).await;
@@ -234,7 +234,7 @@ async fn wireguard_reload(detour: bool) {
         timeout(Duration::from_secs(3), active.read(&mut byte)).await,
         Ok(Ok(1)) | Err(_)
     ));
-    let udp = shoes_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
+    let udp = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
         .await
         .unwrap();
     assert_eq!(
@@ -250,7 +250,7 @@ async fn wireguard_reload(detour: bool) {
         loop {
             match udp
                 .send_to_with_timeout(
-                    shoes_test_support::socks5::SocksDestination::Ip(echo.udp()),
+                    blazecore_test_support::socks5::SocksDestination::Ip(echo.udp()),
                     b"after server reload",
                     Duration::from_secs(1),
                 )
@@ -270,14 +270,14 @@ async fn wireguard_reload(detour: bool) {
 
     // A new association excludes delayed recovery replies from the revocation check.
     drop(udp);
-    let udp = shoes_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
+    let udp = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
         .await
         .unwrap();
     assert_eq!(
         udp.send_to(echo.udp(), b"old key").await.unwrap(),
         b"old key"
     );
-    let mut old_stream = shoes_test_support::wireguard::connect(entry, echo.tcp())
+    let mut old_stream = blazecore_test_support::wireguard::connect(entry, echo.tcp())
         .await
         .unwrap();
     roundtrip(&mut old_stream).await;
@@ -287,7 +287,7 @@ async fn wireguard_reload(detour: bool) {
     server.wait_for("Servers ready").await;
     assert!(
         udp.send_to_with_timeout(
-            shoes_test_support::socks5::SocksDestination::Ip(echo.udp()),
+            blazecore_test_support::socks5::SocksDestination::Ip(echo.udp()),
             b"revoked key",
             Duration::from_secs(2),
         )
@@ -305,13 +305,13 @@ async fn wireguard_reload(detour: bool) {
     // A fresh old-key device distinguishes revocation from a stale handshake after reload.
     client.signal(libc::SIGHUP);
     client.wait_for("Servers ready").await;
-    let revoked = shoes_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
+    let revoked = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
         .await
         .unwrap();
     assert_eq!(
         revoked
             .send_to_with_timeout(
-                shoes_test_support::socks5::SocksDestination::Ip(echo.udp()),
+                blazecore_test_support::socks5::SocksDestination::Ip(echo.udp()),
                 b"fresh revoked key",
                 Duration::from_secs(3),
             )
@@ -323,7 +323,7 @@ async fn wireguard_reload(detour: bool) {
     assert!(!matches!(
         timeout(
             Duration::from_secs(3),
-            shoes_test_support::wireguard::connect(entry, echo.tcp())
+            blazecore_test_support::wireguard::connect(entry, echo.tcp())
         )
         .await,
         Ok(Ok(_))
@@ -378,7 +378,7 @@ fn tendns_generator_uses_only_the_environment_key_and_prints_one_txt_value() {
         "--entry",
         "nas:A:192.0.2.7",
     ];
-    let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(args)
         .env("TENDNS_KEY", key)
         .output()
@@ -406,7 +406,7 @@ fn tendns_generator_uses_only_the_environment_key_and_prints_one_txt_value() {
     assert!(!stdout.contains(key));
     assert!(!String::from_utf8_lossy(&output.stderr).contains(key));
     for secret in [None, Some("invalid-key-must-not-appear")] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_shoes"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_blazecore"));
         command.args(args).env_remove("TENDNS_KEY");
         if let Some(secret) = secret {
             command.env("TENDNS_KEY", secret);
@@ -421,7 +421,7 @@ fn tendns_generator_uses_only_the_environment_key_and_prints_one_txt_value() {
         }
     }
     for invalid in [["--key", key], ["--entry", ":A:192.0.2.7"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(args)
             .args(invalid)
             .env("TENDNS_KEY", key)
@@ -446,7 +446,7 @@ fn vless_encryption_generator_prints_only_matched_yaml_credentials() {
             vec![32, 64, 64],
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .arg("generate-vless-encryption")
             .args(&args)
             .output()
@@ -483,7 +483,7 @@ fn vless_encryption_generator_prints_only_matched_yaml_credentials() {
         vec!["--mode"],
         vec!["--mode", "random", "--mode", "native"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .arg("generate-vless-encryption")
             .args(args)
             .output()
@@ -513,7 +513,7 @@ fn vless_encryption_rejects_invalid_startup_without_credentials_in_diagnostics()
             serde_json::to_vec(&json!([{"address": address, "protocol": protocol}])).unwrap(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .arg("--no-reload")
             .arg(&config)
             .output()
@@ -559,7 +559,7 @@ fn vless_wrong_side_credentials_fail_check_and_startup() {
         let path = directory.path().join("invalid.json");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         for operation in ["check", "--no-reload"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .arg(operation)
                 .arg(&path)
                 .output()
@@ -591,7 +591,7 @@ fn vless_wrong_side_credentials_fail_check_and_startup() {
 fn reality_mldsa_keygen_outputs_interoperable_seed_and_key() {
     use aws_lc_rs::signature::{self, KeyPair};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .arg("generate-reality-mldsa65-keypair")
         .output()
         .unwrap();
@@ -611,7 +611,7 @@ fn reality_mldsa_keygen_outputs_interoperable_seed_and_key() {
 
 impl Process {
     fn start(path: &Path, arguments: &[&str]) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["-t", "1"])
             .args(arguments)
             .arg(path)
@@ -682,7 +682,11 @@ impl Process {
 
     fn stop(&mut self, graceful: bool) {
         if matches!(self.child.try_wait(), Ok(None)) {
-            shoes_test_support::process::stop_child(&mut self.child, graceful, "process-contract");
+            blazecore_test_support::process::stop_child(
+                &mut self.child,
+                graceful,
+                "process-contract",
+            );
         }
         let _ = self.child.wait();
     }
@@ -690,8 +694,39 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.stop(std::env::var_os("SHOES_TEST_GRACEFUL_STOP").is_some());
+        self.stop(std::env::var_os("BLAZECORE_TEST_GRACEFUL_STOP").is_some());
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_tun_config_check_accepts_a_core_owned_device() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tun.yaml");
+    std::fs::write(
+        &path,
+        "- device_name: 'BlazeCore test'\n  address: 192.0.2.17\n  netmask: 255.255.255.240\n",
+    )
+    .unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_blazecore"))
+            .arg("check")
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let output = check();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Configuration valid"));
+
+    std::fs::write(&path, "- address: 192.0.2.17\n  device_fd: 12\n").unwrap();
+    let output = check();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("creates its own device"));
 }
 
 #[cfg(target_os = "linux")]
@@ -703,7 +738,7 @@ async fn coverage_process_graceful_stop() {
     let mut process = Process::start(&config, &["--no-reload"]);
     process.wait_for("Servers ready").await;
     let pid = process.child.id();
-    if std::env::var_os("SHOES_TEST_GRACEFUL_STOP").is_some() {
+    if std::env::var_os("BLAZECORE_TEST_GRACEFUL_STOP").is_some() {
         drop(process);
     } else {
         process.stop(true);
@@ -760,7 +795,7 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
         if fail_at_startup {
             peer.take();
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["-t", "1"])
             .arg(&path)
             .stdin(Stdio::from(OwnedFd::from(tun)))
@@ -1039,7 +1074,7 @@ async fn handshake_chains_expand_groups_and_load_certificates() {
                 {"address": available_address().to_string(), "protocol": protocol}
             ]);
             std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args(["check", "-t", "1"])
                 .arg(&path)
                 .output()
@@ -1061,7 +1096,7 @@ fn check_rejects_invalid_protocol_constructor_settings() {
     let path = directory.path().join("config.yaml");
     for config in invalid_protocol_configs(available_address()) {
         std::fs::write(&path, config).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["check", "-t", "1"])
             .arg(&path)
             .output()
@@ -1082,7 +1117,7 @@ fn startup_rejects_invalid_server_protocols_without_panics_or_credentials() {
         .chain(invalid_server_auth_configs(available_address()))
     {
         std::fs::write(&path, config).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["--no-reload", "-t", "1"])
             .arg(&path)
             .output()
@@ -1115,7 +1150,7 @@ async fn check_alias_and_validation_exit_codes() {
             ("not: [valid", 1),
         ] {
             std::fs::write(&path, config).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([option, "-t", "1"])
                 .arg(&path)
                 .output()
@@ -1137,18 +1172,18 @@ async fn check_alias_and_validation_exit_codes() {
 #[test]
 fn version_commands_report_embedded_build_metadata() {
     let directory = tempfile::tempdir().unwrap();
-    let short = format!("shoes {}\n", env!("SHOES_VERSION"));
+    let short = format!("BlazeCore {}\n", env!("BLAZECORE_VERSION"));
     let long = format!(
         "{short}target: {}\ncompiler: {}\n",
-        env!("SHOES_TARGET"),
-        env!("SHOES_COMPILER")
+        env!("BLAZECORE_TARGET"),
+        env!("BLAZECORE_COMPILER")
     );
     for (argument, expected) in [("-V", &short), ("--version", &long), ("version", &long)] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .arg(argument)
             .current_dir(directory.path())
-            .env("SHOES_RELEASE_TAG", "v0.0.0")
-            .env("SHOES_BUILD_REVISION", "not-a-runtime-setting")
+            .env("BLAZECORE_RELEASE_TAG", "v0.0.0")
+            .env("BLAZECORE_BUILD_REVISION", "not-a-runtime-setting")
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -1212,7 +1247,7 @@ async fn initial_partial_bind_failure_exits_and_releases_addresses() {
 async fn rejected_reload_preserves_traffic_and_valid_reload_drains_tcp() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -1245,7 +1280,7 @@ async fn rejected_reload_preserves_traffic_and_valid_reload_drains_tcp() {
     ];
     invalid_configs.extend(invalid_protocol_configs(address));
     if cfg!(target_os = "linux") {
-        invalid_configs.push(format!("{valid}\n- dns_group: failing\n  dns_servers:\n    - url: udp://127.0.0.1\n      client_chain:\n        address: '127.0.0.1:443'\n        transport: quic\n        bind_interface: shoes-missing-interface\n        protocol: {{type: socks}}\n"));
+        invalid_configs.push(format!("{valid}\n- dns_group: failing\n  dns_servers:\n    - url: udp://127.0.0.1\n      client_chain:\n        address: '127.0.0.1:443'\n        transport: quic\n        bind_interface: blazecore-missing-interface\n        protocol: {{type: socks}}\n"));
     }
     for invalid in invalid_configs {
         std::fs::write(&path, invalid).unwrap();
@@ -1281,7 +1316,7 @@ async fn connection_budget_changes_only_with_accepted_reloads_and_counts_drainin
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -1415,7 +1450,7 @@ async fn sighup_completes_pending_file_reload_without_waiting_for_debounce() {
 async fn atomic_replace_keeps_serving_through_debounce() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -1468,7 +1503,7 @@ async fn quic_reload_readiness_excludes_retired_sockets() {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     drop(socket);
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -1616,7 +1651,7 @@ async fn config_watch_directories_need_only_traverse_permission() {
 async fn shutdown_interrupts_dns_preparation_without_retiring_listeners() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1648,7 +1683,7 @@ async fn replacement_bind_failure_retains_service_and_allows_subsequent_reload()
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let (address_reservation, address) = reserve_address();
@@ -1700,9 +1735,10 @@ async fn partial_quic_activation_rolls_back_or_shuts_down_without_leaking_listen
     for cancel in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
-            .await
-            .unwrap();
+        let echo =
+            blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+                .await
+                .unwrap();
         let address = available_address();
         let live = forward(address, echo.local_addr())
             .replace("reload_grace_secs: 2", "reload_grace_secs: 60");
@@ -1772,7 +1808,7 @@ async fn check_descriptor_tun_reload(initially_enabled: bool) {
     use std::os::fd::OwnedFd;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+    let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
@@ -1788,7 +1824,7 @@ async fn check_descriptor_tun_reload(initially_enabled: bool) {
     std::fs::write(&path, initial).unwrap();
     let (mut peer, device) = std::os::unix::net::UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["-t", "1", "--no-reload"])
         .arg(&path)
         .stdin(Stdio::from(OwnedFd::from(device)))

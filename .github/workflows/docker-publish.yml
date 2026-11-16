@@ -10,6 +10,7 @@ on:
       - Cargo.lock
       - build.rs
       - src/**
+      - vendor/awgtun/**
       - tests/support/**
       - LICENSE
       - THIRD_PARTY_NOTICES.md
@@ -27,14 +28,14 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  SHOES_BUILD_REVISION: ${{ github.sha }}
-  SHOES_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+  BLAZECORE_BUILD_REVISION: ${{ github.sha }}
+  BLAZECORE_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
   COMMIT_TAG: sha-${{ github.sha }}${{ github.event_name == 'release' && '-release' || '' }}
 
 jobs:
   verify_pr:
     name: Docker Smoke
-    if: github.event_name == 'pull_request'
+    if: github.repository == 'cfal/shoes' && (github.event_name == 'pull_request')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
@@ -57,19 +58,19 @@ jobs:
         with:
           context: .
           load: true
-          tags: shoes-pr:smoke
+          tags: blazecore-pr:smoke
           build-args: |
-            SHOES_BUILD_REVISION=${{ env.SHOES_BUILD_REVISION }}
+            BLAZECORE_BUILD_REVISION=${{ env.BLAZECORE_BUILD_REVISION }}
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-amd64
 
       - name: Verify packaged proxy
         env:
           TARGET: x86_64-unknown-linux-gnu
-        run: python3 scripts/smoke-docker.py shoes-pr:smoke
+        run: python3 scripts/smoke-docker.py blazecore-pr:smoke
 
   build:
     name: Build Image (${{ matrix.arch }})
-    if: github.event_name == 'push' || github.event_name == 'release'
+    if: github.repository == 'cfal/shoes' && (github.event_name == 'push' || github.event_name == 'release')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -92,7 +93,7 @@ jobs:
       - name: Verify release tag still targets this checkout
         if: github.event_name == 'release'
         run: |
-          git fetch --no-tags origin "refs/tags/$SHOES_RELEASE_TAG"
+          git fetch --no-tags origin "refs/tags/$BLAZECORE_RELEASE_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
@@ -124,8 +125,8 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           build-args: |
-            SHOES_BUILD_REVISION=${{ env.SHOES_BUILD_REVISION }}
-            SHOES_RELEASE_TAG=${{ env.SHOES_RELEASE_TAG }}
+            BLAZECORE_BUILD_REVISION=${{ env.BLAZECORE_BUILD_REVISION }}
+            BLAZECORE_RELEASE_TAG=${{ env.BLAZECORE_RELEASE_TAG }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}${{ github.event_name == 'release' && '-release' || '' }}
@@ -152,6 +153,7 @@ jobs:
           retention-days: 30
 
   publish_sha:
+    if: github.repository == 'cfal/shoes'
     name: Publish Commit Image
     needs: build
     runs-on: ubuntu-24.04
@@ -263,6 +265,7 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
   smoke:
+    if: github.repository == 'cfal/shoes'
     name: Verify Published Image (${{ matrix.arch }})
     needs: publish_sha
     runs-on: ${{ matrix.runner }}
@@ -301,6 +304,7 @@ jobs:
           python3 scripts/smoke-docker.py "${IMAGE}@${DIGEST}"
 
   promote:
+    if: github.repository == 'cfal/shoes'
     name: Advance Branch Or Release Tags
     needs: [publish_sha, smoke]
     runs-on: ubuntu-24.04

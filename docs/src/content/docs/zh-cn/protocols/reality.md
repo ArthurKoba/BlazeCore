@@ -1,6 +1,6 @@
 ---
 title: "Reality"
-description: "shoes reality 配置。"
+description: "blazecore reality 配置。"
 ---
 
 **完整示例：** [reality_basic.yaml](/zh-cn/examples/reality_basic/)。在部署之前调整地址和机密。
@@ -33,7 +33,7 @@ protocol:
 
 Reality 首先提供 `X25519MLKEM768`，并提供 X25519 后备。服务器跟随伪装目标选择的组；选择 PQ-preferring TLS 1.3 目标来协商混合密钥交换。旧版 X25519 客户端仍受支持。调试日志报告经过身份验证的连接的 `negotiated_group`。
 
-对于 Xray 服务器，请使用 v25.5.16 或更高版本。 Xray v25.4.30 及更早版本无法合成混合选择的目标握手：当支持 PQ 的目标选择 `X25519MLKEM768` 时，这些服务器转发到真实目标，而 shoes 拒绝其证书。 X25519 回退不会阻止此故障，因为目标已选择混合组。
+对于 Xray 服务器，请使用 v25.5.16 或更高版本。 Xray v25.4.30 及更早版本无法合成混合选择的目标握手：当支持 PQ 的目标选择 `X25519MLKEM768` 时，这些服务器转发到真实目标，而 blazecore 拒绝其证书。 X25519 回退不会阻止此故障，因为目标已选择混合组。
 
 `mldsa65_seed` 启用可选的服务器签名。具有 `mldsa65_verify` 的客户端需要匹配的签名并拒绝未签名或错误签名的连接。这些字段对应Xray的`mldsa65Seed`和`mldsa65Verify`；两者都不会取代现有的 X25519 密钥。省略字段以禁用此额外身份验证；空值或大小不正确的值无效。
 

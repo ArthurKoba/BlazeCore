@@ -9,12 +9,12 @@
 /// ==============
 /// Test Client (manual VMess UDP encoding)
 ///   -> sing-box VMess inbound
-///      -> shoes VMess+XUDP Server
+///      -> blazecore VMess+XUDP Server
 ///         -> UDP Echo Server (modifies packets)
 ///
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{start_blazecore_server, start_singbox_server};
 use common::test_servers::start_udp_echo_server;
 
 use std::time::Duration;
@@ -24,22 +24,22 @@ const TEST_UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 
 /// Test UDP through VMess XUDP using sing-box as client
 #[tokio::test]
-async fn test_shoes_vmess_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_blazecore_vmess_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
     // Allocate random ports
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_vmess_ip, shoes_vmess_port) = port_helper.get_listener_port();
+    let (blazecore_vmess_ip, blazecore_vmess_port) = port_helper.get_listener_port();
     let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
     let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness check
 
     eprintln!(
-        "[TEST] Using ports: shoes VMess={}, sing-box SOCKS={}, UDP Echo={}",
-        shoes_vmess_port, singbox_socks_port, udp_echo_port
+        "[TEST] Using ports: blazecore VMess={}, sing-box SOCKS={}, UDP Echo={}",
+        blazecore_vmess_port, singbox_socks_port, udp_echo_port
     );
 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
-    // shoes VMess server with XUDP enabled
-    let shoes_config = format!(
+    // blazecore VMess server with XUDP enabled
+    let blazecore_config = format!(
         r#"
 - address: "{}:{}"
   protocol:
@@ -48,7 +48,7 @@ async fn test_shoes_vmess_xudp_udp_echo() -> Result<(), Box<dyn std::error::Erro
     cipher: chacha20-poly1305
     udp_enabled: true
 "#,
-        shoes_vmess_ip, shoes_vmess_port, TEST_UUID
+        blazecore_vmess_ip, blazecore_vmess_port, TEST_UUID
     );
 
     // sing-box with SOCKS5 inbound -> VMess outbound with xudp
@@ -81,11 +81,11 @@ async fn test_shoes_vmess_xudp_udp_echo() -> Result<(), Box<dyn std::error::Erro
     "final": "vmess-out"
   }}
 }}"#,
-        singbox_socks_ip, singbox_socks_port, shoes_vmess_ip, shoes_vmess_port, TEST_UUID
+        singbox_socks_ip, singbox_socks_port, blazecore_vmess_ip, blazecore_vmess_port, TEST_UUID
     );
 
-    // Start shoes VMess server
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    // Start blazecore VMess server
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
     // Start sing-box proxy
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;

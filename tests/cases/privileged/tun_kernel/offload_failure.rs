@@ -1,5 +1,5 @@
 use super::*;
-use shoes_test_support::process::spawn_privileged_process;
+use blazecore_test_support::process::spawn_privileged_process;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
@@ -19,18 +19,18 @@ fn start_filtered_server(
     let log = File::create(directory.join("server.log"))?;
     let stderr = log.try_clone()?;
     let executable = std::env::current_exe()?;
-    let mut config_env = OsString::from("SHOES_TEST_OFFLOAD_CONFIG=");
+    let mut config_env = OsString::from("BLAZECORE_TEST_OFFLOAD_CONFIG=");
     config_env.push(config_file.path());
-    let mut result_env = OsString::from("SHOES_TEST_OFFLOAD_RESULT=");
+    let mut result_env = OsString::from("BLAZECORE_TEST_OFFLOAD_RESULT=");
     result_env.push(directory.join("exit"));
     let guard = spawn_privileged_process(
         Path::new("/usr/bin/env"),
-        "offload-filtered-shoes",
+        "offload-filtered-blazecore",
         |command| {
             // Explicit assignments survive sudo implementations that ignore -E.
             command
                 .arg(config_env)
-                .arg(format!("SHOES_TEST_OFFLOAD_IOCTL={request}"))
+                .arg(format!("BLAZECORE_TEST_OFFLOAD_IOCTL={request}"))
                 .arg(result_env)
                 .arg(executable)
                 .args([
@@ -49,12 +49,13 @@ fn start_filtered_server(
 #[test]
 #[ignore = "privileged subprocess entry point, invoked by the offload failure test"]
 fn filtered_server() -> io::Result<()> {
-    let config = std::env::var_os("SHOES_TEST_OFFLOAD_CONFIG").expect("missing child config");
-    let request: u32 = std::env::var("SHOES_TEST_OFFLOAD_IOCTL")
+    let config = std::env::var_os("BLAZECORE_TEST_OFFLOAD_CONFIG").expect("missing child config");
+    let request: u32 = std::env::var("BLAZECORE_TEST_OFFLOAD_IOCTL")
         .expect("missing denied ioctl")
         .parse()
         .unwrap();
-    let result = std::env::var_os("SHOES_TEST_OFFLOAD_RESULT").expect("missing child result path");
+    let result =
+        std::env::var_os("BLAZECORE_TEST_OFFLOAD_RESULT").expect("missing child result path");
     let result = Path::new(&result);
 
     // Handoff must work even when sudo creates root-only files by default.
@@ -84,7 +85,7 @@ fn filtered_server() -> io::Result<()> {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),
     };
-    // Install after sudo, on the isolated test thread that spawns Shoes.
+    // Install after sudo, on the isolated test thread that spawns BlazeCore.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0
         || unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) } < 0
     {
@@ -101,7 +102,7 @@ fn filtered_server() -> io::Result<()> {
     );
     publish_handoff(&result.with_extension("armed"), &request.to_string())?;
 
-    let status = Command::new(env!("CARGO_BIN_EXE_shoes"))
+    let status = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["-t", "2", "--no-reload"])
         .arg(config)
         .env("RUST_LOG", "info")
@@ -135,7 +136,7 @@ async fn wait_for_exit(directory: &Path) -> io::Result<i32> {
     .await
     .map_err(|_| {
         io::Error::other(format!(
-            "filtered Shoes did not exit: {}",
+            "filtered BlazeCore did not exit: {}",
             fs::read_to_string(directory.join("server.log")).unwrap_or_default()
         ))
     })?

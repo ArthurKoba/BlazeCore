@@ -1,7 +1,7 @@
 use std::{io, sync::Arc, time::Duration};
 
+use blazecore_test_support::{port_helper::PortHelper, test_fixture::start_blazecore_server};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use shoes_test_support::{port_helper::PortHelper, test_fixture::start_shoes_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -23,8 +23,8 @@ async fn tls_server_named_and_default_targets_enforce_groups() -> io::Result<()>
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let echo =
-            shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+        let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
+            .await?;
         for group in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
             for default_target in [false, true] {
                 let mut ports = PortHelper::new();
@@ -41,7 +41,7 @@ async fn tls_server_named_and_default_targets_enforce_groups() -> io::Result<()>
                     protocol["tls_targets"] = serde_json::json!({"localhost": target});
                 }
                 let config = serde_json::json!([{"address": format!("0.0.0.0:{port}"), "protocol": protocol}]);
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
                 ports.wait_for_all_ports().await?;
                 for peer_group in [group, "X25519"] {
                     let provider = provider(peer_group);
@@ -122,7 +122,7 @@ async fn tls_client_enforces_groups() -> io::Result<()> {
                             "sni_hostname": "localhost", "key_exchange_groups": [group], "protocol": {"type": "portforward"}}
                     }]}]
                 }]);
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
+                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
                 ports.wait_for_all_ports().await?;
                 let client = async {
                     let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
@@ -186,7 +186,8 @@ async fn tls_client_enforces_groups() -> io::Result<()> {
 async fn hybrid_quic_and_tls_udp_over_tcp() -> Result<(), Box<dyn std::error::Error>> {
     let scenario = async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let echo = shoes_test_support::test_servers::start_udp_echo_server("0.0.0.0", 0).await?;
+        let echo =
+            blazecore_test_support::test_servers::start_udp_echo_server("0.0.0.0", 0).await?;
         for transport in ["tcp", "quic"] {
             for group in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
                 let mut ports = PortHelper::new();
@@ -220,9 +221,9 @@ async fn hybrid_quic_and_tls_udp_over_tcp() -> Result<(), Box<dyn std::error::Er
                     "address": format!("0.0.0.0:{client_port}"), "protocol": {"type": "socks"},
                     "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": [outbound]}]
                 }]);
-                let _shoes = start_shoes_server(&serde_yaml::to_string(&config)?)?;
+                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
                 ports.wait_for_all_ports().await?;
-                let association = shoes_test_support::socks5::Socks5UdpAssociation::connect(
+                let association = blazecore_test_support::socks5::Socks5UdpAssociation::connect(
                     "127.0.0.1",
                     client_port,
                 )

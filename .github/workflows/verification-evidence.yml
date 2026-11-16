@@ -28,6 +28,7 @@ env:
 
 jobs:
   evidence:
+    if: github.repository == 'cfal/shoes'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -58,11 +59,11 @@ jobs:
       env:
         BENCH_PROFILE: release
         BENCH_SELECTOR_BUILD_COMMAND: cargo test --locked --release --lib measurement_bench --no-run --message-format=json
-        BENCH_BUILD_COMMAND: cargo build --locked --release --bin shoes
+        BENCH_BUILD_COMMAND: cargo build --locked --release --bin blazecore
       run: |
         mkdir -p performance-build
         cargo test --locked --release --lib measurement_bench --no-run --message-format=json > performance-build/selector.jsonl
-        cargo build --locked --release --bin shoes 2>&1 | tee performance-build/server.log
+        cargo build --locked --release --bin blazecore 2>&1 | tee performance-build/server.log
         binary=$(node --input-type=module -e '
           import fs from "node:fs";
           const artifacts = fs.readFileSync("performance-build/selector.jsonl", "utf8")
@@ -73,7 +74,7 @@ jobs:
           if (testExecutables.length !== 1) throw Error("expected one selector test executable");
           console.log(testExecutables[0].executable);
         ')
-        node benches/run_advisory.mjs "$binary" "$CARGO_TARGET_DIR/release/shoes" performance-evidence
+        node benches/run_advisory.mjs "$binary" "$CARGO_TARGET_DIR/release/blazecore" performance-evidence
     - name: Retain raw runs, provenance, skipped scopes and reports
       if: always()
       uses: actions/upload-artifact@v7

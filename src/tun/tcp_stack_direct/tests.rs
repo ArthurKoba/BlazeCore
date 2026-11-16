@@ -1,8 +1,51 @@
 use super::super::test_gate::{GateControl, TestGate};
 use super::*;
+use crate::tun::device::unix::{packet_header, write_framed_packet_with, write_packet_with};
+use crate::tun::{
+    TunServerConfig,
+    device::unix::{UnixPacketIo, set_nonblocking},
+};
 use smoltcp::socket::tcp::SocketBuffer as TcpSocketBuffer;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
+
+impl TcpStackDirect {
+    /// Create a new direct TCP stack.
+    ///
+    /// # Arguments
+    /// * `fd` - Raw file descriptor for the TUN device
+    /// * `mtu` - Maximum transmission unit
+    ///
+    /// This spawns a dedicated OS thread for running the smoltcp interface.
+    /// The thread waits for TUN readiness and cross-thread notifications.
+    pub fn new(tun_fd: OwnedFd, mtu: usize) -> Self {
+        Self::with_config(tun_fd, TunServerConfig::new().mtu(mtu as u16)).unwrap()
+    }
+
+    pub fn with_config(tun_fd: OwnedFd, config: TunServerConfig) -> io::Result<Self> {
+        Self::with_offload(tun_fd, config, false, None)
+    }
+
+    pub fn with_offload(
+        tun_fd: OwnedFd,
+        config: TunServerConfig,
+        offload: bool,
+        admission: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> io::Result<Self> {
+        let io = UnixPacketIo::attach(tun_fd, config.mtu, config.packet_information, offload)?;
+        Self::with_device(io, StackConfig::from(&config), admission)
+    }
+}
+
+impl DirectDevice<UnixPacketIo> {
+    fn new(fd: std::os::fd::RawFd, mtu: usize, packet_information: bool) -> Self {
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .unwrap();
+        Self::with_io(UnixPacketIo::new(fd, mtu, packet_information, false), mtu)
+    }
+}
 
 #[test]
 fn dropped_framed_writes_are_not_counted_as_transmitted() {
@@ -71,7 +114,7 @@ fn interface_forwards_ipv4_segmentation_and_keeps_ipv6_mtu() {
             .unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut device = DirectDevice::new(tun.as_raw_fd(), 1500, false);
-        device.offload = true;
+        device.io.offload = true;
         let now = SmolInstant::from_millis(1);
         let mut iface = Interface::new(InterfaceConfig::new(HardwareAddress::Ip), &mut device, now);
         let (src, dst): (SocketAddr, SocketAddr) = if ipv6 {
@@ -143,7 +186,7 @@ fn virtio_framing_is_present_on_udp_and_validated_on_ingress() {
     let (peer, tun) = UnixDatagram::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let mut device = DirectDevice::new(tun.as_raw_fd(), 1500, false);
-    device.offload = true;
+    device.io.offload = true;
     let packet = [0x45, 1, 2, 3];
     device.write_packet(&packet).unwrap();
     let mut frame = [0; 64];
@@ -157,13 +200,18 @@ fn virtio_framing_is_present_on_udp_and_validated_on_ingress() {
     assert!(device.try_recv().is_err());
 }
 
+fn stack_with_test_wake(tun: OwnedFd, wake: Wake, receiver: WakeReceiver) -> TcpStackDirect {
+    let stack_config = StackConfig::from(&TunServerConfig::new());
+    set_nonblocking(tun.as_raw_fd()).unwrap();
+    let device = UnixPacketIo::new(tun, usize::from(stack_config.mtu), false, false);
+    TcpStackDirect::with_device_and_wake(device, stack_config, None, (wake, receiver)).unwrap()
+}
+
 fn stack_at_wait(tun: OwnedFd) -> (TcpStackDirect, GateControl) {
     let (wake, mut receiver) = Wake::new().unwrap();
     let (gate, control) = TestGate::new();
     receiver.before_wait = Some(gate);
-    set_nonblocking(tun.as_raw_fd()).unwrap();
-    let stack =
-        TcpStackDirect::start(tun, TunServerConfig::new(), wake, receiver, false, None).unwrap();
+    let stack = stack_with_test_wake(tun, wake, receiver);
     control.wait();
     (stack, control)
 }
@@ -633,7 +681,7 @@ fn time_wait_cleanup_does_not_depend_on_egress_progress() {
     )]);
     let mut active = HashMap::from([((src_addr, dst_addr), handle)]);
     let ingress = |iface: &mut Interface,
-                   device: &mut DirectDevice,
+                   device: &mut DirectDevice<UnixPacketIo>,
                    sockets: &mut SocketSet<'_>,
                    ack: Option<u32>,
                    fin| {
@@ -1220,7 +1268,7 @@ fn socket_owner_drop_wakes_readers_and_writers() {
 
 #[tokio::test]
 async fn idle_stack_delivers_udp_output_without_inbound_traffic() {
-    use super::super::udp_handler::{UdpHandler, build_udp_packet};
+    use crate::{ip_stack::udp_packet::build_udp_packet, routing::packet_udp::UdpHandler};
     let (peer, tun) = UnixDatagram::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (wake, mut receiver) = Wake::new().unwrap();
@@ -1229,16 +1277,7 @@ async fn idle_stack_delivers_udp_output_without_inbound_traffic() {
     receiver.before_clear = Some(setup_gate);
     receiver.before_wait = Some(wait_gate);
     wake.notify();
-    tun.set_nonblocking(true).unwrap();
-    let mut stack = TcpStackDirect::start(
-        tun.into(),
-        TunServerConfig::new(),
-        wake,
-        receiver,
-        false,
-        None,
-    )
-    .unwrap();
+    let mut stack = stack_with_test_wake(tun.into(), wake, receiver);
     setup.wait();
     let (tx, rx) = mpsc::channel(PACKET_QUEUE_CAPACITY);
     stack.set_udp_response_tx(rx);
@@ -1421,7 +1460,11 @@ fn test_write_packet_eagain() {
     }
 
     // Now write_packet should drop the packet gracefully
-    let result = write_packet(writer_fd, &[1, 2, 3], false);
+    let owned = unsafe { std::os::fd::BorrowedFd::borrow_raw(writer_fd) }
+        .try_clone_to_owned()
+        .unwrap();
+    let device = UnixPacketIo::new(owned, 1500, false, false);
+    let result = device.send_ip(&[1, 2, 3]);
     assert!(
         result.is_ok(),
         "write_packet should return Ok on EAGAIN, got {:?}",

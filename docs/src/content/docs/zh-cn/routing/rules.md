@@ -1,6 +1,6 @@
 ---
 title: "规则系统"
-description: "shoes 规则系统配置。"
+description: "blazecore 规则系统配置。"
 ---
 
 规则决定传入连接的路由方式。
@@ -250,7 +250,7 @@ SRS 版本 1-5 和单盒源版本 1-5 支持目标域、后缀、关键字、正
 
 Mihomo 提供程序使用 `format: mihomo_yaml`（`payload` 字符串列表）、`format: mihomo_text`（每行一个条目、空行和 `#`/`//` 注释被忽略；接受一个前导 UTF-8 BOM）或 `format: mrs`。 YAML/文本需要 `behavior: domain`、`ipcidr` 或 `classical`。 MRS仅支持域/IP；可选配置的行为必须与其标头匹配。 MRS 接受一个 zstd 帧，最多有 8 MiB 窗口。 YAML支持仅包含`payload`的一个映射中的块和流序列；标签、锚点、别名和多个文档都会被拒绝。事件之间的解析器预读限制为 128 KiB，包括注释和空格。
 
-域提供商将裸露的确切名称、`+.example.com`（顶点和所有后代）、`.example.com`（仅后代）和 `*` 区分为一个完整的非空标签。文字标签不区分大小写。经典提供程序接受 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6` 和 `DST-PORT`。条目是替代项，而不是成对的独立列表。 IP 条目可能以 `,no-resolve` 结尾；目标端口接受 `80/443/8000-9000`。其他运算符/选项验证失败。经典关键字和正则表达式不区分大小写，并保留内联正则表达式大小写覆盖。与某些 Mihomo 经典路径不同，shoes 将传入查询名称规范为小写。
+域提供商将裸露的确切名称、`+.example.com`（顶点和所有后代）、`.example.com`（仅后代）和 `*` 区分为一个完整的非空标签。文字标签不区分大小写。经典提供程序接受 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6` 和 `DST-PORT`。条目是替代项，而不是成对的独立列表。 IP 条目可能以 `,no-resolve` 结尾；目标端口接受 `80/443/8000-9000`。其他运算符/选项验证失败。经典关键字和正则表达式不区分大小写，并保留内联正则表达式大小写覆盖。与某些 Mihomo 经典路径不同，blazecore 将传入查询名称规范为小写。
 
 X 射线地理数据使用显式 `format: geosite_dat` 或 `format: geoip_dat`，以及所需的不区分大小写的 `code: CN` 类别选择器。 GeoSite 可以选择接受 `attributes: [ads]`：每个列出的属性必须在域上具有 true 布尔值。与 Xray 的关键存在过滤器不同，假、整数和仅关键属性不满足此过滤器。内联 `@` 选择器和其他选择语法将被拒绝。 GeoIP 支持 `reverse_match` 和单独的 IPv4/IPv6 成员资格。加载器扫描protobuf帧，而不解码未选择的类别体；所选条目拒绝未知字段/枚举和不支持的正则表达式语法。 DAT 与 sing-geoip 版本中的 MMDB `.db` 文件无关。
 

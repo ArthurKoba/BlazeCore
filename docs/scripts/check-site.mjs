@@ -3,8 +3,10 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseHTML } from 'linkedom';
 import { fromMarkdown } from 'mdast-util-from-markdown';
+import { repositoryUrl } from '../metadata.mjs';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
+const siteOrigin = new URL(process.env.BLAZECORE_DOCS_SITE ?? 'https://blazecore.invalid').origin;
 const files = [];
 const stats = new Map();
 function walk(dir) {
@@ -26,7 +28,7 @@ for (const file of files) {
 const errors = [];
 function checkSiteLink(source, href, base) {
   const url = new URL(href, base);
-  if (url.origin !== 'https://shoes-rs.github.io') return;
+  if (url.origin !== siteOrigin) return;
   const route = decodeURIComponent(url.pathname);
   const target = path.join(root, route, route.endsWith('/') ? 'index.html' : '');
   const targetFile = statSyncSafe(target)?.isDirectory() ? path.join(target, 'index.html') : target;
@@ -44,18 +46,18 @@ for (const [file, { document }] of pages) {
     errors.push(`${path.relative(root, file)}: expected ${expectedLang} page language`);
   }
   const version = document.querySelector(`header [aria-label="${chinese ? '文档版本' : 'Documentation version'}"]`);
-  const sourceRef = document.querySelector('meta[name="shoes-source-ref"]')?.getAttribute('content');
+  const sourceRef = document.querySelector('meta[name="blazecore-source-ref"]')?.getAttribute('content');
   if (!version?.hasAttribute('data-pagefind-ignore')) {
     errors.push(`${path.relative(root, file)}: missing header version metadata`);
   }
   if (/^[0-9a-f]{40}$/.test(sourceRef ?? '')) {
-    if (!version?.querySelector(`a[href="https://github.com/cfal/shoes/commit/${sourceRef}"]`)) {
+    if (!version?.querySelector(`a[href="${repositoryUrl}/commit/${sourceRef}"]`)) {
       errors.push(`${path.relative(root, file)}: missing header source link`);
     }
   } else if (version?.querySelector('a')) {
     errors.push(`${path.relative(root, file)}: unexpected source link for unknown revision`);
   }
-  if (!document.querySelector(`header a[href="https://github.com/cfal/shoes"][aria-label="${chinese ? 'GitHub 上的 shoes' : 'shoes on GitHub'}"]`)) {
+  if (!document.querySelector(`header a[href="${repositoryUrl}"][aria-label="${chinese ? 'GitHub 上的 BlazeCore' : 'BlazeCore on GitHub'}"]`)) {
     errors.push(`${path.relative(root, file)}: missing header repository link`);
   }
   const languages = document.querySelector('header starlight-lang-select select');
@@ -67,7 +69,7 @@ for (const [file, { document }] of pages) {
   }
   for (const link of document.querySelectorAll('a[href]')) {
     const href = link.getAttribute('href');
-    if (href) checkSiteLink(path.relative(root, file), href, `https://shoes-rs.github.io/${path.relative(root, file)}`);
+    if (href) checkSiteLink(path.relative(root, file), href, new URL(path.relative(root, file).split(path.sep).join('/'), siteOrigin));
   }
 }
 
@@ -88,7 +90,7 @@ for (const name of ['README.md', 'CHANGELOG.md']) {
   const file = path.join(repositoryRoot, name);
   for (const href of markdownLinks(fromMarkdown(readFileSync(file, 'utf8')))) {
     const url = new URL(href, pathToFileURL(file));
-    if (url.origin === 'https://shoes-rs.github.io') {
+    if (url.origin === siteOrigin) {
       checkSiteLink(name, href, pathToFileURL(file));
     } else if (url.protocol === 'file:' && !statSyncSafe(fileURLToPath(url))) {
       errors.push(`${name}: missing ${href}`);

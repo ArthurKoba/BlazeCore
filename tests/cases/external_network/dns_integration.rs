@@ -12,9 +12,9 @@
 /// - https:// - DNS-over-HTTPS (supports client_chain)
 /// - h3:// - DNS-over-HTTP/3 (direct only, QUIC-based)
 /// - system - Native system resolver
-use shoes_test_support as common;
+use blazecore_test_support as common;
 
-use common::test_fixture::start_shoes_server;
+use common::test_fixture::start_blazecore_server;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -42,10 +42,10 @@ async fn test_dns_through_vless_tcp() -> Result<(), Box<dyn std::error::Error>> 
     // Generate certificates for VLESS TLS
     let (vless_cert, vless_key) = generate_test_cert()?;
 
-    // shoes config with:
+    // blazecore config with:
     // 1. VLESS+TLS server (acts as DNS proxy tunnel)
     // 2. HTTP proxy server with dns_group that routes DNS through VLESS
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # VLESS+TLS server that forwards DNS queries to upstream
 - address: "{}:{}"
@@ -96,9 +96,9 @@ async fn test_dns_through_vless_tcp() -> Result<(), Box<dyn std::error::Error>> 
         http_proxy_port
     );
 
-    // Start shoes server
-    eprintln!("[DEBUG] Starting shoes server with DNS config...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    // Start blazecore server
+    eprintln!("[DEBUG] Starting blazecore server with DNS config...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     // Additional wait for DNS setup
@@ -164,8 +164,8 @@ async fn test_dns_through_vless_dot() -> Result<(), Box<dyn std::error::Error>> 
 
     let (vless_cert, vless_key) = generate_test_cert()?;
 
-    // shoes config with DoT (DNS-over-TLS) through VLESS
-    let shoes_config = format!(
+    // blazecore config with DoT (DNS-over-TLS) through VLESS
+    let blazecore_config = format!(
         r#"
 # VLESS+TLS server
 - address: "{}:{}"
@@ -217,9 +217,9 @@ async fn test_dns_through_vless_dot() -> Result<(), Box<dyn std::error::Error>> 
         http_proxy_port
     );
 
-    // Start shoes server
-    eprintln!("[DEBUG] Starting shoes server with DoT DNS config...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    // Start blazecore server
+    eprintln!("[DEBUG] Starting blazecore server with DoT DNS config...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(500)).await;
@@ -278,7 +278,7 @@ async fn test_dns_h3_direct() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using H3 (DNS-over-HTTP/3) - direct only, no proxy support
 # H3 requires proper hostname for SNI, so use bootstrap to resolve dns.google
@@ -297,8 +297,8 @@ async fn test_dns_h3_direct() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with H3 DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with H3 DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(500)).await;
@@ -350,7 +350,7 @@ async fn test_dns_h3_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using H3 to Cloudflare with GREASE disabled
 - dns_group: h3-cloudflare
@@ -368,8 +368,8 @@ async fn test_dns_h3_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with Cloudflare H3 DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with Cloudflare H3 DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(500)).await;
@@ -431,8 +431,8 @@ async fn test_dns_through_vless_doh() -> Result<(), Box<dyn std::error::Error>> 
 
     let (vless_cert, vless_key) = generate_test_cert()?;
 
-    // shoes config with DoH through VLESS
-    let shoes_config = format!(
+    // blazecore config with DoH through VLESS
+    let blazecore_config = format!(
         r#"
 # VLESS+TLS server
 - address: "{}:{}"
@@ -483,8 +483,8 @@ async fn test_dns_through_vless_doh() -> Result<(), Box<dyn std::error::Error>> 
         http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with DoH DNS config...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with DoH DNS config...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(500)).await;
@@ -543,8 +543,8 @@ async fn test_dns_through_vless_multiple_servers() -> Result<(), Box<dyn std::er
 
     let (vless_cert, vless_key) = generate_test_cert()?;
 
-    // shoes config with multiple DNS servers through VLESS
-    let shoes_config = format!(
+    // blazecore config with multiple DNS servers through VLESS
+    let blazecore_config = format!(
         r#"
 # VLESS+TLS server
 - address: "{}:{}"
@@ -597,8 +597,8 @@ async fn test_dns_through_vless_multiple_servers() -> Result<(), Box<dyn std::er
         http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with multiple DNS servers...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with multiple DNS servers...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(500)).await;
@@ -651,7 +651,7 @@ async fn test_dns_udp_direct() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using UDP (direct, no proxy)
 # Use ipv4_only to avoid test flakiness when IPv6 is unreachable
@@ -670,8 +670,8 @@ async fn test_dns_udp_direct() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with UDP DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with UDP DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -719,7 +719,7 @@ async fn test_dns_tcp_direct() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using TCP (direct, no proxy)
 - dns_group: tcp-dns
@@ -736,8 +736,8 @@ async fn test_dns_tcp_direct() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with TCP DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with TCP DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -774,7 +774,7 @@ async fn test_dns_dot_direct() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using DoT (direct, no proxy)
 - dns_group: dot-dns
@@ -792,8 +792,8 @@ async fn test_dns_dot_direct() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with DoT DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with DoT DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -830,7 +830,7 @@ async fn test_dns_doh_direct() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using DoH (direct, no proxy)
 - dns_group: doh-dns
@@ -847,8 +847,8 @@ async fn test_dns_doh_direct() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with DoH DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with DoH DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -885,7 +885,7 @@ async fn test_dns_system_resolver() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using system resolver
 - dns_group: system-dns
@@ -902,8 +902,8 @@ async fn test_dns_system_resolver() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with system DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with system DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -941,7 +941,7 @@ async fn test_dns_mixed_protocols() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group with multiple protocols
 # Use ipv4_only to avoid test flakiness when IPv6 is unreachable
@@ -965,8 +965,8 @@ async fn test_dns_mixed_protocols() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with mixed DNS protocols...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with mixed DNS protocols...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -1013,7 +1013,7 @@ async fn test_dns_with_bootstrap() -> Result<(), Box<dyn std::error::Error>> {
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using DoT with hostname, bootstrapped by Cloudflare
 - dns_group: bootstrapped-dns
@@ -1031,8 +1031,8 @@ async fn test_dns_with_bootstrap() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with bootstrapped DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with bootstrapped DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -1074,7 +1074,7 @@ async fn test_dns_doh_with_bootstrap() -> Result<(), Box<dyn std::error::Error>>
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group using DoH with hostname, bootstrapped by Google DNS
 - dns_group: bootstrapped-doh
@@ -1092,8 +1092,8 @@ async fn test_dns_doh_with_bootstrap() -> Result<(), Box<dyn std::error::Error>>
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with bootstrapped DoH...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with bootstrapped DoH...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -1141,7 +1141,7 @@ async fn test_dns_two_hop_chain() -> Result<(), Box<dyn std::error::Error>> {
     let (vless_cert, vless_key) = generate_test_cert()?;
 
     // Config with 2-hop chain: SOCKS5 -> VLESS+TLS
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # Hop 1: SOCKS5 server (entry point)
 - address: "{}:{}"
@@ -1209,8 +1209,8 @@ async fn test_dns_two_hop_chain() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with 2-hop DNS chain...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with 2-hop DNS chain...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(500)).await;
@@ -1264,7 +1264,7 @@ async fn test_dns_timeout_with_fallback() -> Result<(), Box<dyn std::error::Erro
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group with blackhole primary and real fallback.
 # timeout_secs=2 and attempts=1 limits the blackhole delay.
@@ -1289,8 +1289,8 @@ async fn test_dns_timeout_with_fallback() -> Result<(), Box<dyn std::error::Erro
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with timeout test DNS...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with timeout test DNS...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
@@ -1338,7 +1338,7 @@ async fn test_dns_custom_attempts_and_connect_timeout() -> Result<(), Box<dyn st
     let mut port_helper = common::port_helper::PortHelper::new();
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
 
-    let shoes_config = format!(
+    let blazecore_config = format!(
         r#"
 # DNS group with explicit attempts and connect_timeout_secs
 - dns_group: tuned-dns
@@ -1359,8 +1359,8 @@ async fn test_dns_custom_attempts_and_connect_timeout() -> Result<(), Box<dyn st
         http_proxy_ip, http_proxy_port
     );
 
-    eprintln!("[DEBUG] Starting shoes server with tuned DNS config...");
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
+    eprintln!("[DEBUG] Starting blazecore server with tuned DNS config...");
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
     port_helper.wait_for_all_ports().await?;
 
     sleep(Duration::from_millis(300)).await;
