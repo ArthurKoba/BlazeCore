@@ -281,7 +281,7 @@ impl XhttpServer {
         )?
         .into();
         let state = Arc::new(State {
-            path: Path::new(&config.path)?,
+            path: Path::new(&config.path, config.metadata().uses_path())?,
             inner,
             resolver: resolver.clone(),
             memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),

@@ -31,6 +31,104 @@ pub enum XhttpVersion {
     H3,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum XhttpPlacement {
+    #[default]
+    #[serde(alias = "")]
+    Path,
+    Query,
+    Header,
+    Cookie,
+}
+
+impl XhttpPlacement {
+    fn is_path(&self) -> bool {
+        *self == Self::Path
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct XhttpMetaField<'a> {
+    pub placement: XhttpPlacement,
+    pub key: &'a str,
+}
+
+impl XhttpMetaField<'_> {
+    fn validate(self) -> io::Result<()> {
+        if self.placement.is_path() {
+            return Ok(());
+        }
+        if self.placement == XhttpPlacement::Query {
+            if self.key.chars().any(char::is_control) {
+                return Err(invalid("invalid XHTTP metadata query key"));
+            }
+            return Ok(());
+        }
+        let name = http::HeaderName::try_from(self.key)
+            .map_err(|_| invalid("invalid XHTTP metadata header or cookie key"))?;
+        if self.placement == XhttpPlacement::Header
+            && (conflicts_with_framing(&name)
+                || name == http::header::COOKIE
+                || name == http::header::CONTENT_TYPE)
+        {
+            return Err(invalid(
+                "XHTTP metadata header conflicts with transport framing",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct XhttpMetadata<'a> {
+    pub session: XhttpMetaField<'a>,
+    pub sequence: XhttpMetaField<'a>,
+}
+
+impl<'a> XhttpMetadata<'a> {
+    fn new(
+        session_placement: XhttpPlacement,
+        session_key: Option<&'a str>,
+        seq_placement: XhttpPlacement,
+        seq_key: Option<&'a str>,
+    ) -> Self {
+        let field = |placement, key: Option<&'a str>, header, name| XhttpMetaField {
+            placement,
+            key: key
+                .filter(|key| !key.is_empty())
+                .unwrap_or(match placement {
+                    XhttpPlacement::Header => header,
+                    _ => name,
+                }),
+        };
+        Self {
+            session: field(session_placement, session_key, "X-Session", "x_session"),
+            sequence: field(seq_placement, seq_key, "X-Seq", "x_seq"),
+        }
+    }
+
+    pub fn uses_path(self) -> bool {
+        self.session.placement.is_path() || self.sequence.placement.is_path()
+    }
+
+    fn validate(self) -> io::Result<()> {
+        self.session.validate()?;
+        self.sequence.validate()?;
+        let same_key = match self.session.placement {
+            XhttpPlacement::Path => false,
+            XhttpPlacement::Header => self.session.key.eq_ignore_ascii_case(self.sequence.key),
+            _ => self.session.key == self.sequence.key,
+        };
+        if self.session.placement == self.sequence.placement && same_key {
+            return Err(invalid(
+                "XHTTP session and sequence metadata keys must differ",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum XhttpRange {
@@ -79,8 +177,13 @@ pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn validate_path_and_host(path: &str, host: Option<&str>) -> io::Result<()> {
-    crate::xhttp::wire::Path::new(path)?;
+fn validate_path_and_host(
+    path: &str,
+    host: Option<&str>,
+    metadata: XhttpMetadata<'_>,
+) -> io::Result<()> {
+    metadata.validate()?;
+    crate::xhttp::wire::Path::new(path, metadata.uses_path())?;
     if let Some(host) = host.filter(|host| !host.is_empty()) {
         host.parse::<http::uri::Authority>()
             .map_err(io::Error::other)?;
@@ -310,6 +413,28 @@ pub struct XhttpClientRecord<P> {
     pub mode: XhttpMode,
     #[serde(default)]
     pub http_version: XhttpVersion,
+    #[serde(
+        default,
+        alias = "sessionIDPlacement",
+        alias = "sessionPlacement",
+        skip_serializing_if = "XhttpPlacement::is_path"
+    )]
+    pub session_id_placement: XhttpPlacement,
+    #[serde(
+        default,
+        alias = "sessionIDKey",
+        alias = "sessionKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id_key: Option<String>,
+    #[serde(
+        default,
+        alias = "seqPlacement",
+        skip_serializing_if = "XhttpPlacement::is_path"
+    )]
+    pub seq_placement: XhttpPlacement,
+    #[serde(default, alias = "seqKey", skip_serializing_if = "Option::is_none")]
+    pub seq_key: Option<String>,
     #[serde(default)]
     pub x_padding_bytes: XhttpRange,
     #[serde(default)]
@@ -342,8 +467,17 @@ fn default_packet_pipeline_depth() -> usize {
 }
 
 impl<P> XhttpClientRecord<P> {
+    pub(crate) fn metadata(&self) -> XhttpMetadata<'_> {
+        XhttpMetadata::new(
+            self.session_id_placement,
+            self.session_id_key.as_deref(),
+            self.seq_placement,
+            self.seq_key.as_deref(),
+        )
+    }
+
     fn validate_settings(&self, inner_direct: bool) -> io::Result<()> {
-        validate_path_and_host(&self.path, self.host.as_deref())?;
+        validate_path_and_host(&self.path, self.host.as_deref(), self.metadata())?;
         self.limits.validate()?;
         if self.download_idle_timeout_secs == 0 {
             return Err(invalid("XHTTP download idle timeout must be positive"));
@@ -390,6 +524,28 @@ pub struct XhttpServerRecord<P> {
     pub mode: XhttpMode,
     #[serde(default)]
     pub http_version: XhttpVersion,
+    #[serde(
+        default,
+        alias = "sessionIDPlacement",
+        alias = "sessionPlacement",
+        skip_serializing_if = "XhttpPlacement::is_path"
+    )]
+    pub session_id_placement: XhttpPlacement,
+    #[serde(
+        default,
+        alias = "sessionIDKey",
+        alias = "sessionKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id_key: Option<String>,
+    #[serde(
+        default,
+        alias = "seqPlacement",
+        skip_serializing_if = "XhttpPlacement::is_path"
+    )]
+    pub seq_placement: XhttpPlacement,
+    #[serde(default, alias = "seqKey", skip_serializing_if = "Option::is_none")]
+    pub seq_key: Option<String>,
     #[serde(default)]
     pub x_padding_bytes: XhttpRange,
     #[serde(default)]
@@ -410,8 +566,17 @@ pub struct XhttpServerRecord<P> {
 pub type XhttpServerConfig = XhttpServerRecord<ServerProxyConfig>;
 
 impl<P> XhttpServerRecord<P> {
+    pub(crate) fn metadata(&self) -> XhttpMetadata<'_> {
+        XhttpMetadata::new(
+            self.session_id_placement,
+            self.session_id_key.as_deref(),
+            self.seq_placement,
+            self.seq_key.as_deref(),
+        )
+    }
+
     fn validate_settings(&self, nested_xhttp: bool) -> io::Result<()> {
-        validate_path_and_host(&self.path, self.host.as_deref())?;
+        validate_path_and_host(&self.path, self.host.as_deref(), self.metadata())?;
         validate_header_names("matching_headers", self.matching_headers.keys())?;
         validate_header_values(
             "matching_headers",
@@ -1000,6 +1165,30 @@ mod tests {
                 assert_eq!(limits.h2_client_windows().1, window as u32);
                 assert!(limits.h2_client_windows().0 <= window as u32);
             }
+        }
+    }
+
+    #[test]
+    fn xhttp_metadata_rejects_conflicting_or_invalid_keys() {
+        use serde_json::json;
+        for fields in [
+            json!({"seq_placement":"header", "seq_key":"bad header"}),
+            json!({"seq_placement":"header", "seq_key":"content-length"}),
+            json!({"seq_placement":"cookie", "seq_key":"x=seq"}),
+            json!({
+                "sessionIDPlacement":"header","sessionIDKey":"X-Meta",
+                "seqPlacement":"header","seqKey":"x-meta"
+            }),
+        ] {
+            let mut settings = json!({"protocol":{"type":"socks"}});
+            settings
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let client: XhttpClientConfig = serde_json::from_value(settings.clone()).unwrap();
+            let server: XhttpServerConfig = serde_json::from_value(settings).unwrap();
+            assert!(client.validate().is_err());
+            assert!(server.validate().is_err());
         }
     }
 

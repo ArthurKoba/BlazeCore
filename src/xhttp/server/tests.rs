@@ -42,7 +42,7 @@ fn service_with_limits(limits: XhttpLimits) -> Arc<State> {
     }))
     .unwrap();
     Arc::new(State {
-        path: Path::new(&config.path).unwrap(),
+        path: Path::new(&config.path, config.metadata().uses_path()).unwrap(),
         inner: Arc::new(Echo),
         resolver: Arc::new(crate::resolver::NativeResolver::new()),
         memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),

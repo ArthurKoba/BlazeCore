@@ -42,6 +42,48 @@ async fn exchange(
     Ok(stream)
 }
 
+#[tokio::test]
+async fn xray_xhttp_sequence_metadata_in_both_directions() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let mut fixture = Fixture::new(Peer::Xray).await?;
+    let placements = ["path", "query", "header", "cookie"];
+    let h2 = placements.into_iter().flat_map(|session| {
+        placements
+            .into_iter()
+            .map(move |sequence| ("h2", session, sequence))
+    });
+    let other_carriers = [("h1", "path", "header"), ("h3", "cookie", "query")];
+    for (version, session, sequence) in h2.chain(other_carriers) {
+        fixture.metadata = json!({
+            "sessionIDPlacement": session,
+            "sessionIDKey": "blaze-session",
+            "seqPlacement": sequence,
+            "seqKey": "blaze-seq"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        for blazecore_client in [true, false] {
+            let case = format!(
+                "{version} session={session} seq={sequence} blazecore_client={blazecore_client}"
+            );
+            eprintln!("XHTTP {case}");
+            let pair = fixture
+                .start(Peer::Xray, blazecore_client, "vless", version, "packet-up")
+                .await
+                .map_err(|error| format!("{case}: {error}"))?;
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                exchange(pair.socks, echo.local_addr(), 0),
+            )
+            .await
+            .map_err(|error| format!("{case}: {error}"))?
+            .map_err(|error| format!("{case}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 async fn matrix_peer(
     peer: Peer,
     blazecore_client: bool,

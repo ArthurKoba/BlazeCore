@@ -17,6 +17,14 @@ description: "XHTTP 客户端和服务器配置、模式、限制和互操作性
 
 将 `type: xhttp` 放置在客户端跃点的 `protocol` 中。 `protocol` 是必需的内部客户端协议。使用客户端 `headers` 匹配服务器的 `path`、`host` 和任何所需的 `matching_headers` 值。默认值为 `mode: auto`、`http_version: auto`、`download_idle_timeout_secs: 900` 和 `packet_pipeline_depth: 30`。客户端`pool`默认3个H2/H3连接，最多64个H1连接，60秒空闲超时。
 
+## 会话 ID 和数据包序号的位置
+
+两端使用相同的 `session_id_placement` 和 `seq_placement`。两项都支持 `path`、`query`、`header` 或 `cookie`，默认值为 `path`。只有 packet-up 上传请求携带序号。
+
+使用 `session_id_key` 和 `seq_key` 自定义字段名。标头默认使用 `X-Session` 和 `X-Seq`，查询参数和 Cookie 默认使用 `x_session` 和 `x_seq`。路径段不使用字段名。两项均放在路径之外时，使用配置的路径，不会添加斜杠。
+
+BlazeCore 也接受 Xray 字段名 `sessionIDPlacement`、`sessionIDKey`、`seqPlacement` 和 `seqKey`。如果 Xray 对等端使用 `extra`，请将这些字段放在其中。
+
 ## 模式与传输
 
 - `http_version: auto`：H1为明文TCP，H2为TLS/REALITY，H3为QUIC。 `http/1.1` 的显式 TLS ALPN 选择 H1。显式明文H2使用h2c先验知识，而不是HTTP升级。

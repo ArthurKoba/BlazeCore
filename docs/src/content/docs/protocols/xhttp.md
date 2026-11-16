@@ -26,6 +26,21 @@ inner client protocol. Match the server's `path`, `host`, and any required
 `packet_pipeline_depth: 30`. The client `pool` defaults to three H2/H3
 connections, at most 64 H1 connections, and a 60-second idle timeout.
 
+## Session and packet sequence placement
+
+Set the same `session_id_placement` and `seq_placement` on both peers.
+Each accepts `path`, `query`, `header`, or `cookie` and defaults to `path`.
+The sequence number is sent only on packet-up uploads.
+
+Use `session_id_key` and `seq_key` to override the field names. Headers
+default to `X-Session` and `X-Seq`. Query parameters and cookies default
+to `x_session` and `x_seq`. Path segments use no keys. When both placements
+are outside the path, the configured path is used without adding a slash.
+
+BlazeCore also accepts the Xray field names `sessionIDPlacement`,
+`sessionIDKey`, `seqPlacement`, and `seqKey`. If the Xray peer uses
+`extra`, put these fields inside it.
+
 ## Modes and transport
 
 - `http_version: auto`: H1 for plaintext TCP, H2 for TLS/REALITY, H3 for QUIC.

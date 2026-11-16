@@ -114,6 +114,7 @@ pub struct Fixture {
     pub server_packet_timeout_secs: Option<u64>,
     pub h2_window_bytes: Option<usize>,
     pub matching_headers: Option<Value>,
+    pub metadata: serde_json::Map<String, Value>,
     pub pressure: bool,
     cert: PathBuf,
     key: PathBuf,
@@ -269,6 +270,7 @@ impl Fixture {
             server_packet_timeout_secs: None,
             h2_window_bytes: None,
             matching_headers: None,
+            metadata: serde_json::Map::new(),
             pressure: false,
             cert,
             key,
@@ -384,9 +386,10 @@ impl Fixture {
         } else {
             json!({"type":"trojan","password":"xhttp-test-password"})
         };
-        let xhttp = json!({"type":"xhttp","path":path,"host":"front.test:8443",
+        let mut xhttp = json!({"type":"xhttp","path":path,"host":"front.test:8443",
             "http_version":xhttp_version,"mode":mode,"sc_max_each_post_bytes":self.post_bytes,
             "protocol":inner});
+        xhttp.as_object_mut().unwrap().extend(self.metadata.clone());
         let mut blazecore_endpoint =
             self.blazecore_endpoint(blazecore_client, remote, version, xhttp.clone());
         // Pacing is a client-only setting.
@@ -435,6 +438,10 @@ impl Fixture {
                 "certificates":[{"certificateFile":self.cert,"keyFile":self.key}]
             }
         });
+        stream["xhttpSettings"]["extra"]
+            .as_object_mut()
+            .unwrap()
+            .extend(self.metadata.clone());
         if !blazecore_client {
             stream["tlsSettings"]["pinnedPeerCertSha256"] = json!(self.pin);
         }

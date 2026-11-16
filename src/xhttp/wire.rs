@@ -6,6 +6,8 @@ use subtle::ConstantTimeEq;
 
 use crate::config::xhttp::{ResolvedXhttpClientConfig, ResolvedXhttpServerConfig, XhttpMode};
 
+mod metadata;
+
 const PATH_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -28,34 +30,39 @@ pub struct Path {
 }
 
 impl Path {
-    pub fn new(value: &str) -> io::Result<Self> {
+    pub fn new(value: &str, use_path_metadata: bool) -> io::Result<Self> {
         let (path, query) = value.split_once('?').unwrap_or((value, ""));
         let mut base = path.to_owned();
         if !base.starts_with('/') {
             base.insert(0, '/');
         }
-        if !base.ends_with('/') {
+        if use_path_metadata && !base.ends_with('/') {
             base.push('/');
         }
         let path = Self {
             base,
             query: query.into(),
         };
-        let _: http::uri::PathAndQuery =
-            path.request("", None).parse().map_err(io::Error::other)?;
+        let _: http::uri::PathAndQuery = path
+            .request("", None, &path.query)
+            .parse()
+            .map_err(io::Error::other)?;
         Ok(path)
     }
-    pub fn request(&self, session: &str, sequence: Option<u64>) -> String {
+    fn request(&self, session: &str, sequence: Option<&str>, query: &str) -> String {
         let mut path = format!(
             "{}{session}",
             percent_encoding::utf8_percent_encode(&self.base, PATH_ESCAPE)
         );
         if let Some(sequence) = sequence {
-            path.push_str(&format!("/{sequence}"));
+            if !path.ends_with('/') {
+                path.push('/');
+            }
+            path.push_str(sequence);
         }
-        if !self.query.is_empty() {
+        if !query.is_empty() {
             path.push('?');
-            path.push_str(&self.query);
+            path.push_str(query);
         }
         path
     }
@@ -75,7 +82,9 @@ pub fn request(
     upload: bool,
 ) -> io::Result<Request<()>> {
     let scheme = if secure { "https" } else { "http" };
-    let uri = format!("{scheme}://{authority}{}", path.request(session, sequence));
+    let sequence_text = sequence.map(|sequence| sequence.to_string());
+    let metadata = metadata::Outgoing::new(config.metadata(), session, sequence_text.as_deref());
+    let uri = format!("{scheme}://{authority}{}", metadata.target(path));
     let mut request = Request::builder()
         .method(if upload { Method::POST } else { Method::GET })
         .uri(uri);
@@ -90,6 +99,7 @@ pub fn request(
         format!("{scheme}://{authority}{base}?x_padding={padding}"),
     );
     let mut request = request.body(()).map_err(io::Error::other)?;
+    metadata.apply_headers(request.headers_mut())?;
     if upload && sequence.is_none() && !config.no_grpc_header {
         request.headers_mut().insert(
             http::header::CONTENT_TYPE,
@@ -150,9 +160,13 @@ pub fn classify(
     let decoded_path = percent_encoding::percent_decode_str(request.uri().path())
         .decode_utf8()
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let suffix = decoded_path
-        .strip_prefix(&path.base)
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let metadata = config.metadata();
+    let suffix = if metadata.uses_path() {
+        decoded_path.strip_prefix(&path.base)
+    } else {
+        (decoded_path == path.base).then_some("")
+    }
+    .ok_or(StatusCode::NOT_FOUND)?;
     if request
         .headers()
         .iter()
@@ -182,8 +196,17 @@ pub fn classify(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut segments = suffix.split('/');
-    let session = segments.next().unwrap_or("");
-    let sequence = segments.next().unwrap_or("");
+    let session = metadata::read(metadata.session, request, &mut segments)?;
+    let sequence = metadata::read(metadata.sequence, request, &mut segments)?;
+    classify_metadata(config.mode, request.method(), &session, &sequence)
+}
+
+fn classify_metadata(
+    mode: XhttpMode,
+    method: &Method,
+    session: &str,
+    sequence: &str,
+) -> Result<Kind, StatusCode> {
     if session.len() > 256
         || session
             .bytes()
@@ -191,10 +214,10 @@ pub fn classify(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mode = config.mode;
     let auto = mode == XhttpMode::Auto;
     if session.is_empty() {
-        if request.method() != Method::POST
+        if !sequence.is_empty()
+            || method != Method::POST
             || !(auto || matches!(mode, XhttpMode::StreamOne | XhttpMode::StreamUp))
         {
             return Err(StatusCode::BAD_REQUEST);
@@ -205,7 +228,7 @@ pub fn classify(
         if !(auto || mode == XhttpMode::PacketUp) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        if !matches!(*request.method(), Method::POST | Method::GET) {
+        if !matches!(*method, Method::POST | Method::GET) {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
         if !sequence.bytes().all(|c| c.is_ascii_digit()) {
@@ -216,10 +239,10 @@ pub fn classify(
             sequence.parse().map_err(|_| StatusCode::BAD_REQUEST)?,
         ));
     }
-    if request.method() == Method::GET && mode != XhttpMode::StreamOne {
+    if method == Method::GET && mode != XhttpMode::StreamOne {
         return Ok(Kind::Download(session.into()));
     }
-    if request.method() == Method::POST && (auto || mode == XhttpMode::StreamUp) {
+    if method == Method::POST && (auto || mode == XhttpMode::StreamUp) {
         return Ok(Kind::Upload(session.into()));
     }
     Err(StatusCode::BAD_REQUEST)
@@ -274,7 +297,7 @@ mod tests {
                 "path": "/t", "host": "front.test", "protocol": {"type": "socks"}
             }))
             .unwrap();
-        let path = Path::new(&config.path).unwrap();
+        let path = Path::new(&config.path, true).unwrap();
         for (uri, matched) in [
             ("/wrong", false),
             ("/t", false),
@@ -377,7 +400,7 @@ mod tests {
             }))
             .unwrap();
         server.validate().unwrap();
-        let path = Path::new(&server.path).unwrap();
+        let path = Path::new(&server.path, true).unwrap();
         for padding in [100, 20000] {
             let client: ResolvedXhttpClientConfig =
                 crate::config::test_support::from_json(serde_json::json!({
@@ -405,7 +428,7 @@ mod tests {
     #[test]
     fn default_wire_classification_and_rejections() {
         let config: ResolvedXhttpServerConfig = crate::config::test_support::from_json(serde_json::json!({"path":"/a%2Fb?q=x", "host":"front.test", "protocol":{"type":"socks"}})).unwrap();
-        let path = Path::new(&config.path).unwrap();
+        let path = Path::new(&config.path, true).unwrap();
         let make = |method: &str, suffix: &str, padding: usize| {
             Request::builder()
                 .method(method)
@@ -465,10 +488,92 @@ mod tests {
     #[test]
     fn path_query_and_escaping_preserved() {
         assert_eq!(
-            Path::new("a%2Fb?q=a%2Bb")
+            Path::new("a%2Fb?q=a%2Bb", true)
                 .unwrap()
-                .request("session", Some(12)),
+                .request("session", Some("12"), "q=a%2Bb"),
             "/a%252Fb/session/12?q=a%2Bb"
+        );
+    }
+
+    #[test]
+    fn sequence_metadata_round_trips_in_every_placement_pair() {
+        use crate::config::test_support::from_json;
+        use serde_json::json;
+
+        let placements = ["path", "query", "header", "cookie"];
+        for session_placement in placements {
+            for sequence_placement in placements {
+                let config = json!({
+                    "path": "/upload.json?existing=a%2Bb",
+                    "sessionIDPlacement": session_placement,
+                    "seqPlacement": sequence_placement,
+                    "protocol": {"type": "socks"}
+                });
+                let client: ResolvedXhttpClientConfig = from_json(config.clone()).unwrap();
+                let server: ResolvedXhttpServerConfig = from_json(config).unwrap();
+                client.validate().unwrap();
+                server.validate().unwrap();
+                let path = Path::new(&client.path, client.metadata().uses_path()).unwrap();
+                for (sequence, upload, expected) in [
+                    (None, false, Kind::Download("abc".into())),
+                    (None, true, Kind::Upload("abc".into())),
+                    (Some(0), true, Kind::Packet("abc".into(), 0)),
+                    (Some(u64::MAX), true, Kind::Packet("abc".into(), u64::MAX)),
+                ] {
+                    let request =
+                        request(&client, &path, "localhost", true, "abc", sequence, upload)
+                            .unwrap();
+                    assert_eq!(classify(&server, &path, &request), Ok(expected));
+                    assert!(request.uri().query().unwrap().contains("existing=a%2Bb"));
+                    if session_placement == "path" || sequence_placement == "path" {
+                        assert!(request.uri().path().starts_with("/upload.json/"));
+                    } else {
+                        assert_eq!(request.uri().path(), "/upload.json");
+                    }
+                }
+                let request = request(&client, &path, "localhost", true, "", None, true).unwrap();
+                assert_eq!(classify(&server, &path, &request), Ok(Kind::One));
+            }
+        }
+    }
+
+    #[test]
+    fn sequence_metadata_uses_configured_keys_and_rejects_invalid_sequence() {
+        use crate::config::test_support::from_json;
+        use serde_json::json;
+
+        let config = json!({
+            "path": "/upload?keep=yes",
+            "session_id_placement": "cookie",
+            "session_id_key": "test_session",
+            "seq_placement": "header",
+            "seq_key": "X-Test-Sequence",
+            "protocol": {"type": "socks"}
+        });
+        let client: ResolvedXhttpClientConfig = from_json(config.clone()).unwrap();
+        let server: ResolvedXhttpServerConfig = from_json(config).unwrap();
+        let path = Path::new(&client.path, client.metadata().uses_path()).unwrap();
+        let mut request =
+            request(&client, &path, "localhost", false, "abc", Some(42), true).unwrap();
+        assert_eq!(request.headers()["cookie"], "test_session=abc");
+        assert_eq!(request.headers()["x-test-sequence"], "42");
+        assert_eq!(request.uri().path_and_query().unwrap(), "/upload?keep=yes");
+        for invalid in ["+42", "-1", "18446744073709551616", "1,2"] {
+            request
+                .headers_mut()
+                .insert("x-test-sequence", invalid.parse().unwrap());
+            assert_eq!(
+                classify(&server, &path, &request),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+        request
+            .headers_mut()
+            .insert("x-test-sequence", "42".parse().unwrap());
+        request.headers_mut().remove("cookie");
+        assert_eq!(
+            classify(&server, &path, &request),
+            Err(StatusCode::BAD_REQUEST)
         );
     }
     #[test]
@@ -486,7 +591,7 @@ mod tests {
                 "protocol": {"type": "socks"}
             }))
             .unwrap();
-        let path = Path::new(&client.path).unwrap();
+        let path = Path::new(&client.path, true).unwrap();
         let mut request = request(&client, &path, "front.test", true, "id", None, false).unwrap();
         assert_eq!(request.uri().query(), Some("q=a%2Bb&x_padding=short"));
         assert_eq!(
@@ -515,7 +620,7 @@ mod tests {
                 "protocol":{"type":"socks"}
             }))
             .unwrap();
-        let path = Path::new("").unwrap();
+        let path = Path::new("", true).unwrap();
         for disabled in [false, true] {
             config.no_grpc_header = disabled;
             let request =

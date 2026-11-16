@@ -160,7 +160,7 @@ impl Client {
         mode: XhttpMode,
         security: Security,
     ) -> io::Result<Self> {
-        let path = Path::new(&config.path)?;
+        let path = Path::new(&config.path, config.metadata().uses_path())?;
         Ok(Self {
             memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),
             admission: Arc::new(Budget::new(config.limits.max_sessions)),
