@@ -86,7 +86,7 @@ mod fallback_tests {
 
     #[tokio::test]
     async fn large_get_is_chunked_and_head_has_no_body() {
-        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let file = std::fs::File::create(dir.path().join("large.bin")).unwrap();
         file.set_len(64 * 1024 * 1024).unwrap();
         let root = Some(dir.path().to_path_buf());

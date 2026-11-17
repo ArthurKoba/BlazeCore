@@ -75,8 +75,13 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
             eprintln!(
                 "testing {version} {mode}, peer limit {peer_limit}, local limit {local_limit}"
             );
-            let reserved = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-            let port = reserved.local_addr().unwrap().port();
+            let (port, reserved_tcp, reserved_udp) = if version == "h3" {
+                let reserved = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                (reserved.local_addr().unwrap().port(), None, Some(reserved))
+            } else {
+                let reserved = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+                (reserved.local_addr().unwrap().port(), Some(reserved), None)
+            };
             let address = format!("127.0.0.1:{port}");
             let server_protocol = json!({"type":"xhttp", "path":"/tunnel", "http_version":version,
                 "matching_headers":{"X-Tunnel-Key":"test-secret"},
@@ -106,7 +111,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                 .into_iter()
                 .next()
                 .unwrap();
-            drop(reserved);
+            drop((reserved_tcp, reserved_udp));
             let handles = crate::tcp::tcp_server::start_servers(server, resolver.clone())
                 .await
                 .unwrap();

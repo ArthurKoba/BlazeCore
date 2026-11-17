@@ -63,23 +63,36 @@ impl PortReservation {
     fn new() -> io::Result<Self> {
         static USED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
             std::sync::LazyLock::new(Default::default);
-        loop {
+        for _ in 0..128 {
             let tcp = TcpListener::bind("0.0.0.0:0")?;
             let port = tcp.local_addr()?.port();
             let udp = match UdpSocket::bind(("0.0.0.0", port)) {
                 Ok(udp) => udp,
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(error) if udp_port_unavailable(&error) => continue,
                 Err(error) => return Err(error),
             };
             if USED.lock().unwrap().insert(port) {
                 return Ok(Self { tcp, _udp: udp });
             }
         }
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "could not reserve a shared TCP and UDP port after 128 attempts",
+        ))
     }
 
     fn port(&self) -> u16 {
         self.tcp.local_addr().unwrap().port()
     }
+}
+
+fn udp_port_unavailable(error: &io::Error) -> bool {
+    // Windows can assign a TCP port that falls in a UDP-only excluded range.
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEACCES) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::AddrInUse
 }
 
 async fn wait_blazecore_ready(process: &mut ProcessGuard, port: u16) -> io::Result<()> {
