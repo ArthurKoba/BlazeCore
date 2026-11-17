@@ -4,7 +4,7 @@ Build, локальный runtime, data path и продуктовый VPN-сц�
 
 | Профиль | Target / база | Проверено в текущем bootstrap | Следующая platform приёмка |
 | --- | --- | --- | --- |
-| Windows amd64 | x86_64-pc-windows-msvc | Rust 1.99.1; all-targets/all-features Clippy/typecheck с точным upstream lint baseline; native DEBUG executable/DLL/static library build PASS; 2291 library tests passed, 3 failed, 8 ignored | Три upstream test blockers; последующие integration/doc targets не выполнены; CLI/data path/lifecycle и TUN/system proxy/DNS отдельно |
+| Windows amd64 | x86_64-pc-windows-msvc | Rust 1.99.1, нативная debug-сборка, TUN через Wintun из обычного сеанса | Проверка выпуска, поведения с пользовательскими профилями и расхода ресурсов |
 | Windows arm64 | aarch64-pc-windows-msvc | Настроена native CI matrix, не запущена | Build/link и runtime на устройстве, exact host/ABI, crypto capabilities |
 | Linux amd64/arm64 | x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu | На amd64 в изолированном сетевом пространстве WSL подтверждены TCP/UDP через ядро Linux для IPv4 и IPv6 и пересоздание TUN при reload | Сборка и runtime на arm64, управляемые маршруты и DNS, замеры ресурсов |
 | macOS amd64/arm64 | x86_64-apple-darwin / aarch64-apple-darwin | Upstream build paths; downstream native CI настроен, не запущен | Native runtime, signing/entitlements при необходимости, network lifecycle |
@@ -36,7 +36,9 @@ WireGuard и AmneziaWG для Windows используют userspace proxy. Gota
 На Windows amd64 из обычного сеанса проверены TCP и UDP через Wintun,
 повторный запуск ядра и очистка после штатной и аварийной остановки.
 
-Windows full-gate attempt завершился неуспешно: YAML certificate path fixture, NTP oversized UDP error classification и dual-stack TCP fixture для SOCKS. [Точные ошибки и границы выполнения](development.md) сохранены. Hook блокирует push; readiness тестов и deployment остаётся BLOCKED. Отдельная DEBUG сборка оценивается независимо от failed gate; release/performance validation не выполнялись.
+Исходный bootstrap Windows зафиксировал платформенные ошибки в проверках
+сертификатов, NTP и SOCKS. [Описание ошибок и исправлений](development.md#сбои-windows-в-исходной-проверке-bootstrap)
+сохраняет контекст для следующих проверок.
 
 Системным VPN-сеансом на мобильных платформах управляют `VpnService` и Packet
 Tunnel Provider. BlazeCore владеет обработкой пакетов, ресурсами стека и

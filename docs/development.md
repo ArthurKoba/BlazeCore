@@ -84,7 +84,7 @@ target и профиль. Они сначала собирают файлы и S
 - Отдельный native DEBUG build после failed hook прошёл с exit 0 за 7m13s: Windows amd64 executable, DLL и static library собраны; package содержит LICENSE/THIRD_PARTY_NOTICES/licenses и SHA256SUMS. Его успех не превращает hook в PASS. Release/performance/data-path проверки не выполнялись.
 - Удалённый CI настроен, но в этом bootstrap не запускался. Фактическая platform readiness — в [platforms](platforms.md).
 
-### Неизменённые upstream Windows blockers
+### Сбои Windows в исходной проверке bootstrap
 
 | Тест | Фактическая ошибка и техническая оценка |
 | --- | --- |
@@ -92,4 +92,9 @@ target и профиль. Они сначала собирают файлы и S
 | ntp::tests::malformed_responses_never_produce_offsets | Case 2 ожидал IncorrectPayload, получил Protocol(Network), tests.rs:247. Oversized UDP datagram отвергается, но категория ошибки Windows отличается; [Winsock recv](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-recv) описывает WSAEMSGSIZE. |
 | socks_handler::tests::wildcard_udp_replies_use_control_local_address_through_wrappers | OS 10061 ConnectionRefused на TCP control connect, socks_handler.rs:880, до запуска handler. По исходникам dual-stack fixture ожидает IPv4 через IPv6 listener без настройки Windows IPV6_V6ONLY; это согласуется с [Winsock dual-stack](https://learn.microsoft.com/en-us/windows/win32/winsock/dual-stack-sockets). До проверки SOCKS relay тест не дошёл. |
 
-Это существующие несовместимости исходной базы Windows, а не изменения protocol implementation в bootstrap. Upstream Rust source/tests и Cargo manifest/lock сохранены. Gate продолжает блокировать push до отдельного решения/исправления; документация и успешная сборка не означают Windows test/deployment readiness.
+Эти сбои зафиксированы в исходной проверке bootstrap. Для переносимости
+тест сериализует пути сертификатов, SOCKS-проверка явно выбирает режим
+IPv6-сокета, а NTP приводит ошибку Winsock при усечении датаграммы к
+`IncorrectPayload`. Общие тестовые утилиты используют системное устройство
+для сброса вывода curl и отдельные сроки ожидания закрытия слушателя и
+TLS-соединения.

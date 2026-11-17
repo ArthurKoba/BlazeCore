@@ -858,7 +858,17 @@ mod tests {
                         .parse()
                         .unwrap();
                     let loopback: IpAddr = if ipv6 { "::1" } else { "127.0.0.1" }.parse().unwrap();
-                    let listener = tokio::net::TcpListener::bind((wildcard, 0)).await.unwrap();
+                    let socket = if wildcard.is_ipv6() {
+                        let socket = tokio::net::TcpSocket::new_v6().unwrap();
+                        socket2::SockRef::from(&socket)
+                            .set_only_v6(!dual_stack)
+                            .unwrap();
+                        socket
+                    } else {
+                        tokio::net::TcpSocket::new_v4().unwrap()
+                    };
+                    socket.bind(SocketAddr::new(wildcard, 0)).unwrap();
+                    let listener = socket.listen(128).unwrap();
                     let echo = tokio::net::UdpSocket::bind((loopback, 0)).await.unwrap();
                     let target = echo.local_addr().unwrap();
                     let resolver: Arc<dyn Resolver> =

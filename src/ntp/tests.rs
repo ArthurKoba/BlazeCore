@@ -6,7 +6,6 @@ type PacketMutation = fn(&mut Vec<u8>);
 #[derive(Clone, Copy)]
 enum Reply {
     Offset(i64),
-    DelayedOffset(i64, Duration),
     KissOfDeath([u8; 4]),
     Mutate(PacketMutation),
     Silent,
@@ -49,18 +48,12 @@ impl FakeServer {
                     reply[3] = (-20i8) as u8;
                     reply[24..32].copy_from_slice(&request[40..48]);
                     let offset = match mode {
-                        Reply::Offset(seconds) | Reply::DelayedOffset(seconds, _) => seconds,
+                        Reply::Offset(seconds) => seconds,
                         _ => 0,
                     };
                     let stamp = server_timestamp(offset);
                     reply[32..40].copy_from_slice(&stamp);
-                    let transmit = if let Reply::DelayedOffset(_, delay) = mode {
-                        tokio::time::sleep(delay).await;
-                        server_timestamp(offset)
-                    } else {
-                        stamp
-                    };
-                    reply[40..48].copy_from_slice(&transmit);
+                    reply[40..48].copy_from_slice(&stamp);
                     if let Reply::Mutate(mutate) = mode {
                         mutate(&mut reply);
                     }
@@ -153,17 +146,70 @@ async fn positive_and_negative_offsets_use_raw_time_on_each_exchange() {
 
 #[tokio::test]
 async fn server_processing_time_does_not_bias_the_offset() {
-    for seconds in [600, -600] {
-        let delay = Duration::from_secs(1);
-        let server = FakeServer::new(Reply::DelayedOffset(seconds, delay)).await;
-        let mut config = server.config();
-        config.timeout_secs = 3;
-        let started = Instant::now();
-        let offset = query(&config, Arc::from([])).await.unwrap();
-        assert!(started.elapsed() >= delay);
-        assert!(offset.abs_diff(seconds * 1_000_000) < 250_000, "{offset}");
-        assert_eq!(server.requests(), 1);
+    #[derive(Clone, Copy)]
+    struct FixedClock(u64);
+
+    impl NtpTimestampGenerator for FixedClock {
+        fn init(&mut self) {}
+
+        fn timestamp_sec(&self) -> u64 {
+            self.0
+        }
+
+        fn timestamp_subsec_micros(&self) -> u32 {
+            0
+        }
     }
+
+    const START: u64 = 1_800_000_000;
+    const NTP_EPOCH_OFFSET: u64 = 2_208_988_800;
+    const ONE_WAY_DELAY: u64 = 1;
+    const PROCESSING_DELAY: u64 = 3;
+    const ELAPSED: u64 = ONE_WAY_DELAY * 2 + PROCESSING_DELAY;
+
+    // Use actual UDP packets with fixed timestamps so wall-clock adjustments
+    // cannot interfere with checking how processing time affects the sample.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = server.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer).await.unwrap();
+        let client = Socket { socket, peer };
+
+        for seconds in [600, -600] {
+            let sent = sntpc::sntp_send_request(peer, &client, NtpContext::new(FixedClock(START)))
+                .await
+                .unwrap();
+            let mut request = [0; 48];
+            let (count, address) = server.recv_from(&mut request).await.unwrap();
+            assert_eq!(count, request.len());
+
+            let receive = (START + NTP_EPOCH_OFFSET + ONE_WAY_DELAY)
+                .checked_add_signed(seconds)
+                .unwrap();
+            let transmit = receive + PROCESSING_DELAY;
+            let mut response = [0; 48];
+            response[0] = 0x24;
+            response[1] = 1;
+            response[24..32].copy_from_slice(&request[40..48]);
+            response[32..40].copy_from_slice(&(receive << 32).to_be_bytes());
+            response[40..48].copy_from_slice(&(transmit << 32).to_be_bytes());
+            server.send_to(&response, address).await.unwrap();
+
+            let result = sntpc::sntp_process_response(
+                peer,
+                &client,
+                NtpContext::new(FixedClock(START + ELAPSED)),
+                sent,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.offset(), seconds * 1_000_000);
+            assert_eq!(result.roundtrip(), ONE_WAY_DELAY * 2 * 1_000_000);
+        }
+    })
+    .await
+    .expect("timed out exchanging the NTP test packets");
 }
 
 #[tokio::test]

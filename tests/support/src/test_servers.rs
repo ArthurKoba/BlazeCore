@@ -796,8 +796,33 @@ pub use super::certs::generate_test_cert_files as generate_test_cert;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use std::time::Duration;
     use tokio::time::sleep;
+
+    const SOCKET_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn wait_for_listener_close(address: SocketAddr) -> io::Result<()> {
+        tokio::time::timeout(SOCKET_TEST_TIMEOUT, async {
+            loop {
+                match tokio::net::TcpStream::connect(address).await {
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
+                    Err(error) if error.kind() != io::ErrorKind::ConnectionReset => {
+                        return Err(error);
+                    }
+                    // A connect already in progress can be reset as the listener closes.
+                    _ => sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "listener did not refuse connections",
+            )
+        })?
+    }
 
     /// Test helper that verifies local HTTP server works and returns correct data size
     async fn test_local_http_with_size(data_size: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -913,18 +938,12 @@ mod tests {
     async fn dropping_server_guard_stops_listener() -> Result<(), Box<dyn std::error::Error>> {
         let mut port_helper = super::super::port_helper::PortHelper::new();
         let (ip, port) = port_helper.get_listener_port();
-        let addr = format!("{ip}:{port}");
         let server = start_local_http_server(&ip, port).await?;
         port_helper.wait_for_all_ports().await?;
 
+        let address = server.local_addr();
         drop(server);
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        wait_for_listener_close(address).await?;
 
         Ok(())
     }
@@ -932,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_tls_template_closes_pending_handshake()
     -> Result<(), Box<dyn std::error::Error>> {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        let (server, mut stream) = tokio::time::timeout(SOCKET_TEST_TIMEOUT, async {
             let server = start_reality_tls_template().await?;
             let address = ("127.0.0.1", server.local_addr().port());
             let mut stream = tokio::net::TcpStream::connect(address).await?;
@@ -958,14 +977,18 @@ mod tests {
             assert_eq!(body[0], 2);
             assert!(client.is_handshaking());
 
-            drop(server);
-            stream.read_to_end(&mut Vec::new()).await?;
-            while tokio::net::TcpStream::connect(address).await.is_ok() {
-                tokio::task::yield_now().await;
-            }
-            Ok::<_, Box<dyn std::error::Error>>(())
+            Ok::<_, Box<dyn std::error::Error>>((server, stream))
         })
-        .await?
+        .await
+        .map_err(|_| "TLS test did not reach the handshake checkpoint")??;
+
+        let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().port()));
+        drop(server);
+        tokio::time::timeout(SOCKET_TEST_TIMEOUT, stream.read_to_end(&mut Vec::new()))
+            .await
+            .map_err(|_| "pending TLS connection did not close")??;
+        wait_for_listener_close(address).await?;
+        Ok(())
     }
 
     #[tokio::test]

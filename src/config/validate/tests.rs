@@ -1395,21 +1395,22 @@ async fn test_recursive_certificate_embedding() {
         tokio::fs::write(&path, content).await.unwrap();
     }
 
+    let quoted_cert_path = |filename| serde_json::to_string(&cert_dir.join(filename)).unwrap();
     let config_yaml = format!(
         r#"
 - address: "0.0.0.0:443"
   transport: quic
   quic_settings:
-    cert: "{}/quic.crt"
-    key: "{}/quic.key"
+    cert: {quic_cert}
+    key: {quic_key}
   protocol:
     type: tls
     sni_targets:
       "example.com":
-        cert: "{}/server.crt"
-        key: "{}/server.key"
+        cert: {server_cert}
+        key: {server_key}
         client_ca_certs:
-          - "{}/ca.crt"
+          - {client_ca}
         protocol:
           type: websocket
           targets:
@@ -1422,8 +1423,8 @@ async fn test_recursive_certificate_embedding() {
       "shadow.com":
         password: "shadowpass"
         handshake:
-          cert: "{}/shadow.crt"
-          key: "{}/shadow.key"
+          cert: {shadow_cert}
+          key: {shadow_key}
         protocol:
           type: socks
   rules:
@@ -1433,26 +1434,26 @@ async fn test_recursive_certificate_embedding() {
         - address: "proxy.example.com:443"
           transport: quic
           quic_settings:
-            cert: "{}/client-quic.crt"
-            key: "{}/client-quic.key"
+            cert: {client_quic_cert}
+            key: {client_quic_key}
           protocol:
             type: tls
-            cert: "{}/client.crt"
-            key: "{}/client.key"
+            cert: {client_cert}
+            key: {client_key}
             protocol:
               type: http
 "#,
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display(),
-        cert_dir.display()
+        quic_cert = quoted_cert_path("quic.crt"),
+        quic_key = quoted_cert_path("quic.key"),
+        server_cert = quoted_cert_path("server.crt"),
+        server_key = quoted_cert_path("server.key"),
+        client_ca = quoted_cert_path("ca.crt"),
+        shadow_cert = quoted_cert_path("shadow.crt"),
+        shadow_key = quoted_cert_path("shadow.key"),
+        client_quic_cert = quoted_cert_path("client-quic.crt"),
+        client_quic_key = quoted_cert_path("client-quic.key"),
+        client_cert = quoted_cert_path("client.crt"),
+        client_key = quoted_cert_path("client.key"),
     );
 
     let configs: Vec<Config> = serde_yaml::from_str(&config_yaml).unwrap();

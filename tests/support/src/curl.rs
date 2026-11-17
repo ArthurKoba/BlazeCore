@@ -24,7 +24,7 @@ pub struct CurlOptions {
     pub method: Option<String>,
     /// DNS resolve entries (e.g., "example.com:443:127.0.0.1")
     pub resolve: Vec<String>,
-    /// Discard output (pipe to /dev/null) - for benchmarking large transfers
+    /// Discard the response body for benchmarking large transfers.
     pub discard_output: bool,
     /// Fail on HTTP error responses (4xx, 5xx) - uses curl --fail
     pub fail_on_http_error: bool,
@@ -130,7 +130,7 @@ impl CurlOptions {
         self
     }
 
-    /// Discard output (pipe to /dev/null) - useful for benchmarking large transfers
+    /// Discard the response body for benchmarking large transfers.
     pub fn discard_output(mut self, discard: bool) -> Self {
         self.discard_output = discard;
         self
@@ -251,9 +251,9 @@ pub async fn run_curl(url: &str, options: CurlOptions) -> std::io::Result<Output
         cmd.arg("--fail");
     }
 
-    // Discard output to /dev/null for benchmarking (avoids memory buffering)
     if options.discard_output {
-        cmd.arg("-o").arg("/dev/null");
+        let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        cmd.arg("-o").arg(null_device);
     }
 
     match options.http_version.as_deref() {

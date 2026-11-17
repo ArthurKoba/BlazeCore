@@ -302,11 +302,16 @@ impl NtpUdpSocket for Socket {
         const PACKET_LEN: usize = 48;
         // The extra byte detects oversized datagrams instead of silently truncating them.
         let mut packet = [0; PACKET_LEN + 1];
-        let count = self
-            .socket
-            .recv(&mut packet)
-            .await
-            .map_err(|_| sntpc::Error::Network)?;
+        let count = self.socket.recv(&mut packet).await.map_err(|error| {
+            // Winsock reports truncation as an error instead of a short receive.
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) {
+                return sntpc::Error::IncorrectPayload;
+            }
+            #[cfg(not(windows))]
+            let _ = error;
+            sntpc::Error::Network
+        })?;
         if count != PACKET_LEN || bytes.len() != PACKET_LEN {
             return Err(sntpc::Error::IncorrectPayload);
         }
