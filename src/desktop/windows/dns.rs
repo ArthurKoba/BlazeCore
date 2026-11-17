@@ -43,7 +43,8 @@ impl AdapterDns {
                 )
             })?;
         // The function uses the documented IP Helper ABI and the module remains loaded.
-        let set = unsafe { std::mem::transmute::<_, SetDns>(export) };
+        let set =
+            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, SetDns>(export) };
         let mut guid = GUID::default();
         check(unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) })?;
         Ok(Self {
@@ -93,6 +94,14 @@ impl AdapterDns {
     }
 }
 
+impl Drop for AdapterDns {
+    fn drop(&mut self) {
+        if let Err(error) = self.clear() {
+            log::warn!("Failed to clear Windows TUN adapter DNS: {error}");
+        }
+    }
+}
+
 fn prefer_adapter(luid: NET_LUID_LH, ipv6: bool) -> io::Result<()> {
     let mut interface = MIB_IPINTERFACE_ROW {
         Family: if ipv6 { AF_INET6 } else { AF_INET },
@@ -103,4 +112,47 @@ fn prefer_adapter(luid: NET_LUID_LH, ipv6: bool) -> io::Result<()> {
     interface.UseAutomaticMetric = false;
     interface.Metric = 1;
     check(unsafe { SetIpInterfaceEntry(&mut interface) })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Foundation::{ERROR_BUSY, ERROR_SUCCESS};
+
+    use super::*;
+
+    static WRITES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+    unsafe extern "system" fn clear_servers(
+        _: GUID,
+        settings: *const DNS_INTERFACE_SETTINGS,
+    ) -> u32 {
+        let settings = unsafe { &*settings };
+        let ipv6 = settings.Flags & u64::from(DNS_SETTING_IPV6) != 0;
+        let attempt = WRITES[usize::from(ipv6)].fetch_add(1, Ordering::Relaxed);
+        if !ipv6 && attempt == 0 {
+            ERROR_BUSY
+        } else {
+            ERROR_SUCCESS
+        }
+    }
+
+    #[test]
+    fn dropping_the_adapter_dns_retries_only_the_family_that_failed_to_clear() {
+        let mut dns = AdapterDns {
+            set: clear_servers,
+            luid: NET_LUID_LH::default(),
+            guid: GUID::default(),
+            installed: [true, true],
+        };
+        assert_eq!(
+            dns.clear().unwrap_err().raw_os_error(),
+            Some(ERROR_BUSY as i32)
+        );
+        assert_eq!(dns.installed, [true, false]);
+        drop(dns);
+        assert_eq!(WRITES[0].load(Ordering::Relaxed), 2);
+        assert_eq!(WRITES[1].load(Ordering::Relaxed), 1);
+    }
 }

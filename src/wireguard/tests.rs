@@ -531,7 +531,15 @@ async fn wireguard_bind_selects_a_compatible_hostname_address() {
 #[tokio::test]
 async fn fake_dns_guards_wireguard_peer_and_outer_proxy_hostnames() {
     use serde_json::json;
-    for tun_address in [None, Some("127.0.0.1"), Some("::ffff:127.0.0.1")] {
+    // Only Unix accepts these loopback addresses as TUN interface addresses.
+    let tun_addresses: &[Option<&str>] = &[
+        None,
+        #[cfg(unix)]
+        Some("127.0.0.1"),
+        #[cfg(unix)]
+        Some("::ffff:127.0.0.1"),
+    ];
+    for &tun_address in tun_addresses {
         let tun_endpoint = tun_address.is_some();
         let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(51820)).unwrap();
         raw[1]["client_chains"][0]["address"] = json!("localhost:51820");
@@ -1170,13 +1178,17 @@ async fn wireguard_chains_load_client_certificate_paths_before_validation() {
     nested["protocol"]["peer_client_chain"] = json!([carrier]);
     let rule = json!({"masks": "0.0.0.0/0", "action": "allow", "client_chain": [nested]});
     let dns = json!({"url": "tcp://192.0.2.53", "client_chain": [nested]});
+    #[cfg(windows)]
+    let tun = json!({"device_name": "unused", "address": "192.0.2.180", "rules": [rule]});
+    #[cfg(unix)]
+    let tun = json!({"device_fd": 7, "rules": [rule]});
     for roots in [
         json!([
             {"dns_group": "tunnel", "dns_servers": [dns]},
             {"address": "0.0.0.0:1080", "protocol": {"type": "socks"}, "dns": {"servers": "tunnel"}},
         ]),
         json!([{"address": "0.0.0.0:1080", "protocol": {"type": "socks"}, "dns": {"servers": [dns]}}]),
-        json!([{"device_fd": 7, "rules": [rule]}]),
+        json!([tun]),
     ] {
         let raw: Vec<crate::config::Config> =
             serde_yaml::from_str(&serde_yaml::to_string(&roots).unwrap()).unwrap();

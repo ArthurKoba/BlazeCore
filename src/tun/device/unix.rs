@@ -7,17 +7,17 @@ use std::{
 
 use log::trace;
 
-use super::super::packet_io::PacketIo;
 use crate::{
-    ip_stack::{packet::PacketBuffer, wake::WakeReceiver},
+    ip_stack::{packet::PacketBuffer, packet_io::PacketIo, wake::WakeReceiver},
     tun::offload,
 };
 
 pub(in crate::tun) struct UnixPacketIo {
     fd: OwnedFd,
     mtu: usize,
+    receive_buffer: Option<PacketBuffer>,
     packet_information: bool,
-    pub(in crate::tun) offload: bool,
+    offload: bool,
 }
 
 impl UnixPacketIo {
@@ -40,6 +40,7 @@ impl UnixPacketIo {
         Self {
             fd,
             mtu,
+            receive_buffer: None,
             packet_information,
             offload,
         }
@@ -74,9 +75,12 @@ impl UnixPacketIo {
 
 impl PacketIo for UnixPacketIo {
     fn receive(&mut self) -> io::Result<Option<PacketBuffer>> {
-        let length = self.mtu + self.framing_bytes();
-        let mut packet = PacketBuffer::with_capacity(length);
-        packet.resize(length);
+        let mut packet = self.receive_buffer.take().unwrap_or_else(|| {
+            let length = self.mtu + self.framing_bytes();
+            let mut packet = PacketBuffer::with_capacity(length);
+            packet.resize(length);
+            packet
+        });
         match read_nonblocking(self.fd.as_raw_fd(), &mut packet) {
             Ok(0) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -86,7 +90,11 @@ impl PacketIo for UnixPacketIo {
                 self.strip_framing(&mut packet, len)?;
                 Ok(Some(packet))
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Keep the initialized buffer for the next poll without touching the global pool.
+                self.receive_buffer = Some(packet);
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -262,5 +270,42 @@ pub(in crate::tun) fn write_framed_packet_with(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixDatagram;
+
+    use super::*;
+
+    #[test]
+    fn empty_reads_reuse_storage_for_the_next_packet() -> io::Result<()> {
+        let data = [0x45; 20];
+        for framed in [false, true] {
+            let (peer, fd) = UnixDatagram::pair()?;
+            let mut device = UnixPacketIo::attach(fd.into(), 1500, framed, false)?;
+            assert!(device.receive()?.is_none());
+            let storage = device.receive_buffer.as_ref().unwrap().as_ptr();
+            for _ in 0..3 {
+                assert!(device.receive()?.is_none());
+                assert_eq!(device.receive_buffer.as_ref().unwrap().as_ptr(), storage);
+            }
+
+            let mut frame = Vec::new();
+            if framed {
+                frame.extend(packet_header(data[0])?);
+            }
+            frame.extend(data);
+            assert_eq!(peer.send(&frame)?, frame.len());
+            let packet = device.receive()?.unwrap();
+            assert_eq!(&*packet, &data);
+            assert_eq!(
+                packet.as_ptr(),
+                storage.wrapping_add(frame.len() - data.len())
+            );
+            assert!(device.receive_buffer.is_none());
+        }
+        Ok(())
     }
 }

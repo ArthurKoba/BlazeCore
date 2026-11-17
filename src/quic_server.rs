@@ -236,7 +236,7 @@ pub async fn start_quic_servers(
             }
             let max_requests = config.limits.request_limit().min(u32::MAX as usize) as u32;
             let service = Arc::new(crate::xhttp::XhttpServer::new(
-                config,
+                *config,
                 &client_proxy_selector,
                 &resolver,
                 None,

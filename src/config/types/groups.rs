@@ -748,12 +748,10 @@ impl<'de> serde::de::Deserialize<'de> for Config {
         let has_path_field = map.contains_key(Value::String("path".to_string()));
         let has_pem = map.contains_key(Value::String("pem".to_string()));
 
-        // Check if this is a TUN config
-        // TUN configs have 'device_name' (Linux) or 'device_fd' (iOS/Android)
-        // These fields are unique to TUN and don't appear in other config types
-        let has_device_name = map.contains_key(Value::String("device_name".to_string()));
-        let has_device_fd = map.contains_key(Value::String("device_fd".to_string()));
-        let is_tun_config = has_device_name || has_device_fd;
+        // These fields identify TUN, including managed profiles with an unnamed adapter.
+        let is_tun_config = ["device_name", "device_fd", "auto_route"]
+            .into_iter()
+            .any(|key| map.contains_key(key));
 
         // Try to determine which variant based on fields
         if map.contains_key(Value::String("rule_set".to_string())) {
@@ -791,7 +789,6 @@ impl<'de> serde::de::Deserialize<'de> for Config {
                 .map(Config::DnsConfigGroup)
                 .map_err(|e| Error::custom(format!("invalid DNS config group: {e}")))
         } else if is_tun_config {
-            // TunConfig - identified by having 'name' or 'raw_fd' without 'protocol' wrapper
             serde_yaml::from_value(value)
                 .map(Config::TunServer)
                 .map_err(|e| Error::custom(format!("invalid TUN config: {e}")))

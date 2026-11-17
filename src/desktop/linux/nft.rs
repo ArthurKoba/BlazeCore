@@ -63,6 +63,34 @@ pub(super) fn install(
     active: bool,
 ) -> Value {
     let mut commands = vec![json!({"create": {"table": {"family": "inet", "name": table}}})];
+    add_chains(&mut commands, table);
+    add_prefix_sets(&mut commands, table, spec, on_link);
+    let mut rule = |chain: &str, label: &str, expressions: Vec<Value>| {
+        commands.push(json!({"add": {"rule": {
+            "family": "inet", "table": table, "chain": chain,
+            "expr": expressions, "comment": format!("{owner}:{label}")
+        }}}));
+    };
+    add_egress_rules(spec, &mut rule);
+    add_output_rules(spec, &mut rule);
+    add_selection_rules(spec, &mut rule);
+    add_capture_rules(spec, &mut rule);
+    add_redirect_rules(spec, redirect, &mut rule);
+    if !active {
+        for chain in ["output", "redirect", "prerouting", "egress"] {
+            commands.push(json!({"flush": {"chain": {
+                "family": "inet", "table": table, "name": chain
+            }}}));
+        }
+        commands.push(json!({"add": {"rule": {
+            "family": "inet", "table": table, "chain": "egress",
+            "expr": drop_tun_egress(spec), "comment": format!("{owner}:uncaptured-egress")
+        }}}));
+    }
+    json!({"nftables": commands})
+}
+
+fn add_chains(commands: &mut Vec<Value>, table: &str) {
     for (name, hook) in [
         ("output", Some(("route", "output", -150))),
         ("select", None),
@@ -81,6 +109,9 @@ pub(super) fn install(
         }
         commands.push(json!({"add": {"chain": chain}}));
     }
+}
+
+fn add_prefix_sets(commands: &mut Vec<Value>, table: &str, spec: &Spec, on_link: &[IpNetwork]) {
     for (name, networks) in [
         ("include", spec.routes.as_slice()),
         ("exclude", spec.excludes.as_slice()),
@@ -98,15 +129,11 @@ pub(super) fn install(
             commands.push(json!({"add": {"set": set}}));
         }
     }
-    let mut rule = |chain: &str, label: &str, expressions: Vec<Value>| {
-        commands.push(json!({"add": {"rule": {
-            "family": "inet", "table": table, "chain": chain,
-            "expr": expressions, "comment": format!("{owner}:{label}")
-        }}}));
-    };
+}
+
+fn add_egress_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
     let mask = spec.linux.mark_mask;
     let capture = spec.linux.capture_mark;
-    let bypass = spec.linux.bypass_mark;
     // POSTROUTING sees the final device after mark/NAT rerouting. Missing conntrack
     // metadata must fall through to the drop, not authorize fallback traffic.
     rule(
@@ -131,6 +158,11 @@ pub(super) fn install(
             mark(meta("mark"), mask, capture),
         ],
     );
+}
+
+fn add_output_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
+    let mask = spec.linux.mark_mask;
+    let bypass = spec.linux.bypass_mark;
     rule(
         "output",
         "recursive-egress",
@@ -233,6 +265,11 @@ pub(super) fn install(
             ],
         );
     }
+}
+
+fn add_selection_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
+    let mask = spec.linux.mark_mask;
+    let capture = spec.linux.capture_mark;
     rule(
         "select",
         "retained-flow",
@@ -295,6 +332,11 @@ pub(super) fn install(
             ],
         );
     }
+}
+
+fn add_capture_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
+    let mask = spec.linux.mark_mask;
+    let capture = spec.linux.capture_mark;
     rule(
         "capture",
         "untrackable",
@@ -337,6 +379,15 @@ pub(super) fn install(
             json!({"counter": null}),
         ],
     );
+}
+
+fn add_redirect_rules(
+    spec: &Spec,
+    redirect: [Option<u16>; 2],
+    mut rule: impl FnMut(&str, &str, Vec<Value>),
+) {
+    let mask = spec.linux.mark_mask;
+    let capture = spec.linux.capture_mark;
     for (protocol, port) in ["ip", "ip6"].into_iter().zip(redirect) {
         let Some(port) = port else {
             continue;
@@ -388,18 +439,6 @@ pub(super) fn install(
             );
         }
     }
-    if !active {
-        for chain in ["output", "redirect", "prerouting", "egress"] {
-            commands.push(json!({"flush": {"chain": {
-                "family": "inet", "table": table, "name": chain
-            }}}));
-        }
-        commands.push(json!({"add": {"rule": {
-            "family": "inet", "table": table, "chain": "egress",
-            "expr": drop_tun_egress(spec), "comment": format!("{owner}:uncaptured-egress")
-        }}}));
-    }
-    json!({"nftables": commands})
 }
 
 fn drop_tun_egress(spec: &Spec) -> Vec<Value> {

@@ -1,5 +1,5 @@
 use super::{driver::PacketStack, udp::UdpConnection};
-use crate::{async_stream::*, config::tun::TunResourceLimits};
+use crate::{async_stream::*, resources::PacketResourceLimits};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -11,7 +11,7 @@ fn stack(inbound: bool, ip: &str) -> PacketStack {
         vec![ip.parse().unwrap()],
         1408,
         inbound,
-        TunResourceLimits {
+        PacketResourceLimits {
             // Keeps the transfer fixture at WireGuard's buffer size.
             tcp_buffer_size: 32 * 1024,
             max_tcp_connections: Some(8),
@@ -284,7 +284,7 @@ async fn udp_drop_releases_each_admission_limit_without_retrying() {
                 vec!["10.77.0.2".parse().unwrap()],
                 1408,
                 false,
-                TunResourceLimits {
+                PacketResourceLimits {
                     max_udp_sessions: sessions,
                     max_udp_destinations: destinations,
                     ..Default::default()

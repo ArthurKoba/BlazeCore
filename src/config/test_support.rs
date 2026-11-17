@@ -22,6 +22,21 @@ pub(crate) fn from_yaml<T: Inline>(value: &str) -> Result<T, serde_yaml::Error> 
     serde_yaml::from_str(value).map(T::inline)
 }
 
+/// Use an owned adapter for tests that validate TUN configuration on Windows.
+pub(crate) fn tun_config_for_platform(mut config: serde_json::Value) -> serde_json::Value {
+    if cfg!(windows) {
+        let fields = config
+            .as_object_mut()
+            .expect("expected a TUN fixture object");
+        fields.remove("device_fd");
+        fields.entry("device_name").or_insert_with(|| "tun0".into());
+        fields
+            .entry("address")
+            .or_insert_with(|| "192.0.2.1".into());
+    }
+    config
+}
+
 fn one<T, U>(value: OneOrSome<T>, mut f: impl FnMut(T) -> U) -> OneOrSome<U> {
     match value {
         OneOrSome::One(value) => OneOrSome::One(f(value)),
@@ -144,7 +159,7 @@ impl Inline for ResolvedServerProxyConfig {
                 }))
             }
             ServerProxyConfig::Xhttp(config) => {
-                Self::Xhttp(ResolvedXhttpServerConfig::inline(config))
+                Self::Xhttp(Box::new(ResolvedXhttpServerConfig::inline(*config)))
             }
             ServerProxyConfig::Tls {
                 tls_targets,

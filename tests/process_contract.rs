@@ -44,6 +44,10 @@ mod clash_api;
 #[path = "cases/process_contract/config_tooling.rs"]
 mod config_tooling;
 
+#[cfg(windows)]
+#[path = "cases/process_contract/windows_tun.rs"]
+mod windows_tun;
+
 #[cfg(unix)]
 #[path = "cases/process_contract/certificates.rs"]
 mod certificates;
@@ -498,7 +502,7 @@ fn vless_encryption_rejects_invalid_startup_without_credentials_in_diagnostics()
     use serde_json::json;
     let directory = tempfile::Builder::new()
         .prefix("vless-invalid-")
-        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .tempdir()
         .unwrap();
     let credential = "mlkem768x25519plus.native.600s.private-key-must-not-appear";
     for protocol in [
@@ -611,7 +615,11 @@ fn reality_mldsa_keygen_outputs_interoperable_seed_and_key() {
 
 impl Process {
     fn start(path: &Path, arguments: &[&str]) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        Self::start_binary(Path::new(env!("CARGO_BIN_EXE_blazecore")), path, arguments)
+    }
+
+    fn start_binary(executable: &Path, path: &Path, arguments: &[&str]) -> Self {
+        let child = Command::new(executable)
             .args(["-t", "1"])
             .args(arguments)
             .arg(path)

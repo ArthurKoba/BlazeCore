@@ -2202,7 +2202,7 @@ fn resolve_server_proxy_config(
                 limits,
                 ServerProtocolContext::Stream,
             )?);
-            ResolvedServerProxyConfig::Xhttp(ResolvedXhttpServerConfig {
+            ResolvedServerProxyConfig::Xhttp(Box::new(ResolvedXhttpServerConfig {
                 path: config.path,
                 host: config.host,
                 matching_headers: config.matching_headers,
@@ -2220,7 +2220,7 @@ fn resolve_server_proxy_config(
                 no_sse_header: config.no_sse_header,
                 limits: config.limits,
                 protocol,
-            })
+            }))
         }
         ServerProxyConfig::Websocket { targets } => {
             let targets = plan_ops::map_one(*targets, &mut |config| {

@@ -1,3 +1,7 @@
+mod packet;
+
+pub use packet::TunResourceLimits as PacketResourceLimits;
+
 use crate::atomic::AtomicU64;
 use std::collections::HashMap;
 use std::net::IpAddr;

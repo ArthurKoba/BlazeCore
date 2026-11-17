@@ -4,6 +4,7 @@ use crate::{
     resolver::{NativeResolver, Resolver},
     tun::{StackConfig, TcpStackDirect, proxy_selector, relay_tun},
 };
+use std::net::Ipv4Addr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, UdpSocket},
@@ -19,9 +20,9 @@ use windows_sys::Win32::{
     },
 };
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST: &str = "192.0.2.201:0";
-const VIRTUAL_TARGET: &str = "192.0.2.202:43801";
+const VIRTUAL_TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 202);
 
 #[test]
 fn loads_the_packaged_wintun_driver() {
@@ -39,9 +40,8 @@ fn loads_the_packaged_wintun_driver() {
 async fn windows_tun_relays_tcp_and_udp_and_removes_its_adapter() -> anyhow::Result<()> {
     let name = format!("BlazeCore-Test-{}", std::process::id());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let echo_address = listener.local_addr()?;
-    let udp_echo = UdpSocket::bind(echo_address).await?;
-    let config = test_config(&name, echo_address);
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
+    let config = test_config(&name);
 
     let device = DeviceConfig::new(&config)?;
     let device =
@@ -67,7 +67,10 @@ async fn windows_tun_relays_tcp_and_udp_and_removes_its_adapter() -> anyhow::Res
     }));
     timeout(TEST_TIMEOUT, started).await???;
     let exchange = timeout(TEST_TIMEOUT, async {
-        tokio::try_join!(tcp_roundtrip(listener), udp_roundtrip(udp_echo))
+        tokio::try_join!(
+            tcp_roundtrip(listener, VIRTUAL_TARGET),
+            udp_roundtrip(udp_echo, VIRTUAL_TARGET)
+        )
     })
     .await;
     let _ = stop.send(());
@@ -95,7 +98,7 @@ fn interface_exists(luid: NET_LUID_LH) -> io::Result<bool> {
     }
 }
 
-fn test_config(name: &str, echo: std::net::SocketAddr) -> ResolvedTunConfig {
+fn test_config(name: &str) -> ResolvedTunConfig {
     let mut config: ResolvedTunConfig = from_yaml(&format!(
         "
 device_name: {name}
@@ -104,7 +107,7 @@ netmask: 255.255.255.252
 rules:
   - masks: '192.0.2.202/32'
     action: allow
-    override_address: '{echo}'
+    override_address: '127.0.0.1:0'
     client_chain:
       - protocol:
           type: direct
@@ -118,11 +121,12 @@ rules:
     config
 }
 
-async fn tcp_roundtrip(listener: TcpListener) -> io::Result<()> {
+pub(crate) async fn tcp_roundtrip(listener: TcpListener, target: Ipv4Addr) -> io::Result<()> {
+    let target = (target, listener.local_addr()?.port());
     let client = async {
         let socket = TcpSocket::new_v4()?;
         socket.bind(HOST.parse().unwrap())?;
-        let mut stream = socket.connect(VIRTUAL_TARGET.parse().unwrap()).await?;
+        let mut stream = socket.connect(target.into()).await?;
         let mut received = [0; 3];
         stream.write_all(b"tcp").await?;
         stream.read_exact(&mut received).await?;
@@ -138,10 +142,11 @@ async fn tcp_roundtrip(listener: TcpListener) -> io::Result<()> {
     tokio::try_join!(client, upstream).map(|_| ())
 }
 
-async fn udp_roundtrip(echo: UdpSocket) -> io::Result<()> {
+pub(crate) async fn udp_roundtrip(echo: UdpSocket, target: Ipv4Addr) -> io::Result<()> {
+    let target = (target, echo.local_addr()?.port());
     let client = async {
         let socket = UdpSocket::bind(HOST).await?;
-        socket.connect(VIRTUAL_TARGET).await?;
+        socket.connect(target).await?;
         let mut received = [0; 3];
         socket.send(b"udp").await?;
         let size = socket.recv(&mut received).await?;

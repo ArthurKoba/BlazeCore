@@ -11,9 +11,9 @@ use tokio::{
 use crate::{
     address::NetLocation,
     client_proxy_selector::ClientProxySelector,
-    config::tun::TunResourceLimits,
     ip_stack::{packet::PacketBuffer, wake::Wake},
     resolver::Resolver,
+    resources::PacketResourceLimits,
     routing::{
         packet_tcp::handle_tcp_connection,
         packet_udp::{PacketUdpManager, UdpHandler},
@@ -137,7 +137,7 @@ async fn handle_udp_packets(
     to_stack_tx: mpsc::Sender<PacketBuffer>,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-    limits: TunResourceLimits,
+    limits: PacketResourceLimits,
     wake: Wake,
 ) {
     info!("Starting UDP handler (session-based)");

@@ -3,6 +3,9 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub(crate) use windows::{WindowsTunDevice, run_tun_service};
+
 #[cfg(target_os = "linux")]
 pub(crate) const MANAGED_STATE_DIRECTORY: &str = "/run/blazecore";
 
@@ -78,7 +81,7 @@ impl NetworkSession {
     }
 
     #[cfg(windows)]
-    pub(crate) fn windows_device(&self) -> Option<crate::tun::WindowsPacketIo> {
+    pub(crate) fn windows_device(&self) -> Option<WindowsTunDevice> {
         self.session.as_ref().and_then(windows::Session::device)
     }
 

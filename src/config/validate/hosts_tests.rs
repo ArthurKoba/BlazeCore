@@ -135,13 +135,21 @@ fn hosts_overlay_on_fake_group_requires_an_explicit_context_policy() {
 
 #[test]
 fn hosts_reject_hijacked_tun_endpoints_without_fake_dns() {
-    for ip in ["10.233.0.1", "::ffff:10.233.0.1", "10.233.0.2"] {
+    let endpoints: &[&str] = if cfg!(windows) {
+        &["10.233.0.1", "::ffff:10.233.0.1"]
+    } else {
+        &["10.233.0.1", "::ffff:10.233.0.1", "10.233.0.2"]
+    };
+    for &ip in endpoints {
         let mut config = json!([
             {"device_name": "hostscheck0", "address": "10.233.0.1",
              "netmask": "255.255.255.0", "destination": "10.233.0.2",
              "dns_hijack": false,
              "dns": {"servers": "udp://192.0.2.53", "hosts": {"proxy.test": ip}}}
         ]);
+        if cfg!(windows) {
+            config[0].as_object_mut().unwrap().remove("destination");
+        }
         let validated = validate(&config.to_string()).unwrap();
         assert!(
             validated

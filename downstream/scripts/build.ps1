@@ -55,6 +55,11 @@ try {
     foreach ($notice in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot $notice) -Destination $staged
     }
+    if ($Target -like '*windows*') {
+        $installer = 'install-windows-tun.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $installer) -Destination $staged
+        $copied += $installer
+    }
     Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'licenses') -Destination $staged -Recurse
     $copied += @('LICENSE', 'THIRD_PARTY_NOTICES.md')
     $copied += Get-ChildItem -LiteralPath (Join-Path $staged 'licenses') -File -Recurse |

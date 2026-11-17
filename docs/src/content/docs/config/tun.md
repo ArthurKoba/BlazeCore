@@ -28,11 +28,11 @@ rules: [RuleConfig]
 
 **Platform notes:**
 - **Linux**: Requires root or `CAP_NET_ADMIN`. Creates device with specified name/address.
-- **Windows**: BlazeCore creates the Wintun adapter and attaches it to the IP
-  stack. Put `wintun.dll` beside `blazecore.exe` and start it with administrator
-  rights. Set `address` and optionally `device_name` and `netmask`. Windows
-  TUN accepts IPv4 or IPv6 addresses and an MTU of at least 1280. Use the
-  managed Windows profile below to let the core set host routes.
+- **Windows**: Put `wintun.dll` beside `blazecore.exe`. Direct capture requires
+  administrator rights. A managed `auto_route: true` profile can run from a
+  standard user session after `BlazeCoreTun` is installed for that user. For
+  direct capture, set `address` and optionally `device_name` and `netmask`.
+  Windows TUN supports IPv4 and IPv6 and requires an MTU of at least 1280.
 - **Android**: Pass the descriptor from `VpnService.Builder.establish()` to
   `startWithFd`. The core duplicates it before JNI returns.
 - **iOS**: Connect `NEPacketTunnelFlow` to the packet-flow C ABI.
@@ -163,7 +163,9 @@ its DNS peer. The per-adapter DNS API requires Windows 10 version 2004 or later.
 Set `auto_dns: false` to manage DNS externally. Windows still applies its
 system resolver policies for DNS on other interfaces.
 
-Run BlazeCore elevated. Stopping it removes its capture routes and adapter.
+With `BlazeCoreTun` installed for your account, run BlazeCore from an ordinary
+Windows session. Direct capture without the service requires an elevated
+process. Stopping BlazeCore removes its capture routes and adapter.
 Routing rules can reload while keeping the same adapter. Restart the process
 to change address, capture routes, or DNS settings. The `auto_redirect` and
 `linux` options apply to Linux.
@@ -176,6 +178,10 @@ configuration. It captures host-originated TCP/UDP using conntrack-aware output
 marking. Both protocols use the existing TUN engine unless `auto_redirect: true`
 selects kernel TCP REDIRECT. The system `nft` executable runs only for control-plane
 changes and reconciliation, not per packet or connection.
+
+Managed capture requires a kernel with nftables `inet` FIB and conntrack
+expressions. BlazeCore checks the policy before installing it. The manual
+Linux TUN profile does not use this nftables policy.
 
 See [the desktop example](/examples/tun_desktop/) and
 [the systemd unit on master](https://github.com/ArthurKoba/BlazeCore/blob/master/examples/blazecore-desktop.service).

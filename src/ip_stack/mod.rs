@@ -6,8 +6,10 @@ use smoltcp::{
 };
 use tcp_conn::{TcpConnectionControl, TcpSocketState};
 
+pub(crate) mod direct_device;
 pub(crate) mod driver;
 pub(crate) mod packet;
+pub(crate) mod packet_io;
 pub(crate) mod tcp_conn;
 #[cfg(test)]
 pub(crate) mod test_gate;

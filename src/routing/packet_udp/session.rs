@@ -19,9 +19,8 @@ use tokio::time::{Instant, interval};
 use crate::address::NetLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::config::tun::TunResourceLimits;
 use crate::resolver::Resolver;
-use crate::resources::{Budget, BudgetPermit};
+use crate::resources::{Budget, BudgetPermit, PacketResourceLimits};
 
 use crate::ip_stack::{packet::PacketBuffer, udp_packet::UdpMessage};
 
@@ -113,7 +112,7 @@ impl PacketUdpManager {
         writer: UdpWriter,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
-        limits: TunResourceLimits,
+        limits: PacketResourceLimits,
     ) -> Self {
         let (response_tx, response_rx) = mpsc::channel(RESPONSE_CHANNEL_SIZE);
         let mut sessions = LruCache::unbounded();

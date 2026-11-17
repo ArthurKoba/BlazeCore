@@ -792,6 +792,8 @@ fn selectors_share_wireguard_devices_without_activating_unused_nodes() {
 
 #[test]
 fn unused_wireguard_dns_groups_validate_without_starting_devices() {
+    use crate::config::test_support::tun_config_for_platform;
+
     let configs = json!([
         {"dns_group": "unused", "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": [client()]}]},
         {"dns_group": "direct", "dns_servers": ["system"]},
@@ -816,7 +818,7 @@ fn unused_wireguard_dns_groups_validate_without_starting_devices() {
 
     for root in [
         json!({"address": "0.0.0.0:1080", "protocol": {"type": "socks"}}),
-        json!({"device_fd": 7, "rules": "block-all"}),
+        tun_config_for_platform(json!({"device_fd": 7, "rules": "block-all"})),
         server(),
     ] {
         let mut referenced = configs.clone();

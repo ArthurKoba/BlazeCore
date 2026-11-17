@@ -605,6 +605,20 @@ fn test_server_config_with_addresses_alias() {
 }
 
 #[test]
+fn managed_tun_with_no_device_name_accepts_addresses() {
+    let config: Config = serde_yaml::from_str(
+        "auto_route: true\naddresses: [192.0.2.201/30]\nbootstrap_dns: ['203.0.113.53:53']",
+    )
+    .unwrap();
+    let Config::TunServer(tun) = config else {
+        panic!("expected managed TUN config");
+    };
+    assert!(tun.auto_route);
+    assert!(tun.device_name.is_none());
+    assert_eq!(tun.addresses, ["192.0.2.201/30".parse().unwrap()]);
+}
+
+#[test]
 fn test_rejects_unknown_field_in_client_config_group() {
     let yaml = r#"
 - client_group: my-proxies

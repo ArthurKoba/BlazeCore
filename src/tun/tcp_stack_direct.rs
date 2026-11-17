@@ -19,7 +19,6 @@ use std::{
 use log::{debug, info, trace, warn};
 use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
-    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp::{Socket as TcpSocket, State as TcpState},
     time::Instant as SmolInstant,
     wire::{
@@ -33,9 +32,9 @@ use tokio::sync::{
 };
 
 use super::packet::PacketBuffer;
-use super::packet_io::PacketIo;
 use super::tcp_conn::{TcpConnection, TcpConnectionControl, TcpSocketState};
 use super::wake::{Wake, WakeReceiver};
+use crate::ip_stack::{direct_device::DirectDevice, packet_io::PacketIo};
 
 #[derive(Clone)]
 pub(super) struct StackConfig {
@@ -43,7 +42,7 @@ pub(super) struct StackConfig {
     pub tcp_enabled: bool,
     pub udp_enabled: bool,
     pub icmp_enabled: bool,
-    pub resource_limits: crate::config::tun::TunResourceLimits,
+    pub resource_limits: crate::resources::PacketResourceLimits,
 }
 
 pub const PACKET_QUEUE_CAPACITY: usize = 64;
@@ -252,151 +251,6 @@ impl TcpStackDirect {
     }
 }
 
-/// Adapts a TUN packet device to the smoltcp interface.
-struct DirectDevice<I> {
-    io: I,
-    mtu: usize,
-    pending_rx: Option<PacketBuffer>,
-    tx_buffer: Vec<u8>,
-    gso_packets: u64,
-    tx_error: Option<io::Error>,
-}
-
-impl<I: PacketIo> DirectDevice<I> {
-    fn with_io(io: I, mtu: usize) -> Self {
-        Self {
-            io,
-            mtu,
-            pending_rx: None,
-            tx_buffer: Vec::with_capacity(mtu),
-            gso_packets: 0,
-            tx_error: None,
-        }
-    }
-
-    /// Try to read a packet (non-blocking) using pooled buffer.
-    /// Returns:
-    /// - Ok(Some(packet)) if a packet was read
-    /// - Ok(None) if no packet was available (WouldBlock)
-    /// - Err(e) if a fatal error occurred (including EOF)
-    fn try_recv(&mut self) -> io::Result<Option<PacketBuffer>> {
-        if let Some(pkt) = self.pending_rx.take() {
-            return Ok(Some(pkt));
-        }
-
-        self.io.receive()
-    }
-
-    /// Store a packet for later processing by smoltcp.
-    fn store_packet(&mut self, pkt: PacketBuffer) {
-        self.pending_rx = Some(pkt);
-    }
-
-    /// Write a packet to TUN.
-    fn write_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.io.send_ip(data)
-    }
-}
-
-impl<I: PacketIo> Device for DirectDevice<I> {
-    type RxToken<'a>
-        = DirectRxToken
-    where
-        I: 'a;
-    type TxToken<'a>
-        = DirectTxToken<'a, I>
-    where
-        I: 'a;
-
-    fn receive(
-        &mut self,
-        timestamp: SmolInstant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let buffer = self.pending_rx.take()?;
-        let rx = DirectRxToken { buffer };
-        let tx = self.transmit(timestamp)?;
-        Some((rx, tx))
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(DirectTxToken {
-            io: &self.io,
-            buffer: &mut self.tx_buffer,
-            segment_size: None,
-            gso_packets: &mut self.gso_packets,
-            error: &mut self.tx_error,
-        })
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
-        caps.checksum.ipv4 = smoltcp::phy::Checksum::Tx;
-        caps.checksum.tcp = smoltcp::phy::Checksum::Tx;
-        if let Some(max_packet) = self.io.max_ipv4_tcp_segmented_packet() {
-            caps.checksum.tcp = smoltcp::phy::Checksum::None;
-            caps.segmentation.tcpv4 = std::num::NonZeroUsize::new(max_packet);
-            // smoltcp 0.14 does not forward IPv6 segmentation metadata.
-            caps.segmentation.tcpv6 = None;
-        }
-        caps.checksum.udp = smoltcp::phy::Checksum::Tx;
-        caps.checksum.icmpv4 = smoltcp::phy::Checksum::Tx;
-        caps.checksum.icmpv6 = smoltcp::phy::Checksum::Tx;
-        caps
-    }
-}
-
-struct DirectRxToken {
-    buffer: PacketBuffer,
-}
-
-impl RxToken for DirectRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.buffer)
-        // buffer is returned to pool when dropped
-    }
-}
-
-struct DirectTxToken<'a, I> {
-    io: &'a I,
-    buffer: &'a mut Vec<u8>,
-    segment_size: Option<std::num::NonZeroU16>,
-    gso_packets: &'a mut u64,
-    error: &'a mut Option<io::Error>,
-}
-
-impl<I: PacketIo> TxToken for DirectTxToken<'_, I> {
-    fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
-        self.segment_size = meta.segmentation_offload_size;
-    }
-
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        self.buffer.clear();
-        self.buffer.resize(len, 0);
-        let result = f(self.buffer);
-
-        let write_result = self.io.send_stack(self.buffer, self.segment_size);
-        if self.segment_size.is_some() && matches!(write_result, Ok(true)) {
-            *self.gso_packets += 1;
-            if *self.gso_packets == 1 {
-                info!("TUN TCPv4 transmit segmentation active");
-            }
-        }
-        if let Err(e) = write_result {
-            self.error.get_or_insert(e);
-        }
-
-        result
-    }
-}
-
 const MAX_PACKET_BATCH: usize = 64;
 const MAX_EGRESS_SWEEPS: usize = 8;
 
@@ -504,7 +358,7 @@ fn run_direct_stack_thread(
             flows.sockets.values().map(|info| &*info.control),
         );
         wait_for_stack(
-            &device.io,
+            &device,
             &mut wake_rx,
             delay.map(Into::into),
             &mut wait_error_count,
@@ -516,7 +370,7 @@ fn run_direct_stack_thread(
 }
 
 fn wait_for_stack(
-    io: &impl PacketIo,
+    device: &DirectDevice<impl PacketIo>,
     wake: &mut WakeReceiver,
     delay: Option<Duration>,
     consecutive_errors: &mut u32,
@@ -528,7 +382,7 @@ fn wait_for_stack(
         assert!(delay.is_none(), "idle test must not rely on a timer wakeup");
         gate.pause();
     }
-    match io.wait(wake, delay) {
+    match device.wait(wake, delay) {
         Ok(_) => *consecutive_errors = 0,
         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
         Err(error) => {
@@ -685,7 +539,7 @@ impl TcpFlows {
         };
         device.store_packet(packet);
         iface.poll_ingress_single(stack_now(), device, &mut self.set);
-        if let Some(error) = device.tx_error.take() {
+        if let Some(error) = device.take_send_error() {
             return Err(error);
         }
         if let Some((src_addr, dst_addr, incoming, permit)) = incoming {
@@ -734,7 +588,7 @@ fn flush_stack_egress(
     // Amortizes loop overhead without starving later sockets or draining indefinitely.
     for _ in 0..MAX_EGRESS_SWEEPS {
         let result = iface.poll_egress(stack_now(), device, sockets);
-        if let Some(error) = device.tx_error.take() {
+        if let Some(error) = device.take_send_error() {
             return Err(error);
         }
         if result == smoltcp::iface::PollResult::None {

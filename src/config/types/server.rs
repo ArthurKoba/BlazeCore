@@ -735,7 +735,7 @@ pub enum ServerProxyConfig {
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ServerProxyConfig>),
     Wireguard(Box<super::wireguard::WireguardServerConfig>),
     #[serde(alias = "splithttp")]
-    Xhttp(super::xhttp::XhttpServerConfig),
+    Xhttp(Box<super::xhttp::XhttpServerConfig>),
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -954,7 +954,7 @@ pub enum ResolvedServerProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedServerProxyConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardServerConfig>),
-    Xhttp(crate::config::resolved::ResolvedXhttpServerConfig),
+    Xhttp(Box<crate::config::resolved::ResolvedXhttpServerConfig>),
     Http {
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,

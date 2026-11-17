@@ -134,7 +134,7 @@ async fn manager_replies_survive_tun_queue_backpressure() {
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
+        PacketResourceLimits::default(),
     );
     let (unused, _) = mpsc::channel(1);
     let (mut received, _) = super::super::channel::UdpHandler::new(output, unused, wake).split();
@@ -260,7 +260,7 @@ async fn closed_tun_output_stops_the_udp_manager() {
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
+        PacketResourceLimits::default(),
     );
     manager
         .response_tx
@@ -427,7 +427,7 @@ async fn default_session_admission_does_not_evict_at_the_old_limit() {
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
+        PacketResourceLimits::default(),
     );
     for port in 10000..10300 {
         manager.create_session(SocketAddr::from(([127, 0, 0, 1], port)));
@@ -442,7 +442,7 @@ async fn default_session_admission_does_not_evict_at_the_old_limit() {
 
 #[test]
 fn session_limit_does_not_preallocate_entries() {
-    let limits = TunResourceLimits {
+    let limits = PacketResourceLimits {
         max_udp_sessions: Some(usize::MAX),
         ..Default::default()
     };
@@ -553,7 +553,7 @@ async fn reply_only_sessions_expire_only_after_inactivity() {
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
+        PacketResourceLimits::default(),
     );
     let (tx, _rx) = mpsc::channel(1);
     let (alive, mut closed) = tokio::sync::oneshot::channel::<()>();

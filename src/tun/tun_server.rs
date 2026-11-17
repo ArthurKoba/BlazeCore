@@ -44,7 +44,7 @@ use tun::{Configuration as TunConfiguration, Device};
 pub struct TunServerConfig {
     /// None selects offload automatically for created Linux devices.
     pub segmentation_offload: Option<bool>,
-    pub resource_limits: crate::config::tun::TunResourceLimits,
+    pub resource_limits: crate::resources::PacketResourceLimits,
     /// MTU size for the TUN interface.
     /// Default: platform-specific (iOS: 4064, Android: 9000, others: 1500)
     pub mtu: u16,

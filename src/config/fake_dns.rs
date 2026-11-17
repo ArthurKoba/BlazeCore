@@ -323,6 +323,7 @@ impl ValidatedConfigs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::tun_config_for_platform;
 
     fn validate_yaml(yaml: &str) -> io::Result<ValidatedConfigs> {
         super::super::create_server_configs(serde_yaml::from_str(yaml).map_err(io::Error::other)?)
@@ -474,9 +475,13 @@ mod tests {
                 ("2001:2::1", true),
                 ("10.99.0.1", true),
             ] {
+                if cfg!(windows) && (field == "destination" || ip.starts_with("::ffff:")) {
+                    continue;
+                }
                 for dns in [None, Some("fake"), Some("other")] {
-                    let mut tun = json!({"device_name":"tun0", "device_fd":42});
-                    tun[field] = ip.into();
+                    let mut fields = json!({"device_name":"tun0", "device_fd":42});
+                    fields[field] = ip.into();
+                    let mut tun = tun_config_for_platform(fields);
                     if let Some(dns) = dns {
                         tun["dns"] = json!({"servers":dns});
                     }
@@ -519,7 +524,9 @@ mod tests {
             let configs = serde_json::json!([
                 {"dns_group":"wide", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{field:wide, "max_entries":5}},
                 {"dns_group":"narrow", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{field:narrow, "max_entries":5}},
-                {"device_name":"tun0", "device_fd":42, "address":ip, "dns":{"servers":"narrow"}},
+                tun_config_for_platform(serde_json::json!({
+                    "device_name":"tun0", "device_fd":42, "address":ip, "dns":{"servers":"narrow"}
+                })),
             ]);
             let error = validate_yaml(&configs.to_string()).err().unwrap();
             assert!(
@@ -569,10 +576,10 @@ mod tests {
                     assert!(names.contains(group));
                 }
             }
-            let configs = validate_yaml(&format!(
-                "- device_name: 'tun://edge'\n  device_fd: 42\n  dns: {{fake_ip: {fake_ip}}}\n"
-            ))
-            .unwrap();
+            let tun = tun_config_for_platform(serde_json::json!({
+                "device_name": "tun://edge", "device_fd": 42, "dns": {"fake_ip": fake_ip}
+            }));
+            let configs = validate_yaml(&serde_json::json!([tun]).to_string()).unwrap();
             let ResolvedConfig::TunServer(tun) = &configs.configs[0] else {
                 panic!()
             };
@@ -740,7 +747,9 @@ mod tests {
                 json!([{"masks":"0.0.0.0/0", "action":"allow", "override_address":address}]);
             for inbound in [
                 json!({"address":"127.0.0.1:1080", "protocol":{"type":"socks"}, "rules":rules}),
-                json!({"device_name":"tun0", "device_fd":42, "rules":rules}),
+                tun_config_for_platform(
+                    json!({"device_name":"tun0", "device_fd":42, "rules":rules}),
+                ),
                 json!({"address":"127.0.0.1:1080", "protocol":{"type":"websocket", "targets":[{
                     "protocol":{"type":"socks"}, "override_rules":rules
                 }]}}),

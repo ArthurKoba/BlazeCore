@@ -534,7 +534,7 @@ fn spawn_inbound(
     stack: &mut PacketStack,
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-    limits: crate::config::tun::TunResourceLimits,
+    limits: crate::resources::PacketResourceLimits,
 ) -> Arc<crate::resources::Budget> {
     let udp = stack.udp.take().unwrap();
     let (reader, writer) = crate::routing::packet_udp::UdpHandler::new(

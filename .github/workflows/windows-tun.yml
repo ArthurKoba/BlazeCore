@@ -1,0 +1,26 @@
+name: Windows TUN service acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tun:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Initialize pinned toolchain
+        run: ./downstream/scripts/initialize.ps1 -InstallToolchain -ExpectedHostTarget x86_64-pc-windows-msvc
+      - name: Test Wintun from a standard Windows account
+        run: ./.github/scripts/windows-tun-acceptance.ps1

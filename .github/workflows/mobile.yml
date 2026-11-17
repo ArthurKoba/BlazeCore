@@ -11,21 +11,25 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   ios:
-    if: github.repository == 'cfal/shoes'
     name: Build iOS native libraries
     runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
 
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          persist-credentials: false
+
+      - name: Install pinned Rust and iOS targets
+        run: |
+          rustup show
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -40,17 +44,18 @@ jobs:
           test -s target/aarch64-apple-ios-sim/release/libblazecore.a
 
   android:
-    if: github.repository == 'cfal/shoes'
     name: Build Android native libraries
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          persist-credentials: false
+
+      - name: Install pinned Rust and Android targets
+        run: |
+          rustup show
+          rustup target add aarch64-linux-android armv7-linux-androideabi
 
       - name: Install native build tools
         uses: taiki-e/install-action@v2
@@ -72,8 +77,21 @@ jobs:
             -t armeabi-v7a \
             -P 21 \
             -- build --release --lib --locked
-          test -s target/aarch64-linux-android/release/libblazecore.so
-          test -s target/armv7-linux-androideabi/release/libblazecore.so
+
+      - name: Verify JNI entry points
+        run: |
+          for target in aarch64-linux-android armv7-linux-androideabi; do
+            library="target/$target/release/libblazecore.so"
+            test -s "$library"
+            symbols="$(readelf -W --dyn-syms "$library" | awk '$7 != "UND" { print $8 }')"
+            for entry in startWithFd isRunning stop; do
+              symbol="Java_com_blazecore_BlazeCoreNative_$entry"
+              if ! grep -Fxq "$symbol" <<< "$symbols"; then
+                printf 'Missing JNI entry point %s in %s\n' "$symbol" "$library" >&2
+                exit 1
+              fi
+            done
+          done
 
       # cbindgen can update Cargo.lock, so the locked builds must run first.
       - name: Verify C header

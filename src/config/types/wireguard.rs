@@ -9,8 +9,8 @@ use std::{fmt, io, net::SocketAddr};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
-use super::{ClientChain, amnezia::AmneziaConfig, tun::TunResourceLimits};
-use crate::option_util::NoneOrSome;
+use super::{ClientChain, amnezia::AmneziaConfig};
+use crate::{option_util::NoneOrSome, resources::PacketResourceLimits};
 
 #[derive(Clone)]
 pub struct WireguardKey(pub [u8; 32]);
@@ -83,7 +83,7 @@ pub struct WireguardDeviceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound: Option<WireguardInbound>,
     #[serde(default)]
-    pub resource_limits: TunResourceLimits,
+    pub resource_limits: PacketResourceLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amnezia: Option<AmneziaConfig>,
 }
@@ -106,7 +106,7 @@ pub struct WireguardClientRecord<C> {
         default = "default_resource_limits",
         deserialize_with = "deserialize_resource_limits"
     )]
-    pub resource_limits: TunResourceLimits,
+    pub resource_limits: PacketResourceLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_client_chain: Option<C>,
     #[serde(
@@ -133,7 +133,7 @@ pub struct WireguardServerRecord<C> {
         default = "default_resource_limits",
         deserialize_with = "deserialize_resource_limits"
     )]
-    pub resource_limits: TunResourceLimits,
+    pub resource_limits: PacketResourceLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_interface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,8 +152,8 @@ fn default_allowed_ips() -> Vec<String> {
     vec!["0.0.0.0/0".into(), "::/0".into()]
 }
 
-fn default_resource_limits() -> TunResourceLimits {
-    TunResourceLimits {
+fn default_resource_limits() -> PacketResourceLimits {
+    PacketResourceLimits {
         tcp_buffer_size: 32 * 1024,
         ..Default::default()
     }
@@ -161,13 +161,13 @@ fn default_resource_limits() -> TunResourceLimits {
 
 fn deserialize_resource_limits<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<TunResourceLimits, D::Error> {
+) -> Result<PacketResourceLimits, D::Error> {
     // Preserves WireGuard's buffer default when only other limits are specified.
     let mut limits = serde_yaml::Mapping::deserialize(deserializer)?;
     limits
         .entry("tcp_buffer_size".into())
         .or_insert_with(|| default_resource_limits().tcp_buffer_size.into());
-    TunResourceLimits::deserialize(serde_yaml::Value::Mapping(limits))
+    PacketResourceLimits::deserialize(serde_yaml::Value::Mapping(limits))
         .map_err(serde::de::Error::custom)
 }
 
@@ -312,7 +312,7 @@ impl WireguardDeviceConfig {
         can_reach_endpoint(self.listen, endpoint)
     }
 
-    pub fn limits(&self) -> TunResourceLimits {
+    pub fn limits(&self) -> PacketResourceLimits {
         device_limits(&self.resource_limits)
     }
 
@@ -344,7 +344,7 @@ struct DeviceValidation<'a> {
     bind_interface: Option<&'a str>,
     has_carrier: bool,
     mtu: u16,
-    resource_limits: &'a TunResourceLimits,
+    resource_limits: &'a PacketResourceLimits,
     empty_rules: bool,
 }
 
@@ -474,7 +474,7 @@ fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool 
     })
 }
 
-pub(crate) fn device_limits(resource_limits: &TunResourceLimits) -> TunResourceLimits {
+pub(crate) fn device_limits(resource_limits: &PacketResourceLimits) -> PacketResourceLimits {
     let mut limits = resource_limits.clone();
     limits.tcp_memory_bytes.get_or_insert(32 * 1024 * 1024);
     limits.max_tcp_connections.get_or_insert(256);

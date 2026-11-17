@@ -26,14 +26,11 @@ use jni::objects::{Global, JClass, JObject, JString, JValue};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 use jni::{EnvUnowned, Outcome};
 use log::{Record, error, info};
-use tokio::sync::oneshot;
 
 use crate::logging::{DynamicFileLogWriter, LogWriter};
-use crate::tun::{FnSocketProtector, set_global_socket_protector};
+use crate::tun::FnSocketProtector;
 
-use super::common::{
-    self, LOG_FILE, LOGGER_INITIALIZED, TUN_SERVICE, TunServiceHandle, setup_log_file,
-};
+use super::common::{self, LOG_FILE, LOGGER_INITIALIZED, ServiceStart, setup_log_file};
 
 /// Writes to Android logcat. Uses the `record` arg for level mapping;
 /// logcat has its own formatting so the pre-formatted string is ignored.
@@ -205,17 +202,9 @@ fn start_android<'local>(
     protect_callback: JObject<'local>,
     fd: Option<jint>,
 ) -> jlong {
-    if !common::is_lifecycle_thread() {
+    let Some(start) = ServiceStart::acquire() else {
         return -1;
-    }
-    let _lifecycle = common::SERVICE_LIFECYCLE.lock();
-    if TUN_SERVICE
-        .get()
-        .is_some_and(|service| service.lock().is_some())
-    {
-        error!("Stop the previous blazecore service before starting another");
-        return -1;
-    }
+    };
     info!("Starting blazecore service");
 
     let result = unowned
@@ -277,41 +266,16 @@ fn start_android<'local>(
         }
     });
 
-    set_global_socket_protector(Arc::new(protector));
-
-    crate::thread_util::set_num_threads(2);
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            error!("Failed to create tokio runtime: {}", e);
-            crate::tun::clear_global_socket_protector();
-            return -1;
-        }
-    };
-
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let task = common::spawn_service_with_source(
-        &runtime,
+    if let Err(error) = start.start(
         config_str,
-        shutdown_rx,
-        running.clone(),
         source,
-    );
-
-    let handle = TunServiceHandle {
-        runtime,
-        shutdown_tx: Some(shutdown_tx),
-        running,
-        task,
-    };
-
-    let service = TUN_SERVICE.get_or_init(|| parking_lot::Mutex::new(None));
-    *service.lock() = Some(handle);
+        Arc::new(protector),
+        #[cfg(all(test, feature = "ffi"))]
+        None,
+    ) {
+        error!("Failed to create tokio runtime: {error}");
+        return -1;
+    }
 
     info!("TUN service started successfully");
     1

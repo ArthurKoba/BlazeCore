@@ -28,10 +28,10 @@ rules: [RuleConfig]
 
 **平台说明：**
 - **Linux**：需要 root 或 `CAP_NET_ADMIN`。创建具有指定名称/地址的设备。
-- **Windows**：BlazeCore 创建 Wintun 适配器并将其接入 IP 栈。将
-  `wintun.dll` 放在 `blazecore.exe` 旁边，并以管理员身份运行。配置
-  `address`，可选设置 `device_name` 和 `netmask`。支持 IPv4 或 IPv6，
-  MTU 至少为 1280。可用下文的托管 Windows 配置让核心设置主机路由。
+- **Windows**：将 `wintun.dll` 放在 `blazecore.exe` 旁边。直接捕获需要管理员权限。
+  为当前用户安装 `BlazeCoreTun` 服务后，可在普通用户会话中运行 `auto_route: true`
+  托管配置。直接捕获需要设置 `address`，可选设置 `device_name` 和 `netmask`。
+  Windows TUN 支持 IPv4 和 IPv6，MTU 至少为 1280。
 - **Android**：将 `VpnService.Builder.establish()` 返回的描述符传入
   `startWithFd`。核心会在 JNI 调用返回前复制描述符。
 - **iOS**：通过数据包流 C 接口连接 `NEPacketTunnelFlow`。
@@ -110,11 +110,13 @@ blazecore 在 iOS 和 macOS 上创建的设备始终使用四字节数据包信�
 
 `auto_dns` 默认启用，为 Wintun 适配器配置各地址族的 DNS。请为 DNS 对端保留每个 TUN 地址之后的相邻地址。适配器 DNS API 需要 Windows 10 2004 或更高版本。若由外部管理 DNS，可设置 `auto_dns: false`。其他接口的 DNS 仍遵循 Windows 的系统策略。
 
-请以管理员权限运行 BlazeCore。停止时，核心删除自己创建的捕获路由和适配器。可以在保留适配器的情况下重新加载路由规则。更改地址、捕获路由或 DNS 设置需要重启进程。`auto_redirect` 和 `linux` 选项适用于 Linux。
+为当前用户安装 `BlazeCoreTun` 服务后，可以在普通 Windows 会话中启动 BlazeCore。未安装服务时，直接捕获需要管理员权限。停止时，核心删除自己创建的捕获路由和适配器。可以在保留适配器的情况下重新加载路由规则。更改地址、捕获路由或 DNS 设置需要重启进程。`auto_redirect` 和 `linux` 选项适用于 Linux。
 
 ### 托管 Linux 桌面捕获
 
 `auto_route: true` 为 blazecore 进程提供一个非持久性 TUN、私有路由表、策略规则、nftables 表和可选的每链路 DNS 配置的所有权。它使用 conntrack 感知输出标记捕获主机发起的 TCP/UDP。除非 `auto_redirect: true` 选择内核 TCP REDIRECT，否则两种协议均使用现有的 TUN 引擎。系统 `nft` 可执行文件仅针对控制平面更改和协调运行，而不针对每个数据包或连接运行。
+
+托管捕获要求 Linux 内核支持 nftables `inet` FIB 和 conntrack 表达式。BlazeCore 会在应用规则前验证策略。手动 Linux TUN 模式不使用此 nftables 策略。
 
 请参阅[桌面示例](/zh-cn/examples/tun_desktop/) 和[master 上的 systemd 单元](https://github.com/ArthurKoba/BlazeCore/blob/master/examples/blazecore-desktop.service)。这些是手动部署示例，不是发布存档安装的文件。该单元需要 `/usr/local/bin/blazecore` 处的二进制文件和 `/etc/blazecore/desktop.yaml` 处的配置；将其安装为 `/etc/systemd/system/blazecore-desktop.service` 以在 systemd 下运行。配置示例转发DIRECT；在将其用作代理之前，将其 `rules` 替换为所需的代理策略。
 

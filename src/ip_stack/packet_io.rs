@@ -1,9 +1,9 @@
 use std::{io, num::NonZeroU16, time::Duration};
 
-use crate::ip_stack::{packet::PacketBuffer, wake::WakeReceiver};
+use super::{packet::PacketBuffer, wake::WakeReceiver};
 
 /// Packet I/O for the userspace stack. Adapters own platform framing and readiness.
-pub(super) trait PacketIo: Send + 'static {
+pub(crate) trait PacketIo: Send + 'static {
     fn receive(&mut self) -> io::Result<Option<PacketBuffer>>;
 
     fn send_ip(&self, packet: &[u8]) -> io::Result<()>;

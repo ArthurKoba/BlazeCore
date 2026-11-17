@@ -1,5 +1,22 @@
 use super::*;
-use smoltcp::wire::TcpControl;
+use super::{
+    flows::{
+        FIRST_EPHEMERAL_PORT, LAST_EPHEMERAL_PORT, TcpEntry, UdpEntry, allocate_local,
+        reconcile_tcp, tcp_socket,
+    },
+    frame::packet_info,
+};
+use crate::{
+    ip_stack::{TCP_HANDSHAKE_TIMEOUT, tcp_conn::TcpConnectionControl, udp::UdpControl},
+    resources::Budget,
+};
+use parking_lot::Mutex;
+use smoltcp::{
+    iface::{Config, Interface, SocketSet},
+    socket::tcp::{Socket as TcpSocket, State},
+    wire::{HardwareAddress, IpCidr, IpProtocol, Ipv4Packet, TcpControl, TcpPacket},
+};
+use std::collections::HashMap;
 
 #[test]
 fn local_allocation_preserves_family_order_wraps_and_skips_both_flow_types() {
@@ -69,7 +86,7 @@ async fn canceled_commands_still_advance_the_local_port_cursor() {
             vec!["10.77.0.1".parse().unwrap()],
             1408,
             false,
-            TunResourceLimits::default(),
+            PacketResourceLimits::default(),
         )
         .unwrap();
         let target = "10.77.0.2:443".parse().unwrap();
@@ -141,9 +158,13 @@ async fn inbound_publication_waits_for_handshake_and_preserves_final_ack_data_an
             for fin in [false, true] {
                 let source: SocketAddr = source.parse().unwrap();
                 let target: SocketAddr = target.parse().unwrap();
-                let mut stack =
-                    PacketStack::new(vec![target.ip()], 1408, true, TunResourceLimits::default())
-                        .unwrap();
+                let mut stack = PacketStack::new(
+                    vec![target.ip()],
+                    1408,
+                    true,
+                    PacketResourceLimits::default(),
+                )
+                .unwrap();
                 let mut accepted = stack.tcp.take().unwrap();
                 let mut output = stack.output.take().unwrap();
                 let syn = tcp_segment(source, target, 1000, TcpControl::Syn, None);
@@ -224,7 +245,7 @@ async fn unknown_tcp_segments_receive_resets_without_admitting_flows() {
                     vec![local.parse().unwrap()],
                     1408,
                     inbound,
-                    TunResourceLimits::default(),
+                    PacketResourceLimits::default(),
                 )
                 .unwrap();
                 let source = source.parse().unwrap();
@@ -278,7 +299,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
             vec!["fd77::1".parse().unwrap()],
             1408,
             true,
-            TunResourceLimits::default(),
+            PacketResourceLimits::default(),
         )
         .unwrap();
         let mut accepted = stack.tcp.take().unwrap();
@@ -334,7 +355,7 @@ async fn full_accept_queue_drops_syn_before_sending_synack() {
             vec!["10.77.0.1".parse().unwrap()],
             1408,
             true,
-            TunResourceLimits::default(),
+            PacketResourceLimits::default(),
         )
         .unwrap();
         let mut accepted = stack.tcp.take().unwrap();
@@ -426,7 +447,7 @@ async fn inbound_handshakes_use_the_configured_limit_not_the_packet_queue_limit(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
             true,
-            TunResourceLimits {
+            PacketResourceLimits {
                 max_tcp_connections: Some(128),
                 ..Default::default()
             },
@@ -490,7 +511,7 @@ async fn accept_receiver_dropped_during_handshake_resets_the_connection() {
             vec!["10.77.0.1".parse().unwrap()],
             1408,
             true,
-            TunResourceLimits {
+            PacketResourceLimits {
                 max_tcp_connections: Some(1),
                 ..Default::default()
             },
@@ -668,7 +689,7 @@ async fn reset_releases_half_open_and_established_flows_before_the_next_syn() {
                 vec!["10.77.0.1".parse().unwrap()],
                 1408,
                 true,
-                TunResourceLimits {
+                PacketResourceLimits {
                     max_tcp_connections: Some(1),
                     ..Default::default()
                 },
@@ -863,7 +884,7 @@ async fn dropping_after_write_shutdown_finishes_the_fin_exchange_without_reset()
             vec!["10.77.0.1".parse().unwrap()],
             1408,
             true,
-            TunResourceLimits::default(),
+            PacketResourceLimits::default(),
         )
         .unwrap();
         let mut accepted = stack.tcp.take().unwrap();
@@ -970,7 +991,7 @@ async fn refused_outbound_handshakes_report_connection_refused() {
                 vec![local.parse().unwrap()],
                 1408,
                 false,
-                TunResourceLimits::default(),
+                PacketResourceLimits::default(),
             )
             .unwrap();
             let mut output = stack.output.take().unwrap();
@@ -1035,7 +1056,7 @@ async fn udp_open_bursts_respect_flow_limits_not_queue_capacity() {
             vec!["10.77.0.1".parse().unwrap()],
             1408,
             false,
-            TunResourceLimits {
+            PacketResourceLimits {
                 max_udp_sessions: Some(limit),
                 max_udp_destinations: Some(limit),
                 ..Default::default()
@@ -1066,7 +1087,7 @@ async fn malformed_syns_do_not_admit_flows_or_capture_later_peers() {
             vec!["10.77.0.1".parse().unwrap()],
             1408,
             true,
-            TunResourceLimits {
+            PacketResourceLimits {
                 max_tcp_connections: Some(1),
                 ..Default::default()
             },

@@ -35,9 +35,14 @@
 
 #[cfg(any(unix, windows))]
 mod device;
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(test, unix, feature = "ffi")
+))]
+mod mobile;
 #[cfg(unix)]
 mod offload;
-mod packet_io;
 #[cfg(unix)]
 mod retained;
 #[cfg(any(unix, windows, test))]
@@ -52,6 +57,10 @@ mod tcp_stack_direct;
 mod tcp_tests;
 #[cfg(unix)]
 mod tun_server;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(all(unix, test))]
 use crate::ip_stack::test_gate;
@@ -79,17 +88,17 @@ pub use platform::{
 
 #[cfg(unix)]
 pub use tun_server::TunServerConfig;
-
 #[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
+pub(crate) use unix::start_tun_server_retained;
 #[cfg(unix)]
-use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+pub(crate) use unix::start_tun_server_with_fd_ownership;
+#[cfg(unix)]
+pub use unix::{run_tun_from_config, run_tun_server, start_tun_server};
+#[cfg(windows)]
+pub(crate) use windows::{start_tun_server, start_windows_tun};
+
 use std::sync::Arc;
 
-#[cfg(unix)]
-use log::info;
-#[cfg(unix)]
-use tokio::sync::Semaphore;
 #[cfg(any(unix, windows))]
 use tokio::sync::oneshot;
 #[cfg(any(unix, windows))]
@@ -104,19 +113,6 @@ use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 
 use runtime::relay_tun;
 use tcp_stack_direct::{StackConfig, TcpStackDirect};
-
-#[cfg(unix)]
-impl From<&TunServerConfig> for StackConfig {
-    fn from(config: &TunServerConfig) -> Self {
-        Self {
-            mtu: config.mtu,
-            tcp_enabled: config.tcp_enabled,
-            udp_enabled: config.udp_enabled,
-            icmp_enabled: config.icmp_enabled,
-            resource_limits: config.resource_limits.clone(),
-        }
-    }
-}
 
 #[cfg(any(
     windows,
@@ -134,168 +130,6 @@ impl From<&crate::config::ResolvedTunConfig> for StackConfig {
             resource_limits: config.resource_limits.clone(),
         }
     }
-}
-
-#[cfg(unix)]
-struct RetainedIngress {
-    device: Arc<RetainedDevice>,
-    tcp_admission: Option<Arc<Semaphore>>,
-}
-
-/// Run the TUN server with the given configuration.
-///
-/// This function:
-/// 1. Creates/wraps a TUN device
-/// 2. Sets up our smoltcp-based TCP/IP stack with direct fd access
-/// 3. The stack thread reads packets directly from TUN using poll()
-/// 4. Handles TCP connections through the proxy chain
-/// 5. Handles UDP packets through tokio (forwarded from stack thread)
-#[allow(dead_code)]
-#[cfg(unix)]
-pub async fn run_tun_server(
-    config: TunServerConfig,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
-    shutdown_rx: oneshot::Receiver<()>,
-) -> std::io::Result<()> {
-    run_tun_server_inner(
-        config,
-        proxy_selector,
-        resolver,
-        shutdown_rx,
-        &mut None,
-        None,
-    )
-    .await
-}
-
-#[cfg(unix)]
-async fn run_tun_server_inner(
-    config: TunServerConfig,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
-    shutdown_rx: oneshot::Receiver<()>,
-    ready: &mut Option<oneshot::Sender<std::io::Result<()>>>,
-    retained: Option<RetainedIngress>,
-) -> std::io::Result<()> {
-    config.resource_limits.validate()?;
-    let offload = config.offload_enabled()?;
-    info!(
-        "Starting TUN server (direct mode): mtu={}, tcp={}, udp={}, icmp={}",
-        config.mtu, config.tcp_enabled, config.udp_enabled, config.icmp_enabled
-    );
-
-    let admission = retained
-        .as_ref()
-        .and_then(|ingress| ingress.tcp_admission.clone());
-    let device = open_unix_packet_io(&config, retained, offload)?;
-    let stack = StackConfig::from(&config);
-    let worker = TcpStackDirect::with_device(device, stack.clone(), admission)?;
-    relay_tun(worker, stack, proxy_selector, resolver, shutdown_rx, ready).await
-}
-
-#[cfg(unix)]
-fn open_unix_packet_io(
-    config: &TunServerConfig,
-    retained: Option<RetainedIngress>,
-    offload: bool,
-) -> std::io::Result<device::unix::UnixPacketIo> {
-    let (fd, offload) = if let Some(ingress) = retained {
-        (ingress.device.duplicate()?, ingress.device.offload)
-    } else if let Some(fd) = config.raw_fd {
-        info!("Using provided raw FD: {}", fd);
-        // Raw descriptors must be validated before constructing an IO-safety wrapper.
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let fd = if config.close_fd_on_drop {
-            unsafe { OwnedFd::from_raw_fd(fd) }
-        } else {
-            unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?
-        };
-        (fd, false)
-    } else {
-        let create = |offload| -> std::io::Result<OwnedFd> {
-            let device = config.create_device(offload)?;
-            #[cfg(target_os = "linux")]
-            if offload {
-                offload::configure(device.as_raw_fd())?;
-            }
-            Ok(unsafe { OwnedFd::from_raw_fd(device.into_raw_fd()) })
-        };
-        match create(offload) {
-            Ok(fd) => (fd, offload),
-            Err(error) if offload && config.segmentation_offload.is_none() => {
-                log::warn!("TUN transmit offload unavailable: {error}; using ordinary packets");
-                (create(false)?, false)
-            }
-            Err(error) => return Err(error),
-        }
-    };
-
-    let packet_information = config.packet_information
-        || (config.raw_fd.is_none() && cfg!(any(target_os = "macos", target_os = "ios")));
-    device::unix::UnixPacketIo::attach(fd, config.mtu, packet_information, offload)
-}
-
-/// Start TUN server based on the provided configuration.
-#[cfg(unix)]
-pub async fn start_tun_server(
-    config: ResolvedTunConfig,
-    resolver: std::sync::Arc<dyn crate::resolver::Resolver>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    start_tun_server_with_fd_ownership(config, resolver, true).await
-}
-
-#[cfg(unix)]
-pub(crate) async fn start_tun_server_with_fd_ownership(
-    config: ResolvedTunConfig,
-    resolver: std::sync::Arc<dyn crate::resolver::Resolver>,
-    close_fd_on_drop: bool,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    start_tun(config, resolver, close_fd_on_drop, None).await
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn start_tun_server_retained(
-    config: ResolvedTunConfig,
-    resolver: Arc<dyn Resolver>,
-    retained: Arc<RetainedDevice>,
-    tcp_admission: Option<Arc<Semaphore>>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    start_tun(
-        config,
-        resolver,
-        false,
-        Some(RetainedIngress {
-            device: retained,
-            tcp_admission,
-        }),
-    )
-    .await
-}
-
-#[cfg(unix)]
-async fn start_tun(
-    config: ResolvedTunConfig,
-    resolver: Arc<dyn Resolver>,
-    close_fd_on_drop: bool,
-    retained: Option<RetainedIngress>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    spawn_tun_task(move |shutdown_rx, ready_tx| async move {
-        let mut ready = Some(ready_tx);
-        let result = run_tun_from_config_inner(
-            config,
-            shutdown_rx,
-            close_fd_on_drop,
-            resolver,
-            &mut ready,
-            retained,
-        )
-        .await;
-        report_startup(result, ready)
-    })
-    .await
 }
 
 #[cfg(any(unix, windows))]
@@ -334,171 +168,17 @@ where
 #[cfg(windows)]
 pub(crate) use device::windows::{DeviceConfig as WindowsDeviceConfig, WindowsPacketIo, sockaddr};
 
+#[cfg(all(windows, test))]
+pub(crate) use device::windows::acceptance as windows_acceptance;
+
 #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
 pub(crate) use device::packet_flow::{PacketFlowDevice, PacketFlowInput};
 
 #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
-pub(crate) fn duplicate_mobile_tun_fd(fd: std::os::fd::RawFd) -> std::io::Result<OwnedFd> {
-    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if duplicate < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // F_DUPFD_CLOEXEC transferred a new descriptor to this process.
-    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
-}
-
-#[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
-pub(crate) async fn run_mobile_tun_fd(
-    config: ResolvedTunConfig,
-    fd: OwnedFd,
-    shutdown: oneshot::Receiver<()>,
-    resolver: Arc<dyn Resolver>,
-) -> std::io::Result<()> {
-    let selector = proxy_selector(&config, resolver.clone())?;
-    let stack = StackConfig::from(&config);
-    stack.resource_limits.validate()?;
-    let device = device::unix::UnixPacketIo::attach(fd, config.mtu, false, false)?;
-    let worker = TcpStackDirect::with_device(device, stack.clone(), None)?;
-    relay_tun(worker, stack, selector, resolver, shutdown, &mut None).await
-}
+pub(crate) use mobile::{duplicate_mobile_tun_fd, run_mobile_tun_fd};
 
 #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
-pub(crate) async fn run_packet_flow(
-    config: ResolvedTunConfig,
-    mut device: PacketFlowDevice,
-    shutdown: oneshot::Receiver<()>,
-    resolver: Arc<dyn Resolver>,
-) -> std::io::Result<()> {
-    let selector = proxy_selector(&config, resolver.clone())?;
-    let stack = StackConfig::from(&config);
-    stack.resource_limits.validate()?;
-    let wake = device.take_wake();
-    let worker = TcpStackDirect::with_device_and_wake(device, stack.clone(), None, wake)?;
-    relay_tun(worker, stack, selector, resolver, shutdown, &mut None).await
-}
-
-#[cfg(windows)]
-pub(crate) async fn start_tun_server(
-    config: ResolvedTunConfig,
-    resolver: Arc<dyn Resolver>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    start_windows_tun(config, resolver, None).await
-}
-
-#[cfg(windows)]
-pub(crate) async fn start_windows_tun(
-    config: ResolvedTunConfig,
-    resolver: Arc<dyn Resolver>,
-    retained: Option<WindowsPacketIo>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    if config.auto_route && retained.is_none() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "managed TUN requires the process network session",
-        ));
-    }
-    let device = WindowsDeviceConfig::new(&config)?;
-    let selector = proxy_selector(&config, resolver.clone())?;
-    let stack = StackConfig::from(&config);
-
-    spawn_tun_task(move |shutdown, ready| async move {
-        let mut ready = Some(ready);
-        let result = async {
-            let device = match retained {
-                Some(retained) => retained,
-                None => {
-                    tokio::task::spawn_blocking(move || WindowsPacketIo::open(device)).await??
-                }
-            };
-            let tcp_stack = TcpStackDirect::with_device(device, stack.clone(), None)?;
-            relay_tun(tcp_stack, stack, selector, resolver, shutdown, &mut ready).await
-        }
-        .await;
-        report_startup(result, ready)
-    })
-    .await
-}
-
-/// Run TUN server from config with external shutdown control.
-#[allow(dead_code)]
-#[cfg(unix)]
-pub async fn run_tun_from_config(
-    config: ResolvedTunConfig,
-    shutdown_rx: tokio::sync::oneshot::Receiver<()>,
-    close_fd_on_drop: bool,
-    resolver: Arc<dyn Resolver>,
-) -> std::io::Result<()> {
-    run_tun_from_config_inner(
-        config,
-        shutdown_rx,
-        close_fd_on_drop,
-        resolver,
-        &mut None,
-        None,
-    )
-    .await
-}
-
-#[cfg(unix)]
-async fn run_tun_from_config_inner(
-    config: ResolvedTunConfig,
-    shutdown_rx: tokio::sync::oneshot::Receiver<()>,
-    close_fd_on_drop: bool,
-    resolver: Arc<dyn Resolver>,
-    ready: &mut Option<oneshot::Sender<std::io::Result<()>>>,
-    retained: Option<RetainedIngress>,
-) -> std::io::Result<()> {
-    let client_proxy_selector = proxy_selector(&config, resolver.clone())?;
-    if config.auto_route && retained.is_none() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "managed TUN requires the process network session",
-        ));
-    }
-    let mut tun_server_config = TunServerConfig::new()
-        .mtu(config.mtu)
-        .tcp_enabled(config.tcp_enabled)
-        .udp_enabled(config.udp_enabled)
-        .icmp_enabled(config.icmp_enabled)
-        .close_fd_on_drop(close_fd_on_drop);
-    tun_server_config.resource_limits = config.resource_limits;
-    tun_server_config.segmentation_offload = config.segmentation_offload;
-
-    if let Some(ref name) = config.device_name {
-        tun_server_config = tun_server_config.tun_name(name.clone());
-        println!("Starting TUN server on device {}", name);
-    }
-    if let Some(fd) = config.device_fd {
-        tun_server_config = tun_server_config.raw_fd(fd);
-        #[cfg(any(target_os = "ios", target_os = "macos"))]
-        {
-            tun_server_config = tun_server_config.packet_information(true);
-        }
-        println!("Starting TUN server from device FD {}", fd);
-    }
-    if let Some(addr) = config.address {
-        tun_server_config = tun_server_config.address(addr);
-    }
-    if let Some(mask) = config.netmask {
-        tun_server_config = tun_server_config.netmask(mask);
-    }
-    if let Some(dest) = config.destination {
-        tun_server_config = tun_server_config.destination(dest);
-    }
-    if let Some(packet_information) = config.packet_information {
-        tun_server_config.packet_information = packet_information;
-    }
-
-    run_tun_server_inner(
-        tun_server_config,
-        client_proxy_selector,
-        resolver,
-        shutdown_rx,
-        ready,
-        retained,
-    )
-    .await
-}
+pub(crate) use mobile::run_packet_flow;
 
 #[cfg(any(unix, windows))]
 pub(crate) fn proxy_selector(
@@ -519,7 +199,7 @@ mod tests {
     use super::*;
     use crate::{address::NetLocation, routing::packet_tcp::handle_tcp_connection};
     #[cfg(unix)]
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     use tokio::task::JoinSet;
 
     #[cfg(unix)]
@@ -534,7 +214,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_acknowledges_initialization_and_returns_errors() {
-        use std::os::fd::IntoRawFd;
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let invalid = compiled_config("resource_limits: {tcp_buffer_size: 0}");
         assert_eq!(
@@ -604,7 +283,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn device_failure_propagates_before_and_after_readiness() {
-        use std::os::fd::IntoRawFd;
         for fail_before_start in [false, true] {
             let (peer, tun) = std::os::unix::net::UnixStream::pair().unwrap();
             let mut peer = Some(peer);
@@ -613,23 +291,11 @@ mod tests {
             }
             let config = compiled_config(&format!("device_fd: {}", tun.into_raw_fd()));
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+            let started = start_tun_server(config, resolver).await;
             let error = if fail_before_start {
-                start_tun_server(config, resolver).await.unwrap_err()
+                started.unwrap_err()
             } else {
-                let (_shutdown, stopped) = oneshot::channel();
-                let (ready, started) = oneshot::channel();
-                let task = tokio::spawn(async move {
-                    run_tun_from_config_inner(
-                        config,
-                        stopped,
-                        true,
-                        resolver,
-                        &mut Some(ready),
-                        None,
-                    )
-                    .await
-                });
-                started.await.unwrap().unwrap();
+                let task = started.unwrap();
                 peer.take();
                 tokio::time::timeout(std::time::Duration::from_secs(2), task)
                     .await

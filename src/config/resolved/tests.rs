@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{
     ClientChain, ClientChainHop, ClientConfigGroup, ValidatedConfigs, create_server_configs,
+    test_support::tun_config_for_platform,
 };
 use crate::control::catalog::CatalogNode;
 use serde_json::{Value, json};
@@ -255,8 +256,8 @@ fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leave
         json!({"dns_group":"dns","dns_servers":[dns]}),
         json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},"rules":[rule]}),
         json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},"dns":{"servers":[dns]}}),
-        json!({"device_fd":42,"rules":[rule]}),
-        json!({"device_fd":42,"dns":{"servers":[dns]}}),
+        tun_config_for_platform(json!({"device_fd":42,"rules":[rule]})),
+        tun_config_for_platform(json!({"device_fd":42,"dns":{"servers":[dns]}})),
     ];
     let target = json!({"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),
         "protocol":{"type":"socks"},"override_rules":[rule]});

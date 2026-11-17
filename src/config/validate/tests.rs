@@ -956,6 +956,7 @@ async fn validate_configs_test(configs: Vec<Config>) -> std::io::Result<Vec<Reso
 
 #[test]
 fn xhttp_split_capacity_uses_candidate_global_stream_limit() {
+    use crate::config::test_support::tun_config_for_platform;
     use serde_json::json;
 
     for version in ["h1", "h2", "h3"] {
@@ -978,7 +979,7 @@ fn xhttp_split_capacity_uses_candidate_global_stream_limit() {
                         json!({"client_group": "proxy", "client_chains": client}),
                         json!({"address": "0.0.0.0:1080", "protocol": {"type": "socks"}, "rules": rules}),
                         json!({"dns_group": "dns", "dns_servers": [{"url": "https://1.1.1.1/dns-query", "client_chain": client}]}),
-                        json!({"device_fd": 1, "rules": rules}),
+                        tun_config_for_platform(json!({"device_fd": 1, "rules": rules})),
                         json!({"address": "0.0.0.0:1080", "protocol": {"type": "websocket", "targets": [{"protocol": {"type": "socks"}, "override_rules": rules}]}}),
                     ];
                     for entry in entries {
@@ -2388,11 +2389,12 @@ async fn test_dns_group_composition_with_bootstrap() {
 
 #[tokio::test]
 async fn test_empty_dns_lists_use_default_resolver() {
+    use crate::config::test_support::tun_config_for_platform;
     use serde_json::json;
 
     let configs = serde_json::from_value(json!([
         {"address": "127.0.0.1:1080", "protocol": {"type": "socks"}, "dns": {"servers": []}},
-        {"device_fd": 42, "dns": {"servers": []}},
+        tun_config_for_platform(json!({"device_fd": 42, "dns": {"servers": []}})),
     ]))
     .unwrap();
     let configs = validate_configs_test(configs).await.unwrap();

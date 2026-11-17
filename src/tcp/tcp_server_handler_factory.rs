@@ -153,7 +153,7 @@ fn create_handler(
             let service = match scope.services.xhttp.entry(scope.path.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    crate::xhttp::XhttpServer::new(config, client_proxy_selector, resolver, None)?,
+                    crate::xhttp::XhttpServer::new(*config, client_proxy_selector, resolver, None)?,
                 ),
             };
             Box::new(service.clone())

@@ -588,6 +588,7 @@ async fn fake_dns_removed_context_rejects_forwarding_and_override_reload_targets
 
 #[tokio::test]
 async fn fake_dns_retained_pools_reject_tun_endpoint_reload_collisions() {
+    use crate::config::test_support::tun_config_for_platform;
     use serde_json::json;
 
     let directory = tempfile::tempdir().unwrap();
@@ -599,7 +600,7 @@ async fn fake_dns_retained_pools_reject_tun_endpoint_reload_collisions() {
             {"dns_group":"fake", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{
                 "ipv4_range":"198.18.0.0/29", "ipv6_range":"2001:2::/125", "max_entries":5
             }},
-            {"device_name":"tun0", "device_fd":42, "address":"10.99.0.1"},
+            tun_config_for_platform(json!({"device_name":"tun0", "device_fd":42, "address":"10.99.0.1"})),
         ])
         .to_string(),
     )
@@ -628,8 +629,12 @@ async fn fake_dns_retained_pools_reject_tun_endpoint_reload_collisions() {
                 ("2001:2::1", true),
                 ("10.99.0.1", true),
             ] {
-                let mut tun = json!({"device_name":"tun0", "device_fd":42});
-                tun[field] = endpoint.into();
+                if cfg!(windows) && (field == "destination" || endpoint.starts_with("::ffff:")) {
+                    continue;
+                }
+                let mut fields = json!({"device_name":"tun0", "device_fd":42});
+                fields[field] = endpoint.into();
+                let tun = tun_config_for_platform(fields);
                 std::fs::write(&path, json!([tun]).to_string()).unwrap();
                 load_validated(&paths, &mut |_, _, _| {}).await.unwrap();
                 let result = prepare(&paths, Some(&retained.dns)).await;

@@ -1,29 +1,94 @@
+mod broker;
+mod capture;
 mod dns;
 mod events;
 mod routes;
 mod spec;
+mod token;
 
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
+    sync::Arc,
 };
 
 use crate::{
-    config::{Config, ResolvedConfig},
+    config::{Config, ResolvedConfig, ResolvedTunConfig},
+    resolver::Resolver,
     socket_policy::SocketPolicy,
-    tun::WindowsPacketIo,
+    tun::{WindowsPacketIo, start_windows_tun},
 };
 
-use self::{dns::AdapterDns, events::Events, routes::CaptureRoutes, spec::Spec};
+use self::{capture::Capture, events::Events, spec::Spec};
+
+pub(crate) use broker::run as run_tun_service;
+
+#[derive(Clone)]
+pub(crate) enum WindowsTunDevice {
+    Local(WindowsPacketIo),
+    Service(broker::Device),
+}
+
+impl WindowsTunDevice {
+    pub(crate) async fn start(
+        self,
+        config: ResolvedTunConfig,
+        resolver: Arc<dyn Resolver>,
+    ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
+        match self {
+            Self::Local(device) => start_windows_tun(config, resolver, device).await,
+            Self::Service(device) => start_windows_tun(config, resolver, device).await,
+        }
+    }
+}
+
+enum NetworkCapture {
+    Local(Capture),
+    Service(broker::Client),
+}
+
+impl NetworkCapture {
+    fn index(&self) -> NonZeroU32 {
+        match self {
+            Self::Local(capture) => capture.index(),
+            Self::Service(client) => client.index(),
+        }
+    }
+
+    fn device(&self) -> WindowsTunDevice {
+        match self {
+            Self::Local(capture) => WindowsTunDevice::Local(capture.device()),
+            Self::Service(client) => WindowsTunDevice::Service(client.device()),
+        }
+    }
+
+    async fn activate(&mut self, spec: &Spec) -> io::Result<()> {
+        match self {
+            Self::Local(capture) => capture.activate(&spec.routes, &spec.dns),
+            Self::Service(client) => client.activate().await,
+        }
+    }
+
+    async fn verify_routes(&self) -> io::Result<()> {
+        match self {
+            Self::Local(capture) => capture.verify_routes(),
+            Self::Service(client) => client.verify().await,
+        }
+    }
+
+    async fn deactivate(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(capture) => capture.deactivate(),
+            Self::Service(client) => client.deactivate().await,
+        }
+    }
+}
 
 pub(super) struct Session {
     spec: Spec,
     events: Events,
-    routes: CaptureRoutes,
-    dns: Option<AdapterDns>,
-    device: Option<WindowsPacketIo>,
-    index: Option<NonZeroU32>,
+    capture: Option<NetworkCapture>,
     active: bool,
     policy: SocketPolicy,
 }
@@ -69,10 +134,7 @@ impl Session {
         Ok(Self {
             spec,
             events,
-            routes: CaptureRoutes::default(),
-            dns: None,
-            device: None,
-            index: None,
+            capture: None,
             active: false,
             policy,
         })
@@ -93,40 +155,41 @@ impl Session {
     }
 
     pub(super) async fn prepare_network(&mut self) -> io::Result<()> {
-        let config = self.spec.device.clone();
-        let device = tokio::task::spawn_blocking(move || WindowsPacketIo::open(config)).await??;
-        self.set_device(device)
-    }
-
-    fn set_device(&mut self, device: WindowsPacketIo) -> io::Result<()> {
-        let index = NonZeroU32::new(device.interface_index()?)
-            .ok_or_else(|| io::Error::other("Wintun returned a null interface index"))?;
-        self.policy.set_tunnel(index);
-        self.index = Some(index);
-        if !self.spec.dns.is_empty() {
-            self.dns = Some(AdapterDns::new(device.interface_luid())?);
+        if let Some(client) = broker::Client::connect(&self.spec).await? {
+            self.set_capture(NetworkCapture::Service(client));
+            return Ok(());
         }
-        self.device = Some(device);
+        if !token::is_elevated()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Windows TUN requires BlazeCoreTun to be installed for this user",
+            ));
+        }
+        let config = self.spec.device.clone();
+        let manage_dns = !self.spec.dns.is_empty();
+        let capture =
+            tokio::task::spawn_blocking(move || Capture::open(config, manage_dns)).await??;
+        self.set_capture(NetworkCapture::Local(capture));
         Ok(())
     }
 
-    pub(super) fn device(&self) -> Option<WindowsPacketIo> {
-        self.device.clone()
+    fn set_capture(&mut self, capture: NetworkCapture) {
+        self.policy.set_tunnel(capture.index());
+        self.capture = Some(capture);
+    }
+
+    pub(super) fn device(&self) -> Option<WindowsTunDevice> {
+        self.capture.as_ref().map(NetworkCapture::device)
     }
 
     pub(super) async fn activate(&mut self) -> io::Result<()> {
-        let device = self
-            .device
-            .as_ref()
+        let capture = self
+            .capture
+            .as_mut()
             .ok_or_else(|| io::Error::other("managed Wintun session is missing"))?;
-        let luid = device.interface_luid();
         self.policy
-            .update_defaults(routes::default_interfaces(self.index)?)?;
-        self.routes.install(luid, &self.spec.routes)?;
-        self.routes.exists()?;
-        if let Some(dns) = &mut self.dns {
-            dns.install(&self.spec.dns)?;
-        }
+            .update_defaults(routes::default_interfaces(Some(capture.index()))?)?;
+        capture.activate(&self.spec).await?;
         self.active = true;
         Ok(())
     }
@@ -136,26 +199,29 @@ impl Session {
     }
 
     pub(super) async fn reconcile(&mut self) -> io::Result<()> {
-        if self.active {
-            let index = self.index;
+        if self.active
+            && let Some(capture) = &self.capture
+        {
+            let index = Some(capture.index());
             let current =
                 tokio::task::spawn_blocking(move || routes::default_interfaces(index)).await??;
             self.policy.update_defaults(current)?;
-            self.routes.exists()?;
+            capture.verify_routes().await?;
         }
         Ok(())
     }
 
     pub(super) async fn deactivate(&mut self) -> io::Result<()> {
         self.active = false;
-        let dns = self.dns.as_mut().map_or(Ok(()), AdapterDns::clear);
-        let routes = self.routes.clear();
-        dns.and(routes)
+        match self.capture.as_mut() {
+            Some(capture) => capture.deactivate().await,
+            None => Ok(()),
+        }
     }
 
     pub(super) async fn close(&mut self) -> io::Result<()> {
         let result = self.deactivate().await;
-        self.device.take();
+        self.capture.take();
         result
     }
 }

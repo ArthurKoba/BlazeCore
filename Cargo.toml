@@ -217,6 +217,7 @@ gotatun = { version = "*", default-features = false, features = ["device", "aws-
 awgtun = { path = "vendor/awgtun", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+tokio-util = { version = "*", features = ["codec"] }
 wintun-bindings = "0.7.40"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
@@ -224,7 +225,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
     "Win32_System_Threading",
 ] }
 

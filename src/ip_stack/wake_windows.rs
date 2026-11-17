@@ -1,6 +1,6 @@
 use std::{
     io,
-    os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     ptr,
     sync::Arc,
     time::{Duration, Instant},
@@ -32,6 +32,10 @@ impl Wake {
 
     pub fn notify(&self) {
         unsafe { SetEvent(self.0.as_raw_handle()) };
+    }
+
+    pub(crate) fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
     }
 }
 

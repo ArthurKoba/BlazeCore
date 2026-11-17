@@ -40,6 +40,10 @@ fn print_usage_and_exit(arg0: String) -> ! {
     eprintln!("COMMANDS:");
     eprintln!("    check <config.yaml>                            Validate configuration and exit");
     eprintln!("    version                                        Print version information");
+    #[cfg(windows)]
+    eprintln!(
+        "    windows-tun-service <operator SID>              Run the Windows TUN service under SCM"
+    );
     #[cfg(target_os = "linux")]
     eprintln!(
         "    cleanup-tun                                    Recover owned managed-TUN state in this network namespace"
@@ -70,7 +74,30 @@ fn print_usage_and_exit(arg0: String) -> ! {
 }
 
 pub fn main() {
+    #[cfg(windows)]
+    if let Some(status) = windows_service_command() {
+        std::process::exit(status);
+    }
     std::process::exit(run());
+}
+
+#[cfg(windows)]
+fn windows_service_command() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("windows-tun-service") {
+        return None;
+    }
+    let (Some(sid), None) = (args.next(), args.next()) else {
+        eprintln!("windows-tun-service expects one Windows operator SID");
+        return Some(1);
+    };
+    Some(match crate::desktop::run_tun_service(&sid) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Windows TUN service: {error}");
+            1
+        }
+    })
 }
 
 struct FileLogShutdownGuard {
@@ -86,7 +113,16 @@ impl Drop for FileLogShutdownGuard {
     }
 }
 
-fn run() -> i32 {
+struct Options {
+    arg0: String,
+    args: Vec<String>,
+    num_threads: usize,
+    dry_run: bool,
+    no_reload: bool,
+    log_files: Vec<String>,
+}
+
+fn parse_options() -> Option<Options> {
     let mut args: Vec<String> = std::env::args().collect();
     let arg0 = args.remove(0);
     if args.first().is_some_and(|arg| arg == "check") {
@@ -125,13 +161,13 @@ fn run() -> i32 {
             "--no-reload" => no_reload = true,
             "-V" => {
                 println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
-                return 0;
+                return None;
             }
             "--version" => {
                 println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
                 println!("target: {}", env!("BLAZECORE_TARGET"));
                 println!("compiler: {}", env!("BLAZECORE_COMPILER"));
-                return 0;
+                return None;
             }
             other => {
                 eprintln!("Invalid argument: {other}");
@@ -139,7 +175,17 @@ fn run() -> i32 {
             }
         }
     }
+    Some(Options {
+        arg0,
+        args,
+        num_threads,
+        dry_run,
+        no_reload,
+        log_files,
+    })
+}
 
+fn initialize_logging(log_files: &[String]) -> Result<FileLogShutdownGuard, ()> {
     let directives = logging::resolve_directives();
     let mut writers: Vec<Box<dyn logging::LogWriter>> = Vec::new();
     let mut file_log_guard = FileLogShutdownGuard {
@@ -150,7 +196,7 @@ fn run() -> i32 {
     if log_files.is_empty() || log_files.iter().any(|p| p == "-") {
         writers.push(Box::new(logging::StderrWriter));
     }
-    for path in &log_files {
+    for path in log_files {
         if path == "-" {
             continue;
         }
@@ -162,25 +208,28 @@ fn run() -> i32 {
             }
             Err(e) => {
                 eprintln!("Failed to open log file {path}: {e}");
-                return 1;
+                return Err(());
             }
         }
     }
 
     if let Err(error) = logging::init_multi_logger(writers, directives) {
         eprintln!("Failed to initialize logger: {error}");
-        return 1;
+        return Err(());
     }
+    Ok(file_log_guard)
+}
 
+fn run_generator(args: &[String], arg0: &str) -> Option<i32> {
     if args.first().is_some_and(|s| s == "generate-tendns-txt") {
         match tendns_generator::generate(&args[1..]) {
             Ok(txt) => println!("{txt}"),
             Err(error) => {
                 eprintln!("Tendns TXT generation failed: {error:#}");
-                return 1;
+                return Some(1);
             }
         }
-        return 0;
+        return Some(0);
     }
 
     if args
@@ -194,10 +243,10 @@ fn run() -> i32 {
             }
             Err(error) => {
                 eprintln!("VLESS encryption generation failed: {error}");
-                return 1;
+                return Some(1);
             }
         }
-        return 0;
+        return Some(0);
     }
 
     if args.iter().any(|s| s == "generate-reality-mldsa65-keypair") {
@@ -208,10 +257,10 @@ fn run() -> i32 {
             }
             Err(error) => {
                 eprintln!("ML-DSA-65 key generation failed: {error}");
-                return 1;
+                return Some(1);
             }
         }
-        return 0;
+        return Some(0);
     }
 
     if args.iter().any(|s| s == "generate-reality-keypair") {
@@ -224,64 +273,17 @@ fn run() -> i32 {
         println!(
             "--------------------------------------------------------------------------------"
         );
-        return 0;
+        return Some(0);
     }
 
     if let Some(pos) = args
         .iter()
         .position(|s| s == "generate-shadowsocks-2022-password")
     {
-        let cipher = args.get(pos + 1).map(|s| s.as_str());
-        match cipher {
-            Some(c) => {
-                // Strip 2022-blake3- prefix if present for cipher lookup
-                let base_cipher = match c.strip_prefix("2022-blake3-") {
-                    Some(b) => b,
-                    None => {
-                        eprintln!(
-                            "Password generation is only necessary for shadowsocks 2022 ciphers."
-                        );
-                        return 1;
-                    }
-                };
-                match ShadowsocksCipher::try_from(base_cipher) {
-                    Ok(cipher) => {
-                        let rng = SystemRandom::new();
-                        let mut key_bytes = vec![0u8; cipher.key_len()];
-                        rng.fill(&mut key_bytes).expect("RNG failed");
-                        let password = STANDARD.encode(&key_bytes);
-                        println!(
-                            "--------------------------------------------------------------------------------"
-                        );
-                        println!("Cipher: {}", c);
-                        println!("Password: {}", password);
-                        println!(
-                            "--------------------------------------------------------------------------------"
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!("Unknown cipher: {}", c);
-                        eprintln!("Supported shadowsocks 2022 ciphers:");
-                        eprintln!("  2022-blake3-aes-128-gcm");
-                        eprintln!("  2022-blake3-aes-256-gcm");
-                        eprintln!("  2022-blake3-chacha20-poly1305");
-                        return 1;
-                    }
-                }
-            }
-            None => {
-                eprintln!(
-                    "Usage: {} generate-shadowsocks-2022-password <cipher>",
-                    arg0
-                );
-                eprintln!("Supported shadowsocks 2022 ciphers:");
-                eprintln!("  2022-blake3-aes-128-gcm");
-                eprintln!("  2022-blake3-aes-256-gcm");
-                eprintln!("  2022-blake3-chacha20-poly1305");
-                return 1;
-            }
-        }
-        return 0;
+        return Some(generate_shadowsocks_password(
+            args.get(pos + 1).map(String::as_str),
+            arg0,
+        ));
     }
 
     if args.iter().any(|s| s == "generate-vless-user-id") {
@@ -293,9 +295,68 @@ fn run() -> i32 {
         println!(
             "--------------------------------------------------------------------------------"
         );
-        return 0;
+        return Some(0);
     }
+    None
+}
 
+fn generate_shadowsocks_password(cipher: Option<&str>, arg0: &str) -> i32 {
+    let Some(cipher) = cipher else {
+        eprintln!("Usage: {arg0} generate-shadowsocks-2022-password <cipher>");
+        print_shadowsocks_ciphers();
+        return 1;
+    };
+    let Some(base_cipher) = cipher.strip_prefix("2022-blake3-") else {
+        eprintln!("Password generation is only necessary for shadowsocks 2022 ciphers.");
+        return 1;
+    };
+    let Ok(settings) = ShadowsocksCipher::try_from(base_cipher) else {
+        eprintln!("Unknown cipher: {cipher}");
+        print_shadowsocks_ciphers();
+        return 1;
+    };
+    let rng = SystemRandom::new();
+    let mut key_bytes = vec![0u8; settings.key_len()];
+    rng.fill(&mut key_bytes).expect("RNG failed");
+    let password = STANDARD.encode(&key_bytes);
+    println!("--------------------------------------------------------------------------------");
+    println!("Cipher: {cipher}");
+    println!("Password: {password}");
+    println!("--------------------------------------------------------------------------------");
+    0
+}
+
+fn print_shadowsocks_ciphers() {
+    eprintln!("Supported shadowsocks 2022 ciphers:");
+    eprintln!("  2022-blake3-aes-128-gcm");
+    eprintln!("  2022-blake3-aes-256-gcm");
+    eprintln!("  2022-blake3-chacha20-poly1305");
+}
+
+fn run() -> i32 {
+    let Some(options) = parse_options() else {
+        return 0;
+    };
+    let Ok(_file_logs) = initialize_logging(&options.log_files) else {
+        return 1;
+    };
+    if let Some(status) = run_generator(&options.args, &options.arg0) {
+        return status;
+    }
+    run_process(
+        options.args,
+        options.num_threads,
+        options.dry_run,
+        options.no_reload,
+    )
+}
+
+fn run_process(
+    mut args: Vec<String>,
+    mut num_threads: usize,
+    dry_run: bool,
+    no_reload: bool,
+) -> i32 {
     if args.is_empty() {
         println!("No config specified, assuming loading from file config.blazecore.yaml");
         args.push("config.blazecore.yaml".to_string())

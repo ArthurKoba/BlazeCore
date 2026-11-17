@@ -22,10 +22,9 @@ use windows_sys::Win32::{
 };
 use wintun_bindings::{Adapter, Session};
 
-use super::super::packet_io::PacketIo;
 use crate::{
     config::tun::TunRecord,
-    ip_stack::{packet::PacketBuffer, wake::WakeReceiver},
+    ip_stack::{packet::PacketBuffer, packet_io::PacketIo, wake::WakeReceiver},
 };
 
 const RING_CAPACITY: u32 = 2 * 1024 * 1024;
@@ -39,6 +38,23 @@ pub(crate) struct DeviceConfig {
 }
 
 impl DeviceConfig {
+    pub(crate) fn for_service(networks: Vec<IpNetwork>, mtu: u16) -> io::Result<Self> {
+        validate_device_networks(&networks)?;
+        if !(1..=2).contains(&networks.len()) || !(1280..u16::MAX).contains(&mtu) {
+            return Err(invalid("Invalid Windows service adapter addresses or MTU"));
+        }
+        Ok(Self {
+            name: "BlazeCore Service".into(),
+            networks,
+            mtu,
+            managed: true,
+        })
+    }
+
+    pub(crate) fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
     pub(crate) fn new<R, D>(config: &TunRecord<R, D>) -> io::Result<Self> {
         if config.device_fd.is_some() || config.packet_information == Some(true) {
             return Err(invalid(
@@ -164,7 +180,7 @@ impl WindowsPacketIo {
         Ok(self.0.get_adapter().get_adapter_index()?)
     }
 
-    fn send(&self, bytes: &[u8]) -> io::Result<bool> {
+    pub(crate) fn send(&self, bytes: &[u8]) -> io::Result<bool> {
         if bytes.is_empty() {
             return Ok(false);
         }
@@ -332,7 +348,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod acceptance;
+pub(crate) mod acceptance;
 
 #[cfg(test)]
 fn test_driver_path() -> std::path::PathBuf {

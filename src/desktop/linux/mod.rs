@@ -157,7 +157,15 @@ impl Session {
             &["--check", "-j", "-f", "-"],
             &bytes,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "managed TUN could not validate its nftables policy (requires inet FIB and conntrack): {error}"
+                ),
+            )
+        })?;
         self.record.firewall_pending = true;
         self.journal.save(&self.record)?;
         command::run(self.journal.lease(), &self.nft, &["-j", "-f", "-"], &bytes).await?;

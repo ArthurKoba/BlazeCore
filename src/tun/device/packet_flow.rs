@@ -4,10 +4,9 @@ use parking_lot::Mutex;
 
 use crate::ip_stack::{
     packet::PacketBuffer,
+    packet_io::PacketIo,
     wake::{Wake, WakeReceiver},
 };
-
-use super::super::packet_io::PacketIo;
 
 const MAX_QUEUED_PACKETS: usize = 128;
 const MAX_QUEUED_BYTES: usize = 512 * 1024;
@@ -19,18 +18,24 @@ struct Queue {
     closed: bool,
 }
 
+struct Ingress {
+    queue: Mutex<Queue>,
+    wake: Wake,
+}
+
 #[derive(Clone)]
 pub(crate) struct PacketFlowInput {
-    queue: Arc<Mutex<Queue>>,
-    wake: Wake,
+    ingress: Arc<Ingress>,
 }
 
 impl PacketFlowInput {
     pub(crate) fn submit<'a>(&self, packets: impl IntoIterator<Item = &'a [u8]>) -> usize {
-        let mut queue = self.queue.lock();
+        let mut queue = self.ingress.queue.lock();
         if queue.closed {
             return 0;
         }
+        // The worker drains queued packets before it waits again.
+        let was_empty = queue.packets.is_empty();
         let mut accepted = 0;
         for packet in packets {
             if queue.packets.len() == MAX_QUEUED_PACKETS
@@ -46,8 +51,8 @@ impl PacketFlowInput {
             accepted += 1;
         }
         drop(queue);
-        if accepted != 0 {
-            self.wake.notify();
+        if was_empty && accepted != 0 {
+            self.ingress.wake.notify();
         }
         accepted
     }
@@ -67,8 +72,10 @@ impl PacketFlowDevice {
     ) -> io::Result<(Self, PacketFlowInput)> {
         let (wake, receiver) = Wake::new()?;
         let input = PacketFlowInput {
-            queue: Arc::new(Mutex::new(Queue::default())),
-            wake,
+            ingress: Arc::new(Ingress {
+                queue: Mutex::new(Queue::default()),
+                wake,
+            }),
         };
         let device = Self {
             input: input.clone(),
@@ -80,7 +87,7 @@ impl PacketFlowDevice {
 
     pub(in crate::tun) fn take_wake(&mut self) -> (Wake, WakeReceiver) {
         (
-            self.input.wake.clone(),
+            self.input.ingress.wake.clone(),
             self.receiver
                 .take()
                 .expect("packet flow can start only once"),
@@ -90,7 +97,7 @@ impl PacketFlowDevice {
 
 impl Drop for PacketFlowDevice {
     fn drop(&mut self) {
-        let mut queue = self.input.queue.lock();
+        let mut queue = self.input.ingress.queue.lock();
         queue.closed = true;
         queue.packets.clear();
         queue.bytes = 0;
@@ -99,7 +106,7 @@ impl Drop for PacketFlowDevice {
 
 impl PacketIo for PacketFlowDevice {
     fn receive(&mut self) -> io::Result<Option<PacketBuffer>> {
-        let mut queue = self.input.queue.lock();
+        let mut queue = self.input.ingress.queue.lock();
         Ok(queue.packets.pop_front().inspect(|packet| {
             queue.bytes -= packet.len();
         }))

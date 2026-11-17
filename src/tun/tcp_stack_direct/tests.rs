@@ -5,7 +5,10 @@ use crate::tun::{
     TunServerConfig,
     device::unix::{UnixPacketIo, set_nonblocking},
 };
-use smoltcp::socket::tcp::SocketBuffer as TcpSocketBuffer;
+use smoltcp::{
+    phy::{Device, TxToken},
+    socket::tcp::SocketBuffer as TcpSocketBuffer,
+};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -40,10 +43,19 @@ impl TcpStackDirect {
 
 impl DirectDevice<UnixPacketIo> {
     fn new(fd: std::os::fd::RawFd, mtu: usize, packet_information: bool) -> Self {
+        Self::with_unix_device(fd, mtu, packet_information, false)
+    }
+
+    fn with_unix_device(
+        fd: std::os::fd::RawFd,
+        mtu: usize,
+        packet_information: bool,
+        offload: bool,
+    ) -> Self {
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
             .try_clone_to_owned()
             .unwrap();
-        Self::with_io(UnixPacketIo::new(fd, mtu, packet_information, false), mtu)
+        Self::with_io(UnixPacketIo::new(fd, mtu, packet_information, offload), mtu)
     }
 }
 
@@ -113,8 +125,7 @@ fn interface_forwards_ipv4_segmentation_and_keeps_ipv6_mtu() {
             .set_recv_buffer_size(frame_capacity)
             .unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut device = DirectDevice::new(tun.as_raw_fd(), 1500, false);
-        device.io.offload = true;
+        let mut device = DirectDevice::with_unix_device(tun.as_raw_fd(), 1500, false, true);
         let now = SmolInstant::from_millis(1);
         let mut iface = Interface::new(InterfaceConfig::new(HardwareAddress::Ip), &mut device, now);
         let (src, dst): (SocketAddr, SocketAddr) = if ipv6 {
@@ -172,11 +183,11 @@ fn interface_forwards_ipv4_segmentation_and_keeps_ipv6_mtu() {
         if ipv6 {
             assert!(n <= 1510);
             assert_eq!(frame[1], 0);
-            assert_eq!(device.gso_packets, 0);
+            assert_eq!(device.segmented_packets(), 0);
         } else {
             assert!(n > 1510, "native segmentation not used: {n}");
             assert_eq!(frame[1], 1);
-            assert_eq!(device.gso_packets, 1);
+            assert_eq!(device.segmented_packets(), 1);
         }
     }
 }
@@ -185,8 +196,7 @@ fn interface_forwards_ipv4_segmentation_and_keeps_ipv6_mtu() {
 fn virtio_framing_is_present_on_udp_and_validated_on_ingress() {
     let (peer, tun) = UnixDatagram::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    let mut device = DirectDevice::new(tun.as_raw_fd(), 1500, false);
-    device.io.offload = true;
+    let mut device = DirectDevice::with_unix_device(tun.as_raw_fd(), 1500, false, true);
     let packet = [0x45, 1, 2, 3];
     device.write_packet(&packet).unwrap();
     let mut frame = [0; 64];
@@ -569,11 +579,12 @@ fn transmit_storage_is_reused_and_initialized() {
     let (peer, tun) = UnixDatagram::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let mut device = DirectDevice::new(tun.as_raw_fd(), 1500, false);
-    let pointer = device.tx_buffer.as_ptr();
+    let mut storage = None;
     for length in [1000, 100, 1500] {
         let token = device.transmit(stack_now()).unwrap();
         let result = token.consume(length, |buffer| {
-            assert_eq!(buffer.as_ptr(), pointer);
+            let pointer = buffer.as_ptr();
+            assert_eq!(pointer, *storage.get_or_insert(pointer));
             assert!(buffer.iter().all(|&byte| byte == 0));
             buffer.fill(42);
             123

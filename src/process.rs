@@ -14,6 +14,8 @@ use crate::option_util::OneOrSome;
 use crate::resources;
 use crate::tcp::tcp_server::TcpListeners;
 
+mod supervisor;
+
 #[cfg(unix)]
 use crate::rule_updater::CacheLease;
 #[cfg(not(unix))]
@@ -85,11 +87,10 @@ async fn load_candidate(
         }
         #[cfg(not(unix))]
         let _ = (cache_lease, retained_ranges);
-        let (mut configs, _) = config::convert_cert_paths(configs).await?;
-        let mut memory = crate::rule_set::MemorySources::new();
+        let (configs, _) = config::convert_cert_paths(configs).await?;
         #[cfg(unix)]
-        if for_runtime {
-            (configs, memory) = crate::rule_updater::bootstrap(
+        let (configs, memory) = if for_runtime {
+            crate::rule_updater::bootstrap(
                 configs,
                 retained_ranges,
                 previous_servers
@@ -97,8 +98,12 @@ async fn load_candidate(
                     .unwrap_or_default(),
                 cache_lease.clone(),
             )
-            .await?;
-        }
+            .await?
+        } else {
+            (configs, crate::rule_set::MemorySources::new())
+        };
+        #[cfg(not(unix))]
+        let memory = crate::rule_set::MemorySources::new();
         let snapshot = if memory.is_empty() {
             Vec::new()
         } else {
@@ -131,7 +136,7 @@ struct PreparedServers {
     #[cfg(target_os = "linux")]
     managed: Option<std::sync::Arc<crate::desktop::Ingress>>,
     #[cfg(windows)]
-    managed: Option<crate::tun::WindowsPacketIo>,
+    managed: Option<crate::desktop::WindowsTunDevice>,
     cache_lease: Option<std::sync::Arc<CacheLease>>,
     #[cfg(unix)]
     remote_rules: crate::rule_updater::Refresh,
@@ -160,71 +165,8 @@ async fn prepare(paths: &[String], previous: Option<&DnsRegistry>) -> io::Result
     .await
 }
 
-async fn prepare_tracking(
-    paths: &[String],
-    configs: Vec<Config>,
-    previous: Option<&DnsRegistry>,
-    previous_servers: Option<&PreparedServers>,
-    discovered: &mut DiscoverDependencies<'_>,
-    control: &mut Option<crate::control::runtime::ControlService>,
-    network: &crate::desktop::NetworkSession,
-) -> io::Result<PreparedServers> {
-    let mut cache_lease = previous_servers.and_then(|previous| previous.cache_lease.clone());
-    let (mut validated, snapshot, memory) = load_candidate(
-        paths,
-        configs,
-        discovered,
-        true,
-        previous_servers,
-        &mut cache_lease,
-        previous.map_or(&[], DnsRegistry::forbidden_ranges),
-    )
-    .await?;
-    network.validate(&validated.configs)?;
-    for config in &mut validated.configs {
-        if let ResolvedConfig::TunServer(tun) = config
-            && tun.auto_route
-            && tun.dns_hijack.is_none()
-        {
-            tun.dns_hijack = Some(true);
-        }
-    }
-    if control.is_none() && validated.catalog.is_some() {
-        if previous.is_some()
-            && (!validated.control.listeners.is_empty()
-                || validated.control.cache_file_path.is_some())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "enabling controller or cache_file_path requires a restart",
-            ));
-        }
-        *control = Some(crate::control::runtime::ControlService::new(
-            validated.control.clone(),
-        )?);
-    }
-    let control_generation = match control {
-        Some(control) => Some(control.runtime.prepare(&mut validated).await?),
-        None => None,
-    };
-    if let Some(previous) = previous {
-        validated
-            .validate_network_endpoints(previous.forbidden_ranges())
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("{error}; guard retained from the running configuration until restart"),
-                )
-            })?;
-    }
-    #[cfg(any(unix, windows))]
-    let wireguard = if let Some(previous) = previous {
-        crate::wireguard::Prepared::with_forbidden(&mut validated, previous.forbidden_ranges())
-            .await?
-    } else {
-        crate::wireguard::Prepared::new(&mut validated).await?
-    };
-    for config in &mut validated.configs {
+async fn resolve_listener_bindings(configs: &mut [ResolvedConfig]) -> io::Result<()> {
+    for config in configs {
         let ResolvedConfig::Server(server) = config else {
             continue;
         };
@@ -261,6 +203,89 @@ async fn prepare_tracking(
         }
         server.bind_location = BindLocation::Address(OneOrSome::Some(resolved));
     }
+    Ok(())
+}
+
+fn apply_managed_tun_defaults(configs: &mut [ResolvedConfig]) {
+    for config in configs {
+        if let ResolvedConfig::TunServer(tun) = config
+            && tun.auto_route
+            && tun.dns_hijack.is_none()
+        {
+            tun.dns_hijack = Some(true);
+        }
+    }
+}
+
+fn initialize_controller(
+    control: &mut Option<crate::control::runtime::ControlService>,
+    validated: &ValidatedConfigs,
+    reloading: bool,
+) -> io::Result<()> {
+    if control.is_some() || validated.catalog.is_none() {
+        return Ok(());
+    }
+    if reloading
+        && (!validated.control.listeners.is_empty() || validated.control.cache_file_path.is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "enabling controller or cache_file_path requires a restart",
+        ));
+    }
+    *control = Some(crate::control::runtime::ControlService::new(
+        validated.control.clone(),
+    )?);
+    Ok(())
+}
+
+async fn prepare_tracking(
+    paths: &[String],
+    configs: Vec<Config>,
+    previous: Option<&DnsRegistry>,
+    previous_servers: Option<&PreparedServers>,
+    discovered: &mut DiscoverDependencies<'_>,
+    control: &mut Option<crate::control::runtime::ControlService>,
+    network: &crate::desktop::NetworkSession,
+) -> io::Result<PreparedServers> {
+    let mut cache_lease = previous_servers.and_then(|previous| previous.cache_lease.clone());
+    let (mut validated, snapshot, memory) = load_candidate(
+        paths,
+        configs,
+        discovered,
+        true,
+        previous_servers,
+        &mut cache_lease,
+        previous.map_or(&[], DnsRegistry::forbidden_ranges),
+    )
+    .await?;
+    #[cfg(not(unix))]
+    let _ = (snapshot, memory);
+    network.validate(&validated.configs)?;
+    apply_managed_tun_defaults(&mut validated.configs);
+    initialize_controller(control, &validated, previous.is_some())?;
+    let control_generation = match control {
+        Some(control) => Some(control.runtime.prepare(&mut validated).await?),
+        None => None,
+    };
+    if let Some(previous) = previous {
+        validated
+            .validate_network_endpoints(previous.forbidden_ranges())
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{error}; guard retained from the running configuration until restart"),
+                )
+            })?;
+    }
+    #[cfg(any(unix, windows))]
+    let wireguard = if let Some(previous) = previous {
+        crate::wireguard::Prepared::with_forbidden(&mut validated, previous.forbidden_ranges())
+            .await?
+    } else {
+        crate::wireguard::Prepared::new(&mut validated).await?
+    };
+    resolve_listener_bindings(&mut validated.configs).await?;
     let synthetic_endpoints: Vec<_> = crate::config::tun_endpoint_ips(&validated.configs).collect();
     validated.refresh_catalog()?;
     dns::check_interception(&validated.configs, &validated.dns_groups).await?;
@@ -514,12 +539,12 @@ impl RunningServers {
             }
             #[cfg(windows)]
             if let ResolvedConfig::TunServer(config) = config {
-                let device = if config.auto_route {
-                    prepared.managed.clone()
-                } else {
-                    None
+                let device = prepared.managed.as_ref().filter(|_| config.auto_route);
+                let startup = match device {
+                    Some(device) => device.clone().start(config.clone(), resolver).await,
+                    None => crate::tun::start_tun_server(config.clone(), resolver).await,
                 };
-                match crate::tun::start_windows_tun(config.clone(), resolver, device).await {
+                match startup {
                     Ok(task) => self.tun.push(task),
                     Err(error) => {
                         self.stop().await;
@@ -716,6 +741,15 @@ impl ConfigWatches {
         }
     }
 
+    fn refresh_for_reload(&mut self, changes: &mut mpsc::Receiver<()>) {
+        while changes.try_recv().is_ok() {}
+        while self.recovery_changes.try_recv().is_ok() {}
+        // Refresh symlink targets even when the candidate's YAML is invalid.
+        if let Err(error) = self.refresh() {
+            log::warn!("Could not refresh config watches: {error}");
+        }
+    }
+
     async fn changed(&mut self, changes: &mut mpsc::Receiver<()>) {
         tokio::select! {
             _ = changes.recv() => {},
@@ -806,7 +840,7 @@ pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Resu
     let mut network = crate::desktop::NetworkSession::default();
     let mut control = None;
     let mut api = None;
-    let result = run_inner(
+    let result = supervisor::run(
         paths,
         no_reload,
         &mut control,
@@ -830,216 +864,6 @@ pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Resu
         (result, Err(error)) => Err(io::Error::other(format!(
             "managed TUN cleanup failed: {error}; process: {result:?}"
         ))),
-    }
-}
-
-async fn run_inner(
-    paths: Vec<String>,
-    no_reload: bool,
-    control: &mut Option<crate::control::runtime::ControlService>,
-    api: &mut Option<crate::clash_api::ApiService>,
-    network: &mut crate::desktop::NetworkSession,
-    shutdown: &mut ShutdownSignals,
-    reload: &mut ReloadSignal,
-) -> io::Result<()> {
-    let (change_tx, mut changes) = mpsc::channel(1);
-    let mut watches = ConfigWatches::new(&paths, change_tx, no_reload)?;
-    let configs = tokio::select! {
-        biased;
-        _ = shutdown.recv() => return Ok(()),
-        result = config::load_config_files(&paths) => result?,
-    };
-    *network = crate::desktop::NetworkSession::prepare(&configs).await?;
-    let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
-        watches.discovered(paths, recovery, root)
-    };
-    let mut prepared = tokio::select! {
-        biased;
-        _ = shutdown.recv() => return Ok(()),
-        result = prepare_tracking(&paths, configs, None, None, &mut discovered, control, network) => result?,
-    };
-    network.prepare_network().await?;
-    #[cfg(target_os = "linux")]
-    {
-        prepared.managed = network.ingress();
-    }
-    #[cfg(windows)]
-    {
-        prepared.managed = network.windows_device();
-    }
-    prepared.tcp =
-        TcpListeners::prepare(&prepared.validated.configs, &TcpListeners::default(), &[])?;
-    watches.activated(&prepared.validated.reload_files);
-    let mut running = RunningServers::default();
-    if let (Some(control), Some(generation)) = (control.as_ref(), prepared.generation.as_ref()) {
-        control.runtime.begin_activation(generation).await?;
-        control.runtime.publish(generation.clone()).await?;
-        if !control.runtime.config.listeners.is_empty() {
-            *api = Some(crate::clash_api::ApiService::start(control.runtime.clone()).await?);
-        }
-    }
-    tokio::select! {
-        biased;
-        _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-        result = running.start(&mut prepared) => if let Err(error) = result {
-            let _ = running.shutdown_network(&[&prepared], network).await;
-            return Err(error);
-        },
-    }
-    if let Some(control) = control.as_ref()
-        && let Err(error) = control.runtime.resume().await
-    {
-        let cleanup = running.shutdown_network(&[&prepared], network).await;
-        return Err(io::Error::other(format!(
-            "controller activation failed: {error}; shutdown: {cleanup:?}"
-        )));
-    }
-    prepared.certificates.start().await;
-    prepared.tcp.activate();
-    if let Err(error) = network.activate().await {
-        let cleanup = running.shutdown_network(&[&prepared], network).await;
-        return Err(io::Error::other(format!(
-            "managed network activation failed: {error}; shutdown: {cleanup:?}"
-        )));
-    }
-    println!("Servers ready");
-    loop {
-        enum Change {
-            Shutdown,
-            TunFailure(io::Error),
-            Reload { debounce: bool },
-        }
-        let change = wait_with_reconciliation(
-            async {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.recv() => Change::Shutdown,
-                    error = running.tun_failure() => Change::TunFailure(error),
-                    _ = reload.recv() => Change::Reload { debounce: false },
-                    _ = remote_rule_change(&mut prepared) => Change::Reload { debounce: false },
-                    _ = watches.changed(&mut changes) => Change::Reload { debounce: true },
-                }
-            },
-            network,
-        )
-        .await;
-        let debounce = match change {
-            Ok(Change::Shutdown) => return running.shutdown_network(&[&prepared], network).await,
-            Ok(Change::TunFailure(error)) => {
-                let _ = running.shutdown_network(&[&prepared], network).await;
-                return Err(error);
-            }
-            Ok(Change::Reload { debounce }) => debounce,
-            Err(error) => {
-                let cleanup = running.shutdown_network(&[&prepared], network).await;
-                return Err(io::Error::other(format!(
-                    "managed network changed: {error}; shutdown: {cleanup:?}"
-                )));
-            }
-        };
-        if debounce {
-            tokio::select! {
-                biased;
-                _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-                error = running.tun_failure() => {
-                    let _ = running.shutdown_network(&[&prepared], network).await;
-                    return Err(error);
-                },
-                _ = reload.recv() => {}
-                _ = watches.debounce(&mut changes) => {}
-            }
-        }
-        while changes.try_recv().is_ok() {}
-        while watches.recovery_changes.try_recv().is_ok() {}
-        // Refresh symlink targets even when the candidate's YAML is invalid.
-        if let Err(error) = watches.refresh() {
-            log::warn!("Could not refresh config watches: {error}");
-        }
-        let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
-            watches.discovered(paths, recovery, root)
-        };
-        let candidate = tokio::select! {
-            biased;
-            _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-            error = running.tun_failure() => {
-                let _ = running.shutdown_network(&[&prepared], network).await;
-                return Err(error);
-            },
-            result = async {
-                let configs = config::load_config_files(&paths).await?;
-                prepare_tracking(&paths, configs, Some(&prepared.dns), Some(&prepared), &mut discovered, control, network).await
-            } => result,
-        };
-        let mut candidate = match candidate {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                eprintln!("Reload rejected; current servers retained: {error}");
-                continue;
-            }
-        };
-        candidate.tcp = match TcpListeners::prepare(
-            &candidate.validated.configs,
-            &prepared.tcp,
-            &prepared.certificates.listener_addresses(),
-        ) {
-            Ok(listeners) => listeners,
-            Err(error) => {
-                eprintln!("Reload rejected; current servers retained: {error}");
-                continue;
-            }
-        };
-        if let (Some(control), Some(generation)) = (control.as_ref(), candidate.generation.as_ref())
-            && let Err(error) = control.runtime.begin_activation(generation).await
-        {
-            eprintln!("Reload rejected; current servers retained: {error}");
-            continue;
-        }
-        let retirement = async {
-            running.stop().await;
-            prepared.tcp.retain_shared(&candidate.tcp);
-            prepared
-                .certificates
-                .retire_unused(&candidate.certificates)
-                .await;
-            if let Err(error) = prepared.dns.checkpoint().await {
-                log::warn!("Reload Fake DNS checkpoint failed; continuing reload: {error}");
-            }
-            running.quic_retirements.wait().await
-        };
-        tokio::select! {
-            biased;
-            _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-            result = retirement => if let Err(error) = result {
-                let _ = running.shutdown_network(&[&prepared, &candidate], network).await;
-                return Err(error);
-            },
-        }
-        let result = tokio::select! {
-            biased;
-            _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-            result = running.activate(&mut candidate, control.as_ref()) => result,
-        };
-        if let Err(error) = result {
-            let rollback = tokio::select! {
-                biased;
-                _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-                result = running.rollback(&mut prepared, &mut candidate, control.as_ref()) => result,
-            };
-            if let Err(rollback) = rollback {
-                let cleanup = running
-                    .shutdown_network(&[&prepared, &candidate], network)
-                    .await;
-                return Err(io::Error::other(format!(
-                    "Reload activation failed: {error}; rollback failed: {rollback}; shutdown: {cleanup:?}"
-                )));
-            }
-            eprintln!("Reload rejected; previous servers restored: {error}");
-            continue;
-        }
-        watches.activated(&candidate.validated.reload_files);
-        let mut retired = std::mem::replace(&mut prepared, candidate);
-        retired.certificates.shutdown().await;
-        println!("Servers ready");
     }
 }
 

@@ -13,12 +13,11 @@ use std::sync::atomic::Ordering;
 
 use log::{error, info};
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
 
 use crate::logging::{DynamicFileLogWriter, LogWriter};
 
 use super::common::{
-    self, INITIALIZED, LOG_FILE, LOGGER_INITIALIZED, TUN_SERVICE, TunServiceHandle, TunnelSource,
+    self, INITIALIZED, LOG_FILE, LOGGER_INITIALIZED, ServiceStart, TUN_SERVICE, TunnelSource,
     setup_log_file,
 };
 
@@ -127,17 +126,12 @@ unsafe fn start_ios(
     source: TunnelSource,
     packet_flow: Option<(c_long, crate::tun::PacketFlowInput)>,
 ) -> c_long {
-    if packet_flow::in_callback() || !common::is_lifecycle_thread() {
+    if packet_flow::in_callback() {
         return -1;
     }
-    let _lifecycle = common::SERVICE_LIFECYCLE.lock();
-    if TUN_SERVICE
-        .get()
-        .is_some_and(|service| service.lock().is_some())
-    {
-        error!("Stop the previous blazecore service before starting another");
+    let Some(start) = ServiceStart::acquire() else {
         return -1;
-    }
+    };
     if config_yaml.is_null() {
         error!("blazecore_start: config_yaml is null");
         return -1;
@@ -156,43 +150,16 @@ unsafe fn start_ios(
         config_str.len()
     );
 
-    crate::tun::set_global_socket_protector(Arc::new(IosSocketProtector(protect_callback)));
-
-    crate::thread_util::set_num_threads(2);
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(2)
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            error!("blazecore_start: failed to create runtime: {}", e);
-            crate::tun::clear_global_socket_protector();
-            return -1;
-        }
-    };
-
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let id = packet_flow.as_ref().map_or(1, |(id, _)| *id);
-    let task = common::spawn_service_with_source(
-        &runtime,
+    if let Err(error) = start.start(
         config_str,
-        shutdown_rx,
-        running.clone(),
         source,
-    );
-
-    let handle = TunServiceHandle {
-        shutdown_tx: Some(shutdown_tx),
-        running,
-        runtime,
-        task,
+        Arc::new(IosSocketProtector(protect_callback)),
         packet_flow,
-    };
-
-    let mut guard = TUN_SERVICE.get_or_init(|| Mutex::new(None)).lock();
-    *guard = Some(handle);
+    ) {
+        error!("blazecore_start: failed to create runtime: {error}");
+        return -1;
+    }
 
     id
 }

@@ -31,7 +31,7 @@ pub static TUN_SERVICE: OnceLock<parking_lot::Mutex<Option<TunServiceHandle>>> =
 
 /// Global flag to track initialization.
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
-pub static SERVICE_LIFECYCLE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static SERVICE_LIFECYCLE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Handle to a running TUN service.
 pub struct TunServiceHandle {
@@ -66,6 +66,66 @@ impl TunnelSource {
     }
 }
 
+#[cfg(unix)]
+pub(super) struct ServiceStart {
+    _lifecycle: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl ServiceStart {
+    pub(super) fn acquire() -> Option<Self> {
+        if !is_lifecycle_thread() {
+            return None;
+        }
+        let lifecycle = SERVICE_LIFECYCLE.lock();
+        if TUN_SERVICE
+            .get()
+            .is_some_and(|service| service.lock().is_some())
+        {
+            log::error!("Stop the previous blazecore service before starting another");
+            return None;
+        }
+        Some(Self {
+            _lifecycle: lifecycle,
+        })
+    }
+
+    pub(super) fn start(
+        self,
+        config: String,
+        source: TunnelSource,
+        protector: Arc<dyn crate::tun::SocketProtector>,
+        #[cfg(any(target_os = "ios", all(test, feature = "ffi")))] packet_flow: Option<(
+            std::ffi::c_long,
+            crate::tun::PacketFlowInput,
+        )>,
+    ) -> std::io::Result<()> {
+        const WORKERS: usize = 2;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(WORKERS)
+            .enable_all()
+            .build()?;
+        crate::thread_util::set_num_threads(WORKERS);
+        crate::tun::set_global_socket_protector(protector);
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let running = Arc::new(AtomicBool::new(true));
+        let task =
+            spawn_service_with_source(&runtime, config, shutdown_rx, running.clone(), source);
+        *TUN_SERVICE
+            .get_or_init(|| parking_lot::Mutex::new(None))
+            .lock() = Some(TunServiceHandle {
+            runtime,
+            shutdown_tx: Some(shutdown_tx),
+            running,
+            task,
+            #[cfg(any(target_os = "ios", all(test, feature = "ffi")))]
+            packet_flow,
+        });
+        Ok(())
+    }
+}
+
 struct ServiceRunGuard {
     running: Arc<AtomicBool>,
     #[cfg(unix)]
@@ -80,23 +140,8 @@ impl Drop for ServiceRunGuard {
     }
 }
 
-#[cfg(test)]
-pub fn spawn_service(
-    runtime: &tokio::runtime::Runtime,
-    config: String,
-    shutdown: oneshot::Receiver<()>,
-    running: Arc<AtomicBool>,
-) -> JoinHandle<std::io::Result<()>> {
-    spawn_service_with_source(
-        runtime,
-        config,
-        shutdown,
-        running,
-        TunnelSource::ConfiguredFd,
-    )
-}
-
-pub(super) fn spawn_service_with_source(
+#[cfg(unix)]
+fn spawn_service_with_source(
     runtime: &tokio::runtime::Runtime,
     config: String,
     shutdown: oneshot::Receiver<()>,
@@ -559,6 +604,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             assert!(!is_lifecycle_thread());
+            assert!(ServiceStart::acquire().is_none());
             assert!(!stop_service());
         });
         assert!(is_lifecycle_thread());
@@ -568,28 +614,13 @@ mod tests {
         config: String,
         protector: Arc<dyn crate::tun::SocketProtector>,
     ) -> (Arc<AtomicBool>, tokio::task::AbortHandle) {
-        let _lifecycle = SERVICE_LIFECYCLE.lock();
-        crate::tun::set_global_socket_protector(protector);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
+        ServiceStart::acquire()
+            .unwrap()
+            .start(config, TunnelSource::ConfiguredFd, protector, None)
             .unwrap();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let running = Arc::new(AtomicBool::new(true));
-        let task = spawn_service(&runtime, config, shutdown_rx, running.clone());
-        let abort_handle = task.abort_handle();
-        *TUN_SERVICE
-            .get_or_init(|| parking_lot::Mutex::new(None))
-            .lock() = Some(TunServiceHandle {
-            runtime,
-            shutdown_tx: Some(shutdown_tx),
-            running: running.clone(),
-            task,
-            #[cfg(unix)]
-            packet_flow: None,
-        });
-        (running, abort_handle)
+        let service = TUN_SERVICE.get().unwrap().lock();
+        let handle = service.as_ref().unwrap();
+        (handle.running.clone(), handle.task.abort_handle())
     }
 
     #[test]

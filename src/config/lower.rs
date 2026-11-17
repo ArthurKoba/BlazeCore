@@ -168,7 +168,7 @@ fn client_protocol(
             })
         }
         ClientProxyConfig::Xhttp(config) => {
-            ResolvedClientProxyConfig::Xhttp(ResolvedXhttpClientConfig {
+            ResolvedClientProxyConfig::Xhttp(Box::new(ResolvedXhttpClientConfig {
                 path: config.path,
                 host: config.host,
                 mode: config.mode,
@@ -187,7 +187,7 @@ fn client_protocol(
                 limits: config.limits,
                 pool: config.pool,
                 protocol: Box::new(client_protocol(*config.protocol, None)),
-            })
+            }))
         }
         ClientProxyConfig::PortForward => ResolvedClientProxyConfig::PortForward,
         ClientProxyConfig::Anytls {
