@@ -355,6 +355,7 @@ impl Inline for ResolvedTlsServerConfig {
             certificate_source: source.certificate_source,
             certificate_binding: source.certificate_binding,
             key_exchange_groups: source.key_exchange_groups,
+            allow_legacy_tls12_cbc: source.allow_legacy_tls12_cbc,
             cert: source.cert,
             key: source.key,
             alpn_protocols: source.alpn_protocols,

@@ -323,6 +323,20 @@ fn certificate_verify_and_server_finished_must_verify() {
 }
 
 #[test]
+fn firefox_fingerprint_authenticates_reality() {
+    use crate::config::TlsFingerprint;
+
+    for (profile, group) in [
+        ("firefox-120", RealityGroup::X25519),
+        ("firefox-148", RealityGroup::X25519MlKem768),
+    ] {
+        let (mut client, server) = configs(CipherSuite::AES_128_GCM_SHA256);
+        client.fingerprint = Some(TlsFingerprint::parse(profile).unwrap());
+        handshake(client, server, group, target_records, 37);
+    }
+}
+
+#[test]
 fn client_hello_carries_authenticated_reality_metadata() {
     use crate::reality::reality_auth::{decrypt_session_id, derive_auth_key, perform_ecdh};
 

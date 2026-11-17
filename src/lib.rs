@@ -97,6 +97,8 @@ mod sync_adapter;
 mod tcp;
 mod thread_util;
 mod tls_client_handler;
+#[cfg(test)]
+mod tls_fingerprint_tests;
 mod tls_server_handler;
 mod trojan_handler;
 mod tuic_server;

@@ -1805,11 +1805,18 @@ fn validate_client_proxy_config(
         ClientProxyConfig::Reality {
             public_key,
             mldsa65_verify,
+            fingerprint,
             short_id,
             sni_hostname,
             protocol,
             ..
         } => {
+            if fingerprint.is_some_and(|profile| !profile.supports_reality()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "REALITY fingerprint must offer an X25519-based TLS 1.3 share",
+                ));
+            }
             crate::reality::decode_public_key(public_key).map_err(std::io::Error::other)?;
             if let Some(key) = mldsa65_verify {
                 crate::reality::decode_mldsa65_verify(key)?;
@@ -2546,6 +2553,14 @@ fn resolve_tls_server(
     limits: GlobalLimits,
 ) -> std::io::Result<ResolvedTlsServerConfig> {
     config.key_exchange_groups.validate_vision(config.vision)?;
+    if config.allow_legacy_tls12_cbc
+        && (config.vision || config.key_exchange_groups.requires_hybrid())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "allow_legacy_tls12_cbc requires a TLS 1.2 TCP listener without Vision",
+        ));
+    }
     validate_server_vision(config.vision, &config.protocol)?;
     embed_pem_from_map(&mut config.cert, pems);
     embed_pem_from_map(&mut config.key, pems);
@@ -2572,6 +2587,7 @@ fn resolve_tls_server(
         certificate_source: config.certificate_source,
         certificate_binding: config.certificate_binding,
         key_exchange_groups: config.key_exchange_groups,
+        allow_legacy_tls12_cbc: config.allow_legacy_tls12_cbc,
         cert: config.cert,
         key: config.key,
         alpn_protocols: config.alpn_protocols,

@@ -416,6 +416,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
         .compute_public_key()
         .unwrap();
     let mut client = RealityClientConfig {
+        fingerprint: None,
         mldsa65_verify: None,
         public_key: public_key.as_ref().try_into().unwrap(),
         short_id: [0; 8],

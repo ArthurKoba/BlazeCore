@@ -1,0 +1,163 @@
+{
+  "xray_version": "26.11.9",
+  "xray_commit": "676eaf6",
+  "structs": {
+    "Config": {
+      "source": "xray.go",
+      "fields": [
+        "transport",
+        "env",
+        "log",
+        "routing",
+        "dns",
+        "inbounds",
+        "outbounds",
+        "policy",
+        "api",
+        "metrics",
+        "stats",
+        "reverse",
+        "fakeDns",
+        "observatory",
+        "burstObservatory",
+        "version",
+        "geodata"
+      ]
+    },
+    "InboundDetourConfig": {
+      "source": "xray.go",
+      "fields": [
+        "protocol",
+        "port",
+        "listen",
+        "settings",
+        "tag",
+        "streamSettings",
+        "sniffing"
+      ]
+    },
+    "OutboundDetourConfig": {
+      "source": "xray.go",
+      "fields": [
+        "protocol",
+        "sendThrough",
+        "tag",
+        "settings",
+        "streamSettings",
+        "proxySettings",
+        "mux",
+        "targetStrategy"
+      ]
+    },
+    "MuxConfig": {
+      "source": "xray.go",
+      "fields": [
+        "enabled",
+        "concurrency",
+        "xudpConcurrency",
+        "xudpProxyUDP443"
+      ]
+    },
+    "StreamConfig": {
+      "source": "transport_internet.go",
+      "fields": [
+        "address",
+        "port",
+        "method",
+        "network",
+        "security",
+        "finalmask",
+        "tlsSettings",
+        "realitySettings",
+        "rawSettings",
+        "tcpSettings",
+        "xhttpSettings",
+        "splithttpSettings",
+        "kcpSettings",
+        "grpcSettings",
+        "wsSettings",
+        "httpupgradeSettings",
+        "hysteriaSettings",
+        "masqueSettings",
+        "xdriveSettings",
+        "sockopt"
+      ]
+    },
+    "TLSConfig": {
+      "source": "transport_security.go",
+      "fields": [
+        "allowInsecure",
+        "certificates",
+        "serverName",
+        "alpn",
+        "enableSessionResumption",
+        "disableSystemRoot",
+        "minVersion",
+        "maxVersion",
+        "cipherSuites",
+        "fingerprint",
+        "rejectUnknownSni",
+        "curvePreferences",
+        "masterKeyLog",
+        "pinnedPeerCertSha256",
+        "verifyPeerCertByName",
+        "echServerKeys",
+        "echConfigList",
+        "echSockopt",
+        "useSystemCA"
+      ]
+    },
+    "REALITYConfig": {
+      "source": "transport_security.go",
+      "fields": [
+        "masterKeyLog",
+        "show",
+        "target",
+        "dest",
+        "type",
+        "xver",
+        "serverNames",
+        "privateKey",
+        "minClientVer",
+        "maxClientVer",
+        "maxTimeDiff",
+        "shortIds",
+        "mldsa65Seed",
+        "limitFallbackUpload",
+        "limitFallbackDownload",
+        "fingerprint",
+        "serverName",
+        "password",
+        "publicKey",
+        "shortId",
+        "mldsa65Verify",
+        "spiderX"
+      ]
+    },
+    "SocketConfig": {
+      "source": "transport_sockopt.go",
+      "fields": [
+        "mark",
+        "tcpFastOpen",
+        "tproxy",
+        "acceptProxyProtocol",
+        "domainStrategy",
+        "dialerProxy",
+        "tcpKeepAliveInterval",
+        "tcpKeepAliveIdle",
+        "tcpCongestion",
+        "tcpWindowClamp",
+        "tcpMaxSeg",
+        "penetrate",
+        "tcpUserTimeout",
+        "v6only",
+        "interface",
+        "tcpMptcp",
+        "customSockopt",
+        "addressPortStrategy",
+        "happyEyeballs",
+        "trustedXForwardedFor"
+      ]
+    }
+  }
+}

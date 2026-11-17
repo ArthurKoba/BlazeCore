@@ -65,6 +65,7 @@ pub(in crate::reality) fn configs(
     let private = [42; 32];
     (
         RealityClientConfig {
+            fingerprint: None,
             mldsa65_verify: None,
             public_key: public_key(&private),
             short_id: [1; 8],
@@ -161,11 +162,13 @@ pub(super) fn handshake(
     fragment: usize,
 ) -> (TlsConnection, TlsConnection) {
     let cipher = client_config.cipher_suites[0];
+    let offers_hybrid =
+        client_config.fingerprint != crate::config::TlsFingerprint::parse("firefox-120");
     let mut client = client_config.create_connection().unwrap();
     let mut hello = Vec::new();
     client.write_tls(&mut hello).unwrap();
     let shares = extract_client_key_shares(&hello).unwrap();
-    assert!(shares.hybrid.is_some());
+    assert_eq!(shares.hybrid.is_some(), offers_hybrid);
     assert!(shares.x25519.is_some());
     let authenticated = server_config.authenticate_client_hello(&hello).unwrap();
     let target = make_target_records(group, cipher, &hello[44..76]);

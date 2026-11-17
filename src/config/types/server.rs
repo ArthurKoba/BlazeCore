@@ -418,6 +418,8 @@ pub struct TlsServerRecord<P, R> {
         skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
     )]
     pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_legacy_tls12_cbc: bool,
     #[serde(default)]
     pub cert: String,
     #[serde(default)]

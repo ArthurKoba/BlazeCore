@@ -803,6 +803,7 @@ async fn reality_certificate_errors_match_across_read_modes() {
         (TlsReadMode::Stream, true),
     ] {
         let mut client = crate::reality::RealityClientConfig {
+            fingerprint: None,
             mldsa65_verify: None,
             public_key: public_key.as_ref().try_into().unwrap(),
             short_id: [0; 8],

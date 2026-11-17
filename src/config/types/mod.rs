@@ -56,6 +56,6 @@ pub use server::{
     direct_allow_rule,
 };
 pub use shadowsocks::ShadowsocksConfig;
-pub use tls::TlsKeyExchangeGroups;
+pub use tls::{TlsFingerprint, TlsKeyExchangeGroups};
 pub use transport::{BindLocation, ClientQuicConfig, ServerQuicConfig, TcpConfig, Transport};
 pub use tun::TunConfig;

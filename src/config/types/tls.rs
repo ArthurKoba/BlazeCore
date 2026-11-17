@@ -162,3 +162,76 @@ mod tests {
         assert!(serde_yaml::from_str::<crate::config::ShadowTlsServerConfig>(yaml).is_err());
     }
 }
+/// Selects the outbound TLS ClientHello profile. Unset uses native Rustls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsFingerprint {
+    Preset(rustls::client::ClientHelloProfile),
+    Random,
+}
+
+impl TlsFingerprint {
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("random") {
+            return Some(Self::Random);
+        }
+        rustls::client::ClientHelloProfile::for_name(name).map(Self::Preset)
+    }
+
+    fn profile(self) -> rustls::client::ClientHelloProfile {
+        match self {
+            Self::Preset(profile) => profile,
+            Self::Random => random_modern_profile(),
+        }
+    }
+
+    pub(crate) fn apply(self, config: &mut rustls::ClientConfig) {
+        self.profile().apply(config);
+    }
+
+    pub(crate) fn supports_reality(self) -> bool {
+        self.profile().supports_reality()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TlsFingerprint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::parse(&name).ok_or_else(|| {
+            serde::de::Error::custom(format!("unsupported TLS fingerprint {name:?}"))
+        })
+    }
+}
+
+impl serde::Serialize for TlsFingerprint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let name = match self {
+            Self::Preset(profile) => profile.name(),
+            Self::Random => "random",
+        };
+        serializer.serialize_str(name)
+    }
+}
+
+fn random_modern_profile() -> rustls::client::ClientHelloProfile {
+    use rand::RngExt;
+    static CHOICE: std::sync::OnceLock<rustls::client::ClientHelloProfile> =
+        std::sync::OnceLock::new();
+    const MODERN: &[&str] = &[
+        "hellofirefox_120",
+        "hellofirefox_148",
+        "hellochrome_120",
+        "hellochrome_131",
+        "hellochrome_133",
+        "hellochrome_155",
+        "helloios_13",
+        "helloios_14",
+        "helloedge_106",
+        "hellosafari_26_3",
+        "hello360_11_0",
+        "helloqq_11_1",
+    ];
+    *CHOICE.get_or_init(|| {
+        let name = MODERN[rand::rng().random_range(0..MODERN.len())];
+        rustls::client::ClientHelloProfile::for_name(name).expect("catalogued modern Xray profile")
+    })
+}

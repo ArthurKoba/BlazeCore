@@ -81,6 +81,7 @@ protocol:
 protocol:
   type: tls
   verify: true                 # Default: true
+  fingerprint: firefox         # Optional outbound ClientHello profile
   server_fingerprints: [string]
   sni_hostname: string
   alpn_protocols: [string]
@@ -91,3 +92,33 @@ protocol:
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
   protocol: ClientProxyConfig
 ```
+
+### ClientHello profiles over TCP
+
+`fingerprint: chrome` selects the Xray v26.11.9 default, Chrome 155.
+Pin it with `hellochrome_155` or `chrome-155`. The catalog also includes
+versioned Firefox, Safari, iOS, Android, Edge, 360 and QQ presets.
+`firefox` selects `hellofirefox_148`, and `firefox-120` selects
+`hellofirefox_120`. `random` selects a modern preset once per process.
+`randomized` and `randomizednoalpn` generate one TLS 1.3 shape per process,
+with and without ALPN respectively. The `hellorandomized*` presets
+generate a new shape for each connection.
+An explicit empty fingerprint selects the Xray default. Omitting the
+field uses the native Rustls settings.
+
+The profiles use captured Xray ClientHello layouts and generate real
+key shares, random values and GREASE for the connection. Negotiation
+still requires algorithms implemented by the Rustls provider, even when
+a historical ClientHello advertises a legacy option. Certificate
+verification follows the existing TLS settings. The four Chrome PSK
+profiles require a cached TLS 1.3 ticket and fail with an empty PSK error
+on a cold connection, as in Xray v26.11.9. Profiles disable early data.
+Explicit ALPN overrides the profile default when the preset includes ALPN.
+[REALITY over TCP](/protocols/reality/#client) requires a profile that
+offers a usable X25519-based TLS 1.3 initial share.
+
+`fingerprint: 360` enables legacy ECDHE AES-CBC suites for that outbound.
+On a TCP TLS inbound, set `allow_legacy_tls12_cbc: true` in the TLS
+target to accept those suites. The inbound defaults to modern suites.
+This option requires TLS 1.2 and cannot be combined with Vision or
+hybrid-only key exchange.

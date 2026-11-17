@@ -109,6 +109,7 @@ fn client_protocol(
             h2mux,
         },
         ClientProxyConfig::Reality {
+            fingerprint,
             mldsa65_verify,
             public_key,
             short_id,
@@ -117,6 +118,7 @@ fn client_protocol(
             vision,
             protocol,
         } => ResolvedClientProxyConfig::Reality {
+            fingerprint,
             mldsa65_verify,
             public_key,
             short_id,
@@ -135,6 +137,7 @@ fn client_protocol(
             protocol: Box::new(client_protocol(*protocol, None)),
         },
         ClientProxyConfig::Tls(config) => ResolvedClientProxyConfig::Tls(ResolvedTlsClientConfig {
+            fingerprint: config.fingerprint,
             key_exchange_groups: config.key_exchange_groups,
             verify: config.verify,
             server_fingerprints: config.server_fingerprints,

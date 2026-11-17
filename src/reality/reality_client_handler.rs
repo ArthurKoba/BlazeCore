@@ -5,11 +5,13 @@ use async_trait::async_trait;
 use super::{CipherSuite, Mldsa65VerifyKey, RealityClientConfig};
 use crate::address::ResolvedLocation;
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
+use crate::config::TlsFingerprint;
 use crate::crypto::{CryptoTlsStream, TlsReadMode};
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
 
 #[derive(Debug)]
 pub struct RealityClientHandler {
+    fingerprint: Option<TlsFingerprint>,
     mldsa65_verify: Option<Mldsa65VerifyKey>,
     public_key: [u8; 32],
     short_id: [u8; 8],
@@ -33,6 +35,7 @@ impl RealityClientHandler {
         handler: Box<dyn TcpClientHandler>,
     ) -> Self {
         Self {
+            fingerprint: None,
             mldsa65_verify: None,
             public_key,
             short_id,
@@ -50,6 +53,7 @@ impl RealityClientHandler {
         udp_enabled: bool,
     ) -> Self {
         Self {
+            fingerprint: None,
             mldsa65_verify: None,
             public_key,
             short_id,
@@ -64,6 +68,11 @@ impl RealityClientHandler {
 
     pub fn with_mldsa65_verify(mut self, key: Option<Mldsa65VerifyKey>) -> Self {
         self.mldsa65_verify = key;
+        self
+    }
+
+    pub fn with_fingerprint(mut self, fingerprint: Option<TlsFingerprint>) -> Self {
+        self.fingerprint = fingerprint;
         self
     }
 
@@ -89,6 +98,7 @@ impl RealityClientHandler {
 
         log::debug!("REALITY CLIENT: Creating authenticated TLS connection");
         let reality_config = RealityClientConfig {
+            fingerprint: self.fingerprint,
             mldsa65_verify: self.mldsa65_verify.clone(),
             public_key: self.public_key,
             short_id: self.short_id,

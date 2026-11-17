@@ -210,6 +210,7 @@ pub(crate) fn create_with_hop_context(
         }
         ResolvedClientProxyConfig::Tls(tls_client_config) => {
             let ResolvedTlsClientConfig {
+                fingerprint,
                 key_exchange_groups,
                 verify,
                 server_fingerprints,
@@ -244,7 +245,7 @@ pub(crate) fn create_with_hop_context(
                 (key_bytes, cert_bytes)
             });
 
-            let client_config = Arc::new(try_create_client_config(
+            let mut client_config = try_create_client_config(
                 verify,
                 server_fingerprints.into_vec(),
                 alpn_protocols.into_vec(),
@@ -252,7 +253,11 @@ pub(crate) fn create_with_hop_context(
                 key_and_cert_bytes,
                 false, // tls13_only
                 &key_exchange_groups,
-            )?);
+            )?;
+            if let Some(fingerprint) = fingerprint {
+                fingerprint.apply(&mut client_config);
+            }
+            let client_config = Arc::new(client_config);
 
             let server_name = tls_verification_name(sni_hostname, hop_location)?;
 
@@ -289,6 +294,7 @@ pub(crate) fn create_with_hop_context(
             }
         }
         ResolvedClientProxyConfig::Reality {
+            fingerprint,
             public_key,
             mldsa65_verify,
             short_id,
@@ -337,7 +343,8 @@ pub(crate) fn create_with_hop_context(
                         user_id_bytes,
                         *udp_enabled,
                     )
-                    .with_mldsa65_verify(mldsa65_verify),
+                    .with_mldsa65_verify(mldsa65_verify)
+                    .with_fingerprint(fingerprint),
                 )
             } else {
                 let inner_handler =
@@ -350,7 +357,8 @@ pub(crate) fn create_with_hop_context(
                         cipher_suites,
                         inner_handler,
                     )
-                    .with_mldsa65_verify(mldsa65_verify),
+                    .with_mldsa65_verify(mldsa65_verify)
+                    .with_fingerprint(fingerprint),
                 )
             }
         }

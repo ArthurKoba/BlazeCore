@@ -5,10 +5,12 @@ use rustls::pki_types::ServerName;
 
 use super::CipherSuite;
 use super::reality_rustls_adapter::{client_authentication, provider};
+use crate::config::TlsFingerprint;
 use crate::crypto::{TlsConnection, tls_error};
 
 #[derive(Clone)]
 pub struct RealityClientConfig {
+    pub fingerprint: Option<TlsFingerprint>,
     pub mldsa65_verify: Option<super::reality_mldsa::VerifyKey>,
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
@@ -18,7 +20,12 @@ pub struct RealityClientConfig {
 
 impl RealityClientConfig {
     pub fn create_connection(self) -> io::Result<TlsConnection> {
-        let crypto = provider(&self.cipher_suites);
+        let mut crypto = provider(&self.cipher_suites);
+        if self.fingerprint.is_some() {
+            crypto
+                .kx_groups
+                .push(rustls::crypto::aws_lc_rs::kx_group::SECP256R1);
+        }
         let schemes = crypto.signature_verification_algorithms.supported_schemes();
         self.create_connection_with_options(crypto, schemes, Arc::new(rustls::NoKeyLog {}))
     }
@@ -42,6 +49,9 @@ impl RealityClientConfig {
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         tls.cert_decompressors.clear();
         tls.key_log = key_log;
+        if let Some(fingerprint) = self.fingerprint {
+            fingerprint.apply(&mut tls);
+        }
         let connection =
             rustls::ClientConnection::new_reality(Arc::new(tls), self.server_name, Box::new(hooks))
                 .map_err(tls_error)?;

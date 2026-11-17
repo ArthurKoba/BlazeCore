@@ -16,14 +16,14 @@ categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
 members = ["tests/support"]
-exclude = ["vendor/awgtun"]
+exclude = ["vendor/awgtun", "vendor/rustls", "vendor/aws-lc-tls12-cbc"]
 resolver = "3"
 
 [patch.crates-io]
 # Includes portable 64-bit atomics for MIPS32 and other targets without native support.
 gotatun = { git = "https://github.com/mullvad/gotatun", rev = "c06582e41022bcecbf33751631fd5a63d5794dc5" }
-# REALITY patches on stable rustls: reality/0.23.46-f04804fa1334. Pins the patched commit, not the branch.
-rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
+# Preserves the pinned cfal REALITY fork and adds TCP ClientHello profiles.
+rustls = { path = "vendor/rustls" }
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "cd98c1c4112ed3b2cf2140e1844f266b3d665b53" }
 # Bounds buffered H3 frames before payload reads and skips unknown frames incrementally.
 h3 = { git = "https://github.com/cfal/h3", rev = "90e3013710e35143d1969dc3421f5951fbe49966" }
@@ -108,6 +108,11 @@ path = "tests/reality_interop.rs"
 required-features = ["optional-peer-tests"]
 
 [[test]]
+name = "xray_fingerprint_parity"
+path = "tests/xray_fingerprint_parity.rs"
+required-features = ["optional-peer-tests"]
+
+[[test]]
 name = "vless_encryption_interop"
 path = "tests/vless_encryption_interop.rs"
 required-features = ["optional-peer-tests"]
@@ -175,7 +180,7 @@ rust-argon2 = "*"
 rustc-hash = "*"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "perf"] }
-rustls = "=0.23.46"
+rustls = { version = "=0.23.46", features = ["xray-cert-compression", "xray-legacy-kx", "xray-randomized", "xray-legacy-cbc"] }
 serde = { version = "*", features = ["derive", "std"] }
 serde_json = { version = "*", features = ["preserve_order"] }
 serde_yaml = "*"

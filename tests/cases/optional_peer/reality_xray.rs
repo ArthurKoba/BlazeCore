@@ -267,6 +267,8 @@ struct Case {
     padded: bool,
     vision: bool,
     fingerprint: &'static str,
+    blaze_client_fingerprint: Option<&'static str>,
+    expect_rejection: bool,
 }
 
 impl Default for Case {
@@ -281,6 +283,8 @@ impl Default for Case {
             padded: true,
             vision: false,
             fingerprint: "chrome",
+            blaze_client_fingerprint: None,
+            expect_rejection: false,
         }
     }
 }
@@ -406,6 +410,9 @@ impl Case {
                 }]
             }])
         };
+        if let Some(fingerprint) = self.blaze_client_fingerprint.filter(|_| !self.client_xray) {
+            config[0]["rules"][0]["client_chain"]["protocol"]["fingerprint"] = json!(fingerprint);
+        }
         if self.verify {
             if self.client_xray {
                 config["outbounds"][0]["streamSettings"]["realitySettings"]["mldsa65Verify"] =
@@ -448,6 +455,11 @@ async fn run_case(case: Case) {
     let (tap_port, captured, _tap) = start_tap(server_port).await;
     let client_port = free_port().await;
     let client_config = case.client_config(client_port, tap_port, &public, &verify_key);
+    let classical_profile = if case.client_xray {
+        case.fingerprint == "hellofirefox_120"
+    } else {
+        case.blaze_client_fingerprint == Some("hellofirefox_120")
+    };
     let Case {
         server_xray,
         client_xray,
@@ -456,6 +468,7 @@ async fn run_case(case: Case) {
         verify,
         wrong_key,
         padded,
+        expect_rejection,
         ..
     } = case;
     let _client = start_peer(client_xray, client_port, client_config).await;
@@ -469,7 +482,8 @@ async fn run_case(case: Case) {
     )
     .await
     .unwrap();
-    let expected_success = (!verify || (sign && !wrong_key)) && (!sign || padded);
+    let expected_success =
+        !expect_rejection && (!verify || (sign && !wrong_key)) && (!sign || padded);
     assert_eq!(
         output.status.success(),
         expected_success,
@@ -503,7 +517,12 @@ async fn run_case(case: Case) {
                 .into_iter()
                 .filter(|(g, _)| *g == 0x11ec || *g == 0x001d)
                 .collect();
-            assert_eq!(offered, [(0x11ec, 1216), (0x001d, 32)]);
+            let expected: &[(u16, usize)] = if classical_profile {
+                &[(0x001d, 32)]
+            } else {
+                &[(0x11ec, 1216), (0x001d, 32)]
+            };
+            assert_eq!(offered, expected);
             assert_eq!(
                 key_shares(&response[0], false),
                 if hybrid {
@@ -548,6 +567,38 @@ async fn reality_xray_hybrid_default_and_classical_fallback() {
     run_case(Case {
         client_xray: true,
         fingerprint: "firefox",
+        ..Case::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn versioned_reality_fingerprints_exchange_data_with_xray() {
+    for (fingerprint, hybrid) in [
+        ("hellochrome_155", true),
+        ("hellofirefox_120", false),
+        ("hellosafari_26_3", true),
+    ] {
+        for client_xray in [false, true] {
+            run_case(Case {
+                client_xray,
+                server_xray: !client_xray,
+                hybrid,
+                fingerprint,
+                blaze_client_fingerprint: Some(fingerprint),
+                expect_rejection: !client_xray && !hybrid,
+                ..Case::default()
+            })
+            .await;
+        }
+    }
+    // Xray 26.11.9 requires an ML-KEM share even if the target negotiates X25519.
+    run_case(Case {
+        client_xray: true,
+        server_xray: true,
+        hybrid: false,
+        fingerprint: "hellofirefox_120",
+        expect_rejection: true,
         ..Case::default()
     })
     .await;

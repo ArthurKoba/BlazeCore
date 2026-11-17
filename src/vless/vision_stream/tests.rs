@@ -177,6 +177,7 @@ fn reality_connections() -> (TlsConnection, TlsConnection) {
         .compute_public_key()
         .unwrap();
     let mut client = RealityClientConfig {
+        fingerprint: None,
         mldsa65_verify: None,
         public_key: public_key.as_ref().try_into().unwrap(),
         short_id: [0; 8],

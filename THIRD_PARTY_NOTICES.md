@@ -141,6 +141,20 @@ The corresponding code, with its local changes recorded in
 - https://github.com/AYastrebov/awgtun/tree/738ce7e26b520dd621571e913a53bdc9795fc2f5
 - https://github.com/AYastrebov/awgtun/archive/738ce7e26b520dd621571e913a53bdc9795fc2f5.tar.gz
 
+## TLS ClientHello Profiles
+
+BlazeCore includes Rustls 0.23.46 from
+[cfal/rustls](https://github.com/cfal/rustls/tree/f1a23c187330386e9e7f14a21dbae368034dc430).
+The vendor directory includes the Apache-2.0, ISC and MIT license texts.
+The Firefox profile definitions follow
+[uTLS](https://github.com/refraction-networking/utls/blob/a13c59ffe98b/u_parrots.go),
+whose BSD 3-Clause license is reproduced in
+`licenses/utls-BSD-3-Clause.txt`. See
+`vendor/rustls/BLAZECORE-PATCHES.md` for the local changes. Certificate
+decompression licenses for the newly linked Brotli and zlib crates and
+their allocators are reproduced in
+`licenses/xray-certificate-compression.txt`.
+
 ## AnyTLS Source
 
 Portions of the AnyTLS implementation in `src/anytls/`, including the padding

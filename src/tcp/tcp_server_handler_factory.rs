@@ -464,6 +464,7 @@ fn create_tls_server_target(
         certificate_source: _,
         certificate_binding,
         key_exchange_groups,
+        allow_legacy_tls12_cbc,
         cert,
         key,
         alpn_protocols,
@@ -509,17 +510,19 @@ fn create_tls_server_target(
         alpn_protocols.into_vec()
     };
 
-    let server_config = Arc::new(
-        crate::rustls_config_util::try_create_server_config_with_source(
-            &cert_bytes,
-            &key_bytes,
-            client_ca_certs,
-            &effective_alpn,
-            &client_fingerprints.into_vec(),
-            &key_exchange_groups,
-            certificate_binding.as_ref(),
-        )?,
-    );
+    let mut server_config = crate::rustls_config_util::try_create_server_config_with_source(
+        &cert_bytes,
+        &key_bytes,
+        client_ca_certs,
+        &effective_alpn,
+        &client_fingerprints.into_vec(),
+        &key_exchange_groups,
+        certificate_binding.as_ref(),
+    )?;
+    if allow_legacy_tls12_cbc {
+        server_config.enable_legacy_tls12_cbc();
+    }
+    let server_config = Arc::new(server_config);
 
     let effective_selector = if !override_rules.is_empty() {
         create_override_selector(override_rules, client_proxy_selector, resolver)?

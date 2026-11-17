@@ -195,6 +195,8 @@ where
     #[serde(deny_unknown_fields)]
     struct TlsClientConfigTemp {
         #[serde(default)]
+        fingerprint: Option<super::TlsFingerprint>,
+        #[serde(default)]
         key_exchange_groups: super::tls::TlsKeyExchangeGroups,
         #[serde(default = "default_true")]
         verify: bool,
@@ -218,6 +220,11 @@ where
     }
 
     let temp = TlsClientConfigTemp::deserialize(deserializer)?;
+    if temp.fingerprint.is_some() && !temp.key_exchange_groups.is_default() {
+        return Err(Error::custom(
+            "fingerprint and key_exchange_groups cannot be combined",
+        ));
+    }
 
     // Check for mutually exclusive fields
     if temp.vision && temp.shadowtls_password.is_some() {
@@ -230,6 +237,11 @@ where
 
     // Check if deprecated shadowtls_password was used
     if let Some(password) = temp.shadowtls_password {
+        if temp.fingerprint.is_some() {
+            return Err(Error::custom(
+                "fingerprint requires ordinary TLS, not deprecated shadowtls_password",
+            ));
+        }
         if !temp.key_exchange_groups.is_default() {
             return Err(Error::custom(
                 "key_exchange_groups requires ordinary TLS, not deprecated shadowtls_password",
@@ -243,6 +255,7 @@ where
 
         // Transform to ShadowTLS variant internally by wrapping protocol
         return Ok(TlsClientConfig {
+            fingerprint: None,
             key_exchange_groups: temp.key_exchange_groups,
             verify: temp.verify,
             server_fingerprints: temp.server_fingerprints,
@@ -262,6 +275,7 @@ where
 
     // Normal case - no shadowtls_password
     Ok(TlsClientConfig {
+        fingerprint: temp.fingerprint,
         key_exchange_groups: temp.key_exchange_groups,
         verify: temp.verify,
         server_fingerprints: temp.server_fingerprints,
@@ -504,6 +518,8 @@ pub enum ClientProxyConfig {
     },
     Reality {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<super::TlsFingerprint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mldsa65_verify: Option<String>,
         public_key: String,
         #[serde(default = "default_reality_client_short_id")]
@@ -642,6 +658,8 @@ impl ClientProxyConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TlsClientRecord<P> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<super::TlsFingerprint>,
     #[serde(
         default,
         skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
@@ -753,6 +771,8 @@ pub enum ResolvedClientProxyConfig {
         h2mux: Option<H2MuxConfig>,
     },
     Reality {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<super::TlsFingerprint>,
         #[serde(skip_serializing_if = "Option::is_none")]
         mldsa65_verify: Option<String>,
         public_key: String,

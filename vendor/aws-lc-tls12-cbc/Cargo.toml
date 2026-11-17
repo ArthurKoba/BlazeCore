@@ -1,0 +1,10 @@
+[package]
+name = "aws-lc-tls12-cbc"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+aws-lc-sys = { version = "0.47", default-features = false }
+zeroize = "1.8"
