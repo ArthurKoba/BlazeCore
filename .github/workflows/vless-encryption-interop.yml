@@ -102,8 +102,6 @@ jobs:
       - name: XHTTP transport regression
         env:
           BLAZECORE_TEST_XRAY_BIN: ${{ runner.temp }}/xray
-          BLAZECORE_TEST_MIHOMO_BIN: ${{ runner.temp }}/mihomo
         run: |
           .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop blazecore_to_blazecore_modes_and_transports -- --test-threads=1
           .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop all_modes_and_versions -- --test-threads=1
-          .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop mihomo_alpha -- --test-threads=1

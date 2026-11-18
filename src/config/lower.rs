@@ -180,15 +180,23 @@ fn client_protocol(
                 session_id_key: config.session_id_key,
                 seq_placement: config.seq_placement,
                 seq_key: config.seq_key,
+                uplink: config.uplink,
+                padding: config.padding,
+                session_ids: config.session_ids,
                 x_padding_bytes: config.x_padding_bytes,
                 sc_max_each_post_bytes: config.sc_max_each_post_bytes,
                 sc_min_posts_interval_ms: config.sc_min_posts_interval_ms,
                 no_grpc_header: config.no_grpc_header,
                 download_idle_timeout_secs: config.download_idle_timeout_secs,
+                download_settings: config.download_settings.map(|download| {
+                    download.map_security(|protocol| client_protocol(protocol, None))
+                }),
                 packet_pipeline_depth: config.packet_pipeline_depth,
                 headers: config.headers,
                 limits: config.limits,
                 pool: config.pool,
+                xmux: config.xmux,
+                quic_params: config.quic_params,
                 protocol: Box::new(client_protocol(*config.protocol, None)),
             }))
         }

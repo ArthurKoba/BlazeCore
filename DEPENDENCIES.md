@@ -21,6 +21,11 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
   to 64 KiB. Used by both BlazeCore and Hickory through h3/h3-quinn.
 - `cfal/hickory-dns`: connection-close recovery, healthy-upstream failover and
   bounded TCP/DoT receive progress.
+- `vendor/h2`: h2 0.4.20 with a server-side HPACK encoder limit for XHTTP.
+  The [source pin and patch notes](vendor/h2/BLAZECORE-PATCHES.md) are kept with the MIT license.
+- `vendor/quinn-proto`: Quinn 0.11.19 with an opt-in QUIC v1 client
+  transport-parameter profile for XHTTP. The [source pin and patch notes](vendor/quinn-proto/BLAZECORE-PATCHES.md)
+  are kept with the upstream license files.
 - `cfal/smoltcp`: TUN/WireGuard TCP retransmission ACK sequencing.
 - `mullvad/gotatun`: upstream's portable 64-bit atomics for targets without
   native support, including MIPS32.

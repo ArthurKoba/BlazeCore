@@ -63,6 +63,10 @@ impl TlsConnection {
             .map(|group| group.name())
     }
 
+    pub fn negotiated_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        self.inner.as_ref()?.negotiated_cipher_suite()
+    }
+
     pub fn read_tls(&mut self, reader: &mut dyn Read) -> io::Result<usize> {
         self.inner
             .as_mut()

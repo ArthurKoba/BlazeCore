@@ -69,7 +69,7 @@ impl<'a> Outgoing<'a> {
     }
 }
 
-fn append_cookie(headers: &mut HeaderMap, name: &str, value: &str) -> io::Result<()> {
+pub(super) fn append_cookie(headers: &mut HeaderMap, name: &str, value: &str) -> io::Result<()> {
     let cookie = match headers.get(COOKIE) {
         Some(existing) if !existing.is_empty() => {
             let existing = existing.to_str().map_err(io::Error::other)?;
@@ -110,7 +110,7 @@ pub(super) fn read<'a>(
     Ok(value.unwrap_or_default().into())
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(super) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(COOKIE)
         .iter()

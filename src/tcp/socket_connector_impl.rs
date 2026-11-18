@@ -18,7 +18,10 @@ use tokio::net::UdpSocket;
 
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
-use crate::config::{ClientQuicConfig, ResolvedClientConfig, Transport, quic_client::Obfuscation};
+use crate::config::{
+    ClientQuicConfig, GlobalLimits, ResolvedClientConfig, ResolvedClientProxyConfig, Transport,
+    quic_client::Obfuscation,
+};
 use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses, resolve_location};
@@ -27,6 +30,7 @@ use crate::socket_util::{
     new_tcp_socket_for, new_udp_socket, new_udp_socket_for, set_tcp_keepalive,
 };
 use crate::thread_util::get_num_threads;
+use crate::xhttp::{connector as xhttp_connector, quic_profile};
 
 use super::socket_connector::SocketConnector;
 
@@ -35,6 +39,59 @@ const TCP_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_millis
 const TCP_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const NATIVE_QUIC_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_TCP_ATTEMPTS: usize = 2;
+
+fn quic_client_transport(
+    protocol: &ResolvedClientProxyConfig,
+    is_xhttp: bool,
+    is_native: bool,
+    obfuscated: bool,
+    chrome_initial: bool,
+    limits: GlobalLimits,
+) -> (quinn::TransportConfig, usize) {
+    let mut transport = quinn::TransportConfig::default();
+    let memory_bytes =
+        crate::resources::configure_quic_transport_with_limits(&mut transport, limits);
+    let max_uni_streams = if matches!(protocol, ResolvedClientProxyConfig::Tuic(_)) {
+        limits.max_streams_per_connection.unwrap_or(1024).min(1024) as u32
+    } else if is_xhttp || is_native {
+        16
+    } else {
+        0
+    };
+    transport
+        .max_concurrent_bidi_streams(0_u32.into())
+        .max_concurrent_uni_streams(max_uni_streams.into())
+        .keep_alive_interval(
+            xhttp_connector::keep_alive(protocol)
+                .unwrap_or(Some(std::time::Duration::from_secs(15))),
+        )
+        .max_idle_timeout(Some(
+            std::time::Duration::from_secs(if is_xhttp { 300 } else { 30 })
+                .try_into()
+                .unwrap(),
+        ));
+    if is_xhttp {
+        transport
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0);
+    }
+    if obfuscated {
+        let mut mtu = quinn::MtuDiscoveryConfig::default();
+        mtu.upper_bound(1452 - crate::quic_client::salamander::OVERHEAD);
+        transport.mtu_discovery_config(Some(mtu));
+    }
+    if let Some(params) = xhttp_connector::quic_params(protocol) {
+        params.apply(&mut transport, limits);
+        let limit = limits.max_streams_per_connection.unwrap_or(1024).min(1024) as u32;
+        transport.max_concurrent_bidi_streams(params.stream_limit(0, limit).into());
+    } else if is_xhttp {
+        crate::config::xhttp::XhttpQuicParams::default().configure_congestion(&mut transport);
+    }
+    if chrome_initial {
+        quic_profile::configure_transport(&mut transport, limits);
+    }
+    (transport, memory_bytes)
+}
 
 fn interleave_tcp_addresses(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let Some(first) = addresses.first() else {
@@ -144,11 +201,101 @@ enum TransportConfig {
     },
     Quic {
         sni_hostname: Option<String>,
-        endpoints: Vec<Arc<QuicEndpoint>>,
-        next_endpoint_index: AtomicU8,
-        hopping: Option<Box<HoppingEndpoint>>,
+        endpoints: QuicEndpoints,
         native: bool,
     },
+}
+
+#[derive(Debug)]
+enum QuicEndpoints {
+    Shared {
+        endpoints: Vec<Arc<QuicEndpoint>>,
+        next_index: AtomicU8,
+    },
+    Hopping(Box<HoppingEndpoint>),
+    ChromeInitial(Box<ChromeInitialEndpoint>),
+}
+
+impl QuicEndpoints {
+    fn shared(
+        target: &NetLocation,
+        bind_interface: Option<&str>,
+        is_native: bool,
+        obfs: Option<&Obfuscation>,
+        config: quinn::ClientConfig,
+        memory_bytes: usize,
+        socket_buffer: usize,
+    ) -> std::io::Result<Self> {
+        let count = if is_native {
+            1
+        } else {
+            get_num_threads().min(MAX_QUIC_ENDPOINTS)
+        };
+        let mut endpoints = Vec::with_capacity(count);
+        for _ in 0..count {
+            let bind_interface = bind_interface.map(str::to_owned);
+            let udp_socket = if target.address().hostname().is_some() {
+                crate::socket_util::new_hostname_udp_socket(bind_interface)?
+            } else {
+                new_udp_socket(target.address().is_ipv6(), bind_interface)?
+            };
+            let socket = wrap_quic_socket(udp_socket.into_std()?, socket_buffer, obfs)?;
+            let mut endpoint =
+                QuicEndpoint::with_abstract_socket(None, socket, memory_bytes, None)?;
+            endpoint.set_default_client_config(config.clone());
+            endpoints.push(Arc::new(endpoint));
+        }
+        Ok(Self::Shared {
+            endpoints,
+            next_index: AtomicU8::new(0),
+        })
+    }
+
+    fn open(
+        &self,
+        address: SocketAddr,
+        bind_interface: Option<String>,
+    ) -> std::io::Result<Arc<QuicEndpoint>> {
+        match self {
+            Self::Shared {
+                endpoints,
+                next_index,
+            } => {
+                let index = next_index.fetch_add(1, Ordering::Relaxed) as usize % endpoints.len();
+                Ok(endpoints[index].clone())
+            }
+            Self::Hopping(hopping) => hopping.open(address, bind_interface),
+            Self::ChromeInitial(dedicated) => dedicated.open(address, bind_interface),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ChromeInitialEndpoint {
+    config: quinn::ClientConfig,
+    memory_bytes: usize,
+    socket_buffer: usize,
+}
+
+impl ChromeInitialEndpoint {
+    fn open(
+        &self,
+        address: SocketAddr,
+        bind_interface: Option<String>,
+    ) -> std::io::Result<Arc<QuicEndpoint>> {
+        // A zero-length source CID needs a fresh local address for each connection.
+        let socket = new_udp_socket_for(address, bind_interface)?.into_std()?;
+        let socket = wrap_quic_socket(socket, self.socket_buffer, None)?;
+        let mut endpoint = QuicEndpoint::with_endpoint_config(
+            quic_profile::endpoint_config(),
+            None,
+            socket,
+            self.memory_bytes,
+            None,
+        )?;
+        endpoint.set_default_client_config(self.config.clone());
+        Ok(Arc::new(endpoint))
+    }
 }
 
 #[derive(Debug)]
@@ -298,24 +445,23 @@ impl SocketConnectorImpl {
                     (key_bytes, cert_bytes)
                 });
 
-                let is_xhttp = crate::xhttp::connector::contains(&config.protocol);
+                let is_xhttp = xhttp_connector::contains(&config.protocol);
                 let is_native = config.protocol.is_native_quic();
+                let chrome_initial = is_xhttp
+                    && xhttp_connector::quic_params(&config.protocol)
+                        .is_none_or(|params| params.chrome_initial_profile());
                 let (obfs, hopping) = match &config.protocol {
                     crate::config::ResolvedClientProxyConfig::Hysteria2(settings) => {
                         (settings.obfs.clone(), settings.hopping.clone())
                     }
                     _ => (None, None),
                 };
-                let is_tuic = matches!(
-                    config.protocol,
-                    crate::config::ResolvedClientProxyConfig::Tuic(_)
-                );
                 let alpn_protocols = if (is_xhttp || is_native) && alpn_protocols.is_unspecified() {
                     vec!["h3".to_owned()]
                 } else {
                     alpn_protocols.into_vec()
                 };
-                let rustls_client_config = try_create_client_config(
+                let mut rustls_client_config = try_create_client_config(
                     verify,
                     server_fingerprints.into_vec(),
                     alpn_protocols,
@@ -324,6 +470,9 @@ impl SocketConnectorImpl {
                     false, // tls13_only - QUIC enforces TLS 1.3 anyway
                     &key_exchange_groups,
                 )?;
+                if chrome_initial && key_exchange_groups.is_default() {
+                    quic_profile::configure_tls(&mut rustls_client_config);
+                }
 
                 let quic_client_config = quinn::crypto::rustls::QuicClientConfig::with_initial(
                     Arc::new(rustls_client_config),
@@ -334,75 +483,47 @@ impl SocketConnectorImpl {
                 let mut quinn_client_config =
                     quinn::ClientConfig::new(Arc::new(quic_client_config));
 
-                let mut transport_config = quinn::TransportConfig::default();
-                let memory_bytes = crate::resources::configure_quic_transport_with_limits(
-                    &mut transport_config,
+                let (transport_config, memory_bytes) = quic_client_transport(
+                    &config.protocol,
+                    is_xhttp,
+                    is_native,
+                    obfs.is_some(),
+                    chrome_initial,
                     limits,
                 );
-                let max_uni_streams = if is_tuic {
-                    limits.max_streams_per_connection.unwrap_or(1024).min(1024) as u32
-                } else if is_xhttp || is_native {
-                    16
-                } else {
-                    0
-                };
-                transport_config
-                    .max_concurrent_bidi_streams(0_u32.into())
-                    .max_concurrent_uni_streams(max_uni_streams.into())
-                    .keep_alive_interval(Some(std::time::Duration::from_secs(15)))
-                    .max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()));
-                if is_xhttp {
-                    transport_config
-                        .datagram_receive_buffer_size(None)
-                        .datagram_send_buffer_size(0);
-                }
-                if obfs.is_some() {
-                    let mut mtu = quinn::MtuDiscoveryConfig::default();
-                    mtu.upper_bound(1452 - crate::quic_client::salamander::OVERHEAD);
-                    transport_config.mtu_discovery_config(Some(mtu));
-                }
 
                 quinn_client_config.transport_config(Arc::new(transport_config));
 
-                let endpoints_len = if hopping.is_some() {
-                    0
-                } else if is_native {
-                    1
+                let socket_buffer = limits.quic_socket_buffer;
+                let endpoints = if chrome_initial {
+                    quic_profile::configure_client(&mut quinn_client_config);
+                    QuicEndpoints::ChromeInitial(Box::new(ChromeInitialEndpoint {
+                        config: quinn_client_config,
+                        memory_bytes,
+                        socket_buffer,
+                    }))
+                } else if let Some(settings) = hopping {
+                    QuicEndpoints::Hopping(Box::new(HoppingEndpoint {
+                        settings,
+                        obfs,
+                        config: quinn_client_config,
+                        memory_bytes,
+                        socket_buffer,
+                    }))
                 } else {
-                    std::cmp::min(get_num_threads(), MAX_QUIC_ENDPOINTS)
-                };
-                let mut endpoints = Vec::with_capacity(endpoints_len);
-
-                for _ in 0..endpoints_len {
-                    let udp_socket = if target_address.address().hostname().is_some() {
-                        crate::socket_util::new_hostname_udp_socket(bind_interface.clone())?
-                    } else {
-                        new_udp_socket(target_address.address().is_ipv6(), bind_interface.clone())?
-                    };
-                    let socket = wrap_quic_socket(
-                        udp_socket.into_std()?,
-                        limits.quic_socket_buffer,
+                    QuicEndpoints::shared(
+                        target_address,
+                        bind_interface.as_deref(),
+                        is_native,
                         obfs.as_ref(),
-                    )?;
-                    let mut endpoint =
-                        QuicEndpoint::with_abstract_socket(None, socket, memory_bytes, None)?;
-                    endpoint.set_default_client_config(quinn_client_config.clone());
-                    endpoints.push(Arc::new(endpoint));
-                }
-
+                        quinn_client_config,
+                        memory_bytes,
+                        socket_buffer,
+                    )?
+                };
                 TransportConfig::Quic {
                     sni_hostname,
                     endpoints,
-                    next_endpoint_index: AtomicU8::new(0),
-                    hopping: hopping.map(|settings| {
-                        Box::new(HoppingEndpoint {
-                            settings,
-                            obfs,
-                            config: quinn_client_config,
-                            memory_bytes,
-                            socket_buffer: limits.quic_socket_buffer,
-                        })
-                    }),
                     native: is_native,
                 }
             }
@@ -432,9 +553,7 @@ impl SocketConnectorImpl {
     ) -> std::io::Result<T> {
         let TransportConfig::Quic {
             endpoints,
-            next_endpoint_index,
             sni_hostname,
-            hopping,
             native,
         } = &self.transport
         else {
@@ -454,19 +573,13 @@ impl SocketConnectorImpl {
         let domain = sni_hostname.as_deref().unwrap_or(&verification_name);
         let mut last_error = std::io::Error::other("no resolved addresses succeeded");
         for address in addresses {
-            let endpoint = if let Some(hopping) = hopping {
-                match hopping.open(address, self.bind_interface.clone()) {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        debug!("QUIC socket creation for {address} failed: {error}");
-                        last_error = error;
-                        continue;
-                    }
+            let endpoint = match endpoints.open(address, self.bind_interface.clone()) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    debug!("QUIC socket creation for {address} failed: {error}");
+                    last_error = error;
+                    continue;
                 }
-            } else {
-                let index =
-                    next_endpoint_index.fetch_add(1, Ordering::Relaxed) as usize % endpoints.len();
-                endpoints[index].clone()
             };
             let result = match endpoint.connect(address, domain) {
                 Ok(connecting) if *native => {
@@ -760,6 +873,7 @@ mod tests {
     const QUIC_PROTOCOLS: &[&str] = &[
         "{type: socks}",
         "{type: xhttp, http_version: h3, protocol: {type: socks}}",
+        "{type: xhttp, http_version: h3, quic_params: {disableChromeParrot: true}, protocol: {type: socks}}",
         "{type: hysteria2, password: password}",
         "{type: tuic, uuid: 01234567-89ab-4def-8123-456789abcdef, password: password}",
     ];
@@ -866,28 +980,7 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(sni_hostname.as_deref(), expected_sni);
-            let mut client_tls = try_create_client_config(
-                true,
-                vec![],
-                vec!["h3".into()],
-                sni_hostname.is_some(),
-                None,
-                false,
-                &Default::default(),
-            )
-            .unwrap();
-            // Trusts the local test certificate without bypassing name verification.
-            client_tls
-                .dangerous()
-                .set_certificate_verifier(verifier.clone());
-            let client_config = quinn::ClientConfig::new(Arc::new(
-                quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
-            ));
-            for endpoint in endpoints {
-                Arc::get_mut(endpoint)
-                    .unwrap()
-                    .set_default_client_config(client_config.clone());
-            }
+            install_test_quic_trust(endpoints, sni_hostname.is_some(), &verifier);
             tokio::time::timeout(Duration::from_secs(3), async {
                 let target = ResolvedLocation::new(config.address.clone());
                 let (client, peer) =
@@ -917,6 +1010,48 @@ mod tests {
             .unwrap();
         }
         server.close(0u32.into(), b"done");
+    }
+
+    fn install_test_quic_trust(
+        endpoints: &mut QuicEndpoints,
+        send_sni: bool,
+        verifier: &Arc<rustls::client::WebPkiServerVerifier>,
+    ) {
+        let mut tls = try_create_client_config(
+            true,
+            vec![],
+            vec!["h3".into()],
+            send_sni,
+            None,
+            false,
+            &Default::default(),
+        )
+        .unwrap();
+        if matches!(endpoints, QuicEndpoints::ChromeInitial(_)) {
+            quic_profile::configure_tls(&mut tls);
+        }
+        // Trust the local test certificate and keep hostname verification.
+        tls.dangerous().set_certificate_verifier(verifier.clone());
+        let mut config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+        match endpoints {
+            QuicEndpoints::Shared { endpoints, .. } => {
+                for endpoint in endpoints {
+                    Arc::get_mut(endpoint)
+                        .unwrap()
+                        .set_default_client_config(config.clone());
+                }
+            }
+            QuicEndpoints::ChromeInitial(endpoint) => {
+                let mut transport = quinn::TransportConfig::default();
+                quic_profile::configure_transport(&mut transport, GlobalLimits::default());
+                config.transport_config(Arc::new(transport));
+                quic_profile::configure_client(&mut config);
+                endpoint.config = config;
+            }
+            QuicEndpoints::Hopping(_) => unreachable!("test fixture does not configure hopping"),
+        }
     }
 
     #[tokio::test]

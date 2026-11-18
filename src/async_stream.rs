@@ -196,6 +196,9 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + AsyncPing + Unpin + Send + Sync 
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         None
     }
+    fn tls_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        None
+    }
     /// Semantic outbound accounting that raw-socket fast paths must preserve.
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         None
@@ -549,6 +552,9 @@ impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for Box<T> {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         (**self).peer_addr()
     }
+    fn tls_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        (**self).tls_cipher_suite()
+    }
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         (**self).flow()
     }
@@ -567,6 +573,9 @@ impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for &mut T {
     }
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         (**self).peer_addr()
+    }
+    fn tls_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        (**self).tls_cipher_suite()
     }
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         (**self).flow()

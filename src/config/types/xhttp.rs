@@ -6,15 +6,38 @@ use std::{
 pub use crate::config::resolved::{ResolvedXhttpClientConfig, ResolvedXhttpServerConfig};
 use serde::{Deserialize, Serialize};
 
-use super::{ClientProxyConfig, GlobalLimits, ServerProxyConfig};
-use crate::option_util::OneOrSome;
+use super::{
+    ClientProxyConfig, ClientQuicConfig, GlobalLimits, ServerProxyConfig, TcpConfig, Transport,
+};
+use crate::{address::NetLocation, option_util::OneOrSome};
+
+mod options;
+mod quic_params;
+use options::XhttpH2Params;
+use options::XhttpSessionId;
+pub(crate) use options::valid_session_byte;
+pub use options::{
+    PaddingMethod, PaddingPlacement, UplinkPlacement, XhttpPadding, XhttpUplink, XhttpXmux,
+};
+pub use quic_params::XhttpQuicParams;
 
 pub(crate) const MAX_PADDING_BYTES: u32 = 65536;
+
+pub(super) fn validate_session_id_size(bytes: usize) -> io::Result<()> {
+    // A generated identifier is embedded in one HTTP field or an HTTP/1 request line.
+    if bytes > 1024 * 1024 {
+        return Err(invalid(
+            "generated XHTTP session ID exceeds the HTTP field buffer limit",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum XhttpMode {
     #[default]
+    #[serde(alias = "")]
     Auto,
     PacketUp,
     StreamUp,
@@ -385,7 +408,8 @@ impl XhttpLimits {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct XhttpPool {
-    pub max_connections: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
     pub max_h1_connections: usize,
     pub idle_timeout_secs: u64,
     pub h2_receive_admission: bool,
@@ -394,16 +418,118 @@ pub struct XhttpPool {
 impl Default for XhttpPool {
     fn default() -> Self {
         Self {
-            max_connections: 3,
+            max_connections: None,
             max_h1_connections: 64,
-            idle_timeout_secs: 60,
+            idle_timeout_secs: 300,
             h2_receive_admission: false,
         }
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, bound(deserialize = "P: Deserialize<'de>"))]
+pub struct XhttpDownloadSettings<P> {
+    pub address: NetLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<XhttpVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<Transport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_settings: Option<TcpConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_settings: Option<ClientQuicConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<Box<P>>,
+    #[serde(
+        default,
+        alias = "sessionIDPlacement",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id_placement: Option<XhttpPlacement>,
+    #[serde(
+        default,
+        alias = "sessionIDKey",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id_key: Option<String>,
+    #[serde(
+        default,
+        alias = "seqPlacement",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub seq_placement: Option<XhttpPlacement>,
+    #[serde(default, alias = "seqKey", skip_serializing_if = "Option::is_none")]
+    pub seq_key: Option<String>,
+    #[serde(
+        default,
+        alias = "xPaddingBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub x_padding_bytes: Option<XhttpRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<XhttpPadding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmux: Option<XhttpXmux>,
+    #[serde(default, alias = "quicParams", skip_serializing_if = "Option::is_none")]
+    pub quic_params: Option<XhttpQuicParams>,
+}
+
+impl<P> XhttpDownloadSettings<P> {
+    pub(crate) fn map_security<T>(self, convert: impl FnOnce(P) -> T) -> XhttpDownloadSettings<T> {
+        XhttpDownloadSettings {
+            address: self.address,
+            host: self.host,
+            path: self.path,
+            headers: self.headers,
+            http_version: self.http_version,
+            transport: self.transport,
+            tcp_settings: self.tcp_settings,
+            quic_settings: self.quic_settings,
+            security: self.security.map(|security| Box::new(convert(*security))),
+            session_id_placement: self.session_id_placement,
+            session_id_key: self.session_id_key,
+            seq_placement: self.seq_placement,
+            seq_key: self.seq_key,
+            x_padding_bytes: self.x_padding_bytes,
+            padding: self.padding,
+            xmux: self.xmux,
+            quic_params: self.quic_params,
+        }
+    }
+
+    pub(crate) fn metadata<'a>(&'a self, upload: &'a XhttpClientRecord<P>) -> XhttpMetadata<'a> {
+        XhttpMetadata::new(
+            self.session_id_placement
+                .unwrap_or(upload.session_id_placement),
+            self.session_id_key
+                .as_deref()
+                .or(upload.session_id_key.as_deref()),
+            self.seq_placement.unwrap_or(upload.seq_placement),
+            self.seq_key.as_deref().or(upload.seq_key.as_deref()),
+        )
+    }
+
+    pub(crate) fn padding<'a>(
+        &'a self,
+        upload: &'a XhttpClientRecord<P>,
+    ) -> (&'a XhttpPadding, &'a XhttpRange) {
+        (
+            self.padding.as_ref().unwrap_or(&upload.padding),
+            self.x_padding_bytes
+                .as_ref()
+                .unwrap_or(&upload.x_padding_bytes),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "P: Deserialize<'de>"))]
 pub struct XhttpClientRecord<P> {
     #[serde(default)]
     pub path: String,
@@ -435,16 +561,24 @@ pub struct XhttpClientRecord<P> {
     pub seq_placement: XhttpPlacement,
     #[serde(default, alias = "seqKey", skip_serializing_if = "Option::is_none")]
     pub seq_key: Option<String>,
-    #[serde(default)]
+    #[serde(flatten)]
+    pub uplink: XhttpUplink,
+    #[serde(flatten)]
+    pub padding: XhttpPadding,
+    #[serde(flatten)]
+    pub session_ids: XhttpSessionId,
+    #[serde(default, alias = "xPaddingBytes")]
     pub x_padding_bytes: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "scMaxEachPostBytes")]
     pub sc_max_each_post_bytes: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "scMinPostsIntervalMs")]
     pub sc_min_posts_interval_ms: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "noGRPCHeader")]
     pub no_grpc_header: bool,
     #[serde(default = "default_download_idle_timeout_secs")]
     pub download_idle_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_settings: Option<XhttpDownloadSettings<P>>,
     #[serde(default = "default_packet_pipeline_depth")]
     pub packet_pipeline_depth: usize,
     #[serde(default)]
@@ -453,6 +587,10 @@ pub struct XhttpClientRecord<P> {
     pub limits: XhttpLimits,
     #[serde(default)]
     pub pool: XhttpPool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmux: Option<XhttpXmux>,
+    #[serde(default, alias = "quicParams", skip_serializing_if = "Option::is_none")]
+    pub quic_params: Option<XhttpQuicParams>,
     pub protocol: Box<P>,
 }
 
@@ -478,6 +616,15 @@ impl<P> XhttpClientRecord<P> {
 
     fn validate_settings(&self, inner_direct: bool) -> io::Result<()> {
         validate_path_and_host(&self.path, self.host.as_deref(), self.metadata())?;
+        self.uplink.validate(self.mode)?;
+        self.padding.validate()?;
+        self.session_ids.validate(self.session_id_placement)?;
+        if let Some(xmux) = &self.xmux {
+            xmux.validate()?;
+        }
+        if let Some(download) = &self.download_settings {
+            self.validate_download(download)?;
+        }
         self.limits.validate()?;
         if self.download_idle_timeout_secs == 0 {
             return Err(invalid("XHTTP download idle timeout must be positive"));
@@ -493,7 +640,7 @@ impl<P> XhttpClientRecord<P> {
             .bounds((1_000_000, 1_000_000), false)?;
         self.sc_min_posts_interval_ms.bounds((30, 30), false)?;
         if min == 0
-            || self.pool.max_connections == 0
+            || self.pool.max_connections == Some(0)
             || self.pool.max_h1_connections == 0
             || self.pool.max_h1_connections > tokio::sync::Semaphore::MAX_PERMITS
             || self.pool.idle_timeout_secs == 0
@@ -508,6 +655,42 @@ impl<P> XhttpClientRecord<P> {
         validate_header_names("headers", self.headers.keys())?;
         validate_header_values("headers", self.headers.values())?;
         Ok(())
+    }
+
+    fn validate_download(&self, download: &XhttpDownloadSettings<P>) -> io::Result<()> {
+        if download.address.port() == 0
+            || download
+                .address
+                .to_socket_addr_nonblocking()
+                .is_some_and(|address| address.ip().is_unspecified())
+        {
+            return Err(invalid("XHTTP download requires a destination and port"));
+        }
+        if self.mode == XhttpMode::StreamOne {
+            return Err(invalid("XHTTP stream-one cannot use download_settings"));
+        }
+        if matches!(download.transport, Some(Transport::Udp)) {
+            return Err(invalid("XHTTP download supports TCP or QUIC transport"));
+        }
+        validate_path_and_host(
+            download.path.as_deref().unwrap_or(&self.path),
+            download.host.as_deref(),
+            download.metadata(self),
+        )?;
+        self.session_ids
+            .validate(download.metadata(self).session.placement)?;
+        let (padding, bytes) = download.padding(self);
+        padding.validate()?;
+        if let Some(xmux) = &download.xmux {
+            xmux.validate()?;
+        }
+        if bytes.bounds((100, 1000), false)?.1 > MAX_PADDING_BYTES {
+            return Err(invalid(
+                "XHTTP download padding must not exceed 65536 bytes",
+            ));
+        }
+        validate_header_names("download headers", download.headers.keys())?;
+        validate_header_values("download headers", download.headers.values())
     }
 }
 
@@ -546,18 +729,30 @@ pub struct XhttpServerRecord<P> {
     pub seq_placement: XhttpPlacement,
     #[serde(default, alias = "seqKey", skip_serializing_if = "Option::is_none")]
     pub seq_key: Option<String>,
-    #[serde(default)]
+    #[serde(flatten)]
+    pub uplink: XhttpUplink,
+    #[serde(flatten)]
+    pub padding: XhttpPadding,
+    #[serde(flatten)]
+    pub session_ids: XhttpSessionId,
+    #[serde(default, alias = "xPaddingBytes")]
     pub x_padding_bytes: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "scMaxEachPostBytes")]
     pub sc_max_each_post_bytes: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "scMaxBufferedPosts")]
     pub sc_max_buffered_posts: usize,
-    #[serde(default)]
+    #[serde(default, alias = "scStreamUpServerSecs")]
     pub sc_stream_up_server_secs: XhttpRange,
-    #[serde(default)]
+    #[serde(default, alias = "serverMaxHeaderBytes")]
     pub server_max_header_bytes: usize,
-    #[serde(default)]
+    #[serde(default, alias = "noSSEHeader")]
     pub no_sse_header: bool,
+    #[serde(default, alias = "h2Params", skip_serializing_if = "Option::is_none")]
+    pub h2_params: Option<XhttpH2Params>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmux: Option<XhttpXmux>,
+    #[serde(default, alias = "quicParams", skip_serializing_if = "Option::is_none")]
+    pub quic_params: Option<XhttpQuicParams>,
     #[serde(default)]
     pub limits: XhttpLimits,
     pub protocol: Box<P>,
@@ -577,6 +772,15 @@ impl<P> XhttpServerRecord<P> {
 
     fn validate_settings(&self, nested_xhttp: bool) -> io::Result<()> {
         validate_path_and_host(&self.path, self.host.as_deref(), self.metadata())?;
+        self.uplink.validate(self.mode)?;
+        self.padding.validate()?;
+        self.session_ids.validate(self.session_id_placement)?;
+        if let Some(h2) = &self.h2_params {
+            h2.validate()?;
+        }
+        if let Some(xmux) = &self.xmux {
+            xmux.validate()?;
+        }
         validate_header_names("matching_headers", self.matching_headers.keys())?;
         validate_header_values(
             "matching_headers",
@@ -670,7 +874,28 @@ impl<P> XhttpServerRecord<P> {
 
 impl XhttpClientConfig {
     pub fn validate(&self) -> io::Result<()> {
-        self.validate_settings(self.protocol.is_direct())
+        self.validate_settings(self.protocol.is_direct())?;
+        match self
+            .download_settings
+            .as_ref()
+            .and_then(|download| download.security.as_deref())
+        {
+            None | Some(ClientProxyConfig::Direct) => Ok(()),
+            Some(ClientProxyConfig::Tls(tls))
+                if !tls.vision
+                    && matches!(tls.protocol.as_ref(), ClientProxyConfig::PortForward) =>
+            {
+                Ok(())
+            }
+            Some(ClientProxyConfig::Reality {
+                vision: false,
+                protocol,
+                ..
+            }) if matches!(protocol.as_ref(), ClientProxyConfig::PortForward) => Ok(()),
+            _ => Err(invalid(
+                "XHTTP download security uses direct, or TLS/REALITY with a port_forward inner protocol",
+            )),
+        }
     }
 }
 impl ResolvedXhttpClientConfig {
@@ -764,6 +989,9 @@ pub(crate) fn validate_server_transport(
         }
         ServerProxyConfig::Xhttp(config) => {
             let quic = *transport == super::Transport::Quic;
+            if let Some(params) = &config.quic_params {
+                params.validate(quic)?;
+            }
             if (quic && !matches!(config.http_version, XhttpVersion::Auto | XhttpVersion::H3))
                 || (!quic && config.http_version == XhttpVersion::H3)
             {
@@ -1193,18 +1421,36 @@ mod tests {
     }
 
     #[test]
+    fn download_requires_a_split_mode_and_a_valid_endpoint() {
+        let value = serde_json::json!({
+            "mode": "stream-up", "path": "/tunnel/", "protocol": {"type": "socks"},
+            "download_settings": {"address": "download.example:443", "headers": {"x-leg": "down"}}
+        });
+        let validate = |value| {
+            serde_json::from_value::<XhttpClientConfig>(value)
+                .unwrap()
+                .validate()
+        };
+        assert!(validate(value.clone()).is_ok());
+        let mut single = value.clone();
+        single["mode"] = serde_json::json!("stream-one");
+        assert!(validate(single).is_err());
+        let mut port_zero = value.clone();
+        port_zero["download_settings"]["address"] = serde_json::json!("download.example:0");
+        assert!(validate(port_zero).is_err());
+        let mut framing = value;
+        framing["download_settings"]["headers"]["content-length"] = serde_json::json!("1");
+        assert!(validate(framing).is_err());
+    }
+
+    #[test]
     fn xhttp_alias_and_strict_fields() {
         for mode in ["auto", "packet-up", "stream-up", "stream-one"] {
             let value =
                 serde_json::json!({"type":"splithttp", "mode":mode, "protocol":{"type":"socks"}});
             let config: ClientProxyConfig = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(config).unwrap()["type"], "xhttp");
-            for field in [
-                "download_settings",
-                "xmux",
-                "session_id",
-                "x_padding_obfs_mode",
-            ] {
+            for field in ["download_settings", "session_id", "x_padding_obfs_mode"] {
                 let mut bad = value.clone();
                 bad[field] = serde_json::json!({});
                 assert!(serde_json::from_value::<ClientProxyConfig>(bad).is_err());

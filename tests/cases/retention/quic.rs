@@ -15,6 +15,7 @@ pub(super) async fn exercise(baseline: &Snapshot) {
     let client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
     for cycle in 0..8 {
         let (server, mut released) = QuicEndpoint::listen(
+            quinn::EndpointConfig::default(),
             server_config.clone(),
             std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
             1024,

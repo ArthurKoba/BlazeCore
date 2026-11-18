@@ -118,6 +118,12 @@ pub(crate) fn build_client_proxy_chain_with_limits(
                 "XHTTP H3 is only supported at hop 0",
             ));
         }
+        if crate::xhttp::connector::download_needs_native_socket(&config) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "XHTTP download transport or socket overrides are only supported at hop 0",
+            ));
+        }
         if config.protocol.is_direct() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

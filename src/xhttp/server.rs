@@ -18,13 +18,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     carrier,
+    h2_io::{IdlePing, TimedIo},
     stream::{Activity, Body, Event, Memory, Reader, Stream, Tasks, Writer, pipe},
     wire::{self, Kind, Path},
 };
 use crate::{
     async_stream::AsyncStream,
     client_proxy_selector::ClientProxySelector,
-    config::xhttp::{ResolvedXhttpServerConfig, XhttpVersion},
+    config::xhttp::{
+        PaddingPlacement, ResolvedXhttpServerConfig, UplinkPlacement, XhttpPlacement, XhttpVersion,
+    },
     resolver::Resolver,
     resources::{Budget, BudgetPermit},
     tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult},
@@ -614,20 +617,18 @@ impl State {
         let mut response = Response::builder()
             .header("cache-control", "no-store")
             .header("x-accel-buffering", "no")
-            .header("access-control-allow-origin", "*")
-            .header(
-                "x-padding",
-                "X".repeat(wire::sample(
-                    self.config
-                        .x_padding_bytes
-                        .bounds((100, 1000), false)
-                        .unwrap(),
-                ) as usize),
-            );
+            .header("access-control-allow-origin", "*");
         if downstream && !self.config.no_sse_header {
             response = response.header("content-type", "text/event-stream");
         }
-        response.body(body).unwrap()
+        let mut response = response.body(body).unwrap();
+        wire::padding::response(
+            &self.config.padding,
+            &self.config.x_padding_bytes,
+            response.headers_mut(),
+        )
+        .expect("validated XHTTP padding settings");
+        response
     }
 
     fn spawn_inner_session(
@@ -754,10 +755,11 @@ impl State {
         let session = self.session(&id)?;
         let mut writer = session.claim_stream_upload()?;
         let (mut padding_writer, padding_reader) = pipe(session.memory.clone());
-        let interval = if request
-            .headers()
-            .get("referer")
-            .is_some_and(|v| !v.is_empty())
+        let interval = if self.config.padding.x_padding_obfs_mode
+            || request
+                .headers()
+                .get("referer")
+                .is_some_and(|v| !v.is_empty())
         {
             self.config
                 .sc_stream_up_server_secs
@@ -864,16 +866,25 @@ impl State {
             .bounds((1_000_000, 1_000_000), false)
             .unwrap()
             .1 as usize;
-        let initial =
-            wire::header_payload(request.headers()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let initial = wire::uplink::read(&self.config.uplink, request.headers())
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let includes_body = self.config.uplink.uplink_data_placement.includes_body();
         let mut size = initial.len();
         let session_limit = self
             .config
             .limits
             .session_byte_limit()
             .unwrap_or(usize::MAX);
-        let mut reservation = max.min(session_limit);
-        if let Some(length) = request.headers().get(http::header::CONTENT_LENGTH) {
+        let mut reservation = if includes_body {
+            max.min(session_limit)
+        } else {
+            size
+        };
+        if let Some(length) = request
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .filter(|_| includes_body)
+        {
             let length = length
                 .to_str()
                 .ok()
@@ -976,6 +987,9 @@ impl State {
                     );
                     body_activity.touch();
                     body_request.touch();
+                }
+                if !includes_body {
+                    return Ok(());
                 }
                 loop {
                     let data = match body.receiver.recv().await {
@@ -1124,6 +1138,18 @@ impl State {
                 .headers_mut()
                 .insert("access-control-allow-origin", origin.clone());
         }
+        let metadata = self.config.metadata();
+        if metadata.session.placement == XhttpPlacement::Cookie
+            || metadata.sequence.placement == XhttpPlacement::Cookie
+            || self.config.uplink.uplink_data_placement == UplinkPlacement::Cookie
+            || self.config.padding.x_padding_obfs_mode
+                && self.config.padding.x_padding_placement == PaddingPlacement::Cookie
+        {
+            response.headers_mut().insert(
+                "access-control-allow-credentials",
+                http::HeaderValue::from_static("true"),
+            );
+        }
         if request.method() == http::Method::OPTIONS {
             for (requested, allowed) in [
                 (
@@ -1229,22 +1255,15 @@ impl State {
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
         let peer = stream.peer_addr();
-        let (stream_window, connection_window) = self.config.limits.h2_windows();
-        let mut connection = tokio::time::timeout_at(
-            deadline,
-            h2::server::Builder::new()
-                .max_header_list_size(self.config.header_limit().min(u32::MAX as usize) as u32)
-                .max_concurrent_streams(self.config.limits.request_limit() as u32)
-                .initial_window_size(stream_window)
-                .initial_connection_window_size(connection_window)
-                .handshake(stream),
-        )
-        .await?
-        .map_err(io::Error::other)?;
+        let (mut connection, idle) = self.h2_connection(stream, deadline).await?;
+        let ping = idle.as_ref().and_then(|_| connection.ping_pong());
+        let health = IdlePing::run(idle, ping);
+        tokio::pin!(health);
         let mut requests = tokio::task::JoinSet::new();
         loop {
             let request = tokio::select! {
                 request = connection.accept() => request,
+                result = &mut health => return result,
                 _ = requests.join_next(), if !requests.is_empty() => continue,
             };
             let Some(request) = request else {
@@ -1261,58 +1280,117 @@ impl State {
                 respond.send_reset(h2::Reason::REFUSED_STREAM);
                 continue;
             };
-            let state = self.clone();
-            requests.spawn(async move {
-                let _request_permit = request_permit;
-                let (parts, body) = request.into_parts();
-                let mut request = Request::from_parts(parts, ());
-                if let Some(peer) = peer {
-                    request.extensions_mut().insert(peer);
-                }
-                let reset = CancellationToken::new();
-                request.extensions_mut().insert(RequestReset(reset.clone()));
-                let streaming_upload = matches!(
-                    wire::classify(&state.config, &state.path, &request),
-                    Ok(Kind::One | Kind::Upload(_))
-                );
-                let (writer, mut reader) = pipe(state.new_memory());
-                let ready = reader.defer();
-                let tasks = Tasks::new();
-                let upload_closed = writer.closed();
-                tasks.spawn(async move {
-                    if ready.await.is_ok() {
-                        carrier::receive_h2(body, writer).await;
-                    }
-                });
-                let handle = state.handle(request, reader);
-                tokio::pin!(handle);
-                // Poll the reset first so a packet whose admission becomes ready in the same
-                // wakeup sees RequestReset and withdraws instead of closing its session.
-                let response = tokio::select! {
-                    biased;
-                    _ = futures::future::poll_fn(|cx| respond.poll_reset(cx)) => {
-                        reset.cancel();
-                        let _ = handle.await;
-                        return;
-                    },
-                    response = &mut handle => response,
-                };
-                if response.extensions().get::<Refused>().is_some() {
-                    respond.send_reset(h2::Reason::REFUSED_STREAM);
-                    return;
-                }
-                let keep_upload = streaming_upload && response.status() == StatusCode::OK;
-                let (parts, body) = response.into_parts();
-                if let Ok(send) = respond.send_response(Response::from_parts(parts, ()), false)
-                    && carrier::send_h2(body, send).await.is_ok()
-                    && keep_upload
-                {
-                    tokio::select! {
-                        _ = tasks.wait() => {},
-                        _ = upload_closed => {},
-                    }
-                }
-            });
+            requests.spawn(
+                self.clone()
+                    .serve_h2_request(request, respond, peer, request_permit),
+            );
+        }
+    }
+
+    async fn h2_connection(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<(h2::server::Connection<TimedIo, Bytes>, Option<IdlePing>)> {
+        let (stream_window, connection_window) = self.config.limits.h2_windows();
+        let max_requests = self.config.limits.request_limit() as u32;
+        let mut builder = h2::server::Builder::new();
+        builder
+            .max_header_list_size(self.config.header_limit().min(u32::MAX as usize) as u32)
+            .max_concurrent_streams(max_requests)
+            .initial_window_size(stream_window)
+            .initial_connection_window_size(connection_window)
+            .max_encoder_header_table_size(4096);
+        let h2_params = self.config.h2_params.as_ref();
+        if let Some(h2) = h2_params {
+            h2.apply(
+                &mut builder,
+                max_requests,
+                (stream_window, connection_window),
+            );
+        }
+        let prohibited_cipher = !h2_params
+            .is_some_and(|params| params.permit_prohibited_cipher_suites)
+            && stream
+                .tls_cipher_suite()
+                .is_some_and(|suite| !super::h2_io::permits_cipher(suite));
+        let (stream, idle) = TimedIo::new(
+            stream,
+            h2_params.and_then(|params| params.ping_schedule()),
+            h2_params.and_then(|params| params.write_timeout()),
+        );
+        let mut connection = tokio::time::timeout_at(deadline, builder.handshake(stream))
+            .await?
+            .map_err(io::Error::other)?;
+        if prohibited_cipher {
+            connection.abrupt_shutdown(h2::Reason::INADEQUATE_SECURITY);
+            tokio::time::timeout_at(
+                deadline,
+                futures::future::poll_fn(|cx| connection.poll_closed(cx)),
+            )
+            .await?
+            .map_err(io::Error::other)?;
+            return Err(io::Error::other("XHTTP H2 prohibited TLS cipher suite"));
+        }
+        Ok((connection, idle))
+    }
+
+    async fn serve_h2_request(
+        self: Arc<Self>,
+        request: Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<Bytes>,
+        peer: Option<std::net::SocketAddr>,
+        request_permit: BudgetPermit,
+    ) {
+        let state = self;
+        let _request_permit = request_permit;
+        let (parts, body) = request.into_parts();
+        let mut request = Request::from_parts(parts, ());
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(peer);
+        }
+        let reset = CancellationToken::new();
+        request.extensions_mut().insert(RequestReset(reset.clone()));
+        let streaming_upload = matches!(
+            wire::classify(&state.config, &state.path, &request),
+            Ok(Kind::One | Kind::Upload(_))
+        );
+        let (writer, mut reader) = pipe(state.new_memory());
+        let ready = reader.defer();
+        let tasks = Tasks::new();
+        let upload_closed = writer.closed();
+        tasks.spawn(async move {
+            if ready.await.is_ok() {
+                carrier::receive_h2(body, writer).await;
+            }
+        });
+        let handle = state.handle(request, reader);
+        tokio::pin!(handle);
+        // Poll the reset first so a packet whose admission becomes ready in the same
+        // wakeup sees RequestReset and withdraws instead of closing its session.
+        let response = tokio::select! {
+            biased;
+            _ = futures::future::poll_fn(|cx| respond.poll_reset(cx)) => {
+                reset.cancel();
+                let _ = handle.await;
+                return;
+            },
+            response = &mut handle => response,
+        };
+        if response.extensions().get::<Refused>().is_some() {
+            respond.send_reset(h2::Reason::REFUSED_STREAM);
+            return;
+        }
+        let keep_upload = streaming_upload && response.status() == StatusCode::OK;
+        let (parts, body) = response.into_parts();
+        if let Ok(send) = respond.send_response(Response::from_parts(parts, ()), false)
+            && carrier::send_h2(body, send).await.is_ok()
+            && keep_upload
+        {
+            tokio::select! {
+                _ = tasks.wait() => {},
+                _ = upload_closed => {},
+            }
         }
     }
 }

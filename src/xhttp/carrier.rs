@@ -107,6 +107,7 @@ impl Timeouts {
 }
 
 enum Sender {
+    Browser(Arc<super::browser::Bridge>),
     H1(tokio::sync::Mutex<hyper::client::conn::http1::SendRequest<Body>>),
     H2 {
         sender: h2::client::SendRequest<Bytes>,
@@ -128,6 +129,15 @@ pub struct Carrier {
 }
 
 impl Carrier {
+    pub(super) fn browser(bridge: Arc<super::browser::Bridge>) -> Arc<Self> {
+        Arc::new(Self {
+            sender: Sender::Browser(bridge),
+            retired: AtomicBool::new(false),
+            _tasks: Tasks::new(),
+            _quic: None,
+        })
+    }
+
     #[cfg(test)]
     pub async fn tcp(
         stream: Box<dyn AsyncStream>,
@@ -143,11 +153,22 @@ impl Carrier {
         .await
     }
 
+    #[cfg(test)]
     pub async fn tcp_with_windows(
         stream: Box<dyn AsyncStream>,
         version: XhttpVersion,
         header_limit: usize,
+        windows: (u32, u32),
+    ) -> io::Result<Arc<Self>> {
+        Self::tcp_with_keep_alive(stream, version, header_limit, windows, None).await
+    }
+
+    pub async fn tcp_with_keep_alive(
+        stream: Box<dyn AsyncStream>,
+        version: XhttpVersion,
+        header_limit: usize,
         (stream_window, connection_window): (u32, u32),
+        keep_alive: Option<Duration>,
     ) -> io::Result<Arc<Self>> {
         let tasks = Tasks::new();
         let sender = if version == XhttpVersion::H1 {
@@ -164,6 +185,11 @@ impl Carrier {
             Sender::H1(tokio::sync::Mutex::new(sender))
         } else {
             let errors = TransportErrors::default();
+            let (stream, idle) = super::h2_io::TimedIo::new(
+                stream,
+                keep_alive.map(|interval| (interval, Duration::from_secs(15))),
+                None,
+            );
             let (sender, mut connection) = h2::client::Builder::new()
                 .enable_push(false)
                 .initial_window_size(stream_window)
@@ -183,6 +209,15 @@ impl Carrier {
             ping.ping(h2::Ping::opaque())
                 .await
                 .map_err(|error| errors.map(error))?;
+            if idle.is_some() {
+                let cancel = tasks.cancel.clone();
+                tasks.spawn(async move {
+                    if let Err(error) = super::h2_io::IdlePing::run(idle, Some(ping)).await {
+                        log::debug!("XHTTP H2 health check ended: {error}");
+                        cancel.cancel();
+                    }
+                });
+            }
             Sender::H2 {
                 sender,
                 errors,
@@ -232,6 +267,7 @@ impl Carrier {
             return true;
         }
         match &self.sender {
+            Sender::Browser(_) => false,
             Sender::H1(sender) => sender.try_lock().is_ok_and(|s| s.is_closed()),
             Sender::H2 { sender, .. } => matches!(
                 sender
@@ -253,11 +289,15 @@ impl Carrier {
         }
     }
 
+    pub(super) fn reusable_h1(&self) -> bool {
+        matches!(self.sender, Sender::H1(_)) && !self.closed()
+    }
+
     pub fn capacity(&self, limit: usize) -> usize {
         match &self.sender {
             Sender::H1(_) => 1,
             Sender::H2 { sender, .. } => limit.min(sender.current_max_send_streams()),
-            Sender::H3 { .. } => limit,
+            Sender::H3 { .. } | Sender::Browser(_) => limit,
         }
     }
 
@@ -343,6 +383,9 @@ impl Carrier {
             None => (None, None),
         };
         let result = match &self.sender {
+            Sender::Browser(bridge) => {
+                browser_request(bridge, request, (writer, reader), tasks, timeouts, upload).await?
+            }
             Sender::H1(sender) => {
                 if let Some(upload) = upload.take() {
                     request = request.map(|body| body.track_h1(upload));
@@ -541,6 +584,74 @@ impl Carrier {
             }
         };
         Ok(result)
+    }
+}
+
+async fn browser_request(
+    bridge: &super::browser::Bridge,
+    request: Request<Body>,
+    (mut writer, reader): (Writer, Reader),
+    tasks: &Tasks,
+    timeouts: Timeouts,
+    mut upload: Option<Upload>,
+) -> io::Result<Response<Reader>> {
+    let (parts, body) = request.into_parts();
+    let timeout = timeouts.upload_idle.unwrap_or(timeouts.headers);
+    let handshake = async {
+        let mut worker = bridge.dial(&parts, upload.is_none()).await?;
+        if let Some(upload) = upload.as_mut() {
+            worker.send_packet(browser_packet_data(body)?).await?;
+            upload.finish();
+        }
+        Ok::<_, io::Error>(worker)
+    };
+    let mut worker = tokio::select! {
+        result = tokio::time::timeout(timeout, handshake) => result??,
+        _ = tasks.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
+    };
+    if upload.is_some() {
+        tokio::select! {
+            result = tokio::time::timeout(timeouts.headers, worker.expect_ok()) => result??,
+            _ = tasks.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
+        }
+        writer.shutdown().await?;
+    } else {
+        tasks.spawn(async move {
+            let closed = writer.closed();
+            tokio::pin!(closed);
+            let result: io::Result<()> = async {
+                while let Some(bytes) = tokio::select! {
+                    result = worker.read() => result?,
+                    _ = &mut closed => return Ok(()),
+                } {
+                    writer.write_all(&bytes).await?;
+                }
+                writer.shutdown().await
+            }
+            .await;
+            if let Err(error) = result {
+                writer.fail(error).await;
+            }
+        });
+    }
+    Ok(Response::new(reader))
+}
+
+fn browser_packet_data(body: Body) -> io::Result<Bytes> {
+    match body {
+        Body::Empty => Ok(Bytes::new()),
+        Body::Chunks(mut chunks) if chunks.len() == 1 => Ok(chunks.pop_front().unwrap()),
+        Body::Chunks(chunks) => {
+            let mut data = Vec::with_capacity(chunks.iter().map(Bytes::len).sum());
+            for chunk in chunks {
+                data.extend_from_slice(&chunk);
+            }
+            Ok(Bytes::from(data))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "XHTTP Browser Dialer supports packet-up",
+        )),
     }
 }
 

@@ -105,6 +105,9 @@ impl<S: AsyncStream> AsyncStream for PrependStream<S> {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.inner.peer_addr()
     }
+    fn tls_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        self.inner.tls_cipher_suite()
+    }
     fn preferred_write_size(&self) -> Option<std::num::NonZeroUsize> {
         self.inner.preferred_write_size()
     }

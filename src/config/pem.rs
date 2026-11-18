@@ -518,6 +518,15 @@ fn gather_pem_file_paths_from_client_proxy(
             gather_pem_file_paths_from_client_proxy(&mut config.protocol, visitor);
         }
         ClientProxyConfig::Xhttp(config) => {
+            if let Some(download) = &mut config.download_settings {
+                if let Some(quic) = &mut download.quic_settings {
+                    visit_optional_pem(&mut quic.cert, visitor);
+                    visit_optional_pem(&mut quic.key, visitor);
+                }
+                if let Some(security) = &mut download.security {
+                    gather_pem_file_paths_from_client_proxy(security, visitor);
+                }
+            }
             gather_pem_file_paths_from_client_proxy(&mut config.protocol, visitor);
         }
         _ => {}

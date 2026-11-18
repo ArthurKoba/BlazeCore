@@ -401,6 +401,11 @@ fn run_process(
         if !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
             return crate::desktop::cleanup().await;
         }
+        let _browser = if dry_run {
+            None
+        } else {
+            crate::xhttp::browser::Bridge::from_environment().await?
+        };
         process::run(args, dry_run, no_reload).await
     });
     let code = match result {

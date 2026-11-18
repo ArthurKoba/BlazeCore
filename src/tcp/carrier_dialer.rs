@@ -2,7 +2,7 @@ use std::{fmt::Debug, io, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::{async_stream::AsyncStream, quic_endpoint::QuicEndpoint};
+use crate::{address::NetLocation, async_stream::AsyncStream, quic_endpoint::QuicEndpoint};
 
 /// Identity of the selected route, not merely its destination. Connector instances
 /// are retained by the dialer, so their addresses cannot be recycled while pooled.
@@ -17,11 +17,29 @@ pub struct QuicCarrier {
 #[async_trait]
 pub trait CarrierDialer: Debug + Send + Sync {
     fn route_key(&self) -> &RouteKey;
+    fn native_socket_resolver(&self) -> io::Result<&Arc<dyn crate::resolver::Resolver>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "alternate XHTTP socket requires a first-hop proxy",
+        ))
+    }
     async fn open_stream(&self) -> io::Result<Box<dyn AsyncStream>>;
+    async fn open_stream_to(&self, _target: &NetLocation) -> io::Result<Box<dyn AsyncStream>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "carrier does not support an alternate TCP destination",
+        ))
+    }
     async fn open_quic(&self) -> io::Result<QuicCarrier> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "native QUIC requires a first-hop QUIC carrier",
+        ))
+    }
+    async fn open_quic_to(&self, _target: &NetLocation) -> io::Result<QuicCarrier> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "carrier does not support an alternate QUIC destination",
         ))
     }
 }

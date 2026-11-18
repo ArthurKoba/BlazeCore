@@ -6,7 +6,7 @@ use std::{
 };
 
 use blazecore_test_support::{
-    process::{ProcessGuard, start_mihomo_server_with_env},
+    process::ProcessGuard,
     test_fixture::{generate_reality_keypair, start_blazecore_server},
     xray,
 };
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
+const XHTTP_PATH: &str = "/tunnel%2Freserved?test=a%2Bb";
 pub const POST_BYTES: usize = 32 * 1024;
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -21,7 +22,6 @@ pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub enum Peer {
     BlazeCore,
     Xray,
-    Mihomo,
 }
 
 pub struct Case<'a> {
@@ -38,14 +38,6 @@ impl Case<'_> {
             "h1" | "plain" => "http/1.1",
             "h3" => "h3",
             _ => "h2",
-        }
-    }
-
-    fn path(&self) -> &str {
-        // Mihomo treats query syntax as literal path text, unlike Xray and BlazeCore.
-        match self.peer {
-            Peer::Mihomo => "/tunnel",
-            Peer::BlazeCore | Peer::Xray => "/tunnel%2Freserved?test=a%2Bb",
         }
     }
 }
@@ -128,6 +120,8 @@ pub struct Fixture {
     pub h2_window_bytes: Option<usize>,
     pub matching_headers: Option<Value>,
     pub metadata: serde_json::Map<String, Value>,
+    pub quic_params: Option<Value>,
+    pub xray_quic_params: Option<Value>,
     pub pressure: bool,
     cert: PathBuf,
     key: PathBuf,
@@ -135,7 +129,7 @@ pub struct Fixture {
     private_key: String,
     public_key: String,
     destination: u16,
-    destination_ready: u16,
+    pub(super) destination_ready: u16,
     _destination: (ProcessGuard, tempfile::NamedTempFile),
     _files: tempfile::TempDir,
 }
@@ -144,7 +138,6 @@ pub struct Pair {
     pub socks: SocketAddr,
     _blazecore: Option<(ProcessGuard, tempfile::NamedTempFile)>,
     _xray: Option<xray::Peer>,
-    _mihomo: Option<(ProcessGuard, tempfile::NamedTempFile)>,
     _reference: Option<xray::Peer>,
     _relay: Option<LatencyRelay>,
 }
@@ -156,7 +149,6 @@ impl Pair {
             .map(|process| process.0.id())
             .chain(self._xray.iter().map(xray::Peer::id))
             .chain(self._reference.iter().map(xray::Peer::id))
-            .chain(self._mihomo.iter().map(|process| process.0.id()))
             .collect()
     }
 }
@@ -237,7 +229,31 @@ async fn delayed_copy(
 }
 
 impl Fixture {
-    pub async fn new(peer: Peer) -> Result<Self> {
+    pub(super) fn download_tls_acceptor(&self) -> Result<tokio_rustls::TlsAcceptor> {
+        Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(
+            self.download_tls_config(b"h2")?,
+        )))
+    }
+
+    pub(super) fn download_quic_endpoint(&self) -> Result<quinn::Endpoint> {
+        let crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(self.download_tls_config(b"h3")?)?;
+        let server = quinn::ServerConfig::with_crypto(std::sync::Arc::new(crypto));
+        Ok(quinn::Endpoint::server(server, "127.0.0.1:0".parse()?)?)
+    }
+
+    fn download_tls_config(&self, alpn: &[u8]) -> Result<rustls::ServerConfig> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let cert = CertificateDer::from_pem_file(&self.cert)?;
+        let key = PrivateKeyDer::from_pem_file(&self.key)?;
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)?;
+        config.alpn_protocols = vec![alpn.to_vec()];
+        Ok(config)
+    }
+
+    pub async fn new() -> Result<Self> {
         // REALITY's combined-flight mimicry needs an encrypted flight over 512 bytes.
         let names: Vec<String> = std::iter::once("localhost".into())
             .chain((0..40).map(|i| format!("fixture-{i}.local.test")))
@@ -258,14 +274,9 @@ impl Fixture {
         let readiness_reservation = PortReservation::new()?;
         let destination = destination_reservation.port();
         let destination_ready = readiness_reservation.port();
-        let groups = if peer == Peer::Mihomo {
-            vec!["X25519MLKEM768", "X25519"]
-        } else {
-            vec!["X25519MLKEM768"]
-        };
         let config = serde_yaml::to_string(&json!([
             {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_target":{
-                "cert":cert,"key":key,"key_exchange_groups":groups,
+                "cert":cert,"key":key,"key_exchange_groups":["X25519MLKEM768"],
                 "alpn_protocols":["h2","http/1.1"],"protocol":{"type":"http"}
             }}},
             {"address":format!("0.0.0.0:{destination_ready}"),"protocol":{"type":"socks"}}
@@ -284,6 +295,8 @@ impl Fixture {
             h2_window_bytes: None,
             matching_headers: None,
             metadata: serde_json::Map::new(),
+            quic_params: None,
+            xray_quic_params: None,
             pressure: false,
             cert,
             key,
@@ -387,7 +400,6 @@ impl Fixture {
             version,
             mode,
         } = *case;
-        let path = case.path();
         let xhttp_version = match version {
             "plain" => "h1",
             "h2c" => "h2",
@@ -399,10 +411,13 @@ impl Fixture {
         } else {
             json!({"type":"trojan","password":"xhttp-test-password"})
         };
-        let mut xhttp = json!({"type":"xhttp","path":path,"host":"front.test:8443",
+        let mut xhttp = json!({"type":"xhttp","path":XHTTP_PATH,"host":"front.test:8443",
             "http_version":xhttp_version,"mode":mode,"sc_max_each_post_bytes":self.post_bytes,
             "protocol":inner});
         xhttp.as_object_mut().unwrap().extend(self.metadata.clone());
+        if let Some(params) = &self.quic_params {
+            xhttp["quic_params"] = params.clone();
+        }
         let mut blazecore_endpoint =
             self.blazecore_endpoint(blazecore_client, remote, version, xhttp.clone());
         // Pacing is a client-only setting.
@@ -434,12 +449,11 @@ impl Fixture {
             mode,
             ..
         } = *case;
-        let path = case.path();
         let alpn = case.alpn();
         let mut stream = json!({
             "network":"xhttp",
             "xhttpSettings":{
-                "path":path,
+                "path":XHTTP_PATH,
                 "host":if blazecore_client {"front.test"} else {"front.test:8443"},
                 "mode":mode,
                 "extra":{"scMaxEachPostBytes":self.post_bytes,"scMinPostsIntervalMs":self.post_interval_ms}
@@ -455,6 +469,9 @@ impl Fixture {
             .as_object_mut()
             .unwrap()
             .extend(self.metadata.clone());
+        if let Some(params) = self.xray_quic_params.as_ref().or(self.quic_params.as_ref()) {
+            stream["finalmask"] = json!({"quicParams": params});
+        }
         if !blazecore_client {
             stream["tlsSettings"]["pinnedPeerCertSha256"] = json!(self.pin);
         }
@@ -496,58 +513,6 @@ impl Fixture {
         }
     }
 
-    fn mihomo_config(&self, case: &Case<'_>, remote: u16, socks_port: u16) -> Result<Value> {
-        let Case {
-            blazecore_client,
-            version,
-            mode,
-            ..
-        } = *case;
-        let path = case.path();
-        let alpn = case.alpn();
-        let binary = blazecore_test_support::process::find_mihomo_binary()?;
-        let version_output = std::process::Command::new(binary).arg("-v").output()?;
-        if !String::from_utf8_lossy(&version_output.stdout).contains("alpha-94b13aed") {
-            return Err(
-                "XHTTP tests require Mihomo Alpha 94b13aed; set BLAZECORE_TEST_MIHOMO_BIN".into(),
-            );
-        }
-        let mut config = json!({"mode":"rule","log-level":"warning","ipv6":false,
-            "allow-lan":true,"bind-address":"0.0.0.0"});
-        if blazecore_client {
-            let mut listener = json!({"name":"xhttp","type":"vless","listen":"0.0.0.0","port":remote,
-                "users":[{"username":"test","uuid":UUID}],
-                "xhttp-config":{"path":path,"host":"front.test:8443","mode":mode,
-                    "sc-max-each-post-bytes":self.post_bytes.to_string()}});
-            if version == "reality" {
-                listener["reality-config"] = json!({"dest":format!("localhost:{}",self.destination),
-                    "private-key":self.private_key,"short-id":["0123456789abcdef"],"server-names":["localhost"]});
-            } else if !matches!(version, "plain" | "h2c") {
-                listener["certificate"] = json!(std::fs::read_to_string(&self.cert)?);
-                listener["private-key"] = json!(std::fs::read_to_string(&self.key)?);
-            } else {
-                listener["allow-insecure"] = json!(true);
-            }
-            config["listeners"] = json!([listener]);
-            config["rules"] = json!(["MATCH,DIRECT"]);
-        } else {
-            let mut proxy = json!({"name":"xhttp","type":"vless","server":"127.0.0.1","port":remote,
-                "uuid":UUID,"udp":true,"tls":!matches!(version,"plain"|"h2c"),
-                "servername":"localhost","skip-cert-verify":true,"network":"xhttp","alpn":[alpn],
-                "xhttp-opts":{"path":path,"host":"front.test:8443","mode":mode,
-                    "sc-max-each-post-bytes":self.post_bytes.to_string(),"sc-min-posts-interval-ms":self.post_interval_ms.to_string()}});
-            if version == "reality" {
-                proxy["client-fingerprint"] = json!("chrome");
-                proxy["reality-opts"] =
-                    json!({"public-key":self.public_key,"short-id":"0123456789abcdef"});
-            }
-            config["mixed-port"] = json!(socks_port);
-            config["proxies"] = json!([proxy]);
-            config["rules"] = json!(["MATCH,xhttp"]);
-        }
-        Ok(config)
-    }
-
     pub async fn start_with_client_patch(
         &self,
         case: Case<'_>,
@@ -561,8 +526,6 @@ impl Fixture {
             mode,
         } = case;
         xray::wait_socks(([127, 0, 0, 1], self.destination_ready).into()).await?;
-        assert!(peer != Peer::Mihomo || protocol == "vless");
-        assert!(peer != Peer::Mihomo || !blazecore_client || version != "h3");
         let remote_reservation = PortReservation::new()?;
         let remote = remote_reservation.port();
         let mut remote_reservation = Some(remote_reservation);
@@ -602,15 +565,6 @@ impl Fixture {
                 },
                 socks_port,
             ),
-            Peer::Mihomo => self.mihomo_config(
-                &case,
-                if blazecore_client {
-                    remote
-                } else {
-                    client_remote
-                },
-                socks_port,
-            )?,
         };
         if blazecore_client {
             let index = usize::from(peer == Peer::BlazeCore);
@@ -646,7 +600,6 @@ impl Fixture {
             socks,
             _blazecore: Some(blazecore),
             _xray: None,
-            _mihomo: None,
             _reference: None,
             _relay: relay,
         };
@@ -654,17 +607,6 @@ impl Fixture {
         match peer {
             Peer::BlazeCore => {}
             Peer::Xray => pair._xray = Some(xray::start(peer_config).await?),
-            Peer::Mihomo => {
-                // Independent loopback connections can share source IP/port across
-                // different destinations, which Mihomo mistakes for a routing loop.
-                pair._mihomo = Some(
-                    start_mihomo_server_with_env(
-                        &serde_yaml::to_string(&peer_config)?,
-                        &[("DISABLE_LOOPBACK_DETECTOR", "true")],
-                    )
-                    .await?,
-                )
-            }
         }
         xray::wait_socks(socks)
             .await
@@ -698,7 +640,6 @@ impl Fixture {
             socks,
             _blazecore: None,
             _xray: Some(client),
-            _mihomo: None,
             _reference: Some(server),
             _relay: relay,
         })
@@ -738,7 +679,7 @@ mod startup_tests {
 
     #[tokio::test]
     async fn constructor_returns_with_destination_listeners_ready() -> Result {
-        let fixture = Fixture::new(Peer::BlazeCore).await?;
+        let fixture = Fixture::new().await?;
         let _destination =
             tokio::net::TcpStream::connect(("127.0.0.1", fixture.destination)).await?;
         let mut readiness =

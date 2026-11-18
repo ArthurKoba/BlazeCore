@@ -624,6 +624,11 @@ impl SelectedRoute {
 
     fn prefix(&self, target: ResolvedLocation) -> Arc<dyn CarrierDialer> {
         let mut route = self.clone();
+        let native_socket = route.subsequent.is_empty()
+            && matches!(
+                route.initial.as_deref(),
+                Some(InitialHopEntry::Proxy { .. })
+            );
         if route.subsequent.pop().is_none() {
             // A pooled prefix must not retain the connector that owns its pool.
             route.initial = None;
@@ -642,6 +647,7 @@ impl SelectedRoute {
             route,
             target,
             key: RouteKey(identities),
+            native_socket,
         })
     }
 
@@ -672,6 +678,7 @@ struct PrefixDialer {
     route: SelectedRoute,
     target: ResolvedLocation,
     key: RouteKey,
+    native_socket: bool,
 }
 
 #[cfg(test)]
@@ -683,17 +690,56 @@ impl CarrierDialer for PrefixDialer {
         &self.key
     }
 
+    fn native_socket_resolver(&self) -> std::io::Result<&Arc<dyn Resolver>> {
+        if !self.native_socket {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "alternate XHTTP socket requires a first-hop proxy",
+            ));
+        }
+        Ok(&self.route.resolver)
+    }
+
     async fn open_stream(&self) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+        self.stream_to(&self.target).await
+    }
+
+    async fn open_stream_to(
+        &self,
+        target: &NetLocation,
+    ) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+        self.stream_to(&target.clone().into()).await
+    }
+
+    async fn open_quic(&self) -> std::io::Result<QuicCarrier> {
+        self.quic_to(&self.target).await
+    }
+
+    async fn open_quic_to(&self, target: &NetLocation) -> std::io::Result<QuicCarrier> {
+        self.quic_to(&target.clone().into()).await
+    }
+}
+
+impl PrefixDialer {
+    async fn stream_to(
+        &self,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
         let pinned = self
             .route
             .pinned_proxies
             .as_ref()
             .filter(|_| self.route.last_proxy().is_some());
-        let result = if let Some(pinned) = pinned
-            && let Some(addresses) = pinned.endpoints.get(self.target.location())
-        {
+        let result = if let Some(pinned) = pinned {
+            let addresses = match pinned.endpoints.get(target.location()) {
+                Some(addresses) => addresses.clone(),
+                None => {
+                    crate::resolver::resolve_addresses(&self.route.resolver, target.location())
+                        .await?
+                }
+            };
             crate::tcp::socket_connector_impl::connect_tcp_candidates_bounded(
-                addresses.clone(),
+                addresses,
                 Some(&pinned.extra_attempts),
                 |address| {
                     Ok(self
@@ -703,7 +749,7 @@ impl CarrierDialer for PrefixDialer {
             )
             .await?
         } else {
-            self.route.connect(self.target.clone()).await?
+            self.route.connect(target.clone()).await?
         };
         if result
             .early_data
@@ -718,7 +764,7 @@ impl CarrierDialer for PrefixDialer {
         Ok(result.client_stream)
     }
 
-    async fn open_quic(&self) -> std::io::Result<QuicCarrier> {
+    async fn quic_to(&self, target: &ResolvedLocation) -> std::io::Result<QuicCarrier> {
         if self.route.last_proxy().is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -727,7 +773,7 @@ impl CarrierDialer for PrefixDialer {
         }
         self.route
             .socket()
-            .connect_quic(&self.route.resolver, &self.target)
+            .connect_quic(&self.route.resolver, target)
             .await
     }
 }

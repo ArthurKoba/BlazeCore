@@ -31,6 +31,68 @@ const RANDOMIZED: [&str; 5] = [
     "hellorandomizednoalpn",
 ];
 
+#[test]
+fn chrome_quic_client_hello_uses_the_reference_shape_and_live_parameters() {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"h3".to_vec(), b"h3-29".to_vec()];
+    rustls::client::ClientHelloProfile::chrome_quic().apply(&mut config);
+    let params = [0x0f, 0x00];
+    let mut connection = rustls::quic::ClientConnection::new(
+        Arc::new(config),
+        rustls::quic::Version::V1,
+        "localhost".try_into().unwrap(),
+        params.to_vec(),
+    )
+    .unwrap();
+    let mut wire = Vec::new();
+    let _ = connection.write_hs(&mut wire);
+    let mut hello = HelloShape::parse(&wire).unwrap();
+    hello.extensions.sort_unstable();
+    assert_eq!(
+        hello.extensions,
+        [0, 10, 13, 16, 27, 43, 45, 51, 57, 17613, 65037]
+    );
+    assert_eq!(hello.ciphers, [0x1301, 0x1302, 0x1303]);
+    assert_eq!(hello.groups, [0x11ec, 0x1d, 0x17, 0x18]);
+    assert_eq!(
+        hello.signatures,
+        [
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201
+        ]
+    );
+    assert_eq!(hello.versions, [0x0304]);
+    assert_eq!(hello.key_shares, [(0x11ec, 1216), (0x1d, 32)]);
+    assert_eq!(hello.alpn, b"\x02h3\x05h3-29");
+    assert_eq!(hello_extension(&wire, 57).unwrap(), params);
+    assert_eq!(hello_extension(&wire, 27).unwrap(), [2, 0, 2]);
+    assert_eq!(
+        hello_extension(&wire, 17613).unwrap(),
+        hello_extension(&wire, 16).unwrap()
+    );
+}
+
+fn hello_extension(mut wire: &[u8], expected: u16) -> io::Result<&[u8]> {
+    take(&mut wire, 38)?;
+    vector_u8(&mut wire)?;
+    vector_u16(&mut wire)?;
+    vector_u8(&mut wire)?;
+    let mut extensions = vector_u16(&mut wire)?;
+    while !extensions.is_empty() {
+        let kind = read_u16(&mut extensions)?;
+        let body = vector_u16(&mut extensions)?;
+        if kind == expected {
+            return Ok(body);
+        }
+    }
+    Err(invalid("expected ClientHello extension"))
+}
+
 #[derive(Deserialize)]
 struct Catalog {
     xray_version: String,

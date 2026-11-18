@@ -79,34 +79,48 @@ impl QuicEndpoint {
         socket: std::net::UdpSocket,
         memory_bytes: usize,
     ) -> io::Result<Self> {
-        Self::with_release(config, socket, memory_bytes, None)
+        Self::with_abstract_socket(
+            config,
+            quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            memory_bytes,
+            None,
+        )
     }
 
     pub fn listen(
+        endpoint_config: quinn::EndpointConfig,
         config: quinn::ServerConfig,
         socket: std::net::UdpSocket,
         memory_bytes: usize,
     ) -> io::Result<(Self, oneshot::Receiver<()>)> {
         let (release, released) = oneshot::channel();
-        let endpoint = Self::with_release(Some(config), socket, memory_bytes, Some(release))?;
+        let endpoint = Self::with_endpoint_config(
+            endpoint_config,
+            Some(config),
+            quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            memory_bytes,
+            Some(release),
+        )?;
         Ok((endpoint, released))
     }
 
-    fn with_release(
+    pub(crate) fn with_abstract_socket(
         config: Option<quinn::ServerConfig>,
-        socket: std::net::UdpSocket,
+        socket: Arc<dyn AsyncUdpSocket>,
         memory_bytes: usize,
         release: Option<oneshot::Sender<()>>,
     ) -> io::Result<Self> {
-        Self::with_abstract_socket(
+        Self::with_endpoint_config(
+            quinn::EndpointConfig::default(),
             config,
-            quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            socket,
             memory_bytes,
             release,
         )
     }
 
-    pub(crate) fn with_abstract_socket(
+    pub(crate) fn with_endpoint_config(
+        endpoint_config: quinn::EndpointConfig,
         config: Option<quinn::ServerConfig>,
         socket: Arc<dyn AsyncUdpSocket>,
         memory_bytes: usize,
@@ -128,7 +142,7 @@ impl QuicEndpoint {
             _release: release,
         };
         quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            endpoint_config,
             config,
             Arc::new(socket),
             runtime,

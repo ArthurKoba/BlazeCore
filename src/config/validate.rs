@@ -1888,6 +1888,9 @@ fn validate_client_proxy_config(
 
         ClientProxyConfig::Xhttp(config) => {
             config.validate()?;
+            if let Some(download) = &mut config.download_settings {
+                validate_xhttp_download_security(download, named_pems)?;
+            }
             validate_client_proxy_config(&mut config.protocol, named_pems, None)?;
         }
 
@@ -1900,6 +1903,28 @@ fn validate_client_proxy_config(
         }
 
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_xhttp_download_security(
+    download: &mut super::types::xhttp::XhttpDownloadSettings<ClientProxyConfig>,
+    named_pems: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    if let Some(security) = &mut download.security {
+        validate_client_proxy_config(security, named_pems, download.address.address().hostname())?;
+    }
+    if let Some(quic) = &mut download.quic_settings {
+        embed_optional_pem_from_map(&mut quic.cert, named_pems);
+        embed_optional_pem_from_map(&mut quic.key, named_pems);
+        if quic.cert.is_none() != quic.key.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "XHTTP QUIC download requires both client cert and key",
+            ));
+        }
+        normalize_fingerprints(&mut quic.server_fingerprints, "Server")?;
+        validate_client_certificates(quic.cert.as_deref(), quic.key.as_deref())?;
     }
     Ok(())
 }
@@ -2219,12 +2244,18 @@ fn resolve_server_proxy_config(
                 session_id_key: config.session_id_key,
                 seq_placement: config.seq_placement,
                 seq_key: config.seq_key,
+                uplink: config.uplink,
+                padding: config.padding,
+                session_ids: config.session_ids,
                 x_padding_bytes: config.x_padding_bytes,
                 sc_max_each_post_bytes: config.sc_max_each_post_bytes,
                 sc_max_buffered_posts: config.sc_max_buffered_posts,
                 sc_stream_up_server_secs: config.sc_stream_up_server_secs,
                 server_max_header_bytes: config.server_max_header_bytes,
                 no_sse_header: config.no_sse_header,
+                h2_params: config.h2_params,
+                xmux: config.xmux,
+                quic_params: config.quic_params,
                 limits: config.limits,
                 protocol,
             }))

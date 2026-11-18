@@ -70,11 +70,12 @@ pub(super) fn validate_literal_endpoints(
         for client in crate::config::composition::clients(hop)
             .flat_map(crate::config::resolved_visit::client_tree)
         {
-            if client
-                .address
-                .to_socket_addr_nonblocking()
-                .is_some_and(|addr| overlaps_synthetic(dns, addr.ip()))
-            {
+            let alternate = crate::xhttp::connector::download_endpoint(&client.protocol);
+            let overlaps = std::iter::once(&client.address)
+                .chain(alternate)
+                .filter_map(crate::address::NetLocation::to_socket_addr_nonblocking)
+                .any(|addr| overlaps_synthetic(dns, addr.ip()));
+            if overlaps {
                 return Err(invalid("rule download proxy overlaps a synthetic endpoint"));
             }
         }

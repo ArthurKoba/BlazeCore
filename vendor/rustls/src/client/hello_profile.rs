@@ -14,6 +14,7 @@ use crate::msgs::handshake::{
 use crate::versions::{ALL_VERSIONS, EnabledVersions};
 use crate::{Error, NamedGroup, ProtocolVersion};
 
+mod quic;
 #[cfg(feature = "xray-randomized")]
 mod randomized;
 #[path = "xray_hello_profiles.rs"]
@@ -44,7 +45,7 @@ enum Choice {
 }
 
 #[derive(Clone)]
-pub(crate) struct WireProfile(Wire);
+pub(crate) struct WireProfile(Wire, Option<quic::ExtensionOrder>);
 
 #[derive(Clone)]
 enum Wire {
@@ -74,6 +75,11 @@ impl PartialEq for ClientHelloProfile {
 impl Eq for ClientHelloProfile {}
 
 impl ClientHelloProfile {
+    /// Xray's Chrome TLS ClientHello profile for QUIC v1.
+    pub fn chrome_quic() -> Self {
+        Self(Choice::Preset(&quic::CHROME))
+    }
+
     /// Resolve a profile or alias from the Xray catalog.
     pub fn for_name(name: &str) -> Option<Self> {
         let name = name.to_ascii_lowercase();
@@ -93,7 +99,11 @@ impl ClientHelloProfile {
         }
     }
 
-    /// Enable this profile on a TCP configuration. Negotiation still requires
+    pub(super) fn matches_transport(self, quic: bool) -> bool {
+        (self.name() == quic::CHROME.name) == quic
+    }
+
+    /// Enable this profile for its intended transport. Negotiation still requires
     /// the selected TLS version, cipher, signature and group to be implemented
     /// by the configured provider.
     pub fn apply(self, config: &mut ClientConfig) {
@@ -105,7 +115,7 @@ impl ClientHelloProfile {
         }
         config.enable_early_data = false;
         match self.0 {
-            Choice::Preset(profile) => WireProfile(Wire::Preset(profile)).apply(config),
+            Choice::Preset(profile) => WireProfile(Wire::Preset(profile), None).apply(config),
             #[cfg(feature = "xray-randomized")]
             Choice::Randomized(_) => {}
         }
@@ -113,12 +123,15 @@ impl ClientHelloProfile {
 
     /// Whether the profile can offer a TLS 1.3 X25519 key usable by REALITY.
     pub fn supports_reality(self) -> bool {
+        if !self.matches_transport(false) {
+            return false;
+        }
         match self.0 {
             Choice::Preset(profile) => {
                 !requires_psk(profile.name)
                     && profile.name != "unsafe"
                     && matches!(
-                        WireProfile(Wire::Preset(profile)).primary_group(),
+                        WireProfile(Wire::Preset(profile), None).primary_group(),
                         Some(NamedGroup::X25519 | NamedGroup::X25519MLKEM768)
                     )
             }
@@ -130,13 +143,19 @@ impl ClientHelloProfile {
     pub(super) fn resolve(self, config: &ClientConfig) -> Result<WireProfile, Error> {
         match self.0 {
             Choice::Preset(profile) => {
-                let _ = config;
-                Ok(WireProfile(Wire::Preset(profile)))
+                let order = self
+                    .matches_transport(true)
+                    .then(|| quic::extension_order(config.provider.secure_random))
+                    .transpose()?;
+                Ok(WireProfile(Wire::Preset(profile), order))
             }
             #[cfg(feature = "xray-randomized")]
-            Choice::Randomized(kind) => Ok(WireProfile(Wire::Randomized(crate::sync::Arc::new(
-                kind.generate(config.provider.secure_random)?,
-            )))),
+            Choice::Randomized(kind) => Ok(WireProfile(
+                Wire::Randomized(crate::sync::Arc::new(
+                    kind.generate(config.provider.secure_random)?,
+                )),
+                None,
+            )),
         }
     }
 }
@@ -270,7 +289,7 @@ impl WireProfile {
     }
 
     pub(super) fn extra_groups(&self) -> Vec<NamedGroup> {
-        if self.generated() {
+        if self.generated() || self.name() == quic::CHROME.name {
             return self
                 .key_shares()
                 .iter()
@@ -329,28 +348,13 @@ impl WireProfile {
     }
 
     pub(crate) fn extension_order(&self, extensions: &ClientExtensions<'_>) -> Vec<ExtensionType> {
-        let ids: Vec<_> = match &self.0 {
-            Wire::Preset(profile) => {
-                let mut ids: Vec<_> = profile
-                    .extensions
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .collect();
-                if profile.shuffle {
-                    shuffle_extensions(&mut ids, extensions.order_seed);
-                }
-                ids
-            }
-            #[cfg(feature = "xray-randomized")]
-            Wire::Randomized(profile) => profile
-                .extensions
-                .iter()
-                .map(|(id, _)| *id)
-                .collect(),
-        };
+        let ids = self.1.map_or_else(
+            || self.preset_extension_order(extensions),
+            |order| order.to_vec(),
+        );
         let mut sent: Vec<_> = ids
             .into_iter()
-            .filter(|&kind| has_native_value(kind, extensions))
+            .filter(|&kind| has_native_value(kind, extensions, self.1.is_some()))
             .map(ExtensionType::from)
             .collect();
         if extensions.cookie.is_some() {
@@ -362,6 +366,20 @@ impl WireProfile {
         sent
     }
 
+    fn preset_extension_order(&self, extensions: &ClientExtensions<'_>) -> Vec<u16> {
+        match &self.0 {
+            Wire::Preset(profile) => {
+                let mut ids: Vec<_> = profile.extensions.iter().map(|(id, _)| *id).collect();
+                if profile.shuffle {
+                    shuffle_extensions(&mut ids, extensions.order_seed);
+                }
+                ids
+            }
+            #[cfg(feature = "xray-randomized")]
+            Wire::Randomized(profile) => profile.extensions.iter().map(|(id, _)| *id).collect(),
+        }
+    }
+
     pub(crate) fn encode_extension(
         &self,
         kind: ExtensionType,
@@ -369,7 +387,11 @@ impl WireProfile {
         bytes: &mut Vec<u8>,
     ) {
         let id = u16::from(kind);
-        if matches!(id, 0 | 16 | 27 | 41 | 44 | 51 | 65037) {
+        if id == quic::APPLICATION_SETTINGS && self.1.is_some() {
+            quic::encode_application_settings(extensions, bytes);
+            return;
+        }
+        if matches!(id, 0 | 16 | 27 | 41 | 44 | 51 | 57 | 65037) {
             extensions.encode_native_extension(kind, bytes);
             return;
         }
@@ -412,7 +434,7 @@ impl WireProfile {
             .provider
             .secure_random
             .fill(&mut seed)?;
-        let boring = self.name().starts_with("hellochrome");
+        let boring = self.name().starts_with("hellochrome") || self.name() == quic::CHROME.name;
         let payload_len = if boring {
             [144, 176, 208, 240][usize::from(seed[1] & 3)]
         } else {
@@ -453,14 +475,16 @@ fn shuffle_extensions(ids: &mut [u16], seed: u16) {
     });
 }
 
-fn has_native_value(kind: u16, extensions: &ClientExtensions<'_>) -> bool {
+fn has_native_value(kind: u16, extensions: &ClientExtensions<'_>, quic: bool) -> bool {
     match kind {
         0 => extensions.server_name.is_some(),
         16 => extensions.protocols.is_some(),
+        quic::APPLICATION_SETTINGS if quic => extensions.protocols.is_some(),
         27 => extensions
             .certificate_compression_algorithms
             .is_some(),
         51 => extensions.key_shares.is_some(),
+        57 => extensions.transport_parameters.is_some(),
         65037 => extensions
             .encrypted_client_hello
             .is_some(),

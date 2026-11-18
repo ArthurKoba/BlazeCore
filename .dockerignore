@@ -5,8 +5,7 @@
 !src/
 !src/**
 !vendor/
-!vendor/awgtun/
-!vendor/awgtun/**
+!vendor/**
 !tests/support/
 !tests/support/**
 !LICENSE

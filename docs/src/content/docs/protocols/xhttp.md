@@ -26,6 +26,22 @@ inner client protocol. Match the server's `path`, `host`, and any required
 `packet_pipeline_depth: 30`. The client `pool` defaults to three H2/H3
 connections, at most 64 H1 connections, and a 60-second idle timeout.
 
+Use `download_settings` with `packet-up` or `stream-up` to send the download
+GET to another address on the selected proxy chain. The two addresses must
+reach the same XHTTP server session. `address` includes the port. `host` and
+`path` override the upload values for downloads. `headers` overrides individual
+headers by name. Download inherits the upload settings by default. Use
+`http_version` and `security` under `download_settings` to select a different
+HTTP version or separate TLS/REALITY credentials. A `security` value of
+`{ type: direct }` selects plaintext TCP or QUIC's own TLS. For TCP TLS or
+REALITY, use the corresponding client wrapper with `protocol: { type: noop }`.
+Use `transport`, `tcp_settings` or `quic_settings` for an independent socket at
+hop 0. Both legs share the session ID. Download can override its placement,
+key, and padding through `session_id_placement`, `session_id_key`,
+`x_padding_bytes`, and `padding`. A split needs two carrier connections.
+Under REALITY, `mode: auto` selects `stream-up` when a download address is
+configured.
+
 ## Session and packet sequence placement
 
 Set the same `session_id_placement` and `seq_placement` on both peers.
@@ -41,12 +57,127 @@ BlazeCore also accepts the Xray field names `sessionIDPlacement`,
 `sessionIDKey`, `seqPlacement`, and `seqKey`. If the Xray peer uses
 `extra`, put these fields inside it.
 
+## Uplink method, data and padding
+
+Set client `uplink_http_method` to select the uplink HTTP method. It defaults
+to `POST`. The server accepts uplink methods from the peer and can restrict
+them with an explicit `uplink_http_method` setting. `GET` uplinks require
+`packet-up` and carry a sequence number. The download request uses `GET`
+without a sequence number. `OPTIONS` with valid padding can carry an uplink
+when the request lacks the CORS preflight method header.
+
+`uplink_data_placement` selects `body`, `header`, `cookie` or `auto`.
+The client sends body data in `auto`. The server accepts header, cookie and body
+data in `auto`. `header` and `cookie` require `packet-up`. Both peers must agree
+on `uplink_data_key` when using header or cookie data. It defaults to `X-Data`.
+`uplink_chunk_size` controls the size of each encoded header or cookie chunk.
+BlazeCore limits raw header or cookie uploads to 4096 bytes per request so they
+fit within the default header budget with ordinary metadata.
+
+`x_padding_obfs_mode: true` enables `x_padding_placement` with `queryInHeader`,
+`query`, `header` or `cookie`. Configure `x_padding_key` and `x_padding_header`
+on both peers. `x_padding_method` selects `repeat-x` or `tokenish`.
+`x_padding_bytes` sets the size or range. For `tokenish`, the range describes the
+HPACK Huffman length. `session_id_table` and `session_id_length` control outbound
+session IDs. The default is a UUID. BlazeCore accepts Xray's camelCase names for
+these fields and supports its predefined tables such as `Base62` and `HEX`.
+The inbound HTTP field limit also bounds inbound session IDs. Generated IDs are
+capped at 1 MiB and must fit the peer's HTTP field limit. Packet-up cookie data
+uses `x_data` when `uplink_data_placement: cookie` omits `uplink_data_key`.
+
+## XMUX and HTTP/2
+
+Client `xmux` sets a target number of logical HTTP clients with `max_connections`
+or a concurrent session limit per logical client with `max_concurrency`. A logical
+client can open another H2 or H3 connection when its transport has no free stream.
+Use `c_max_reuse_times`,
+`h_max_request_times` and `h_max_reusable_secs` to limit reuse. The default
+profile targets three reusable clients, samples a budget of 600–900 HTTP
+requests and reuses each client for 1800–3000 seconds. Active streams retain
+their carriers during rotation. Split downloads have a separate `xmux` profile
+under `download_settings`. An explicit `pool.max_connections` caps physical
+connections across both legs, including carriers with active streams.
+`h_keep_alive_period` sets H2 and H3 keepalive in seconds. The defaults are 45
+seconds for H2 and 10 for H3. Set `-1` to disable health checks.
+H1 uses separate request lanes for download and upload. They share the logical
+client on a common endpoint. Packet-up returns its upload connection to that
+client's pool after the final response is drained. A later session can reuse it
+on the same route. Idle upload sockets count toward `pool.max_h1_connections`
+and can be evicted to admit new connections.
+
+Server `h2_params` accepts Xray `h2Params` field names for stream limits,
+HPACK encoder and decoder tables, frame size, and receive windows. BlazeCore
+applies its resource limits to the windows and request capacity. `SendPingTimeout`,
+`PingTimeout` and `WriteByteTimeout` use integer nanoseconds. A nonpositive
+`SendPingTimeout` disables idle probes, and a nonpositive `PingTimeout` uses 15
+seconds when probes are enabled. `PermitProhibitedCipherSuites` can allow legacy
+TLS 1.2 suites already enabled on the listener. `StrictMaxConcurrentRequests`
+applies only to Go's outbound HTTP transport, and JSON supports only `null` for
+Go's `CountError` callback.
+
+For H3, use `quic_params` on the client, server or `download_settings`.
+The block accepts Xray's `quicParams` names for congestion control (`bbr`,
+`reno` or `force-brutal`), receive windows, `maxIncomingStreams`, `maxIdleTimeout`,
+`keepAlivePeriod`, `disablePathMTUDiscovery` and `disableGSO`. The idle and
+client keepalive periods are in seconds. Quinn uses fixed receive windows,
+bounded by the configured initial and maximum values and by BlazeCore's global
+QUIC limits. An explicit QUIC keepalive takes precedence over XMUX keepalive.
+On a server, `disableStatelessReset: true` suppresses QUIC Stateless Reset
+responses. The listener still issues reset tokens as part of the handshake.
+
+HTTP/3 uses BBR with the `standard` profile by default. Use `bbrProfile` to
+choose `conservative`, `standard` or `aggressive` on either side. The
+profiles set the startup duration, congestion-window gains, rate-based pacing
+and ACK aggregation policy after the QUIC handshake.
+
+For `force-brutal`, set `brutalUp` to the send rate, for example `"2 mbps"`.
+The same field sets the send rate on either side of an XHTTP connection.
+It must represent at least 65536 bytes per second. Set
+`brutalDisableLossCompensation` to keep pacing at the configured rate
+when packets are lost.
+
+Set `quic_params.debug: true` to enable diagnostics for BBR or Brutal on
+that transport. Set the log target `blazecore::xhttp::quic_congestion` to
+`info` for startup, phase and MTU changes, and Brutal's rolling ACK and
+loss statistics. Set it to `trace` to include each BBR feedback event with
+the congestion window, pacing rate, bandwidth estimate and minimum RTT.
+
+HTTP/3 clients use the Chrome QUIC profile by default. Set
+`quic_params.disableChromeParrot: true` to select native QUIC settings.
+The Chrome profile uses a dedicated UDP socket per connection, a 1250-byte
+Initial and Chrome connection ID lengths. It advertises a 30-second idle
+timeout and caps its stream counts and receive windows at BlazeCore's
+resource limits. The client always allows the three HTTP/3 control and QPACK
+streams, including when the application stream limit is one.
+The profile uses Xray's QUIC transport parameter layout. Its default receive
+windows follow BlazeCore's resource caps. To match the reference window sizes,
+set `global_settings.quic_receive_window` to 15728640 and
+`global_settings.quic_stream_window` to 6291456. The default key exchange
+groups use the matching QUIC ClientHello shape. An explicit
+`quic_settings.key_exchange_groups` keeps the native TLS ClientHello and
+honors the allowlist. The profile also uses the reference Initial packet
+numbering and layout. The client acknowledges the server's Handshake
+flight before sending its Finished in a separate datagram.
+
+## Browser Dialer
+
+Set `BLAZECORE_XHTTP_BROWSER_DIALER=127.0.0.1:8080` before starting the CLI,
+then open `http://127.0.0.1:8080/` in the browser and keep the tab open.
+The CLI also recognizes `xray.browser.dialer` and `XRAY_BROWSER_DIALER`.
+The browser handles packet uploads and the corresponding streaming downloads.
+Use `packet-up` or `auto` on a first-hop outbound, with an HTTP authority the
+browser can resolve and a certificate it trusts when using HTTPS. The browser
+applies its usual origin, certificate and cookie policies. REALITY continues
+to use its native carrier. The dialer page and worker WebSocket listen on
+loopback and validate the worker's page origin and token.
+
 ## Modes and transport
 
 - `http_version: auto`: H1 for plaintext TCP, H2 for TLS/REALITY, H3 for QUIC.
   An explicit TLS ALPN of `http/1.1` selects H1. Explicit plaintext H2 uses h2c
   prior knowledge, not HTTP Upgrade.
-- Client `mode: auto`: packet-up normally, stream-one under REALITY. Servers
+- Client `mode: auto`: packet-up normally, stream-one under REALITY with a
+  shared endpoint, and stream-up under REALITY with `download_settings`. Servers
   default to accepting all modes. Stream-one uses one request; stream-up uses
   separate streaming upload/download requests; packet-up uses bounded POSTs.
 - Packet-up cannot transmit upload EOF. Use a streaming mode when the target
@@ -84,10 +215,10 @@ BlazeCore also accepts the Xray field names `sessionIDPlacement`,
   setup/header deadlines and packet inactivity remain bounded by default.
   An inner TLS client with no explicit `sni_hostname` does not send wire SNI,
   but still verifies the certificate against the proxy hop address.
-  `pool` bounds connections and idle retention.
+  `pool` configures connection and idle retention limits.
   Split legs may use different carriers on the same selected route. H2/H3 admission
-  respects peer stream capacity; draining carriers retain their connection slots.
-  A full pool refuses new sessions rather than exceeding its configured cap.
+  respects peer stream capacity. An explicit `pool.max_connections` also counts
+  draining carriers and refuses new sessions once it fills.
   Split modes require at least two effective request lanes: two H1 connections,
   or `pool.max_connections * effective_requests_per_connection >= 2` for H2/H3.
   The effective per-connection limit is the smaller of
@@ -202,17 +333,16 @@ BlazeCore also accepts the Xray field names `sessionIDPlacement`,
 - Opt-in client `pool.h2_receive_admission: true` admits at most
   `floor(connection_window / stream_window)` downloads per carrier.
   This reserves credit for each admitted download even if other consumers pause.
-  With default windows, this allows 16 downloads per carrier, or 48 across the default
-  three-carrier pool. Empty packet acknowledgements and continuously drained
-  upload responses do not consume download admission. Full carriers spill to
-  another matching-route carrier within `pool.max_connections`; exhaustion
-  rejects new sessions rather than silently sharing insufficient receive credit.
+  With default windows, this allows 16 downloads per carrier. Empty packet
+  acknowledgements and continuously drained upload responses do not consume
+  download admission. Full carriers spill to another matching-route carrier.
+  An explicit `pool.max_connections` also caps this spillover.
   An explicit 8 MiB connection window with 4 MiB streams therefore admits only
   two downloads per carrier. Application-global byte-budget exhaustion can still
   backpressure unrelated sessions; admission does not make that budget fair.
   Byte-budget clamps also reduce admission: for example, a 1 MiB global byte cap
-  without an explicit session cap allows only one download per carrier (three
-  across the default pool). Download-only packet-up tails retain admission until
+  without an explicit session cap allows only one download per carrier.
+  Download-only packet-up tails retain admission until
   peer EOF, cancellation or `download_idle_timeout_secs` expiry; local upload EOF
   alone does not release it. This option defaults to `false`: ordinary packet-up
   connection churn against keep-alive or echo destinations can fill the pool with
@@ -230,9 +360,12 @@ BlazeCore also accepts the Xray field names `sessionIDPlacement`,
   when Go GC discards pooled connections with unread responses. Sustained uploads
   to slow destinations can therefore fail despite bounded server backpressure.
   Prefer H2/H3 or a streaming mode for these clients; disabling GC is not a production fix.
-- Advanced placement/padding obfuscation, custom session IDs, separate downloads,
-  full XMUX policy, and legacy Vision over XHTTP are not supported. Unsupported
-  options are rejected rather than silently ignored. Public CDN compatibility is not implied.
+- BlazeCore pools physical carriers and applies its own HTTP, session and
+  memory budgets. Xray pools Go HTTP clients, each of which can create multiple
+  underlying connections. Browser-assisted dialing and Xray's custom H3
+  congestion-control and QUIC fingerprint options are outside this transport.
+  Legacy Vision requires direct TLS or REALITY. Public CDN compatibility
+  requires testing the deployment's HTTP path.
 - REALITY XHTTP interoperates with Xray 26.10.29 in both directions over H2,
   including all three modes and `auto`. REALITY prefers X25519MLKEM768 with
   X25519 fallback according to the cover target. Optional `mldsa65_seed` and

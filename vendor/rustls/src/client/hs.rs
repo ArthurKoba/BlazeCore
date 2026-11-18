@@ -89,7 +89,7 @@ impl ClientHelloInput {
     ) -> Result<Self, Error> {
         let wire_profile = config
             .client_hello_profile
-            .filter(|_| !cx.common.is_quic())
+            .filter(|profile| profile.matches_transport(cx.common.is_quic()))
             .map(|profile| profile.resolve(&config))
             .transpose()?;
         if let Some(profile) = wire_profile

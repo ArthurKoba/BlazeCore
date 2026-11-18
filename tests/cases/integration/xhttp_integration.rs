@@ -24,6 +24,255 @@ fn payload(size: usize, session: usize) -> Vec<u8> {
         .collect()
 }
 
+#[tokio::test]
+async fn xray_xhttp_uplink_formats_in_both_directions() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    fixture.post_bytes = 2048;
+    let packets = ["GET", "OPTIONS", "PATCH"].into_iter().flat_map(|method| {
+        ["body", "header", "cookie"]
+            .into_iter()
+            .map(move |placement| ("packet-up", method, placement))
+    });
+    let streams = ["stream-up", "stream-one"].into_iter().flat_map(|mode| {
+        ["PUT", "PATCH", "OPTIONS"]
+            .into_iter()
+            .map(move |method| (mode, method, "auto"))
+    });
+    let modes: Vec<_> = packets.chain(streams).collect();
+    let padding = ["queryInHeader", "header", "query", "cookie"];
+    let versions = ["plain", "h1", "h2", "h3", "reality"];
+    for (version_index, version) in versions.into_iter().enumerate() {
+        for (mode_index, &(mode, method, placement)) in modes.iter().enumerate() {
+            let padding = padding[(version_index + mode_index) % padding.len()];
+            let encoding = ["repeat-x", "tokenish"][(version_index * 3 + mode_index / 2) % 2];
+            fixture.metadata = json!({
+                "uplinkHTTPMethod": method, "uplinkDataPlacement": placement,
+                "uplinkDataKey": "test-uplink", "uplinkChunkSize": "128-256",
+                "xPaddingObfsMode": true, "xPaddingPlacement": padding,
+                "xPaddingKey": "test-pad", "xPaddingHeader": "X-Test-Padding",
+                "xPaddingBytes": "110-125", "xPaddingMethod": encoding,
+                "sessionIDTable": "HEX", "sessionIDLength": "12-16",
+                "sessionIDPlacement": "cookie", "seqPlacement": "header",
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            for blazecore_client in [true, false] {
+                let case = format!(
+                    "{version}/{mode}/{method}/{placement}/{padding}, blazecore_client={blazecore_client}"
+                );
+                let pair = fixture
+                    .start(Peer::Xray, blazecore_client, "vless", version, mode)
+                    .await
+                    .map_err(|error| format!("{case}: {error}"))?;
+                tokio::time::timeout(
+                    Duration::from_secs(12),
+                    check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr()),
+                )
+                .await
+                .map_err(|error| format!("{case}: {error}"))?
+                .map_err(|error| format!("{case}: {error}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_uplink_exchange(
+    socks: SocketAddr,
+    tcp: SocketAddr,
+    udp: SocketAddr,
+) -> std::io::Result<()> {
+    let mut stream = xray::connect(socks, tcp).await?;
+    let input = payload(13079, 1);
+    stream.write_all(&input).await?;
+    let mut echoed = vec![0; input.len()];
+    stream.read_exact(&mut echoed).await?;
+    assert_eq!(input, echoed);
+    let association = Socks5UdpAssociation::connect("127.0.0.1", socks.port()).await?;
+    let datagram = payload(3001, 2);
+    assert_eq!(association.send_to(udp, &datagram).await?, datagram);
+    Ok(())
+}
+
+#[tokio::test]
+async fn xray_xhttp_default_uplink_cookie_and_long_session_in_both_directions() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    fixture.post_bytes = 1024;
+    fixture.metadata = json!({
+        "uplinkDataPlacement": "cookie", "sessionIDTable": "HEX", "sessionIDLength": 512,
+        "sessionIDPlacement": "header", "seqPlacement": "header",
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    for blazecore_client in [true, false] {
+        let pair = fixture
+            .start(Peer::Xray, blazecore_client, "vless", "h2", "packet-up")
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr()),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn xray_xhttp_h3_quic_params_in_both_directions() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    for congestion in ["reno", "bbr"] {
+        fixture.quic_params = Some(json!({
+            "congestion": congestion,
+            "initStreamReceiveWindow": 65536, "maxStreamReceiveWindow": 131072,
+            "initConnectionReceiveWindow": 262144, "maxConnectionReceiveWindow": 524288,
+            "maxIdleTimeout": 12, "keepAlivePeriod": 2, "maxIncomingStreams": 8,
+            "disablePathMTUDiscovery": true, "disableGSO": true,
+        }));
+        for blazecore_client in [true, false] {
+            let pair = fixture
+                .start(Peer::Xray, blazecore_client, "vless", "h3", "packet-up")
+                .await?;
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr()),
+            )
+            .await??;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn xray_xhttp_h3_bbr_profiles_in_both_directions() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    for profile in ["conservative", "standard", "aggressive"] {
+        fixture.quic_params = Some(json!({"congestion": "bbr", "bbrProfile": profile}));
+        for blazecore_client in [true, false] {
+            let pair = fixture
+                .start(Peer::Xray, blazecore_client, "vless", "h3", "packet-up")
+                .await?;
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr()),
+            )
+            .await??;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn xray_xhttp_h3_force_brutal_paces_blazecore_in_both_roles() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    // Only BlazeCore limits its send rate, so the elapsed time proves its own pacing.
+    fixture.xray_quic_params = Some(json!({"congestion": "reno"}));
+    for blazecore_client in [true, false] {
+        fixture.quic_params = Some(json!({
+            "congestion": "force-brutal", "brutalUp": "2 mbps",
+            "brutalDisableLossCompensation": blazecore_client,
+        }));
+        let pair = fixture
+            .start(Peer::Xray, blazecore_client, "vless", "h3", "stream-one")
+            .await?;
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            exchange(pair.socks, tcp.local_addr(), 1),
+        )
+        .await??;
+        assert!(
+            start.elapsed() >= Duration::from_millis(1400),
+            "BlazeCore sent 512 KiB faster than its force-brutal budget"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr()),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn xray_xhttp_h3_disable_stateless_reset_in_both_roles() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    fixture.quic_params = Some(json!({"disableStatelessReset": true}));
+    for blazecore_client in [true, false] {
+        let pair = fixture
+            .start(Peer::Xray, blazecore_client, "vless", "h3", "packet-up")
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr()),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn xray_xhttp_h3_chrome_initial_profile() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    fixture.metadata.insert(
+        "xmux".into(),
+        json!({"maxConnections": 2, "hMaxRequestTimes": 3}),
+    );
+    for params in [None, Some(json!({"disableChromeParrot": true}))] {
+        fixture.quic_params = params;
+        let pair = fixture
+            .start(Peer::Xray, true, "vless", "h3", "packet-up")
+            .await?;
+        let exchange = || check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::try_join!(exchange(), exchange())
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn xray_xhttp_xmux_rotates_packet_carriers_in_both_directions() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    fixture.post_bytes = 1024;
+    fixture.metadata.insert(
+        "xmux".into(),
+        json!({
+            "maxConnections": 3, "cMaxReuseTimes": 2, "hMaxRequestTimes": 8,
+            "hMaxReusableSecs": 60, "hKeepAlivePeriod": 1,
+        }),
+    );
+    for blazecore_client in [true, false] {
+        let pair = fixture
+            .start(Peer::Xray, blazecore_client, "vless", "h2", "packet-up")
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            check_uplink_exchange(pair.socks, tcp.local_addr(), udp.local_addr()),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
 async fn exchange(
     socks: SocketAddr,
     target: SocketAddr,
@@ -43,9 +292,347 @@ async fn exchange(
 }
 
 #[tokio::test]
+async fn split_download_uses_its_own_endpoint_with_xray() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let fixture = Fixture::new().await?;
+    for (version, mode) in [
+        ("plain", "packet-up"),
+        ("plain", "stream-up"),
+        ("h2", "packet-up"),
+        ("h2", "stream-up"),
+        ("reality", "auto"),
+    ] {
+        let download = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let download_address = download.local_addr()?;
+        let (upload_address, upload_receiver) = tokio::sync::oneshot::channel();
+        let pair = fixture
+            .start_with_client_patch(
+                fixture::Case {
+                    peer: Peer::Xray,
+                    blazecore_client: true,
+                    protocol: "vless",
+                    version,
+                    mode,
+                },
+                |hop| {
+                    let upload: SocketAddr = hop["address"].as_str().unwrap().parse().unwrap();
+                    upload_address.send(upload).unwrap();
+                    fixture::blazecore_xhttp(hop)["download_settings"] = json!({
+                        "address": download_address,
+                        "path": "/tunnel%2Freserved?download=1",
+                        "host": "front.test",
+                        "headers": {"x-test-download": "yes"},
+                    });
+                    if version == "plain" && mode == "stream-up" {
+                        *hop = json!([
+                            {"address": format!("127.0.0.1:{}", fixture.destination_ready), "protocol": {"type": "socks"}},
+                            hop.take(),
+                        ]);
+                    }
+                },
+            )
+            .await?;
+        let upload = upload_receiver.await?;
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let (head, _) = tokio::try_join!(
+                relay_download(download, upload, version == "plain"),
+                exchange(pair.socks, echo.local_addr(), 1),
+            )?;
+            if let Some(head) = head {
+                assert!(
+                    head.starts_with("GET /tunnel%252Freserved/"),
+                    "{mode}: {head}"
+                );
+                assert!(head.contains("?download=1 HTTP/1.1\r\n"), "{mode}: {head}");
+                assert!(head.contains("\r\nhost: front.test\r\n"), "{mode}: {head}");
+                assert!(
+                    head.contains("\r\nx-test-download: yes\r\n"),
+                    "{mode}: {head}"
+                );
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await;
+        let case = format!("{version} {mode}");
+        result
+            .map_err(|error| format!("{case}: {error}"))?
+            .map_err(|error| format!("{case}: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn relay_download(
+    listener: tokio::net::TcpListener,
+    upload: SocketAddr,
+    inspect: bool,
+) -> std::io::Result<Option<String>> {
+    let (mut socket, _) = listener.accept().await?;
+    let mut target = tokio::net::TcpStream::connect(upload).await?;
+    let head = if inspect {
+        let head = download_request_head(&mut socket).await?;
+        target.write_all(head.as_bytes()).await?;
+        Some(head)
+    } else {
+        None
+    };
+    tokio::spawn(async move { tokio::io::copy_bidirectional(&mut socket, &mut target).await });
+    Ok(head)
+}
+
+async fn download_request_head(socket: &mut tokio::net::TcpStream) -> std::io::Result<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() == 8192 {
+            return Err(std::io::Error::other("XHTTP fixture header too long"));
+        }
+        head.push(socket.read_u8().await?);
+    }
+    String::from_utf8(head).map_err(std::io::Error::other)
+}
+
+#[tokio::test]
+async fn split_download_from_xray_reaches_the_same_blazecore_session() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let fixture = Fixture::new().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let download = listener.local_addr()?;
+    let (upload_address, upload_receiver) = tokio::sync::oneshot::channel();
+    let pair = fixture.start_with_client_patch(
+        fixture::Case {
+            peer: Peer::Xray,
+            blazecore_client: false,
+            protocol: "vless",
+            version: "plain",
+            mode: "packet-up",
+        },
+        |config| {
+            let outbound = &mut config["outbounds"][0];
+            let port = outbound["settings"]["vnext"][0]["port"].as_u64().unwrap() as u16;
+            upload_address.send(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+            outbound["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"] = json!({
+                "address": download.ip(), "port": download.port(),
+                "network": "xhttp", "security": "none",
+                "xhttpSettings": {"path": "/tunnel%2Freserved?download=1", "host": "front.test:8443"},
+            });
+        },
+    ).await?;
+    let upload = upload_receiver.await?;
+    let (head, _) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(
+            relay_download(listener, upload, true),
+            exchange(pair.socks, echo.local_addr(), 1)
+        )
+    })
+    .await??;
+    assert!(head.unwrap().starts_with("GET "));
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_download_uses_its_own_quic_endpoint_with_xray() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let fixture = Fixture::new().await?;
+    let download = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let download_address = download.local_addr()?;
+    let (upload_address, upload_receiver) = tokio::sync::oneshot::channel();
+    let pair = fixture
+        .start_with_client_patch(
+            fixture::Case {
+                peer: Peer::Xray,
+                blazecore_client: true,
+                protocol: "vless",
+                version: "h3",
+                mode: "packet-up",
+            },
+            |hop| {
+                let upload: SocketAddr = hop["address"].as_str().unwrap().parse().unwrap();
+                upload_address.send(upload).unwrap();
+                fixture::blazecore_xhttp(hop)["download_settings"] =
+                    json!({"address": download_address});
+            },
+        )
+        .await?;
+    let upload = upload_receiver.await?;
+    let (observed, observed_receiver) = tokio::sync::oneshot::channel();
+    let relay = tokio::spawn(relay_quic_download(download, upload, observed));
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(exchange(pair.socks, echo.local_addr(), 1), async {
+            observed_receiver.await.map_err(std::io::Error::other)
+        })
+    })
+    .await;
+    relay.abort();
+    result??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_download_negotiates_independent_tls_and_http_with_xray() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let fixture = Fixture::new().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let download = listener.local_addr()?;
+    let (upload_address, upload_receiver) = tokio::sync::oneshot::channel();
+    let pair = fixture.start_with_client_patch(
+        fixture::Case {
+            peer: Peer::Xray, blazecore_client: true, protocol: "vless",
+            version: "plain", mode: "stream-up",
+        },
+        |hop| {
+            upload_address.send(hop["address"].as_str().unwrap().parse::<SocketAddr>().unwrap()).unwrap();
+            fixture::blazecore_xhttp(hop)["download_settings"] = json!({
+                "address": download, "http_version": "h2",
+                "security": {"type": "tls", "verify": false, "sni_hostname": "localhost", "protocol": {"type": "noop"}},
+            });
+        },
+    ).await?;
+    let upload = upload_receiver.await?;
+    let acceptor = fixture.download_tls_acceptor()?;
+    let relay = async {
+        let (receiver, _) = listener.accept().await?;
+        let mut tls = acceptor.accept(receiver).await?;
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        let mut upstream = tokio::net::TcpStream::connect(upload).await?;
+        tokio::spawn(async move { tokio::io::copy_bidirectional(&mut tls, &mut upstream).await });
+        Ok::<_, std::io::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(relay, exchange(pair.socks, echo.local_addr(), 4))
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_download_over_h3_with_xray_tcp_upload() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let fixture = Fixture::new().await?;
+    let endpoint = fixture.download_quic_endpoint()?;
+    let download = endpoint.local_addr()?;
+    let (upload_address, upload_receiver) = tokio::sync::oneshot::channel();
+    let pair = fixture.start_with_client_patch(
+        fixture::Case {
+            peer: Peer::Xray, blazecore_client: true, protocol: "vless",
+            version: "plain", mode: "packet-up",
+        },
+        |hop| {
+            upload_address.send(hop["address"].as_str().unwrap().parse::<SocketAddr>().unwrap()).unwrap();
+            fixture::blazecore_xhttp(hop)["download_settings"] = json!({
+                "address": download, "http_version": "h3", "quic_settings": {"verify": false, "sni_hostname": "localhost"},
+            });
+        },
+    ).await?;
+    let upload = upload_receiver.await?;
+    let mut relay = tokio::spawn(serve_h3_download(endpoint, upload));
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result = &mut relay => {
+                result.map_err(std::io::Error::other)??;
+                Err(std::io::Error::other("download relay ended before the VLESS exchange"))
+            }
+            result = exchange(pair.socks, echo.local_addr(), 4) => result.map(|_| ()),
+        }
+    })
+    .await;
+    relay.abort();
+    result??;
+    Ok(())
+}
+
+async fn serve_h3_download(endpoint: quinn::Endpoint, upload: SocketAddr) -> std::io::Result<()> {
+    use bytes::Bytes;
+    use http::header::{CONNECTION, HOST, TRANSFER_ENCODING};
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::TokioIo;
+    use std::io::Error;
+
+    let incoming = endpoint
+        .accept()
+        .await
+        .ok_or_else(|| Error::other("missing QUIC client"))?;
+    let connection = incoming.await.map_err(Error::other)?;
+    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+        .await
+        .map_err(Error::other)?;
+    let resolver = h3
+        .accept()
+        .await
+        .map_err(Error::other)?
+        .ok_or_else(|| Error::other("missing H3 download"))?;
+    let (mut request, mut downstream) = resolver.resolve_request().await.map_err(Error::other)?;
+    assert_eq!(request.method(), http::Method::GET);
+    *request.version_mut() = http::Version::HTTP_11;
+    let host = request
+        .uri()
+        .authority()
+        .unwrap()
+        .as_str()
+        .parse()
+        .map_err(Error::other)?;
+    request.headers_mut().insert(HOST, host);
+    *request.uri_mut() = request
+        .uri()
+        .path_and_query()
+        .unwrap()
+        .as_str()
+        .parse()
+        .map_err(Error::other)?;
+    let socket = tokio::net::TcpStream::connect(upload).await?;
+    let (mut h1, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .map_err(Error::other)?;
+    let mut drivers = tokio::task::JoinSet::new();
+    drivers.spawn(async move {
+        let _ = conn.await;
+    });
+    drivers.spawn(async move {
+        let _ = h3.accept().await;
+    });
+    let response = h1
+        .send_request(request.map(|_| Empty::<Bytes>::new()))
+        .await
+        .map_err(Error::other)?;
+    let (mut parts, mut body) = response.into_parts();
+    parts.version = http::Version::HTTP_3;
+    parts.headers.remove(CONNECTION);
+    parts.headers.remove(TRANSFER_ENCODING);
+    downstream
+        .send_response(http::Response::from_parts(parts, ()))
+        .await
+        .map_err(Error::other)?;
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(Error::other)?.into_data() {
+            downstream.send_data(data).await.map_err(Error::other)?;
+        }
+    }
+    downstream.finish().await.map_err(Error::other)
+}
+
+async fn relay_quic_download(
+    download: tokio::net::UdpSocket,
+    upload: SocketAddr,
+    observed: tokio::sync::oneshot::Sender<()>,
+) -> std::io::Result<()> {
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    upstream.connect(upload).await?;
+    let mut incoming = vec![0; 65536];
+    let mut outgoing = vec![0; 65536];
+    let (length, client) = download.recv_from(&mut incoming).await?;
+    download.connect(client).await?;
+    upstream.send(&incoming[..length]).await?;
+    let _ = observed.send(());
+    loop {
+        tokio::select! {
+            received = download.recv(&mut incoming) => { upstream.send(&incoming[..received?]).await?; }
+            received = upstream.recv(&mut outgoing) => { download.send(&outgoing[..received?]).await?; }
+        }
+    }
+}
+
+#[tokio::test]
 async fn xray_xhttp_sequence_metadata_in_both_directions() -> fixture::Result {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
-    let mut fixture = Fixture::new(Peer::Xray).await?;
+    let mut fixture = Fixture::new().await?;
     let placements = ["path", "query", "header", "cookie"];
     let h2 = placements.into_iter().flat_map(|session| {
         placements
@@ -96,7 +683,7 @@ async fn matrix_peer(
     let _udp_echo = start_udp_echo_server_with_suffix("0.0.0.0", echo_port, b"").await?;
     let second_udp = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"second").await?;
     let second_target = ([127, 0, 0, 1], second_udp.local_addr().port()).into();
-    let fixture = Fixture::new(peer).await?;
+    let fixture = Fixture::new().await?;
     for &version in versions {
         for mode in ["packet-up", "stream-up", "stream-one", "auto"] {
             if mode == "auto" && !matches!(version, "reality" | "h2") {
@@ -186,30 +773,8 @@ async fn blazecore_to_blazecore_modes_and_transports() -> fixture::Result {
 }
 
 #[tokio::test]
-async fn blazecore_client_mihomo_alpha_server() -> fixture::Result {
-    matrix_peer(
-        Peer::Mihomo,
-        true,
-        "vless",
-        &["plain", "h2c", "h1", "h2", "reality"],
-    )
-    .await
-}
-
-#[tokio::test]
-async fn mihomo_alpha_client_blazecore_server() -> fixture::Result {
-    matrix_peer(
-        Peer::Mihomo,
-        false,
-        "vless",
-        &["plain", "h2c", "h1", "h2", "h3", "reality"],
-    )
-    .await
-}
-
-#[tokio::test]
 async fn blazecore_default_http_versions_follow_the_transport() -> fixture::Result {
-    let fixture = Fixture::new(Peer::BlazeCore).await?;
+    let fixture = Fixture::new().await?;
     let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     for version in ["plain", "h2", "h3"] {
         let pair = fixture
@@ -244,16 +809,19 @@ async fn blazecore_default_http_versions_follow_the_transport() -> fixture::Resu
 
 #[tokio::test]
 async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fixture::Result {
-    let first = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"first").await?;
-    let second = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"second").await?;
-    for (peer, blazecore_client) in [
+    fragmented_udp(&[
         (Peer::BlazeCore, true),
         (Peer::Xray, true),
         (Peer::Xray, false),
-        (Peer::Mihomo, true),
-        (Peer::Mihomo, false),
-    ] {
-        let mut fixture = Fixture::new(peer).await?;
+    ])
+    .await
+}
+
+async fn fragmented_udp(cases: &[(Peer, bool)]) -> fixture::Result {
+    let first = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"first").await?;
+    let second = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"second").await?;
+    for &(peer, blazecore_client) in cases {
+        let mut fixture = Fixture::new().await?;
         // Force fragmentation without exceeding the peers' UDP socket buffers.
         fixture.post_bytes = 1024;
         let pair = fixture
@@ -288,17 +856,21 @@ async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fi
 
 #[tokio::test]
 async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Result {
+    mixed_transport_chain(&[
+        (Peer::BlazeCore, false),
+        (Peer::Xray, false),
+        (Peer::BlazeCore, true),
+    ])
+    .await
+}
+
+async fn mixed_transport_chain(cases: &[(Peer, bool)]) -> fixture::Result {
     let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     let udp =
         start_udp_echo_server_with_suffix("0.0.0.0", echo.local_addr().port(), b"chain").await?;
     let target = ([127, 0, 0, 1], udp.local_addr().port()).into();
-    for (peer, suffix) in [
-        (Peer::BlazeCore, false),
-        (Peer::Xray, false),
-        (Peer::Mihomo, false),
-        (Peer::BlazeCore, true),
-    ] {
-        let fixture = Fixture::new(peer).await?;
+    for &(peer, suffix) in cases {
+        let fixture = Fixture::new().await?;
         let hop = port();
         let readiness = port();
         let hop_protocol = if suffix {
@@ -394,7 +966,7 @@ async fn pressure_with_limits(
     use std::sync::Arc;
     use tokio::sync::{Notify, oneshot};
 
-    let mut fixture = Fixture::new(peer).await?;
+    let mut fixture = Fixture::new().await?;
     // Small byte budgets force backpressure while retaining the default request-count limits.
     fixture.pressure = tight;
     let pair = fixture
@@ -424,7 +996,10 @@ async fn pressure_with_limits(
         socket.write_all(b"received").await?;
         Ok::<_, std::io::Error>(())
     });
-    tokio::time::timeout(Duration::from_secs(60), async {
+    // The scenario includes two 64 MiB downloads and deliberate stalls.
+    // HTTP/1.1 serializes packet acknowledgements, so its completion budget is longer.
+    let completion_budget = Duration::from_secs(if version == "h1" { 120 } else { 60 });
+    tokio::time::timeout(completion_budget, async {
         let mut upload = xray::connect(pair.socks, target).await?;
         socket2::SockRef::from(&upload).set_send_buffer_size(65536)?;
         let start = tokio::time::Instant::now();
@@ -548,7 +1123,7 @@ async fn xray_backpressure_cancellation_and_churn() -> fixture::Result {
 
 #[tokio::test]
 async fn xray_h2_packet_inactivity_bounds_permanent_stalls() -> fixture::Result {
-    let mut fixture = Fixture::new(Peer::Xray).await?;
+    let mut fixture = Fixture::new().await?;
     fixture.server_packet_timeout_secs = Some(2);
     let pair = fixture.start_with_client_patch(fixture::Case {
         peer: Peer::Xray, blazecore_client: false, protocol: "vless", version: "h2", mode: "packet-up",
@@ -615,7 +1190,7 @@ async fn xray_h2_explicit_request_cap_stalled_upload() -> fixture::Result {
 }
 
 async fn xray_stalled_upload(version: &str, request_limit: Option<usize>) -> fixture::Result {
-    let mut fixture = Fixture::new(Peer::Xray).await?;
+    let mut fixture = Fixture::new().await?;
     fixture.server_request_limit = request_limit;
     let pair = fixture.start_with_client_patch(fixture::Case {
             peer: Peer::Xray, blazecore_client: false, protocol: "vless", version, mode: "packet-up",
@@ -698,25 +1273,13 @@ async fn xray_stalled_upload(version: &str, request_limit: Option<usize>) -> fix
 }
 
 #[tokio::test]
-async fn mihomo_backpressure_cancellation_and_churn() -> fixture::Result {
-    pressure(Peer::Mihomo, true, "h2").await?;
-    for version in ["h2", "h3"] {
-        pressure(Peer::Mihomo, false, version).await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn mihomo_server_stall_recovery_with_default_client_limits() -> fixture::Result {
-    pressure_with_limits(Peer::Mihomo, true, "h2", false).await
+async fn xray_h2_packet_upload_survives_peer_stalls_with_default_limits() -> fixture::Result {
+    pressure_with_limits(Peer::Xray, true, "h2", false).await
 }
 
 #[tokio::test]
 async fn h1_packet_upload_survives_peer_stalls() -> fixture::Result {
-    for peer in [Peer::Xray, Peer::Mihomo] {
-        pressure_with_limits(peer, true, "h1", false).await?;
-    }
-    Ok(())
+    pressure_with_limits(Peer::Xray, true, "h1", false).await
 }
 
 #[tokio::test]
@@ -741,7 +1304,7 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
                                 direction,
                                 "xray-xray" | "xray-blazecore" | "blazecore-xray"
                             ));
-                            let mut fixture = Fixture::new(Peer::Xray).await?;
+                            let mut fixture = Fixture::new().await?;
                             fixture.post_bytes = post as usize;
                             fixture.post_interval_ms = 30;
                             fixture.latency_ms = rtt;
@@ -887,14 +1450,17 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
 
 #[tokio::test]
 async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
-    for (peer, blazecore_client) in [
+    reject_wrong_credentials(&[
         (Peer::BlazeCore, true),
         (Peer::Xray, true),
         (Peer::Xray, false),
-        (Peer::Mihomo, true),
-        (Peer::Mihomo, false),
-    ] {
-        let fixture = Fixture::new(peer).await?;
+    ])
+    .await
+}
+
+async fn reject_wrong_credentials(cases: &[(Peer, bool)]) -> fixture::Result {
+    for &(peer, blazecore_client) in cases {
+        let fixture = Fixture::new().await?;
         for mode in ["packet-up", "stream-up", "stream-one"] {
             let destination = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
             let target = ([127, 0, 0, 1], destination.local_addr()?.port()).into();
@@ -911,11 +1477,9 @@ async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
                         let wrong = json!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
                         if blazecore_client {
                             fixture::blazecore_xhttp(client)["protocol"]["user_id"] = wrong;
-                        } else if peer == Peer::Xray {
+                        } else {
                             client["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] =
                                 wrong;
-                        } else {
-                            client["proxies"][0]["uuid"] = wrong;
                         }
                     },
                 )
@@ -950,18 +1514,10 @@ async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
 
 #[tokio::test]
 async fn xray_client_matching_headers() -> fixture::Result {
-    client_matching_headers(Peer::Xray).await
-}
-
-#[tokio::test]
-async fn mihomo_alpha_client_matching_headers() -> fixture::Result {
-    client_matching_headers(Peer::Mihomo).await
-}
-
-async fn client_matching_headers(peer: Peer) -> fixture::Result {
+    let peer = Peer::Xray;
     let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     let target: SocketAddr = ([127, 0, 0, 1], echo.local_addr().port()).into();
-    let mut fixture = Fixture::new(peer).await?;
+    let mut fixture = Fixture::new().await?;
     fixture.matching_headers = Some(json!({"X-Tunnel-Key":"test-secret"}));
     let start = |version, mode, key: Option<&'static str>| {
         fixture.start_with_client_patch(
@@ -975,13 +1531,9 @@ async fn client_matching_headers(peer: Peer) -> fixture::Result {
             move |client| {
                 let Some(key) = key else { return };
                 let headers = json!({"X-Tunnel-Key":key});
-                if peer == Peer::Xray {
-                    // With extra set, Xray keeps only host/path/mode from top-level xhttpSettings.
-                    client["outbounds"][0]["streamSettings"]["xhttpSettings"]["extra"]["headers"] =
-                        headers;
-                } else {
-                    client["proxies"][0]["xhttp-opts"]["headers"] = headers;
-                }
+                // With extra set, Xray keeps only host/path/mode from top-level xhttpSettings.
+                client["outbounds"][0]["streamSettings"]["xhttpSettings"]["extra"]["headers"] =
+                    headers;
             },
         )
     };

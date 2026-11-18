@@ -316,7 +316,13 @@ impl ValidatedConfigs {
                 }
             }
         }
-        self.visit_clients(&mut |client| target(ranges, &client.address, "proxy endpoint"))
+        self.visit_clients(&mut |client| {
+            target(ranges, &client.address, "proxy endpoint")?;
+            if let Some(download) = crate::xhttp::connector::download_endpoint(&client.protocol) {
+                target(ranges, download, "XHTTP download endpoint")?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -327,6 +333,26 @@ mod tests {
 
     fn validate_yaml(yaml: &str) -> io::Result<ValidatedConfigs> {
         super::super::create_server_configs(serde_yaml::from_str(yaml).map_err(io::Error::other)?)
+    }
+
+    #[test]
+    fn rejects_xhttp_download_endpoints_inside_synthetic_ranges() {
+        let config = serde_json::json!([{
+            "address": "127.0.0.1:1090", "protocol": {"type":"socks"},
+            "rules": [{"masks": "0.0.0.0/0", "client_chain": {
+                "address": "192.0.2.1:80", "protocol": {
+                    "type": "xhttp", "download_settings": {"address": "198.18.0.5:80"},
+                    "protocol": {"type": "socks"}
+                }
+            }}]
+        }]);
+        let mut validated = validate_yaml(&config.to_string()).unwrap();
+        let range = "198.18.0.0/15".parse().unwrap();
+        let error = validated.validate_network_endpoints(&[range]).unwrap_err();
+        assert!(
+            error.to_string().contains("XHTTP download endpoint"),
+            "{error}"
+        );
     }
 
     #[test]

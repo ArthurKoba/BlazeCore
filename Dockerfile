@@ -11,7 +11,7 @@ ENV CARGO_BUILD_JOBS=1
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY tests/support/ tests/support/
 COPY src/ src/
-COPY vendor/awgtun/ vendor/awgtun/
+COPY vendor/ vendor/
 
 ARG BLAZECORE_RELEASE_TAG=
 ARG BLAZECORE_BUILD_REVISION=

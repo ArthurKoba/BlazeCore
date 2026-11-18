@@ -1,12 +1,16 @@
-use std::io;
+use std::{collections::BTreeMap, io};
 
-use base64::Engine;
 use http::{HeaderMap, Method, Request, StatusCode};
 use subtle::ConstantTimeEq;
 
-use crate::config::xhttp::{ResolvedXhttpClientConfig, ResolvedXhttpServerConfig, XhttpMode};
+use crate::config::xhttp::{
+    ResolvedXhttpClientConfig, ResolvedXhttpServerConfig, XhttpMetadata, XhttpMode, XhttpPadding,
+    XhttpRange,
+};
 
 mod metadata;
+pub(super) mod padding;
+pub(super) mod uplink;
 
 const PATH_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
@@ -22,6 +26,12 @@ const PATH_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUM
     .remove(b';')
     .remove(b'=')
     .remove(b'@');
+
+const SESSION_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 #[derive(Clone, Debug)]
 pub struct Path {
@@ -51,8 +61,9 @@ impl Path {
     }
     fn request(&self, session: &str, sequence: Option<&str>, query: &str) -> String {
         let mut path = format!(
-            "{}{session}",
-            percent_encoding::utf8_percent_encode(&self.base, PATH_ESCAPE)
+            "{}{}",
+            percent_encoding::utf8_percent_encode(&self.base, PATH_ESCAPE),
+            percent_encoding::utf8_percent_encode(session, SESSION_ESCAPE),
         );
         if let Some(sequence) = sequence {
             if !path.ends_with('/') {
@@ -72,33 +83,53 @@ pub fn sample(range: (u32, u32)) -> u32 {
     rand::random_range(range.0..=range.1)
 }
 
-pub fn request(
+pub(super) struct RequestTarget<'a> {
+    pub path: &'a Path,
+    pub authority: &'a str,
+    pub headers: &'a BTreeMap<String, String>,
+    pub metadata: XhttpMetadata<'a>,
+    pub padding: &'a XhttpPadding,
+    pub padding_bytes: &'a XhttpRange,
+}
+
+pub(super) fn request(
     config: &ResolvedXhttpClientConfig,
-    path: &Path,
-    authority: &str,
+    target: RequestTarget<'_>,
     secure: bool,
     session: &str,
     sequence: Option<u64>,
     upload: bool,
 ) -> io::Result<Request<()>> {
+    let RequestTarget {
+        path,
+        authority,
+        headers,
+        metadata,
+        padding,
+        padding_bytes,
+    } = target;
     let scheme = if secure { "https" } else { "http" };
     let sequence_text = sequence.map(|sequence| sequence.to_string());
-    let metadata = metadata::Outgoing::new(config.metadata(), session, sequence_text.as_deref());
+    let metadata = metadata::Outgoing::new(metadata, session, sequence_text.as_deref());
     let uri = format!("{scheme}://{authority}{}", metadata.target(path));
     let mut request = Request::builder()
-        .method(if upload { Method::POST } else { Method::GET })
+        .method(if upload {
+            config.uplink.method()?
+        } else {
+            Method::GET
+        })
         .uri(uri);
-    for (name, value) in &config.headers {
+    for (name, value) in headers {
         request = request.header(name, value);
     }
-    let padding =
-        "X".repeat(sample(config.x_padding_bytes.bounds((100, 1000), false)?).max(1) as usize);
     let base = percent_encoding::utf8_percent_encode(&path.base, PATH_ESCAPE);
-    request = request.header(
-        "referer",
-        format!("{scheme}://{authority}{base}?x_padding={padding}"),
-    );
     let mut request = request.body(()).map_err(io::Error::other)?;
+    padding::write(
+        padding,
+        padding_bytes,
+        &mut request,
+        &format!("{scheme}://{authority}{base}"),
+    )?;
     metadata.apply_headers(request.headers_mut())?;
     if upload && sequence.is_none() && !config.no_grpc_header {
         request.headers_mut().insert(
@@ -131,12 +162,6 @@ pub fn has_matching_headers(config: &ResolvedXhttpServerConfig, headers: &Header
             .iter()
             .any(|candidate| bool::from(value.as_bytes().ct_eq(candidate.as_bytes())))
     })
-}
-
-fn query_padding(query: &str) -> Option<String> {
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(name, _)| name == "x_padding")
-        .map(|(_, value)| value.into_owned())
 }
 
 pub fn classify(
@@ -176,48 +201,58 @@ pub fn classify(
     {
         return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
     }
-    if request.method() == Method::OPTIONS {
+    let uplink_method = config
+        .uplink
+        .configured_method()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let valid_padding = padding::validate(&config.padding, &config.x_padding_bytes, request);
+    if request.method() == Method::OPTIONS
+        && (is_cors_preflight(request)
+            || uplink_method.as_ref() != Some(&Method::OPTIONS) && valid_padding.is_err())
+    {
         return Ok(Kind::Options);
     }
-    let padding = match request.headers().get("referer").filter(|v| !v.is_empty()) {
-        Some(referer) => referer
-            .to_str()
-            .ok()
-            .and_then(|v| url::Url::parse("http://localhost/").ok()?.join(v).ok())
-            .and_then(|u| query_padding(u.query().unwrap_or(""))),
-        None => query_padding(request.uri().query().unwrap_or("")),
-    }
-    .ok_or(StatusCode::BAD_REQUEST)?;
-    let (min, max) = config
-        .x_padding_bytes
-        .bounds((100, 1000), false)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if padding.is_empty() || padding.len() < min as usize || padding.len() > max as usize {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    valid_padding?;
     let mut segments = suffix.split('/');
     let session = metadata::read(metadata.session, request, &mut segments)?;
     let sequence = metadata::read(metadata.sequence, request, &mut segments)?;
-    classify_metadata(config.mode, request.method(), &session, &sequence)
+    if session.len() > config.header_limit() {
+        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+    classify_metadata(
+        config.mode,
+        uplink_method.as_ref(),
+        request.method(),
+        &session,
+        &sequence,
+    )
+}
+
+fn is_cors_preflight(request: &Request<()>) -> bool {
+    request
+        .headers()
+        .get("access-control-request-method")
+        .is_some_and(|value| !value.is_empty())
 }
 
 fn classify_metadata(
     mode: XhttpMode,
+    configured_uplink: Option<&Method>,
     method: &Method,
     session: &str,
     sequence: &str,
 ) -> Result<Kind, StatusCode> {
-    if session.len() > 256
-        || session
-            .bytes()
-            .any(|c| !c.is_ascii_alphanumeric() && c != b'-' && c != b'_')
+    if session
+        .bytes()
+        .any(|byte| !crate::config::xhttp::valid_session_byte(byte))
     {
         return Err(StatusCode::BAD_REQUEST);
     }
     let auto = mode == XhttpMode::Auto;
+    let uplink = method != Method::GET && configured_uplink.is_none_or(|allowed| method == allowed);
     if session.is_empty() {
         if !sequence.is_empty()
-            || method != Method::POST
+            || !uplink
             || !(auto || matches!(mode, XhttpMode::StreamOne | XhttpMode::StreamUp))
         {
             return Err(StatusCode::BAD_REQUEST);
@@ -228,7 +263,7 @@ fn classify_metadata(
         if !(auto || mode == XhttpMode::PacketUp) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        if !matches!(*method, Method::POST | Method::GET) {
+        if !uplink && method != Method::GET {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
         if !sequence.bytes().all(|c| c.is_ascii_digit()) {
@@ -242,53 +277,56 @@ fn classify_metadata(
     if method == Method::GET && mode != XhttpMode::StreamOne {
         return Ok(Kind::Download(session.into()));
     }
-    if method == Method::POST && (auto || mode == XhttpMode::StreamUp) {
+    if uplink && (auto || mode == XhttpMode::StreamUp) {
         return Ok(Kind::Upload(session.into()));
     }
     Err(StatusCode::BAD_REQUEST)
 }
 
-pub fn header_payload(headers: &HeaderMap) -> io::Result<Vec<u8>> {
-    let mut header_data = String::new();
-    for i in 0..headers.len() {
-        let Some(value) = headers.get(format!("x-data-{i}")) else {
-            break;
-        };
-        let value = value.to_str().map_err(io::Error::other)?;
-        if value.is_empty() {
-            break;
-        }
-        header_data.push_str(value);
-    }
-    let cookies: Vec<_> = headers
-        .get_all("cookie")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|v| v.trim().split_once('='))
-        .collect();
-    let mut cookie_data = String::new();
-    for i in 0..cookies.len() {
-        let name = format!("X-Data_{i}");
-        let Some((_, value)) = cookies.iter().find(|(key, _)| *key == name) else {
-            break;
-        };
-        cookie_data.push_str(value.trim_matches('"'));
-    }
-    let mut decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(header_data)
-        .map_err(io::Error::other)?;
-    decoded.extend(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(cookie_data)
-            .map_err(io::Error::other)?,
-    );
-    Ok(decoded)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_uplink_methods_route_without_an_inbound_method_override() {
+        let config: ResolvedXhttpServerConfig = crate::config::test_support::from_json(
+            serde_json::json!({"path": "/t", "protocol": {"type": "socks"}}),
+        )
+        .unwrap();
+        let path = Path::new(&config.path, true).unwrap();
+        for (method, suffix, expected) in [
+            ("PATCH", "session", Kind::Upload("session".into())),
+            ("OPTIONS", "session/8", Kind::Packet("session".into(), 8)),
+            ("PUT", "", Kind::One),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/t/{suffix}?x_padding={}", "X".repeat(100)))
+                .body(())
+                .unwrap();
+            assert_eq!(classify(&config, &path, &request), Ok(expected));
+        }
+    }
+
+    fn request(
+        config: &ResolvedXhttpClientConfig,
+        path: &Path,
+        authority: &str,
+        secure: bool,
+        session: &str,
+        sequence: Option<u64>,
+        upload: bool,
+    ) -> io::Result<Request<()>> {
+        let target = RequestTarget {
+            path,
+            authority,
+            headers: &config.headers,
+            metadata: config.metadata(),
+            padding: &config.padding,
+            padding_bytes: &config.x_padding_bytes,
+        };
+        super::request(config, target, secure, session, sequence, upload)
+    }
 
     #[test]
     fn classification_uses_decoded_paths() {
@@ -641,8 +679,9 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-data-0", "YWJj".parse().unwrap());
         headers.insert("cookie", "X-Data_0=ZGVm".parse().unwrap());
-        assert_eq!(header_payload(&headers).unwrap(), b"abcdef");
+        let settings = crate::config::xhttp::XhttpUplink::default();
+        assert_eq!(uplink::read(&settings, &headers).unwrap(), b"abcdef");
         headers.insert("x-data-0", "**".parse().unwrap());
-        assert!(header_payload(&headers).is_err());
+        assert!(uplink::read(&settings, &headers).is_err());
     }
 }

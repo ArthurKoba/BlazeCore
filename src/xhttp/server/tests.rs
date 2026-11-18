@@ -1210,7 +1210,13 @@ async fn errors_are_plain_while_successes_keep_xhttp_headers() {
                     StatusCode::METHOD_NOT_ALLOWED,
                 ),
             ] {
-                let (carrier, _server, _endpoint) = streaming_carrier(service(), version).await;
+                let mut state = service();
+                Arc::get_mut(&mut state)
+                    .unwrap()
+                    .config
+                    .uplink
+                    .uplink_http_method = Some("POST".into());
+                let (carrier, _server, _endpoint) = streaming_carrier(state, version).await;
                 let memory = Memory::new(Arc::new(Budget::new(Some(1024))), Some(1024));
                 let tasks = Tasks::new();
                 let request = Request::builder()
@@ -1278,6 +1284,7 @@ async fn known_path_errors_return_http_responses_and_release_resources() {
                 let mut state = service();
                 let config = &mut Arc::get_mut(&mut state).unwrap().config;
                 config.host = Some("localhost".into());
+                config.uplink.uplink_http_method = Some("POST".into());
                 config.limits.packet_timeout_secs = 1;
                 let admission = if status == StatusCode::SERVICE_UNAVAILABLE {
                     Some(state.admission.acquire(2).unwrap())
@@ -1694,6 +1701,127 @@ async fn h2_slow_packet_body_and_empty_data_inactivity() {
 }
 
 #[tokio::test]
+async fn h2_params_advertise_wire_settings_with_local_limits() {
+    let mut state = service();
+    Arc::get_mut(&mut state).unwrap().config.h2_params = Some(
+        serde_json::from_value(json!({
+            "MaxConcurrentStreams": 7,
+            "MaxDecoderHeaderTableSize": 8192,
+            "MaxReadFrameSize": 32768,
+            "MaxReceiveBufferPerStream": 2048
+        }))
+        .unwrap(),
+    );
+    let (mut client, server) = tokio::io::duplex(4096);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let task = tokio::spawn(state.serve_h2(Box::new(server), deadline));
+    client
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    let mut header = [0; 9];
+    tokio::time::timeout_at(deadline, client.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&header[3..], &[4, 0, 0, 0, 0, 0]);
+    let size = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+    let mut settings = vec![0; size];
+    tokio::time::timeout_at(deadline, client.read_exact(&mut settings))
+        .await
+        .unwrap()
+        .unwrap();
+    let values: HashMap<u16, u32> = settings
+        .chunks_exact(6)
+        .map(|entry| {
+            let setting = u16::from_be_bytes(entry[..2].try_into().unwrap());
+            let value = u32::from_be_bytes(entry[2..].try_into().unwrap());
+            (setting, value)
+        })
+        .collect();
+    for (key, value) in [(1, 8192), (3, 7), (4, 1024), (5, 32768)] {
+        assert_eq!(values.get(&key), Some(&value), "setting {key}");
+    }
+    task.abort();
+}
+
+async fn raw_h2_frame(stream: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
+    let mut header = [0; 9];
+    stream.read_exact(&mut header).await.unwrap();
+    let size = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+    let mut payload = vec![0; size];
+    stream.read_exact(&mut payload).await.unwrap();
+    (header[3], payload)
+}
+
+#[tokio::test]
+async fn h2_encoder_caps_the_peer_header_table_expansion() {
+    let mut state = service();
+    Arc::get_mut(&mut state).unwrap().config.h2_params =
+        Some(serde_json::from_value(json!({"MaxEncoderHeaderTableSize": 512})).unwrap());
+    let (mut client, server) = tokio::io::duplex(4096);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let task = tokio::spawn(state.serve_h2(Box::new(server), deadline));
+    client
+        .write_all(
+            concat!(
+                "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+                "\0\0\x06\x04\0\0\0\0\0\0\x01\0\0\x20\0",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // GET / and :authority localhost, with END_STREAM and END_HEADERS.
+    client
+        .write_all(b"\0\0\x0e\x01\x05\0\0\0\x01\x82\x86\x84\x01\x09localhost")
+        .await
+        .unwrap();
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            let (kind, payload) = raw_h2_frame(&mut client).await;
+            if kind == 1 {
+                assert!(payload.starts_with(&[0x3f, 0xe1, 0x03]), "{payload:02x?}");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn h2_idle_ping_closes_the_connection_without_an_ack() {
+    let mut state = service();
+    Arc::get_mut(&mut state).unwrap().config.h2_params = Some(
+        serde_json::from_value(
+            json!({"SendPingTimeout": 1_000_000_000i64, "PingTimeout": 100_000_000i64}),
+        )
+        .unwrap(),
+    );
+    let (mut client, server) = tokio::io::duplex(4096);
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(state.serve_h2(Box::new(server), started + Duration::from_secs(2)));
+    client
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    loop {
+        let (kind, _) = raw_h2_frame(&mut client).await;
+        if kind == 6 {
+            break;
+        }
+    }
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert_eq!(
+        task.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(1100));
+}
+
+#[tokio::test]
 async fn h1_incomplete_rejected_bodies_close_the_connection() {
     for (method, path, expected) in [
         ("POST", "/t/id/0", "408"),
@@ -1711,8 +1839,13 @@ async fn h1_incomplete_rejected_bodies_close_the_connection() {
             Box::new(server),
             tokio::time::Instant::now() + Duration::from_secs(4),
         ));
+        let preflight = if method == "OPTIONS" {
+            "Access-Control-Request-Method: POST\r\n"
+        } else {
+            ""
+        };
         client.write_all(format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nReferer: /?x_padding={}\r\nContent-Length: 10\r\n\r\nx",
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{preflight}Referer: /?x_padding={}\r\nContent-Length: 10\r\n\r\nx",
                 "X".repeat(100),
             ).as_bytes()).await.unwrap();
         let mut response = Vec::new();

@@ -37,7 +37,41 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## QUIC Client Packet Layout
+
+The vendored Quinn client profile adapts packet layout from
+[apernet/quic-go at 184d081eef3e](https://github.com/apernet/quic-go/tree/184d081eef3e),
+the QUIC implementation used by Xray v26.11.9.
+
+```text
+MIT License
+
+Copyright (c) 2016 the quic-go authors & Google, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Dependency Bundle
+
+The patched h2 0.4.20 source and original MIT license are in [`vendor/h2`](vendor/h2).
+The patched quinn-proto 0.11.19 source and original MIT and Apache-2.0 licenses
+are in [`vendor/quinn-proto`](vendor/quinn-proto).
 
 `licenses/dependencies.txt` reproduces the license texts and attributions for
 BlazeCore' production and build dependencies, including transitive dependencies
@@ -57,7 +91,7 @@ python3 scripts/test-release-notices.py
 ```
 
 Generation requires network access for the checksummed upstream blake2b_simd
-license clarification. The generator rejects warnings, including failed
+and alloc-stdlib license clarifications. The generator rejects warnings, including failed
 clarifications, without replacing the existing bundle.
 
 `about.toml` records the license choices and verified clarifications. CI checks

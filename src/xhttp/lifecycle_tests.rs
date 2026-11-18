@@ -659,6 +659,84 @@ async fn packet_upload_pipelines_written_requests_before_acknowledgement() {
 }
 
 #[tokio::test]
+async fn xmux_packet_rotation_keeps_one_request_budget_across_inflight_uploads() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let tasks = Tasks::new();
+        let (seen, mut received) = tokio::sync::mpsc::channel(6);
+        let first_ack = tokio_util::sync::CancellationToken::new();
+        let rest_acks = tokio_util::sync::CancellationToken::new();
+        let release = [first_ack.clone(), rest_acks.clone()];
+        tasks.spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            for index in 0.. {
+                let (socket, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                let release = release.clone();
+                connections.spawn(async move {
+                    let mut connection = h2::server::handshake(socket).await.unwrap();
+                    let mut uploads = tokio::task::JoinSet::new();
+                    let mut downloads = Vec::new();
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        if request.method() == http::Method::GET {
+                            downloads
+                                .push(respond.send_response(Response::new(()), false).unwrap());
+                            seen.send((index, None)).await.unwrap();
+                            continue;
+                        }
+                        let sequence: usize = request
+                            .uri()
+                            .path()
+                            .rsplit('/')
+                            .next()
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        let seen = seen.clone();
+                        let release = release[usize::from(sequence != 0)].clone();
+                        uploads.spawn(async move {
+                            let mut body = request.into_body();
+                            assert_eq!(body.data().await.unwrap().unwrap(), b"x"[..]);
+                            assert!(body.data().await.is_none());
+                            seen.send((index, Some(sequence))).await.unwrap();
+                            release.cancelled().await;
+                            respond.send_response(Response::new(()), true).unwrap();
+                        });
+                    }
+                });
+            }
+        });
+        let config = serde_json::from_value(serde_json::json!({
+            "sc_max_each_post_bytes":1, "sc_min_posts_interval_ms":1,
+            "xmux":{"maxConnections":1,"hMaxRequestTimes":3},
+            "protocol":{"type":"socks"}
+        }))
+        .unwrap();
+        let dialer = Arc::new(Dialer {
+            address,
+            key: RouteKey(vec![1]),
+            opens: AtomicUsize::new(0),
+        });
+        let client = configured_client(config, XhttpVersion::H2, XhttpMode::PacketUp);
+        let mut stream = client.open(dialer.clone()).await.unwrap();
+        assert_eq!(received.recv().await.unwrap(), (0, None));
+        for (sequence, expected) in [0, 1, 1, 1, 2].into_iter().enumerate() {
+            stream.write_all(b"x").await.unwrap();
+            assert_eq!(received.recv().await.unwrap(), (expected, Some(sequence)));
+            if sequence == 1 {
+                first_ack.cancel();
+            }
+        }
+        rest_acks.cancel();
+        stream.shutdown().await.unwrap();
+        assert_eq!(dialer.opens.load(Ordering::Relaxed), 3);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn client_aggregate_packet_limit_releases_capacity_after_session_cancellation() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
@@ -1167,6 +1245,7 @@ async fn packet_shutdown_waits_for_acknowledgement() {
             }
         });
         let config = serde_json::from_value(serde_json::json!({
+            "pool":{"max_connections":1},
             "limits":{"max_sessions":1, "packet_timeout_secs":1, "response_header_timeout_secs":1}, "protocol":{"type":"socks"}
         }))
         .unwrap();
@@ -1852,6 +1931,58 @@ impl H1PacketPeer {
 }
 
 #[tokio::test]
+async fn h1_xmux_reuses_completed_uploads_and_evicts_them_for_other_routes() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut peer = H1PacketPeer::new().await;
+        let config = serde_json::from_value(serde_json::json!({
+            "xmux": {"maxConnections": 1},
+            "pool": {"max_h1_connections": 2},
+            "protocol": {"type": "socks"}
+        }))
+        .unwrap();
+        let client = configured_client(config, XhttpVersion::H1, XhttpMode::PacketUp);
+        let first_route = peer.dialer();
+        let other_route = Arc::new(Dialer {
+            address: peer.address,
+            key: RouteKey(vec![2]),
+            opens: AtomicUsize::new(0),
+        });
+
+        for (route, payload, expected_dials) in [
+            (&first_route, b"one", 2),
+            (&first_route, b"two", 3),
+            (&other_route, b"new", 2),
+        ] {
+            let mut session = loop {
+                match client.open(route.clone()).await {
+                    Ok(session) => break session,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            };
+            let mut download = peer.downloads.recv().await.unwrap();
+            session.write_all(payload).await.unwrap();
+            let (packet, acknowledge) = peer.packets.recv().await.unwrap();
+            assert_eq!(packet.as_ref(), payload);
+            assert!(
+                client.open(route.clone()).await.is_err(),
+                "both H1 sockets are in use"
+            );
+            acknowledge.send(Body::Empty).ok().unwrap();
+            session.shutdown().await.unwrap();
+            assert!(
+                client.open(route.clone()).await.is_err(),
+                "the download still owns its socket"
+            );
+            download.shutdown().await.unwrap();
+            assert_eq!(session.read(&mut [0; 1]).await.unwrap(), 0);
+            assert_eq!(route.opens.load(Ordering::Relaxed), expected_dials);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn h1_packet_lookahead_batches_without_pipelining_or_bypassing_drain() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut peer = H1PacketPeer::new().await;
@@ -2062,6 +2193,28 @@ async fn h1_split_lanes_dial_concurrently_and_release_admission_on_failure() {
 }
 
 #[tokio::test]
+async fn default_xmux_opens_three_carriers_and_reuses_them() {
+    let (address, _server) = echo_peer(XhttpVersion::H2, false).await;
+    let config = serde_json::from_value(serde_json::json!({"protocol":{"type":"socks"}})).unwrap();
+    let client = configured_client(config, XhttpVersion::H2, XhttpMode::StreamOne);
+    let dialer = Arc::new(Dialer {
+        address,
+        key: RouteKey(vec![1]),
+        opens: AtomicUsize::new(0),
+    });
+    let mut sessions = Vec::new();
+    for index in 0..5u8 {
+        let mut session = client.open(dialer.clone()).await.unwrap();
+        session.write_all(&[index]).await.unwrap();
+        session.flush().await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), session.read_u8()).await;
+        assert_eq!(received.unwrap().unwrap(), index);
+        sessions.push(session);
+    }
+    assert_eq!(dialer.opens.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
 async fn url_test_pooled_h2_sessions_record_carrier_demand() {
     use crate::{
         address::ResolvedLocation,
@@ -2118,7 +2271,7 @@ async fn url_test_pooled_h2_sessions_record_carrier_demand() {
                 "address": address.to_string(),
                 "protocol": {
                     "type": "xhttp", "http_version": "h2", "mode": "stream-one",
-                    "pool": {"idle_timeout_secs": 600},
+                    "pool": {"idle_timeout_secs": 600}, "xmux": {"maxConnections": 1},
                     "protocol": {"type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000"}
                 }
             }))

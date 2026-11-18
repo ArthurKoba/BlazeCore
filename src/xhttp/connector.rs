@@ -4,11 +4,13 @@ use super::client::Client;
 use crate::{
     address::NetLocation,
     async_stream::AsyncStream,
-    config::xhttp::{XhttpMode, XhttpVersion, invalid},
+    config::xhttp::{
+        ResolvedXhttpClientConfig, XhttpDownloadSettings, XhttpMode, XhttpVersion, invalid,
+    },
     config::{GlobalLimits, ResolvedClientConfig, ResolvedClientProxyConfig, Transport},
     crypto::{CryptoTlsStream, TlsConnection, TlsReadMode},
     resolver::Resolver,
-    tcp::tcp_handler::TcpClientHandler,
+    tcp::{socket_connector_impl::SocketConnectorImpl, tcp_handler::TcpClientHandler},
 };
 
 #[derive(Debug)]
@@ -71,18 +73,89 @@ impl Security {
 }
 
 pub fn contains(config: &ResolvedClientProxyConfig) -> bool {
+    xhttp_config(config).is_some()
+}
+
+pub(crate) fn download_endpoint(config: &ResolvedClientProxyConfig) -> Option<&NetLocation> {
+    xhttp_config(config)?
+        .download_settings
+        .as_ref()
+        .map(|settings| &settings.address)
+}
+
+pub(crate) fn keep_alive(
+    config: &ResolvedClientProxyConfig,
+) -> Option<Option<std::time::Duration>> {
+    let profile = xhttp_config(config)?;
+    if let Some(period) = profile
+        .quic_params
+        .as_ref()
+        .and_then(|params| params.keep_alive())
+    {
+        return Some(Some(period));
+    }
+    Some(crate::config::xhttp::XhttpXmux::keep_alive(
+        profile.xmux.as_ref(),
+        10,
+    ))
+}
+
+pub(crate) fn quic_params(
+    config: &ResolvedClientProxyConfig,
+) -> Option<&crate::config::xhttp::XhttpQuicParams> {
+    xhttp_config(config)?.quic_params.as_ref()
+}
+
+fn xhttp_config(config: &ResolvedClientProxyConfig) -> Option<&ResolvedXhttpClientConfig> {
     match config {
-        ResolvedClientProxyConfig::SudokuMask(config) => contains(&config.protocol),
-        ResolvedClientProxyConfig::Xhttp(_) => true,
-        ResolvedClientProxyConfig::Tls(tls) => contains(&tls.protocol),
+        ResolvedClientProxyConfig::SudokuMask(config) => xhttp_config(&config.protocol),
+        ResolvedClientProxyConfig::Xhttp(config) => Some(config),
+        ResolvedClientProxyConfig::Tls(tls) => xhttp_config(&tls.protocol),
         ResolvedClientProxyConfig::Reality { protocol, .. }
-        | ResolvedClientProxyConfig::ShadowTls { protocol, .. } => contains(protocol),
-        ResolvedClientProxyConfig::Websocket(ws) => contains(&ws.protocol),
-        _ => false,
+        | ResolvedClientProxyConfig::ShadowTls { protocol, .. } => xhttp_config(protocol),
+        ResolvedClientProxyConfig::Websocket(ws) => xhttp_config(&ws.protocol),
+        _ => None,
     }
 }
 
 type ClientTransport = (Arc<Client>, Box<dyn TcpClientHandler>);
+
+struct CarrierSettings {
+    xhttp: Box<ResolvedXhttpClientConfig>,
+    authority: String,
+    version: XhttpVersion,
+    security: Security,
+    reality: bool,
+    masks: Vec<Arc<crate::sudoku_mask::Prepared>>,
+}
+
+pub(super) struct DownloadCarrier {
+    pub authority: String,
+    pub version: XhttpVersion,
+    pub security: Security,
+    pub masks: Vec<Arc<crate::sudoku_mask::Prepared>>,
+    pub socket: Option<DownloadSocket>,
+}
+
+pub(super) struct DownloadSocket {
+    config: ResolvedClientConfig,
+    limits: GlobalLimits,
+    socket: tokio::sync::OnceCell<SocketConnectorImpl>,
+}
+
+impl DownloadSocket {
+    pub(super) async fn get(&self) -> io::Result<&SocketConnectorImpl> {
+        self.socket
+            .get_or_try_init(|| async {
+                SocketConnectorImpl::from_config_with_limits(
+                    &self.config,
+                    Some(&self.config.address),
+                    self.limits,
+                )
+            })
+            .await
+    }
+}
 
 pub fn build(
     config: &ResolvedClientConfig,
@@ -101,6 +174,53 @@ pub(crate) fn build_with_limits(
     if !contains(&config.protocol) {
         return Ok(None);
     }
+    let CarrierSettings {
+        xhttp,
+        authority,
+        version,
+        security,
+        reality,
+        masks,
+    } = carrier_settings(config, resolver.clone())?;
+    xhttp.validate()?;
+    if contains(&xhttp.protocol) {
+        return Err(invalid("nested XHTTP is not supported"));
+    }
+    let download = prepare_download(config, &xhttp, version, resolver.clone(), global_limits)?;
+    let mode = match xhttp.mode {
+        XhttpMode::Auto if reality && xhttp.download_settings.is_some() => XhttpMode::StreamUp,
+        XhttpMode::Auto if reality => XhttpMode::StreamOne,
+        XhttpMode::Auto => XhttpMode::PacketUp,
+        mode => mode,
+    };
+    let download_version = download
+        .as_ref()
+        .map_or(version, |download| download.version);
+    validate_split_capacity(&xhttp, version, download_version, mode, global_limits)?;
+    // Inner protocols keep the hop identity for verification, not default wire SNI.
+    let inner = crate::tcp::tcp_client_handler_factory::create_with_hop_context(
+        *xhttp.protocol.clone(),
+        &config.address,
+        None,
+        resolver,
+    )?;
+    let client = Client::new(
+        *xhttp,
+        config.address.clone(),
+        authority,
+        version,
+        mode,
+        security,
+    )?
+    .with_masks(masks)
+    .with_download_carrier(download);
+    Ok(Some((Arc::new(client), inner)))
+}
+
+fn carrier_settings(
+    config: &ResolvedClientConfig,
+    resolver: Arc<dyn Resolver>,
+) -> io::Result<CarrierSettings> {
     crate::sudoku_mask::validate_resolved_client(&config.protocol, &config.transport)?;
     if config.transport == Transport::Udp {
         return Err(invalid("XHTTP requires TCP or QUIC transport"));
@@ -217,10 +337,6 @@ pub(crate) fn build_with_limits(
         }
         _ => return Err(invalid("unsupported wrapper outside XHTTP")),
     };
-    xhttp.validate()?;
-    if contains(&xhttp.protocol) {
-        return Err(invalid("nested XHTTP is not supported"));
-    }
     let version = match (config.transport.clone(), tls_alpn, xhttp.http_version) {
         (Transport::Quic, None, XhttpVersion::Auto | XhttpVersion::H3) => XhttpVersion::H3,
         (Transport::Quic, _, _) => return Err(invalid("QUIC XHTTP requires top-level H3")),
@@ -229,6 +345,9 @@ pub(crate) fn build_with_limits(
         (_, None, XhttpVersion::H3) => return Err(invalid("H3 requires QUIC transport")),
         (_, None, version) => version,
     };
+    if let Some(params) = &xhttp.quic_params {
+        params.validate(version == XhttpVersion::H3)?;
+    }
     if version == XhttpVersion::H3
         && config.quic_settings.as_ref().is_some_and(|q| {
             !q.alpn_protocols.is_unspecified() && q.alpn_protocols.clone().into_vec() != ["h3"]
@@ -249,41 +368,174 @@ pub(crate) fn build_with_limits(
             }
         });
     let _: http::uri::Authority = authority.parse().map_err(io::Error::other)?;
-    let mode = match xhttp.mode {
-        XhttpMode::Auto if reality => XhttpMode::StreamOne,
-        XhttpMode::Auto => XhttpMode::PacketUp,
-        mode => mode,
-    };
-    let capacity = if version == XhttpVersion::H1 {
+    Ok(CarrierSettings {
+        xhttp,
+        authority,
+        version,
+        security,
+        reality,
+        masks,
+    })
+}
+
+fn validate_split_capacity(
+    xhttp: &ResolvedXhttpClientConfig,
+    upload: XhttpVersion,
+    download: XhttpVersion,
+    mode: XhttpMode,
+    global_limits: GlobalLimits,
+) -> io::Result<()> {
+    if mode == XhttpMode::StreamOne
+        || (upload == XhttpVersion::H1) != (download == XhttpVersion::H1)
+    {
+        return Ok(());
+    }
+    let max_connections = xhttp.pool.max_connections.unwrap_or(usize::MAX);
+    let capacity = if upload == XhttpVersion::H1 {
         xhttp.pool.max_h1_connections
+    } else if xhttp.download_settings.is_some() {
+        max_connections
     } else {
-        xhttp
-            .pool
-            .max_connections
-            .saturating_mul(xhttp.limits.request_limit_with(global_limits))
+        max_connections.saturating_mul(xhttp.limits.request_limit_with(global_limits))
     };
-    if mode != XhttpMode::StreamOne && capacity < 2 {
+    if capacity < 2 {
         return Err(invalid(
             "XHTTP split modes require at least two request lanes",
         ));
     }
-    // Inner protocols keep the hop identity for verification, not default wire SNI.
-    let inner = crate::tcp::tcp_client_handler_factory::create_with_hop_context(
-        *xhttp.protocol.clone(),
-        &config.address,
-        None,
-        resolver,
-    )?;
-    let client = Client::new(
-        *xhttp,
-        config.address.clone(),
+    Ok(())
+}
+
+type DownloadSettings = XhttpDownloadSettings<ResolvedClientProxyConfig>;
+
+fn download_transport(upload: &Transport, settings: &DownloadSettings) -> Transport {
+    settings
+        .transport
+        .clone()
+        .unwrap_or_else(|| match settings.http_version {
+            Some(XhttpVersion::H3) => Transport::Quic,
+            Some(XhttpVersion::H1 | XhttpVersion::H2) => Transport::Tcp,
+            _ => upload.clone(),
+        })
+}
+
+pub(crate) fn download_needs_native_socket(hop: &ResolvedClientConfig) -> bool {
+    xhttp_config(&hop.protocol).is_some_and(|xhttp| {
+        xhttp
+            .download_settings
+            .as_ref()
+            .is_some_and(|settings| needs_socket(&hop.transport, xhttp, settings))
+    })
+}
+
+fn needs_socket(
+    upload: &Transport,
+    xhttp: &ResolvedXhttpClientConfig,
+    settings: &DownloadSettings,
+) -> bool {
+    use crate::config::xhttp::XhttpXmux;
+    let transport = download_transport(upload, settings);
+    &transport != upload
+        || settings.quic_settings.is_some()
+        || settings.quic_params.is_some()
+        || settings.tcp_settings.is_some()
+        || (transport == Transport::Quic
+            && (xhttp.quic_params.is_some()
+                || XhttpXmux::keep_alive(xhttp.xmux.as_ref(), 10)
+                    != XhttpXmux::keep_alive(settings.xmux.as_ref(), 10)))
+}
+
+fn prepare_download(
+    upload: &ResolvedClientConfig,
+    xhttp: &ResolvedXhttpClientConfig,
+    upload_version: XhttpVersion,
+    resolver: Arc<dyn Resolver>,
+    limits: GlobalLimits,
+) -> io::Result<Option<DownloadCarrier>> {
+    let Some(settings) = xhttp.download_settings.as_ref() else {
+        return Ok(None);
+    };
+    let native_socket = needs_socket(&upload.transport, xhttp, settings);
+    if !native_socket && settings.http_version.is_none() && settings.security.is_none() {
+        return Ok(None);
+    }
+
+    let mut config = upload.clone();
+    config.address = settings.address.clone();
+    config.transport = download_transport(&upload.transport, settings);
+    config.tcp_settings = settings
+        .tcp_settings
+        .clone()
+        .or_else(|| upload.tcp_settings.clone())
+        .filter(|_| config.transport == Transport::Tcp);
+    config.quic_settings = settings
+        .quic_settings
+        .clone()
+        .or_else(|| upload.quic_settings.clone())
+        .filter(|_| config.transport == Transport::Quic);
+    if settings.quic_settings.is_some() && config.transport != Transport::Quic
+        || settings.tcp_settings.is_some() && config.transport != Transport::Tcp
+    {
+        return Err(invalid(
+            "XHTTP download socket settings must match its transport",
+        ));
+    }
+    let mut profile = xhttp.clone();
+    profile.download_settings = None;
+    profile.xmux.clone_from(&settings.xmux);
+    profile.quic_params.clone_from(&settings.quic_params);
+    profile.host = settings.host.clone().or_else(|| xhttp.host.clone());
+    profile.http_version = settings.http_version.unwrap_or_else(|| {
+        if upload.transport != config.transport || settings.security.is_some() {
+            XhttpVersion::Auto
+        } else {
+            upload_version
+        }
+    });
+    let outer = settings.security.as_deref().unwrap_or(&upload.protocol);
+    config.protocol = install_profile(outer, profile)?;
+    let CarrierSettings {
         authority,
         version,
-        mode,
         security,
-    )?
-    .with_masks(masks);
-    Ok(Some((Arc::new(client), inner)))
+        masks,
+        ..
+    } = carrier_settings(&config, resolver)?;
+    config.validate_quic_key_exchange(true)?;
+    let socket = native_socket.then(|| DownloadSocket {
+        config,
+        limits,
+        socket: tokio::sync::OnceCell::new(),
+    });
+    Ok(Some(DownloadCarrier {
+        authority,
+        version,
+        security,
+        masks,
+        socket,
+    }))
+}
+
+fn install_profile(
+    outer: &ResolvedClientProxyConfig,
+    profile: ResolvedXhttpClientConfig,
+) -> io::Result<ResolvedClientProxyConfig> {
+    let mut result = outer.clone();
+    let mut layer = &mut result;
+    loop {
+        layer = match layer {
+            ResolvedClientProxyConfig::SudokuMask(mask) => &mut mask.protocol,
+            ResolvedClientProxyConfig::Tls(tls) => &mut tls.protocol,
+            ResolvedClientProxyConfig::Reality { protocol, .. } => protocol,
+            ResolvedClientProxyConfig::Xhttp(_)
+            | ResolvedClientProxyConfig::Direct
+            | ResolvedClientProxyConfig::PortForward => {
+                *layer = ResolvedClientProxyConfig::Xhttp(Box::new(profile));
+                return Ok(result);
+            }
+            _ => return Err(invalid("invalid XHTTP download security")),
+        };
+    }
 }
 
 #[cfg(test)]

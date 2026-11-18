@@ -19,8 +19,8 @@ env:
   XRAY_SHA256: e4bd9119f50ae7c41658b1abd0679ae06f98bd864a2907ff33f2f2cf7081b214
   SSSERVER_VERSION: 1.25.0
   SSSERVER_SHA256: 874f817fcf3e6d7681ec715a1c13c686c6eaae936524d102639b38364f3966ae
-  XRAY_COMMIT: a4a3dff5b20c2faae567b742c172c7b95e75c083
-  MIHOMO_ALPHA_COMMIT: 94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f
+  XHTTP_XRAY_VERSION: 26.11.9
+  XHTTP_XRAY_SHA256: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
   NAIVE_CADDY_VERSION: 2.11.7-naive
   NAIVE_CADDY_SHA256: ac97057c925bb098eb575e7b0cb8bd547d4c5f845b09a3dedfbe34444aa7ae88
 
@@ -461,61 +461,20 @@ jobs:
         .github/require-tests.sh cargo test -p blazecore --locked --lib --features optional-peer-tests
         quic_client::interop:: -- --test-threads=1
 
-    - name: Restore pinned XHTTP peers
+    - name: Install pinned Xray release for XHTTP interoperability
       if: matrix.target == 'xhttp_interop'
-      id: xhttp-peers
-      uses: actions/cache/restore@v6
-      with:
-        path: |
-          ~/.cache/blazecore-xray/xray
-          ~/.cache/blazecore-mihomo/mihomo
-        key: ${{ runner.os }}-xhttp-peers-go1.27.3-${{ env.XRAY_COMMIT }}-${{ env.MIHOMO_ALPHA_COMMIT }}
-
-    - name: Install Go for XHTTP peers
-      if: matrix.target == 'xhttp_interop' && steps.xhttp-peers.outputs.cache-hit != 'true'
-      uses: actions/setup-go@v7
-      with:
-        go-version: '1.27.3'
-        cache: false
-
-    - name: Build pinned Xray test peer
-      if: matrix.target == 'xhttp_interop' && steps.xhttp-peers.outputs.cache-hit != 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        source="$HOME/.cache/blazecore-xray"
-        git clone --filter=blob:none --no-checkout https://github.com/XTLS/Xray-core.git "$source"
-        git -C "$source" checkout --detach "$XRAY_COMMIT"
-        test "$(git -C "$source" rev-parse HEAD)" = "$XRAY_COMMIT"
-        cd "$source"
-        GOMAXPROCS=1 go build -p 1 -o "$source/xray" ./main
-
-    - name: Build pinned Mihomo Alpha test peer
-      if: matrix.target == 'xhttp_interop' && steps.xhttp-peers.outputs.cache-hit != 'true'
-      run: |
-        source="$HOME/.cache/blazecore-mihomo"
-        git clone --filter=blob:none --no-checkout https://github.com/MetaCubeX/mihomo.git "$source"
-        git -C "$source" checkout --detach "$MIHOMO_ALPHA_COMMIT"
-        test "$(git -C "$source" rev-parse HEAD)" = "$MIHOMO_ALPHA_COMMIT"
-        cd "$source"
-        GOMAXPROCS=1 CGO_ENABLED=0 go build -p 1 \
-          -ldflags "-X github.com/metacubex/mihomo/constant.Version=alpha-${MIHOMO_ALPHA_COMMIT:0:8}" \
-          -o "$source/mihomo" .
-
-    - name: Save pinned XHTTP peers
-      if: matrix.target == 'xhttp_interop' && steps.xhttp-peers.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: |
-          ~/.cache/blazecore-xray/xray
-          ~/.cache/blazecore-mihomo/mihomo
-        key: ${{ steps.xhttp-peers.outputs.cache-primary-key }}
-
-    - name: Select XHTTP peers
-      if: matrix.target == 'xhttp_interop'
-      run: |
-        echo "BLAZECORE_TEST_XRAY_BIN=$HOME/.cache/blazecore-xray/xray" >> "$GITHUB_ENV"
-        echo "BLAZECORE_TEST_MIHOMO_BIN=$HOME/.cache/blazecore-mihomo/mihomo" >> "$GITHUB_ENV"
-        "$HOME/.cache/blazecore-xray/xray" version
-        "$HOME/.cache/blazecore-mihomo/mihomo" -v
+        archive="$RUNNER_TEMP/xray-xhttp.zip"
+        gh release download "v${XHTTP_XRAY_VERSION}" --repo XTLS/Xray-core \
+          --pattern Xray-linux-64.zip --output "$archive"
+        echo "${XHTTP_XRAY_SHA256}  ${archive}" | sha256sum --check --strict
+        unzip "$archive" xray -d "$RUNNER_TEMP/xray-xhttp"
+        binary="$RUNNER_TEMP/xray-xhttp/xray"
+        chmod +x "$binary"
+        echo "BLAZECORE_TEST_XRAY_BIN=$binary" >> "$GITHUB_ENV"
+        echo "BLAZECORE_TEST_XRAY_VERSION=$XHTTP_XRAY_VERSION" >> "$GITHUB_ENV"
 
     - name: Install WebSocket early-data test peer
       id: ws_peer

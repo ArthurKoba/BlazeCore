@@ -10,6 +10,10 @@ loopback from Xray v26.11.9 (`676eaf6`), using uTLS `a13c59ffe98b`.
 The connection generates its own randoms, key shares and ECH GREASE.
 The provider must support any suite, version and group selected by the
 server. A separate key exchange tracks independent classical shares.
+XHTTP has a separate QUIC v1 ClientHello profile based on Xray's pinned
+quic-go revision. It preserves the ALPN list and takes transport parameters
+from Quinn. The configured provider generates the hybrid and classical keys.
+[Reference QUIC ClientHello](https://github.com/apernet/quic-go/blob/184d081eef3e/internal/handshake/chrome_client_hello.go)
 Chrome 115 PQ and 120 PQ use the uTLS draft group identifier and
 wire order. The existing X25519 and ML-KEM providers supply the keys,
 with the draft secret derivation from uTLS `u_key_schedule.go`.

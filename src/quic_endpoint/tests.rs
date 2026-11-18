@@ -61,6 +61,7 @@ async fn listener_runtime_reaps_a_completed_driver_and_its_watcher() {
 async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() {
     let (client_config, server_config) = configs();
     let (server, mut released) = QuicEndpoint::listen(
+        quinn::EndpointConfig::default(),
         server_config,
         std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
         1,

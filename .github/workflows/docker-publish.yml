@@ -10,7 +10,7 @@ on:
       - Cargo.lock
       - build.rs
       - src/**
-      - vendor/awgtun/**
+      - vendor/**
       - tests/support/**
       - LICENSE
       - THIRD_PARTY_NOTICES.md

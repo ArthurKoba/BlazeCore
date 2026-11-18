@@ -28,10 +28,12 @@ pub fn binary() -> io::Result<PathBuf> {
     let path = std::env::var_os("BLAZECORE_TEST_XRAY_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("xray"));
+    let expected = std::env::var("BLAZECORE_TEST_XRAY_VERSION").unwrap_or_else(|_| VERSION.into());
     let output = Command::new(&path).arg("version").output()?;
-    if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains(VERSION) {
+    let version = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || version.split_whitespace().nth(1) != Some(expected.as_str()) {
         return Err(io::Error::other(format!(
-            "XHTTP tests require Xray {VERSION}; set BLAZECORE_TEST_XRAY_BIN"
+            "XHTTP tests require Xray {expected}; set BLAZECORE_TEST_XRAY_BIN"
         )));
     }
     Ok(path)
@@ -88,7 +90,7 @@ pub async fn start(mut config: Value) -> io::Result<Peer> {
         loop {
             if let Some(status) = peer._process.try_wait()? {
                 return Err(io::Error::other(format!(
-                    "Xray {VERSION} exited before readiness: {status}"
+                    "Xray exited before readiness: {status}"
                 )));
             }
             if tokio::time::timeout(

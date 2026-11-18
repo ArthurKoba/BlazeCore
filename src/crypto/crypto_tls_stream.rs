@@ -549,6 +549,9 @@ impl<IO: AsyncStream> AsyncStream for CryptoTlsStream<IO> {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.io.peer_addr()
     }
+    fn tls_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        self.session.negotiated_cipher_suite()
+    }
     #[cfg(target_os = "linux")]
     fn plain_tcp(&self) -> Option<&tokio::net::TcpStream> {
         if self.state != TlsState::Stream

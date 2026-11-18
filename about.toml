@@ -38,6 +38,19 @@ license = "MIT"
 path = "LICENSE"
 checksum = "27e0387973d6b8507cb15f825f6f26e0278d4d5857082c1f56b49a7b39a90183"
 
+# alloc-stdlib 0.2.4 omits the repository's license from its registry archive.
+[alloc-stdlib.clarify]
+license = "BSD-3-Clause"
+[[alloc-stdlib.clarify.git]]
+path = "LICENSE"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[brotli-decompressor.clarify]
+license = "BSD-3-Clause"
+[[brotli-decompressor.clarify.files]]
+path = "LICENSE"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
 [aws-lc-rs.clarify]
 license = "ISC AND (Apache-2.0 OR ISC)"
 [[aws-lc-rs.clarify.files]]

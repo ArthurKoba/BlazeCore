@@ -1,6 +1,5 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
-use futures::StreamExt;
 use http::{Request, StatusCode};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -9,19 +8,30 @@ use tokio::{
 
 use super::{
     carrier::{Carrier, ReceiveGuard, Reservation, Timeouts},
-    connector::Security,
-    stream::{Activity, Body, Event, Memory, Reader, Stream, Tasks, UploadSignal, pipe},
-    wire::{self, Path},
+    connector::{DownloadCarrier, Security},
+    stream::{Activity, Body, Event, Memory, Reader, Stream, Tasks, UploadSignal, Writer, pipe},
+    wire::{self, Path, RequestTarget},
 };
 use crate::{
     address::NetLocation,
-    config::xhttp::{MAX_PADDING_BYTES, ResolvedXhttpClientConfig, XhttpMode, XhttpVersion},
+    config::xhttp::{
+        MAX_PADDING_BYTES, ResolvedXhttpClientConfig, XhttpMode, XhttpVersion, XhttpXmux,
+    },
     resources::Budget,
-    tcp::carrier_dialer::{CarrierDialer, RouteKey},
+    tcp::{
+        carrier_dialer::{CarrierDialer, RouteKey},
+        socket_connector::SocketConnector,
+    },
 };
 
+mod h1_pool;
+mod packet_queue;
+mod xmux;
+
+use packet_queue::PacketQueue;
+
 struct Slot {
-    key: RouteKey,
+    logical: Arc<xmux::Reuse>,
     _dialer: Arc<dyn CarrierDialer>,
     carrier: OnceCell<Arc<Carrier>>,
     requests: Arc<Semaphore>,
@@ -37,7 +47,32 @@ impl Slot {
     fn retain(&self, idle: Duration) -> bool {
         self.active() != 0
             || self.carrier.get().is_some_and(|carrier| !carrier.closed())
+                && self.logical.keep_idle()
                 && self.last_used.lock().elapsed() < idle
+    }
+
+    fn try_lease(self: &Arc<Self>, request_limit: usize, receive_admission: bool) -> Option<Lease> {
+        let carrier = self.carrier.get()?;
+        if self.active() >= carrier.capacity(request_limit) {
+            return None;
+        }
+        let reservation = carrier.try_reserve().ok()??;
+        let download_permit = if receive_admission {
+            carrier.admit_download().ok()?
+        } else {
+            None
+        };
+        let permit = self.requests.clone().try_acquire_owned().ok()?;
+        Some(Lease {
+            logical: self.logical.clone(),
+            carrier: carrier.clone(),
+            reservation: Some(reservation),
+            download_permit,
+            slot_permit: Arc::new(SlotPermit {
+                _permit: permit,
+                slot: Some(self.clone()),
+            }),
+        })
     }
 }
 
@@ -55,10 +90,28 @@ impl Drop for SlotPermit {
 }
 
 struct Lease {
+    logical: Arc<xmux::Reuse>,
     carrier: Arc<Carrier>,
     reservation: Option<Reservation>,
     download_permit: Option<OwnedSemaphorePermit>,
     slot_permit: Arc<SlotPermit>,
+}
+
+#[derive(Clone, Copy)]
+enum LogicalClient<'a> {
+    Initial(Option<&'a Arc<()>>),
+    Selected(&'a Arc<xmux::Reuse>),
+}
+
+#[derive(Clone)]
+struct Session {
+    id: String,
+    marker: Arc<()>,
+}
+
+struct SessionPipes<'a> {
+    upload: Reader,
+    download: &'a mut Writer,
 }
 
 #[derive(Default)]
@@ -125,6 +178,7 @@ pub struct Client {
     endpoint: NetLocation,
     authority: String,
     path: Path,
+    download: Option<Download>,
     version: XhttpVersion,
     mode: XhttpMode,
     security: Security,
@@ -134,12 +188,52 @@ pub struct Client {
     tasks: Tasks,
     reaper_started: std::sync::Once,
     slots: parking_lot::Mutex<Vec<Arc<Slot>>>,
-    h1_slots: Arc<Semaphore>,
+    h1: h1_pool::Pool,
     allocation: parking_lot::Mutex<
         std::collections::HashMap<RouteKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
     >,
     pending: Arc<Budget>,
     requests: Arc<Budget>,
+    xmux: xmux::Pool<RouteKey>,
+}
+
+struct Download {
+    address: NetLocation,
+    authority: String,
+    path: Path,
+    headers: BTreeMap<String, String>,
+    carrier: Option<DownloadCarrier>,
+    xmux: xmux::Pool<RouteKey>,
+}
+
+impl Download {
+    fn new(config: &ResolvedXhttpClientConfig, authority: &str) -> io::Result<Option<Self>> {
+        let Some(settings) = &config.download_settings else {
+            return Ok(None);
+        };
+        let mut headers = config.headers.clone();
+        for (name, value) in &settings.headers {
+            headers.retain(|key, _| !key.eq_ignore_ascii_case(name));
+            headers.insert(name.clone(), value.clone());
+        }
+        let path = Path::new(
+            settings.path.as_deref().unwrap_or(&config.path),
+            settings.metadata(config).uses_path(),
+        )?;
+        Ok(Some(Self {
+            address: settings.address.clone(),
+            authority: settings
+                .host
+                .as_deref()
+                .filter(|host| !host.is_empty())
+                .unwrap_or(authority)
+                .to_owned(),
+            path,
+            headers,
+            carrier: None,
+            xmux: xmux::Pool::new(settings.xmux.as_ref(), config.pool.max_connections)?,
+        }))
+    }
 }
 
 impl std::fmt::Debug for Client {
@@ -161,19 +255,26 @@ impl Client {
         security: Security,
     ) -> io::Result<Self> {
         let path = Path::new(&config.path, config.metadata().uses_path())?;
+        let download = Download::new(&config, &authority)?;
+        let xmux = xmux::Pool::new(config.xmux.as_ref(), config.pool.max_connections)?;
         Ok(Self {
             memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),
             admission: Arc::new(Budget::new(config.limits.max_sessions)),
             pending: Arc::new(Budget::new(config.limits.max_pending_sessions)),
             requests: Arc::new(Budget::new(config.limits.max_requests)),
+            xmux,
             allocation: parking_lot::Mutex::new(std::collections::HashMap::new()),
             tasks: Tasks::new(),
             reaper_started: std::sync::Once::new(),
-            h1_slots: Arc::new(Semaphore::new(config.pool.max_h1_connections)),
+            h1: h1_pool::Pool::new(
+                config.pool.max_h1_connections,
+                Duration::from_secs(config.pool.idle_timeout_secs),
+            ),
             config,
             endpoint,
             authority,
             path,
+            download,
             version,
             mode,
             security,
@@ -192,6 +293,11 @@ impl Client {
                 };
                 let idle = Duration::from_secs(client.config.pool.idle_timeout_secs);
                 client.slots.lock().retain(|slot| slot.retain(idle));
+                client.h1.prune();
+                client.xmux.prune(idle);
+                if let Some(download) = &client.download {
+                    download.xmux.prune(idle);
+                }
                 log::debug!(
                     "XHTTP client resources: posts={:?} bytes={:?}",
                     client.requests.snapshot(),
@@ -206,96 +312,186 @@ impl Client {
         self
     }
 
-    async fn dial(&self, dialer: &Arc<dyn CarrierDialer>) -> io::Result<Arc<Carrier>> {
+    pub(super) fn with_download_carrier(mut self, carrier: Option<DownloadCarrier>) -> Self {
+        if let (Some(download), Some(carrier)) = (&mut self.download, carrier) {
+            download.authority.clone_from(&carrier.authority);
+            download.carrier = Some(carrier);
+        }
+        self
+    }
+
+    fn download_version(&self) -> XhttpVersion {
+        self.download
+            .as_ref()
+            .and_then(|download| download.carrier.as_ref())
+            .map_or(self.version, |carrier| carrier.version)
+    }
+
+    async fn dial(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        separate_download: bool,
+    ) -> io::Result<Arc<Carrier>> {
         let header_limit = 8192 + MAX_PADDING_BYTES as usize;
+        let alternate = self.download.as_ref().filter(|_| separate_download);
+        let version = alternate.map_or(self.version, |_| self.download_version());
+        let alternate_security = alternate.and_then(|download| download.carrier.as_ref());
+        let security = alternate_security.map_or(&self.security, |carrier| &carrier.security);
+        if let Some(browser) = super::browser::Bridge::current()
+            && !matches!(security, Security::Reality(_))
+        {
+            dialer.native_socket_resolver()?;
+            if self.mode != XhttpMode::PacketUp {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "XHTTP Browser Dialer supports packet-up",
+                ));
+            }
+            return Ok(Carrier::browser(browser));
+        }
         tokio::time::timeout(
             Duration::from_secs(self.config.limits.setup_timeout_secs),
             async {
-                if self.version == XhttpVersion::H3 {
-                    Carrier::quic(dialer.open_quic().await?, header_limit).await
-                } else {
-                    let mut stream = dialer.open_stream().await?;
-                    for config in &self.masks {
-                        stream = Box::new(crate::sudoku_mask::SudokuStream::new(
-                            stream,
-                            config.clone(),
-                            crate::sudoku_mask::Role::Client,
-                        ));
-                    }
-                    let stream = self
-                        .security
-                        .wrap(stream, &self.endpoint, self.version)
-                        .await?;
-                    Carrier::tcp_with_windows(
-                        stream,
-                        self.version,
-                        header_limit,
-                        self.config.limits.h2_client_windows(),
-                    )
-                    .await
+                if version == XhttpVersion::H3 {
+                    return Carrier::quic(self.open_quic(dialer, alternate).await?, header_limit)
+                        .await;
                 }
+                let stream = self.open_tcp(dialer, alternate, version).await?;
+                let xmux = if separate_download {
+                    self.config
+                        .download_settings
+                        .as_ref()
+                        .and_then(|settings| settings.xmux.as_ref())
+                } else {
+                    self.config.xmux.as_ref()
+                };
+                let keep_alive = XhttpXmux::keep_alive(xmux, 45);
+                Carrier::tcp_with_keep_alive(
+                    stream,
+                    version,
+                    header_limit,
+                    self.config.limits.h2_client_windows(),
+                    keep_alive,
+                )
+                .await
             },
         )
         .await?
     }
 
+    async fn open_quic(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        download: Option<&Download>,
+    ) -> io::Result<crate::tcp::carrier_dialer::QuicCarrier> {
+        let Some(download) = download else {
+            return dialer.open_quic().await;
+        };
+        if let Some(socket) = download
+            .carrier
+            .as_ref()
+            .and_then(|carrier| carrier.socket.as_ref())
+        {
+            let resolver = dialer.native_socket_resolver()?;
+            return socket
+                .get()
+                .await?
+                .connect_quic(resolver, &download.address.clone().into())
+                .await;
+        }
+        dialer.open_quic_to(&download.address).await
+    }
+
+    async fn open_tcp(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        download: Option<&Download>,
+        version: XhttpVersion,
+    ) -> io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+        let endpoint = download.map_or(&self.endpoint, |download| &download.address);
+        let alternate = download.and_then(|download| download.carrier.as_ref());
+        let mut stream = match alternate.and_then(|carrier| carrier.socket.as_ref()) {
+            Some(socket) => {
+                let resolver = dialer.native_socket_resolver()?;
+                socket
+                    .get()
+                    .await?
+                    .connect(resolver, &endpoint.clone().into())
+                    .await?
+            }
+            None if download.is_some() => dialer.open_stream_to(endpoint).await?,
+            None => dialer.open_stream().await?,
+        };
+        let masks = alternate.map_or(&self.masks, |carrier| &carrier.masks);
+        for config in masks {
+            stream = Box::new(crate::sudoku_mask::SudokuStream::new(
+                stream,
+                config.clone(),
+                crate::sudoku_mask::Role::Client,
+            ));
+        }
+        let security = alternate.map_or(&self.security, |carrier| &carrier.security);
+        security.wrap(stream, endpoint, version).await
+    }
+
+    #[cfg(test)]
     async fn lease(
         &self,
         dialer: &Arc<dyn CarrierDialer>,
         receive_admission: bool,
     ) -> io::Result<Lease> {
+        self.lease_leg(
+            dialer,
+            receive_admission,
+            false,
+            LogicalClient::Initial(None),
+        )
+        .await
+    }
+
+    fn xmux(&self, separate_download: bool) -> &xmux::Pool<RouteKey> {
+        if separate_download {
+            &self.download.as_ref().unwrap().xmux
+        } else {
+            &self.xmux
+        }
+    }
+
+    async fn lease_leg(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        receive_admission: bool,
+        separate_download: bool,
+        logical: LogicalClient<'_>,
+    ) -> io::Result<Lease> {
         let (slot, permit) = {
             let mut slots = self.slots.lock();
             let idle = Duration::from_secs(self.config.pool.idle_timeout_secs);
             slots.retain(|slot| slot.retain(idle));
-            for slot in slots.iter().filter(|slot| slot.key == *dialer.route_key()) {
-                let Some(carrier) = slot.carrier.get() else {
-                    continue;
-                };
-                if slot.active() >= carrier.capacity(self.config.limits.request_limit()) {
-                    continue;
+            let cap = self.config.pool.max_connections;
+            let logical = match logical {
+                LogicalClient::Initial(marker) => {
+                    let may_grow = cap.is_none_or(|cap| {
+                        slots.len() < cap || slots.iter().any(|slot| slot.active() == 0)
+                    });
+                    self.xmux(separate_download)
+                        .select(dialer.route_key(), marker, may_grow)
                 }
-                let Ok(Some(reservation)) = carrier.try_reserve() else {
-                    continue;
-                };
-                let download_permit = if receive_admission {
-                    let Ok(permit) = carrier.admit_download() else {
-                        continue;
-                    };
-                    permit
-                } else {
-                    None
-                };
-                return Ok(Lease {
-                    carrier: carrier.clone(),
-                    reservation: Some(reservation),
-                    download_permit,
-                    slot_permit: Arc::new(SlotPermit {
-                        _permit: slot
-                            .requests
-                            .clone()
-                            .try_acquire_owned()
-                            .map_err(|_| crate::resources::exhausted())?,
-                        slot: Some(slot.clone()),
-                    }),
-                });
-            }
-            if slots.len() >= self.config.pool.max_connections
-                && let Some(oldest) = slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, slot)| slot.active() == 0)
-                    .min_by_key(|(_, slot)| *slot.last_used.lock())
-                    .map(|(index, _)| index)
+                LogicalClient::Selected(client) => client.clone(),
+            };
+            if let Some(lease) = slots
+                .iter()
+                .filter(|slot| Arc::ptr_eq(&slot.logical, &logical))
+                .find_map(|slot| {
+                    slot.try_lease(self.config.limits.request_limit(), receive_admission)
+                })
             {
-                slots.remove(oldest);
+                return Ok(lease);
             }
-            if slots.len() >= self.config.pool.max_connections {
-                return Err(crate::resources::exhausted());
-            }
+            Self::make_room(&mut slots, cap)?;
             let limit = self.config.limits.max_requests_per_connection;
             let slot = Arc::new(Slot {
-                key: dialer.route_key().clone(),
+                logical,
                 _dialer: dialer.clone(),
                 carrier: OnceCell::new(),
                 requests: Arc::new(Semaphore::new(limit)),
@@ -314,7 +510,7 @@ impl Client {
             (slot, permit)
         };
         let initialized = async {
-            let carrier = self.dial(&slot._dialer).await?;
+            let carrier = self.dial(&slot._dialer, separate_download).await?;
             if carrier.capacity(self.config.limits.request_limit()) == 0 {
                 return Err(crate::resources::exhausted());
             }
@@ -329,6 +525,7 @@ impl Client {
             // Publish only after the initializer owns its stream credit.
             assert!(slot.carrier.set(carrier.clone()).is_ok());
             Ok(Lease {
+                logical: slot.logical.clone(),
                 carrier,
                 reservation: Some(reservation),
                 download_permit,
@@ -342,6 +539,21 @@ impl Client {
         initialized
     }
 
+    fn make_room(slots: &mut Vec<Arc<Slot>>, cap: Option<usize>) -> io::Result<()> {
+        if cap.is_none_or(|cap| slots.len() < cap) {
+            return Ok(());
+        }
+        let oldest = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.active() == 0)
+            .min_by_key(|(_, slot)| *slot.last_used.lock())
+            .map(|(index, _)| index)
+            .ok_or_else(crate::resources::exhausted)?;
+        slots.remove(oldest);
+        Ok(())
+    }
+
     fn route_gate(&self, key: &RouteKey) -> Arc<tokio::sync::Mutex<()>> {
         let mut gates = self.allocation.lock();
         gates.retain(|_, gate| gate.strong_count() != 0);
@@ -351,6 +563,104 @@ impl Client {
             .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
         *entry = Arc::downgrade(&gate);
         gate
+    }
+
+    async fn allocate_lanes(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        marker: &Arc<()>,
+    ) -> io::Result<(Lease, Option<Lease>)> {
+        let split = self.mode != XhttpMode::StreamOne;
+        let receive_h1 = self.download_version() == XhttpVersion::H1;
+        let send_h1 = split && self.version == XhttpVersion::H1;
+        let count = u32::from(receive_h1) + u32::from(send_h1);
+        let upload_logical = (send_h1 && self.mode == XhttpMode::PacketUp)
+            .then(|| self.xmux.select(dialer.route_key(), Some(marker), true));
+        let (mut permits, cached_upload) = self.h1.reserve(
+            count,
+            upload_logical
+                .as_ref()
+                .map(|client| (dialer.route_key(), client)),
+        )?;
+        let first_permit = receive_h1.then(|| permits.split(1).unwrap());
+        let second_permit = (send_h1 && cached_upload.is_none()).then(|| permits.split(1).unwrap());
+        let _allocation = if count < 1 + u32::from(split) {
+            Some(self.route_gate(dialer.route_key()).lock_owned().await)
+        } else {
+            None
+        };
+        let receive = self.initial_lease(
+            dialer,
+            self.download.is_some(),
+            self.config.pool.h2_receive_admission,
+            first_permit.map(|permit| (permit, None)),
+            marker,
+        );
+        let send = async {
+            if cached_upload.is_some() || !split {
+                return Ok(cached_upload);
+            }
+            let h1 = second_permit.map(|permit| (permit, upload_logical));
+            self.initial_lease(dialer, false, false, h1, marker)
+                .await
+                .map(Some)
+        };
+        let (download, mut upload) = if count == 2 {
+            tokio::try_join!(receive, send)?
+        } else {
+            (receive.await?, send.await?)
+        };
+        if self.mode == XhttpMode::PacketUp {
+            // Unsent QUIC stream IDs become visible when later requests open higher IDs.
+            // Release the admission probe until an uplink request actually has data to send.
+            upload.as_mut().unwrap().reservation.take();
+        }
+        Ok((download, upload))
+    }
+
+    async fn initial_lease(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        separate_download: bool,
+        receive_admission: bool,
+        h1: Option<(OwnedSemaphorePermit, Option<Arc<xmux::Reuse>>)>,
+        marker: &Arc<()>,
+    ) -> io::Result<Lease> {
+        if let Some((permit, logical)) = h1 {
+            let logical = logical.unwrap_or_else(|| {
+                self.xmux(separate_download)
+                    .select(dialer.route_key(), Some(marker), true)
+            });
+            return self
+                .h1_lease(dialer, separate_download, permit, logical)
+                .await;
+        }
+        self.lease_leg(
+            dialer,
+            receive_admission,
+            separate_download,
+            LogicalClient::Initial(Some(marker)),
+        )
+        .await
+    }
+
+    async fn h1_lease(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        separate_download: bool,
+        permit: OwnedSemaphorePermit,
+        logical: Arc<xmux::Reuse>,
+    ) -> io::Result<Lease> {
+        Ok(Lease {
+            logical,
+            carrier: self.dial(dialer, separate_download).await?,
+            reservation: None,
+            download_permit: None,
+            slot_permit: Arc::new(SlotPermit {
+                _permit: permit,
+                slot: None,
+            }),
+        })
     }
 
     pub async fn open(self: &Arc<Self>, dialer: Arc<dyn CarrierDialer>) -> io::Result<Stream> {
@@ -364,68 +674,17 @@ impl Client {
             .pending
             .acquire(1)
             .ok_or_else(crate::resources::exhausted)?;
+        let session = Session {
+            id: if self.mode == XhttpMode::StreamOne {
+                String::new()
+            } else {
+                self.config.session_ids.generate()?
+            },
+            marker: Arc::new(()),
+        };
         let lanes = tokio::time::timeout(
             Duration::from_secs(self.config.limits.setup_timeout_secs),
-            async {
-                // Serialize same-route batches without blocking healthy routes on another route's dial.
-                let gate = if self.version != XhttpVersion::H1 {
-                    Some(self.route_gate(dialer.route_key()))
-                } else {
-                    None
-                };
-                let _allocation = match gate {
-                    Some(gate) => Some(gate.lock_owned().await),
-                    None => None,
-                };
-                let count = if self.mode == XhttpMode::StreamOne {
-                    1
-                } else {
-                    2
-                };
-                let mut lanes = if self.version == XhttpVersion::H1 {
-                    let mut permit = self
-                        .h1_slots
-                        .clone()
-                        .try_acquire_many_owned(count)
-                        .map_err(|_| crate::resources::exhausted())?;
-                    futures::future::try_join_all((0..count).map(|_| {
-                        let permit = Arc::new(SlotPermit {
-                            _permit: permit.split(1).unwrap(),
-                            slot: None,
-                        });
-                        let dialer = &dialer;
-                        async move {
-                            Ok::<_, io::Error>(Lease {
-                                carrier: self.dial(dialer).await?,
-                                reservation: None,
-                                download_permit: None,
-                                slot_permit: permit,
-                            })
-                        }
-                    }))
-                    .await?
-                } else {
-                    let mut lanes = Vec::new();
-                    for index in 0..count {
-                        lanes.push(
-                            self.lease(
-                                &dialer,
-                                index == 0 && self.config.pool.h2_receive_admission,
-                            )
-                            .await?,
-                        );
-                    }
-                    lanes
-                };
-                let download = lanes.remove(0);
-                let mut upload = lanes.pop();
-                if self.mode == XhttpMode::PacketUp {
-                    // Unsent QUIC stream IDs become visible when later requests open higher IDs.
-                    // Release the admission probe until a POST actually has data to send.
-                    upload.as_mut().unwrap().reservation.take();
-                }
-                Ok::<_, io::Error>((download, upload))
-            },
+            self.allocate_lanes(&dialer, &session.marker),
         )
         .await??;
         drop(pending);
@@ -444,8 +703,11 @@ impl Client {
                 .run_session(
                     lanes,
                     dialer,
-                    upload_reader,
-                    &mut download_writer,
+                    session,
+                    SessionPipes {
+                        upload: upload_reader,
+                        download: &mut download_writer,
+                    },
                     memory,
                     download_activity,
                 )
@@ -467,18 +729,17 @@ impl Client {
         self: &Arc<Self>,
         lanes: (Lease, Option<Lease>),
         dialer: Arc<dyn CarrierDialer>,
-        upload_reader: Reader,
-        download_writer: &mut super::stream::Writer,
+        session: Session,
+        SessionPipes {
+            upload: upload_reader,
+            download: download_writer,
+        }: SessionPipes<'_>,
         memory: Memory,
         download_activity: Arc<Activity>,
     ) -> io::Result<()> {
         let (mut download, upload) = lanes;
+        download.logical.used_request();
         let local = Tasks::new();
-        let session = if self.mode == XhttpMode::StreamOne {
-            String::new()
-        } else {
-            crate::uuid_util::generate_uuid()
-        };
         let (errors, mut error_receiver) = tokio::sync::mpsc::channel(1);
         let upload_finished = tokio_util::sync::CancellationToken::new();
         let finished = upload_finished.clone();
@@ -515,7 +776,7 @@ impl Client {
                 .await
         };
         tokio::pin!(linger);
-        let request = self.request(&session, None, self.mode == XhttpMode::StreamOne, body)?;
+        let request = self.request(&session.id, None, self.mode == XhttpMode::StreamOne, body)?;
         let response = tokio::select! {
             Some(error) = error_receiver.recv() => return Err(error),
             _ = local.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
@@ -552,7 +813,7 @@ impl Client {
         lane: Lease,
         dialer: Arc<dyn CarrierDialer>,
         reader: Reader,
-        session: &str,
+        session: &Session,
         memory: Memory,
     ) -> io::Result<()> {
         let tasks = Tasks::new();
@@ -561,8 +822,9 @@ impl Client {
                 .packets(lane, dialer, reader, session, memory, &tasks)
                 .await;
         }
-        let request = self.request(session, None, true, Body::stream(reader))?;
+        let request = self.request(&session.id, None, true, Body::stream(reader))?;
         let mut upload = lane;
+        upload.logical.used_request();
         let response = upload.request(self, request, memory, &tasks, false).await?;
         if response.status() != StatusCode::OK {
             return Err(io::Error::other(format!(
@@ -591,21 +853,79 @@ impl Client {
         upload: bool,
         body: Body,
     ) -> io::Result<Request<Body>> {
+        let download = self.download.as_ref().filter(|_| !upload);
+        let target = match download {
+            Some(download) => {
+                let settings = self
+                    .config
+                    .download_settings
+                    .as_ref()
+                    .expect("configured XHTTP download");
+                let (padding, padding_bytes) = settings.padding(&self.config);
+                RequestTarget {
+                    path: &download.path,
+                    authority: &download.authority,
+                    headers: &download.headers,
+                    metadata: settings.metadata(&self.config),
+                    padding,
+                    padding_bytes,
+                }
+            }
+            None => RequestTarget {
+                path: &self.path,
+                authority: &self.authority,
+                headers: &self.config.headers,
+                metadata: self.config.metadata(),
+                padding: &self.config.padding,
+                padding_bytes: &self.config.x_padding_bytes,
+            },
+        };
+        let carrier = download.and_then(|download| download.carrier.as_ref());
+        let version = carrier.map_or(self.version, |carrier| carrier.version);
+        let security = carrier.map_or(&self.security, |carrier| &carrier.security);
         let mut request = wire::request(
             &self.config,
-            &self.path,
-            &self.authority,
-            self.version == XhttpVersion::H3 || !matches!(self.security, Security::Plain),
+            target,
+            version == XhttpVersion::H3 || !matches!(security, Security::Plain),
             session,
             sequence,
             upload,
         )?
         .map(|_| body);
-        if self.version == XhttpVersion::H1 && sequence.is_none() {
+        if version == XhttpVersion::H1 && sequence.is_none() {
             request
                 .headers_mut()
                 .insert("connection", http::HeaderValue::from_static("close"));
         }
+        Ok(request)
+    }
+
+    fn packet_request(
+        &self,
+        session: &str,
+        sequence: u64,
+        chunks: Vec<super::stream::Allocation>,
+        size: usize,
+    ) -> io::Result<Request<Body>> {
+        let uplink = &self.config.uplink;
+        if !uplink.uplink_data_placement.includes_body() {
+            let mut request = self.request(session, Some(sequence), true, Body::Empty)?;
+            let mut data = Vec::with_capacity(size);
+            for chunk in chunks {
+                data.extend_from_slice(&chunk.into_bytes());
+            }
+            wire::uplink::write(uplink, request.headers_mut(), &data)?;
+            return Ok(request);
+        }
+        let mut request = self.request(
+            session,
+            Some(sequence),
+            true,
+            Body::Chunks(chunks.into_iter().map(|chunk| chunk.into_bytes()).collect()),
+        )?;
+        request
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, size.into());
         Ok(request)
     }
 
@@ -614,15 +934,19 @@ impl Client {
         lane: Lease,
         dialer: Arc<dyn CarrierDialer>,
         mut reader: Reader,
-        session: &str,
+        session: &Session,
         memory: Memory,
         tasks: &Tasks,
     ) -> io::Result<()> {
-        let max_packet_bytes = wire::sample(
+        let mut max_packet_bytes = wire::sample(
             self.config
                 .sc_max_each_post_bytes
                 .bounds((1_000_000, 1_000_000), false)?,
         ) as usize;
+        if !self.config.uplink.uplink_data_placement.includes_body() {
+            // Leave room in the default 8 KiB header budget for metadata and base64 expansion.
+            max_packet_bytes = max_packet_bytes.min(4096);
+        }
         // With a shared byte cap, staging can consume space needed by a download before its ACK.
         let h1_lookahead =
             self.version == XhttpVersion::H1 && self.config.limits.session_byte_limit().is_none();
@@ -635,192 +959,59 @@ impl Client {
                 .session_request_limit()
                 .map_or(usize::MAX, |limit| limit - 1)
         };
-        let mut window = PacketWindow::default();
+        let mut logical = lane.logical.clone();
+        let mut queue = PacketQueue::new(lane, h1_lookahead);
         let unacknowledged = Arc::new(Budget::new(self.config.limits.session_byte_limit()));
-        let mut inflight = futures::stream::FuturesUnordered::new();
-        let mut idle_lane = Some(lane);
-        let mut pending = std::collections::VecDeque::new();
         let mut sequence = 0u64;
-        let mut next_post_at = tokio::time::Instant::now();
+        let pipeline = self.config.packet_pipeline_depth as u64;
         loop {
-            while !h1_lookahead
-                && (inflight.len() >= concurrency
-                    || sequence - window.next >= self.config.packet_pipeline_depth as u64)
-            {
-                idle_lane.get_or_insert(window.acknowledge(inflight.next().await.unwrap()?));
-            }
-            let event = if let Some(event) = pending.pop_front() {
-                Some(event)
-            } else {
-                tokio::select! {
-                    event = reader.receiver.recv() => event,
-                    done = inflight.next(), if !inflight.is_empty() => {
-                        idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                        continue;
-                    }
-                }
-            };
-            let Some(event) = event else {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            };
+            let event = queue
+                .event(&mut reader, sequence, concurrency, pipeline)
+                .await?;
             match event {
                 Event::Allocated(data) => {
-                    let mut chunks = Vec::new();
-                    let mut size = 0;
-                    let mut event = Some(Event::Allocated(data));
-                    while let Some(item) = event {
-                        match item {
-                            Event::Allocated(mut data) => {
-                                let len = data.len().min(max_packet_bytes - size);
-                                data.split_to(len).retain(&mut chunks);
-                                size += len;
-                                if data.len() != 0 {
-                                    pending.push_front(Event::Allocated(data));
-                                    break;
-                                }
-                            }
-                            Event::Flush(ack) => {
-                                let _ = ack.send(());
-                            }
-                            barrier => {
-                                pending.push_front(barrier);
-                                break;
-                            }
-                        }
-                        if size == max_packet_bytes {
-                            break;
-                        }
-                        event = match reader.receiver.try_recv() {
-                            Ok(event) => Some(event),
-                            Err(_)
-                                if tokio::time::Instant::now() < next_post_at
-                                    || (h1_lookahead && !inflight.is_empty()) =>
-                            {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        done = inflight.next(), if !inflight.is_empty() => {
-                                            idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                                            if tokio::time::Instant::now() >= next_post_at {
-                                                break None;
-                                            }
-                                        }
-                                        _ = tokio::time::sleep_until(next_post_at),
-                                            if !h1_lookahead || inflight.is_empty() => break None,
-                                        event = reader.receiver.recv() => break event,
-                                    }
-                                }
-                            }
-                            Err(_) => None,
-                        };
-                    }
-                    // H1 stages one bounded successor while its existing lane awaits the ACK.
+                    let (chunks, size) = queue.stage(&mut reader, data, max_packet_bytes).await?;
                     if self.version == XhttpVersion::H1 {
-                        while let Some(result) = inflight.next().await {
-                            idle_lane.get_or_insert(window.acknowledge(result?));
-                        }
+                        queue.drain().await?;
                     }
-                    loop {
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(next_post_at) => break,
-                            done = inflight.next(), if !inflight.is_empty() => {
-                                idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                            }
-                        }
-                    }
-                    let request_permit = loop {
-                        let released = self.requests.released();
-                        tokio::pin!(released);
-                        released.as_mut().enable();
-                        if let Some(permit) = self.requests.acquire(1) {
-                            break permit;
-                        }
-                        tokio::select! {
-                            _ = released => {},
-                            done = inflight.next(), if !inflight.is_empty() => {
-                                idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                            }
-                        }
-                    };
-                    // Logical credits bound peer-side backlog without retaining sent allocations.
-                    let byte_permit = loop {
-                        if let Some(permit) = unacknowledged.acquire(size) {
-                            break permit;
-                        }
-                        idle_lane
-                            .get_or_insert(window.acknowledge(inflight.next().await.unwrap()?));
-                    };
-                    let mut lane = if let Some(lane) = idle_lane.take() {
-                        lane
-                    } else {
-                        tokio::select! {
-                            result = self.packet_lane(&dialer) => match result {
-                                Ok(lane) => lane,
-                                Err(_) => window.acknowledge(inflight.next().await.unwrap()?),
-                            },
-                            done = inflight.next(), if !inflight.is_empty() => window.acknowledge(done.unwrap()?),
-                        }
-                    };
-                    let mut request = self.request(
-                        session,
-                        Some(sequence),
-                        true,
-                        Body::Chunks(chunks.into_iter().map(|chunk| chunk.into_bytes()).collect()),
-                    )?;
-                    request
-                        .headers_mut()
-                        .insert(http::header::CONTENT_LENGTH, size.into());
-                    let (written, mut uploaded) = UploadSignal::channel();
+                    queue.pace().await?;
+                    let request_permit = queue.request_credit(&self.requests).await?;
+                    // Logical credits bound peer backlog without retaining sent allocations.
+                    let byte_permit = queue.byte_credit(&unacknowledged, size).await?;
+                    logical = self.xmux.packet_client(dialer.route_key(), &logical);
+                    let upload = queue.take_lane(self.packet_lane(&dialer, &logical)).await?;
+                    let mut request = self.packet_request(&session.id, sequence, chunks, size)?;
+                    let (written, uploaded) = UploadSignal::channel();
                     request.extensions_mut().insert(written);
-                    next_post_at = tokio::time::Instant::now()
-                        + Duration::from_millis(wire::sample(
-                            self.config
-                                .sc_min_posts_interval_ms
-                                .bounds((30, 30), false)?,
-                        ) as u64);
+                    let interval = Duration::from_millis(wire::sample(
+                        self.config
+                            .sc_min_posts_interval_ms
+                            .bounds((30, 30), false)?,
+                    ) as u64);
                     let memory = memory.clone();
                     let dialer = dialer.clone();
-                    inflight.push(async move {
-                        let _request_permit = request_permit;
-                        let _byte_permit = byte_permit;
-                        if self.version == XhttpVersion::H1 && lane.carrier.closed() {
-                            lane.carrier = self.dial(&dialer).await?;
-                        }
-                        if self.version != XhttpVersion::H1
-                            && (lane.reservation.is_none() || lane.carrier.closed())
-                        {
-                            if let Ok(Some(reservation)) = lane.carrier.try_reserve() {
-                                lane.reservation = Some(reservation);
-                            } else {
-                                let gate = self.route_gate(dialer.route_key());
-                                let _allocation = gate.lock().await;
-                                if lane.carrier.closed() {
-                                    drop(lane);
-                                    lane = self.lease(&dialer, false).await?;
-                                } else if let Ok(replacement) = self.lease(&dialer, false).await {
-                                    // No request has been sent; another session may own this carrier's credit.
-                                    lane = replacement;
-                                }
-                            }
-                        }
-                        let response = lane.request(self, request, memory, tasks, true).await?;
-                        let mut body = response.into_body();
-                        if body.read(&mut [0; 1]).await? != 0 {
-                            return Err(io::Error::other("nonempty XHTTP packet acknowledgement"));
-                        }
-                        Ok::<_, io::Error>((lane, sequence))
-                    });
-                    loop {
-                        tokio::select! {
-                            result = &mut uploaded => {
-                                result.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-                                break;
+                    let packet_client = logical.clone();
+                    queue
+                        .send(
+                            async move {
+                                let _request_permit = request_permit;
+                                let _byte_permit = byte_permit;
+                                let lane = self
+                                    .send_packet(
+                                        upload,
+                                        &dialer,
+                                        &packet_client,
+                                        request,
+                                        memory,
+                                        tasks,
+                                    )
+                                    .await?;
+                                Ok((lane, sequence))
                             },
-                            done = inflight.next(), if !inflight.is_empty() => {
-                                idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                            }
-                        }
-                    }
+                            interval,
+                            uploaded,
+                        )
+                        .await?;
                     sequence = sequence
                         .checked_add(1)
                         .ok_or_else(|| io::Error::other("XHTTP sequence exhausted"))?;
@@ -829,15 +1020,13 @@ impl Client {
                     let _ = ack.send(());
                 }
                 Event::Drain(ack) => {
-                    while let Some(result) = inflight.next().await {
-                        idle_lane.get_or_insert(window.acknowledge(result?));
-                    }
+                    queue.drain().await?;
+                    self.return_h1_upload(&mut queue, &dialer);
                     let _ = ack.send(());
                 }
                 Event::Finish => {
-                    while let Some(result) = inflight.next().await {
-                        result?;
-                    }
+                    queue.drain().await?;
+                    self.return_h1_upload(&mut queue, &dialer);
                     return Ok(());
                 }
                 Event::Error(error) => return Err(error),
@@ -846,16 +1035,136 @@ impl Client {
         }
     }
 
-    async fn packet_lane(&self, dialer: &Arc<dyn CarrierDialer>) -> io::Result<Lease> {
+    fn return_h1_upload(
+        &self,
+        queue: &mut PacketQueue<impl Future<Output = io::Result<(Lease, u64)>>>,
+        dialer: &Arc<dyn CarrierDialer>,
+    ) {
+        if self.version == XhttpVersion::H1
+            && let Some(lane) = queue.take_idle()
+        {
+            self.h1.put(dialer.clone(), lane);
+        }
+    }
+
+    async fn send_packet(
+        &self,
+        lane: Lease,
+        dialer: &Arc<dyn CarrierDialer>,
+        logical: &Arc<xmux::Reuse>,
+        request: Request<Body>,
+        memory: Memory,
+        tasks: &Tasks,
+    ) -> io::Result<Lease> {
+        let mut lane = self.packet_send_lane(lane, dialer, logical).await?;
+        let response = lane.request(self, request, memory, tasks, true).await?;
+        if response.into_body().read(&mut [0; 1]).await? != 0 {
+            return Err(io::Error::other("nonempty XHTTP packet acknowledgement"));
+        }
+        Ok(lane)
+    }
+
+    async fn packet_send_lane(
+        &self,
+        mut lane: Lease,
+        dialer: &Arc<dyn CarrierDialer>,
+        logical: &Arc<xmux::Reuse>,
+    ) -> io::Result<Lease> {
+        let rotate = !Arc::ptr_eq(&lane.logical, logical);
+        if self.version == XhttpVersion::H1 {
+            if rotate {
+                lane.logical = logical.clone();
+                if let Some(cached) = self.h1.take(dialer.route_key(), logical) {
+                    return Ok(cached);
+                }
+            }
+            if rotate || lane.carrier.closed() {
+                drop(lane.carrier);
+                lane.carrier = self.dial(dialer, false).await?;
+            }
+            return Ok(lane);
+        }
+        if rotate {
+            drop(lane);
+            lane = self.packet_lane(dialer, logical).await?;
+        }
+        if lane.reservation.is_some() && !lane.carrier.closed() {
+            return Ok(lane);
+        }
+        if let Ok(Some(reservation)) = lane.carrier.try_reserve() {
+            lane.reservation = Some(reservation);
+            return Ok(lane);
+        }
         let gate = self.route_gate(dialer.route_key());
         let _allocation = gate.lock().await;
-        self.lease(dialer, false).await
+        if lane.carrier.closed() {
+            drop(lane);
+            return self
+                .lease_leg(dialer, false, false, LogicalClient::Selected(logical))
+                .await;
+        }
+        // Another session may own this carrier's credit. The request is still unsent.
+        Ok(self
+            .lease_leg(dialer, false, false, LogicalClient::Selected(logical))
+            .await
+            .unwrap_or(lane))
+    }
+
+    async fn packet_lane(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        logical: &Arc<xmux::Reuse>,
+    ) -> io::Result<Lease> {
+        if self.version == XhttpVersion::H1 {
+            let (permit, cached) = self.h1.reserve(1, Some((dialer.route_key(), logical)))?;
+            if let Some(cached) = cached {
+                return Ok(cached);
+            }
+            return self.h1_lease(dialer, false, permit, logical.clone()).await;
+        }
+        let gate = self.route_gate(dialer.route_key());
+        let _allocation = gate.lock().await;
+        self.lease_leg(dialer, false, false, LogicalClient::Selected(logical))
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_can_override_padding_and_session_placement() {
+        let config = crate::config::test_support::from_json(serde_json::json!({
+            "path":"/x", "mode":"packet-up", "protocol":{"type":"socks"},
+            "download_settings": {
+                "address":"127.0.0.1:9001", "sessionIDPlacement":"header", "sessionIDKey":"down-session",
+                "seqPlacement":"query", "xPaddingBytes":128,
+                "padding":{"xPaddingObfsMode":true,"xPaddingPlacement":"cookie","xPaddingKey":"down-pad"}
+            }
+        })).unwrap();
+        let client = Client::new(
+            config,
+            NetLocation::from_str("127.0.0.1:9000", None).unwrap(),
+            "localhost".into(),
+            XhttpVersion::H1,
+            XhttpMode::PacketUp,
+            Security::Plain,
+        )
+        .unwrap();
+        let receive = client.request("session", None, false, Body::Empty).unwrap();
+        assert_eq!(receive.uri().path(), "/x");
+        assert_eq!(receive.headers()["down-session"], "session");
+        assert_eq!(
+            receive.headers()["cookie"],
+            format!("down-pad={}", "X".repeat(128))
+        );
+        let send = client
+            .request("session", Some(1), true, Body::Empty)
+            .unwrap();
+        assert_eq!(send.uri().path(), "/x/session/1");
+        assert!(send.headers().contains_key("referer"));
+    }
     use rustls::NamedGroup;
     use serde_json::json;
 
@@ -957,6 +1266,71 @@ mod tests {
                 .pop_front()
                 .expect("unexpected additional dial"))
         }
+    }
+
+    #[tokio::test]
+    async fn one_xmux_client_can_use_multiple_saturated_quic_carriers() {
+        let peers = Tasks::new();
+        let mut outgoing = std::collections::VecDeque::new();
+        let mut endpoints = Vec::new();
+        for _ in 0..3 {
+            let (client, server, endpoint) = super::super::lifecycle_tests::quic_pair(1).await;
+            outgoing.push_back(client);
+            endpoints.push(endpoint);
+            peers.spawn(async move {
+                let mut driver: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
+                    .build(h3_quinn::Connection::new(server))
+                    .await
+                    .unwrap();
+                while let Ok(Some(_)) = driver.accept().await {}
+            });
+        }
+        let config = crate::config::test_support::from_json(json!({
+            "xmux": {"maxConnections": 1, "cMaxReuseTimes": 1},
+            "protocol": {"type": "socks"}
+        }))
+        .unwrap();
+        let client = Client::new(
+            config,
+            NetLocation::from_str("localhost:443", None).unwrap(),
+            "localhost".into(),
+            XhttpVersion::H3,
+            XhttpMode::PacketUp,
+            Security::Plain,
+        )
+        .unwrap();
+        let route: Arc<dyn CarrierDialer> = Arc::new(QuicDialer {
+            carriers: parking_lot::Mutex::new(outgoing),
+            key: RouteKey(vec![1]),
+            opens: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let marker = Arc::new(());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let receive = client
+                .lease_leg(&route, false, false, LogicalClient::Initial(Some(&marker)))
+                .await
+                .unwrap();
+            let send = client
+                .lease_leg(&route, false, false, LogicalClient::Initial(Some(&marker)))
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&receive.logical, &send.logical));
+            assert!(!Arc::ptr_eq(&receive.carrier, &send.carrier));
+            let replacement = client
+                .lease_leg(
+                    &route,
+                    false,
+                    false,
+                    LogicalClient::Initial(Some(&Arc::new(()))),
+                )
+                .await
+                .unwrap();
+            assert!(!Arc::ptr_eq(&receive.logical, &replacement.logical));
+            assert!(!receive.carrier.closed());
+            assert!(!send.carrier.closed());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1081,8 +1455,12 @@ mod tests {
             let memory = Memory::new(client.memory.clone(), Some(65536));
             let (mut writer, reader) = pipe(memory.clone());
             let tasks = Tasks::new();
+            let session = Session {
+                id: "session".into(),
+                marker: Arc::new(()),
+            };
             let (result, ()) = tokio::join!(
-                client.packets(upload, route, reader, "session", memory, &tasks),
+                client.packets(upload, route, reader, &session, memory, &tasks),
                 async {
                     writer.write_all(b"a").await.unwrap();
                     assert_eq!(

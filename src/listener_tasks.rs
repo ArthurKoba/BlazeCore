@@ -50,6 +50,16 @@ impl QuicListener {
         count: usize,
         memory_bytes: usize,
     ) -> std::io::Result<Vec<Self>> {
+        Self::bind_all_with_endpoint_config(address, config, count, memory_bytes, |_| {})
+    }
+
+    pub fn bind_all_with_endpoint_config(
+        address: std::net::SocketAddr,
+        config: quinn::ServerConfig,
+        count: usize,
+        memory_bytes: usize,
+        configure_endpoint: impl Fn(&mut quinn::EndpointConfig),
+    ) -> std::io::Result<Vec<Self>> {
         let reuse_port = cfg!(all(
             unix,
             not(any(target_os = "solaris", target_os = "illumos"))
@@ -64,7 +74,10 @@ impl QuicListener {
                     reuse_port,
                     Some(crate::resources::limits().quic_socket_buffer),
                 )?;
+                let mut endpoint_config = quinn::EndpointConfig::default();
+                configure_endpoint(&mut endpoint_config);
                 let (endpoint, released) = crate::quic_endpoint::QuicEndpoint::listen(
+                    endpoint_config,
                     config.clone(),
                     socket.into(),
                     memory_bytes,

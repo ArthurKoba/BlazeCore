@@ -5,9 +5,12 @@ use std::sync::Arc;
 use log::{debug, error};
 use tokio::task::JoinHandle;
 
+use crate::client_proxy_selector::ClientProxySelector;
+use crate::config::xhttp::{ResolvedXhttpServerConfig, XhttpQuicParams, XhttpVersion};
 use crate::config::{
     BindLocation, ResolvedServerConfig, ResolvedServerProxyConfig, ServerQuicConfig,
 };
+use crate::listener_tasks::{ListenerTasks, QuicListener};
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::rustls_config_util::try_create_server_config_with_source;
@@ -15,6 +18,7 @@ use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 use crate::tcp::tcp_handler::TcpServerHandler;
 use crate::tcp::tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared};
 use crate::uuid_util::parse_uuid;
+use crate::xhttp::XhttpServer;
 
 async fn start_quic_server(
     bind_address: SocketAddr,
@@ -147,24 +151,7 @@ pub async fn start_quic_servers(
     // A direct entry must always exist
     assert!(!rules.is_empty());
 
-    let bind_addresses = match bind_location {
-        BindLocation::Unspecified {} => {
-            return Err(std::io::Error::other("QUIC listener requires an address"));
-        }
-        // TODO: switch to non-blocking resolve?
-        BindLocation::Address(addresses) => {
-            let mut bind_addresses = Vec::new();
-            for address in addresses.into_vec() {
-                bind_addresses.extend(address.to_socket_addrs()?);
-            }
-            bind_addresses
-        }
-        BindLocation::Path(_) => {
-            return Err(std::io::Error::other(
-                "Cannot listen on path, QUIC does not have unix domain socket support",
-            ));
-        }
-    };
+    let bind_addresses = quic_bind_addresses(bind_location)?;
 
     let ServerQuicConfig {
         certificate_source: _,
@@ -225,70 +212,15 @@ pub async fn start_quic_servers(
 
     match protocol {
         ResolvedServerProxyConfig::Xhttp(config) => {
-            if !matches!(
-                config.http_version,
-                crate::config::xhttp::XhttpVersion::Auto | crate::config::xhttp::XhttpVersion::H3
-            ) {
-                return Err(std::io::Error::other("QUIC XHTTP requires HTTP/3"));
-            }
-            if alpn_protocols != ["h3"] {
-                return Err(std::io::Error::other("QUIC XHTTP ALPN must be h3"));
-            }
-            let max_requests = config.limits.request_limit().min(u32::MAX as usize) as u32;
-            let service = Arc::new(crate::xhttp::XhttpServer::new(
+            return start_xhttp_h3(
                 *config,
+                bind_addresses,
+                num_endpoints,
+                quic_server_config,
+                &alpn_protocols,
                 &client_proxy_selector,
                 &resolver,
-                None,
-            )?);
-            let mut endpoints = Vec::new();
-            for address in bind_addresses {
-                let mut config = quinn::ServerConfig::with_crypto(quic_server_config.clone());
-                let memory_bytes = crate::resources::configure_quic(&mut config, max_requests, 16);
-                let transport = Arc::get_mut(&mut config.transport).unwrap();
-                transport
-                    .max_concurrent_bidi_streams(max_requests.into())
-                    .max_concurrent_uni_streams(16u32.into())
-                    .datagram_receive_buffer_size(None)
-                    .datagram_send_buffer_size(0);
-                endpoints.extend(crate::listener_tasks::QuicListener::bind_all(
-                    address,
-                    config,
-                    num_endpoints,
-                    memory_bytes,
-                )?);
-            }
-            for endpoint in endpoints {
-                let service = service.clone();
-                handles.push(tokio::spawn(async move {
-                    let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
-                    loop {
-                        let incoming = tokio::select! {
-                            incoming = endpoint.accept() => incoming,
-                            _ = tasks.join_next(), if !tasks.is_empty() => continue,
-                        };
-                        let Some(incoming) = incoming else {
-                            break;
-                        };
-                        let Some(permit) =
-                            crate::resources::try_connection(Some(incoming.remote_address().ip()))
-                        else {
-                            incoming.refuse();
-                            continue;
-                        };
-                        let service = service.clone();
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            if let Ok(connecting) = incoming.accept()
-                                && let Ok(connection) = connecting.await
-                                && let Err(error) = service.serve_h3(connection).await
-                            {
-                                log::debug!("XHTTP H3 carrier ended: {error}");
-                            }
-                        });
-                    }
-                }));
-            }
+            );
         }
         ResolvedServerProxyConfig::Hysteria2 {
             password,
@@ -340,45 +272,149 @@ pub async fn start_quic_servers(
             }
         }
         tcp_protocol => {
-            // Shares protocol state across ports without reusing an interface-specific UDP bind IP.
-            let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
-            let mut services = HandlerServices::default();
-            // Construct every handler before spawning listeners so errors cannot detach tasks.
-            for bind_address in &bind_addresses {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    handlers.entry(bind_address.ip())
-                {
-                    entry.insert(
-                        create_tcp_server_handler_shared(
-                            tcp_protocol.clone(),
-                            &client_proxy_selector,
-                            &resolver,
-                            Some(bind_address.ip()),
-                            &mut services,
-                        )?
-                        .into(),
-                    );
-                }
-            }
-            for bind_address in bind_addresses.into_iter() {
-                let tcp_handler = handlers[&bind_address.ip()].clone();
-                let quic_server_config = quic_server_config.clone();
-                let resolver = resolver.clone();
-                let result = start_quic_server(
-                    bind_address,
-                    quic_server_config,
-                    resolver,
-                    tcp_handler,
-                    num_endpoints,
-                )
-                .await;
-
-                collect_started_listeners(&mut handles, result).await?;
-            }
+            return start_generic_quic_listeners(
+                tcp_protocol,
+                bind_addresses,
+                num_endpoints,
+                quic_server_config,
+                &client_proxy_selector,
+                &resolver,
+            )
+            .await;
         }
     }
 
     Ok(handles)
+}
+
+fn quic_bind_addresses(location: BindLocation) -> std::io::Result<Vec<SocketAddr>> {
+    match location {
+        BindLocation::Unspecified {} => {
+            Err(std::io::Error::other("QUIC listener requires an address"))
+        }
+        BindLocation::Address(addresses) => {
+            let mut bind_addresses = Vec::new();
+            for address in addresses.into_vec() {
+                bind_addresses.extend(address.to_socket_addrs()?);
+            }
+            Ok(bind_addresses)
+        }
+        BindLocation::Path(_) => Err(std::io::Error::other(
+            "Cannot listen on path, QUIC does not have unix domain socket support",
+        )),
+    }
+}
+
+async fn start_generic_quic_listeners(
+    protocol: ResolvedServerProxyConfig,
+    bind_addresses: Vec<SocketAddr>,
+    num_endpoints: usize,
+    crypto: Arc<dyn quinn::crypto::ServerConfig>,
+    selector: &Arc<ClientProxySelector>,
+    resolver: &Arc<dyn Resolver>,
+) -> std::io::Result<Vec<JoinHandle<()>>> {
+    // Construct every handler before spawning listeners so errors cannot detach tasks.
+    // Share protocol state across ports and retain a handler per local IP.
+    let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
+    let mut services = HandlerServices::default();
+    for address in &bind_addresses {
+        if let std::collections::hash_map::Entry::Vacant(entry) = handlers.entry(address.ip()) {
+            entry.insert(
+                create_tcp_server_handler_shared(
+                    protocol.clone(),
+                    selector,
+                    resolver,
+                    Some(address.ip()),
+                    &mut services,
+                )?
+                .into(),
+            );
+        }
+    }
+
+    let mut handles = Vec::new();
+    for address in bind_addresses {
+        let result = start_quic_server(
+            address,
+            crypto.clone(),
+            resolver.clone(),
+            handlers[&address.ip()].clone(),
+            num_endpoints,
+        )
+        .await;
+        collect_started_listeners(&mut handles, result).await?;
+    }
+    Ok(handles)
+}
+
+fn start_xhttp_h3(
+    config: ResolvedXhttpServerConfig,
+    bind_addresses: Vec<SocketAddr>,
+    num_endpoints: usize,
+    crypto: Arc<dyn quinn::crypto::ServerConfig>,
+    alpn_protocols: &[String],
+    selector: &Arc<ClientProxySelector>,
+    resolver: &Arc<dyn Resolver>,
+) -> std::io::Result<Vec<JoinHandle<()>>> {
+    if !matches!(config.http_version, XhttpVersion::Auto | XhttpVersion::H3) {
+        return Err(std::io::Error::other("QUIC XHTTP requires HTTP/3"));
+    }
+    if alpn_protocols != ["h3"] {
+        return Err(std::io::Error::other("QUIC XHTTP ALPN must be h3"));
+    }
+    let max_requests = config.limits.request_limit().min(u32::MAX as usize) as u32;
+    let quic_params = config.quic_params.clone();
+    let service = Arc::new(XhttpServer::new(config, selector, resolver, None)?);
+    let mut endpoints = Vec::new();
+    for address in bind_addresses {
+        let mut server = quinn::ServerConfig::with_crypto(crypto.clone());
+        let memory_bytes =
+            XhttpQuicParams::configure_server(quic_params.as_ref(), &mut server, max_requests);
+        endpoints.extend(QuicListener::bind_all_with_endpoint_config(
+            address,
+            server,
+            num_endpoints,
+            memory_bytes,
+            |endpoint| {
+                if let Some(params) = &quic_params {
+                    params.configure_listener(endpoint);
+                }
+            },
+        )?);
+    }
+
+    Ok(endpoints
+        .into_iter()
+        .map(|endpoint| tokio::spawn(serve_xhttp_h3(endpoint, service.clone())))
+        .collect())
+}
+
+async fn serve_xhttp_h3(endpoint: QuicListener, service: Arc<XhttpServer>) {
+    let mut tasks = ListenerTasks::immediate();
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming,
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+        };
+        let Some(incoming) = incoming else {
+            break;
+        };
+        let Some(permit) = crate::resources::try_connection(Some(incoming.remote_address().ip()))
+        else {
+            incoming.refuse();
+            continue;
+        };
+        let service = service.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            if let Ok(connecting) = incoming.accept()
+                && let Ok(connection) = connecting.await
+                && let Err(error) = service.serve_h3(connection).await
+            {
+                log::debug!("XHTTP H3 carrier ended: {error}");
+            }
+        });
+    }
 }
 
 async fn collect_started_listeners(
