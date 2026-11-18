@@ -1,6 +1,4 @@
-//! Common FFI utilities shared between iOS and Android.
-//!
-//! This module contains platform-independent code that both iOS and Android use.
+//! Shared FFI service lifecycle for Android and Apple platforms.
 
 use std::fs::OpenOptions;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +40,11 @@ pub struct TunServiceHandle {
     /// Flag indicating if service is running.
     pub running: Arc<AtomicBool>,
     pub task: JoinHandle<std::io::Result<()>>,
-    #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+    #[cfg(any(
+        target_os = "ios",
+        all(target_os = "macos", feature = "ffi"),
+        all(test, unix, feature = "ffi")
+    ))]
     pub packet_flow: Option<(std::ffi::c_long, crate::tun::PacketFlowInput)>,
 }
 
@@ -50,7 +52,11 @@ pub(super) enum TunnelSource {
     ConfiguredFd,
     #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
     AttachedFd(std::os::fd::OwnedFd),
-    #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+    #[cfg(any(
+        target_os = "ios",
+        all(target_os = "macos", feature = "ffi"),
+        all(test, unix, feature = "ffi")
+    ))]
     PacketFlow(crate::tun::PacketFlowDevice),
 }
 
@@ -95,10 +101,12 @@ impl ServiceStart {
         config: String,
         source: TunnelSource,
         protector: Arc<dyn crate::tun::SocketProtector>,
-        #[cfg(any(target_os = "ios", all(test, feature = "ffi")))] packet_flow: Option<(
-            std::ffi::c_long,
-            crate::tun::PacketFlowInput,
-        )>,
+        #[cfg(any(
+            target_os = "ios",
+            all(target_os = "macos", feature = "ffi"),
+            all(test, unix, feature = "ffi")
+        ))]
+        packet_flow: Option<(std::ffi::c_long, crate::tun::PacketFlowInput)>,
     ) -> std::io::Result<()> {
         const WORKERS: usize = 2;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -119,7 +127,11 @@ impl ServiceStart {
             shutdown_tx: Some(shutdown_tx),
             running,
             task,
-            #[cfg(any(target_os = "ios", all(test, feature = "ffi")))]
+            #[cfg(any(
+                target_os = "ios",
+                all(target_os = "macos", feature = "ffi"),
+                all(test, unix, feature = "ffi")
+            ))]
             packet_flow,
         });
         Ok(())
@@ -352,6 +364,7 @@ async fn start_from_source(
     #[cfg(any(
         target_os = "android",
         target_os = "ios",
+        all(target_os = "macos", feature = "ffi"),
         all(test, unix, feature = "ffi")
     ))]
     let mut validated = if matches!(&source, TunnelSource::ConfiguredFd) {
@@ -362,6 +375,7 @@ async fn start_from_source(
     #[cfg(not(any(
         target_os = "android",
         target_os = "ios",
+        all(target_os = "macos", feature = "ffi"),
         all(test, unix, feature = "ffi")
     )))]
     let mut validated = crate::config::compile_configs(configs).await?;
@@ -480,7 +494,11 @@ async fn start_from_source(
             TunnelSource::AttachedFd(fd) => {
                 crate::tun::run_mobile_tun_fd(tun_config, fd, shutdown_rx, resolver).await
             }
-            #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+            #[cfg(any(
+                target_os = "ios",
+                all(target_os = "macos", feature = "ffi"),
+                all(test, unix, feature = "ffi")
+            ))]
             TunnelSource::PacketFlow(device) => {
                 crate::tun::run_packet_flow(tun_config, device, shutdown_rx, resolver).await
             }

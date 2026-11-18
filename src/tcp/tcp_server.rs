@@ -439,7 +439,12 @@ pub async fn run_udp_copy<S: AsyncMessageStream, C: AsyncMessageStream>(
     copy_result
 }
 
-#[cfg(any(test, target_os = "android", target_os = "ios"))]
+#[cfg(any(
+    test,
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi")
+))]
 pub async fn start_servers(
     config: ResolvedConfig,
     resolver: Arc<dyn Resolver>,

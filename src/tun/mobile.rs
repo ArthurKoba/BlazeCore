@@ -16,7 +16,11 @@ use crate::{
     resolver::Resolver,
 };
 
-#[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
 use super::device::packet_flow::PacketFlowDevice;
 #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
 use super::device::unix::UnixPacketIo;
@@ -46,7 +50,11 @@ pub(crate) async fn run_mobile_tun_fd(
     .await
 }
 
-#[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
 pub(crate) async fn run_packet_flow(
     config: ResolvedTunConfig,
     mut device: PacketFlowDevice,

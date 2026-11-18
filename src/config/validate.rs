@@ -44,7 +44,12 @@ pub struct ValidatedConfigs {
 }
 
 impl ValidatedConfigs {
-    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", feature = "ffi"),
+        test
+    ))]
     pub(crate) fn validate_ffi_support(&self) -> std::io::Result<()> {
         if self
             .configs

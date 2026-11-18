@@ -143,6 +143,7 @@ pub(crate) async fn compile_configs_with_memory(
 #[cfg(any(
     target_os = "android",
     target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
     all(test, unix, feature = "ffi")
 ))]
 pub(crate) async fn compile_configs_with_attached_tun(

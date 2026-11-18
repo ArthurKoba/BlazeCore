@@ -32,12 +32,21 @@ try {
         elseif ($Target -like '*apple*') { @('blazecore', 'libblazecore.dylib', 'libblazecore.a') }
         else { @('blazecore', 'libblazecore.so', 'libblazecore.a') }
     $requiredNames = @($names[0..1])
+    if ($Target -like '*apple-darwin') { $requiredNames += 'libblazecore.a' }
     if ($Target -like '*windows*') {
         $names += 'wintun.dll'
         $requiredNames += 'wintun.dll'
     }
     foreach ($required in $requiredNames) {
         if (-not (Test-Path -LiteralPath (Join-Path $source $required) -PathType Leaf)) { throw "Expected build artifact is missing: $required" }
+    }
+    if ($IsMacOS -and $Target -like '*apple-darwin') {
+        $archive = Join-Path $source 'libblazecore.a'
+        $exports = xcrun nm -gUj $archive | Where-Object { $_ -like '_blazecore_*' }
+        if ($LASTEXITCODE -ne 0) { throw "Could not inspect the Packet Tunnel library: $archive" }
+        foreach ($entry in @('init', 'start', 'start_packet_flow', 'submit_packets', 'stop', 'is_running', 'get_version', 'set_log_file')) {
+            if ($exports -cnotcontains "_blazecore_$entry") { throw "Missing Packet Tunnel export: blazecore_$entry" }
+        }
     }
     $staged = $slotStage
     Assert-BlazeCoreBuildPath -Root $artifactRoot -Path $staged
@@ -54,6 +63,10 @@ try {
     if ($copied.Count -eq 0) { throw 'The build produced no expected BlazeCore artifacts.' }
     foreach ($notice in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot $notice) -Destination $staged
+    }
+    if ($Target -like '*apple-darwin') {
+        Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'include/blazecore.h') -Destination $staged
+        $copied += 'blazecore.h'
     }
     if ($Target -like '*windows*') {
         $installer = 'install-windows-tun.ps1'

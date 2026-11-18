@@ -7,7 +7,7 @@ Build, локальный runtime, data path и продуктовый VPN-сц�
 | Windows amd64 | x86_64-pc-windows-msvc | Rust 1.99.1, нативная debug-сборка, TUN через Wintun из обычного сеанса | Проверка выпуска, поведения с пользовательскими профилями и расхода ресурсов |
 | Windows arm64 | aarch64-pc-windows-msvc | Настроена native CI matrix, не запущена | Build/link и runtime на устройстве, exact host/ABI, crypto capabilities |
 | Linux amd64/arm64 | x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu | На amd64 в изолированном сетевом пространстве WSL подтверждены TCP/UDP через ядро Linux для IPv4 и IPv6 и пересоздание TUN при reload | Сборка и runtime на arm64, управляемые маршруты и DNS, замеры ресурсов |
-| macOS amd64/arm64 | x86_64-apple-darwin / aarch64-apple-darwin | Upstream build paths; downstream native CI настроен, не запущен | Native runtime, signing/entitlements при необходимости, network lifecycle |
+| macOS amd64/arm64 | x86_64-apple-darwin / aarch64-apple-darwin | Общие тесты Apple Packet Flow и проверка C-заголовка в WSL | Нативная сборка, Developer ID и сетевой прогон встроенного Packet Tunnel |
 | Android | `arm64-v8a`, `armeabi-v7a`, API 21 | Release-сборки на Rust 1.99.1 и Android NDK r30. ELF подтверждает ABI и API. Обе библиотеки экспортируют JNI-входы `startWithFd`, `isRunning` и `stop`. | Обмен пакетами через `VpnService` на устройстве, socket protection, остановка, замеры памяти и расхода батареи |
 | iOS | Device/simulator ABI выбираются | C ABI принимает пакеты `NEPacketTunnelFlow` через ограниченную очередь | Подписанный Packet Tunnel, сетевой обмен на устройстве, lifecycle и battery/memory |
 | Router/OpenWrt | ARM/MIPS/другие по устройству; glibc/musl и kernel ABI | Source-level upstream ARM/MIPS paths, own profile не принят | Устройство/ISA/атомики/CPU crypto/libc/kernel, storage/память, real traffic и reboot recovery |
@@ -40,12 +40,17 @@ WireGuard и AmneziaWG для Windows используют userspace proxy. Gota
 сертификатов, NTP и SOCKS. [Описание ошибок и исправлений](development.md#сбои-windows-в-исходной-проверке-bootstrap)
 сохраняет контекст для следующих проверок.
 
-Системным VPN-сеансом на мобильных платформах управляют `VpnService` и Packet
-Tunnel Provider. BlazeCore владеет обработкой пакетов, ресурсами стека и
-остановкой своей части сеанса. [Workflow мобильной сборки](../.github/workflows/mobile.yml)
-проверяет нативные библиотеки обеих платформ и C-заголовок. Упаковка
-AAR/XCFramework, разрешения и подпись
-проверяются при интеграции с системным провайдером.
+Системным VPN-сеансом управляют `VpnService` на Android и Packet Tunnel Provider
+на iOS и macOS. BlazeCore владеет обработкой пакетов, ресурсами стека и
+остановкой своей части сеанса. Для macOS статическую библиотеку с C ABI
+собирают с `--features ffi`. Нативная проверка macOS сверяет C-экспорты
+Packet Tunnel и кладёт `libblazecore.a` и `blazecore.h` в один каталог
+артефактов с контрольными суммами. Упаковка, подпись и запуск проверяются
+при интеграции с системным провайдером. В WSL прошли 25 тестов общего FFI
+и Packet Flow, включая передачу TCP/UDP по IPv4 и IPv6, замену сеанса
+и освобождение контекста обратных вызовов.
+[Проверка macOS](../.github/workflows/verify.yml) ·
+[Сборки Android и iOS](../.github/workflows/mobile.yml)
 
 Cargo selective modules и resource budgets — ранняя цель для всех профилей. У desktop могут быть достаточны process/native adapters; выбор для mobile/роутеров определяется SDK, размером, энергией и background limits. Загружаемые modules — отдельное [исследование](research.md), mobile native code сначала включается в подписанную поставку.
 

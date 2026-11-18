@@ -1,7 +1,7 @@
-//! FFI (Foreign Function Interface) for mobile platforms.
+//! FFI (Foreign Function Interface) for Android and Apple platforms.
 //!
 //! This module provides C-compatible functions that can be called from
-//! Android (via JNI) and iOS (via Swift/ObjC).
+//! Android (via JNI) and iOS/macOS (via Swift/ObjC).
 //!
 //! # Android Usage
 //!
@@ -9,7 +9,7 @@
 //! in `android.rs`. Use `startWithFd` with a descriptor from `VpnService` and a
 //! callback object exposing `protect(fd: Int): Boolean`. The core owns a duplicate.
 //!
-//! # iOS Usage
+//! # Apple Usage
 //!
 //! Use `blazecore_start_packet_flow` with `NEPacketTunnelFlow`.
 //! Submit batches of IP packets with `blazecore_submit_packets` and send
@@ -21,9 +21,16 @@
 //! - `blazecore_start` / Android `start` starts a background runtime for the TUN service
 //! - `blazecore_stop` signals shutdown and waits for cleanup
 
-// Common utilities shared between iOS and Android
-#[cfg(any(target_os = "android", target_os = "ios", all(test, feature = "ffi")))]
-#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
+#[cfg_attr(
+    not(any(target_os = "android", target_vendor = "apple")),
+    allow(dead_code)
+)]
 mod common;
 
 #[cfg(target_os = "android")]
@@ -32,15 +39,18 @@ mod android;
 #[cfg(target_os = "android")]
 pub use android::*;
 
-#[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
 mod ios;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ffi")))]
 pub use ios::*;
 
-// Re-export for non-mobile platforms (stub implementations)
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
 mod stub;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
 pub use stub::*;

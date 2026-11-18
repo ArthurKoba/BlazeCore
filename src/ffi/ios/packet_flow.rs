@@ -6,7 +6,7 @@ use std::{
 
 use crate::tun::{PacketFlowDevice, PacketFlowInput};
 
-use super::{ProtectSocketCallback, TUN_SERVICE, TunnelSource, start_ios};
+use super::{ProtectSocketCallback, TUN_SERVICE, TunnelSource, start_apple};
 
 static NEXT_PACKET_FLOW: AtomicUsize = AtomicUsize::new(2);
 
@@ -61,7 +61,7 @@ impl Drop for Callbacks {
     }
 }
 
-/// Start an iOS packet-flow session. Pass IP packets from NEPacketTunnelFlow.
+/// Start an Apple packet-flow session. Pass IP packets from NEPacketTunnelFlow.
 /// Use one TUN entry in config_yaml with no device_fd. Returns a positive
 /// handle on success or -1 on immediate failure.
 ///
@@ -97,12 +97,12 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
     let (device, input) = match PacketFlowDevice::new(move |packet| callbacks.write(packet)) {
         Ok(flow) => flow,
         Err(error) => {
-            log::error!("Cannot create iOS packet flow: {error}");
+            log::error!("Cannot create Apple packet flow: {error}");
             return -1;
         }
     };
     unsafe {
-        start_ios(
+        start_apple(
             config_yaml,
             protect_callback,
             TunnelSource::PacketFlow(device),

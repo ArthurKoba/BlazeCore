@@ -38,6 +38,7 @@ mod device;
 #[cfg(any(
     target_os = "android",
     target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
     all(test, unix, feature = "ffi")
 ))]
 mod mobile;
@@ -118,6 +119,7 @@ use tcp_stack_direct::{StackConfig, TcpStackDirect};
     windows,
     target_os = "android",
     target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
     all(test, unix, feature = "ffi")
 ))]
 impl From<&crate::config::ResolvedTunConfig> for StackConfig {
@@ -171,13 +173,21 @@ pub(crate) use device::windows::{DeviceConfig as WindowsDeviceConfig, WindowsPac
 #[cfg(all(windows, test))]
 pub(crate) use device::windows::acceptance as windows_acceptance;
 
-#[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
 pub(crate) use device::packet_flow::{PacketFlowDevice, PacketFlowInput};
 
 #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
 pub(crate) use mobile::{duplicate_mobile_tun_fd, run_mobile_tun_fd};
 
-#[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
 pub(crate) use mobile::run_packet_flow;
 
 #[cfg(any(unix, windows))]

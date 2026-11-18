@@ -1,7 +1,7 @@
-//! iOS FFI bindings for blazecore.
+//! Apple Network Extension FFI bindings for BlazeCore.
 //!
 //! This module provides C-compatible functions that can be called from Swift
-//! via the iOS Network Extension (PacketTunnelProvider).
+//! via a Network Extension (PacketTunnelProvider).
 //!
 //! Connect the public packet-flow APIs using the packet-flow C ABI.
 //! The descriptor-based start function is available for embedders
@@ -22,7 +22,7 @@ use super::common::{
 };
 
 mod packet_flow;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ffi")))]
 pub use packet_flow::*;
 
 /// Socket protector callback type.
@@ -30,10 +30,9 @@ pub use packet_flow::*;
 /// The callback receives a file descriptor and should return true if protected successfully.
 pub type ProtectSocketCallback = extern "C" fn(fd: c_int) -> bool;
 
-/// Socket protector implementation for iOS.
-struct IosSocketProtector(ProtectSocketCallback);
+struct AppleSocketProtector(ProtectSocketCallback);
 
-impl crate::tun::SocketProtector for IosSocketProtector {
+impl crate::tun::SocketProtector for AppleSocketProtector {
     fn protect(&self, fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
         if (self.0)(fd as c_int) {
             Ok(())
@@ -74,7 +73,7 @@ pub unsafe extern "C" fn blazecore_init(log_level: *const c_char) -> c_int {
     if !LOGGER_INITIALIZED.load(Ordering::SeqCst) {
         LOG_FILE.get_or_init(|| parking_lot::Mutex::new(None));
 
-        // File-only logging on iOS (no stderr output)
+        // File-only logging inside the extension.
         let writers: Vec<Box<dyn LogWriter>> = vec![Box::new(DynamicFileLogWriter::new(&LOG_FILE))];
         let directives = vec![crate::logging::Directive {
             name: None,
@@ -89,7 +88,7 @@ pub unsafe extern "C" fn blazecore_init(log_level: *const c_char) -> c_int {
     TUN_SERVICE.get_or_init(|| Mutex::new(None));
     INITIALIZED.store(true, Ordering::SeqCst);
 
-    info!("blazecore iOS initialized with log level: {}", level_str);
+    info!("BlazeCore initialized with log level: {}", level_str);
     0
 }
 
@@ -111,7 +110,7 @@ pub unsafe extern "C" fn blazecore_start(
     protect_callback: ProtectSocketCallback,
 ) -> c_long {
     unsafe {
-        start_ios(
+        start_apple(
             config_yaml,
             protect_callback,
             TunnelSource::ConfiguredFd,
@@ -120,7 +119,7 @@ pub unsafe extern "C" fn blazecore_start(
     }
 }
 
-unsafe fn start_ios(
+unsafe fn start_apple(
     config_yaml: *const c_char,
     protect_callback: ProtectSocketCallback,
     source: TunnelSource,
@@ -154,7 +153,7 @@ unsafe fn start_ios(
     if let Err(error) = start.start(
         config_str,
         source,
-        Arc::new(IosSocketProtector(protect_callback)),
+        Arc::new(AppleSocketProtector(protect_callback)),
         packet_flow,
     ) {
         error!("blazecore_start: failed to create runtime: {error}");
@@ -458,8 +457,8 @@ mod tests {
         extern "C" fn new(fd: c_int) -> bool {
             fd == 2
         }
-        let old = Arc::new(IosSocketProtector(old));
-        let new = IosSocketProtector(new);
+        let old = Arc::new(AppleSocketProtector(old));
+        let new = AppleSocketProtector(new);
         old.protect(1).unwrap();
         assert!(old.protect(2).is_err());
         drop(old);
