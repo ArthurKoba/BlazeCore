@@ -32,6 +32,16 @@ use crate::tun::FnSocketProtector;
 
 use super::common::{self, LOG_FILE, LOGGER_INITIALIZED, ServiceStart, setup_log_file};
 
+#[cfg(target_pointer_width = "64")]
+fn java_handle(handle: std::ffi::c_long) -> jlong {
+    handle
+}
+
+#[cfg(target_pointer_width = "32")]
+fn java_handle(handle: std::ffi::c_long) -> jlong {
+    jlong::from(handle)
+}
+
 /// Writes to Android logcat. Uses the `record` arg for level mapping;
 /// logcat has its own formatting so the pre-formatted string is ignored.
 struct LogcatWriter;
@@ -51,7 +61,7 @@ impl LogWriter for LogcatWriter {
                 log::Level::Trace => 2, // ANDROID_LOG_VERBOSE
             };
             unsafe {
-                ndk_sys::__android_log_write(priority as i32, tag.as_ptr(), msg.as_ptr());
+                ndk_sys::__android_log_write(priority, tag.as_ptr(), msg.as_ptr());
             }
         }
         #[cfg(not(target_os = "android"))]
@@ -78,7 +88,7 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_init<'local>(
     log_level: JString<'local>,
 ) -> jint {
     let level_str: String = match unowned
-        .with_env(|env| env.get_string(&log_level).map(|s| s.to_string()))
+        .with_env(|env| log_level.try_to_string(env))
         .into_outcome()
     {
         Outcome::Ok(s) => s,
@@ -148,7 +158,7 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_setLogFile<'local>(
     log_path: JString<'local>,
 ) -> jint {
     let path_str: String = match unowned
-        .with_env(|env| env.get_string(&log_path).map(|s| s.to_string()))
+        .with_env(|env| log_path.try_to_string(env))
         .into_outcome()
     {
         Outcome::Ok(s) => s,
@@ -210,7 +220,7 @@ fn start_android<'local>(
     let result = unowned
         .with_env(
             |env| -> jni::errors::Result<(String, Global<JObject<'static>>, jni::JavaVM)> {
-                let config_str: String = env.get_string(&config_yaml).map(|s| s.to_string())?;
+                let config_str = config_yaml.try_to_string(env)?;
                 let callback_ref = env.new_global_ref(protect_callback)?;
                 let jvm = env.get_java_vm()?;
                 Ok((config_str, callback_ref, jvm))
@@ -244,28 +254,28 @@ fn start_android<'local>(
     let callback_clone = callback_ref.clone();
 
     let protector = FnSocketProtector::new(move |fd: i32| {
-        let protect_ok = jvm_clone
-            .attach_current_thread(|env: &mut jni::Env| -> jni::errors::Result<bool> {
-                let v = env.call_method(
-                    &*callback_clone,
-                    jni::jni_str!("protect"),
-                    jni::jni_sig!("(I)Z"),
-                    &[JValue::Int(fd)],
-                )?;
-                Ok(v.z().unwrap_or(false))
-            })
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{}", e)))?;
+        let protect_ok = common::with_callback(|| {
+            jvm_clone
+                .attach_current_thread(|env: &mut jni::Env| -> jni::errors::Result<bool> {
+                    let v = env.call_method(
+                        &*callback_clone,
+                        jni::jni_str!("protect"),
+                        jni::jni_sig!("(I)Z"),
+                        &[JValue::Int(fd)],
+                    )?;
+                    Ok(v.z().unwrap_or(false))
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        })?;
 
         if protect_ok {
             Ok(())
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "VpnService.protect() returned false",
-            ))
+            Err(std::io::Error::other("VpnService.protect() returned false"))
         }
     });
 
+    let id = start.id();
     if let Err(error) = start.start(
         config_str,
         source,
@@ -278,7 +288,7 @@ fn start_android<'local>(
     }
 
     info!("TUN service started successfully");
-    1
+    java_handle(id)
 }
 
 /// Stop the TUN service.
@@ -286,14 +296,78 @@ fn start_android<'local>(
 /// # Arguments
 /// * `_env` - JNI environment (unused)
 /// * `_class` - Java class (unused)
-/// * `handle` - Handle returned by start (currently unused, we use global state)
+/// * `handle` - Handle returned by the matching start
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_blazecore_BlazeCoreNative_stop(
     _env: EnvUnowned,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
 ) {
-    common::stop_service();
+    common::stop_service_if(|active| java_handle(active.id) == handle);
+}
+
+/// Return the capabilities of this native library without starting a session.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_getCapabilities(
+    _env: EnvUnowned,
+    _class: JClass,
+) -> jlong {
+    super::selection::blazecore_get_capabilities() as jlong
+}
+
+/// Select a member for future connections in the matching session.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_selectOutbound<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    group: JString<'local>,
+    member: JString<'local>,
+) -> jint {
+    let names = unowned
+        .with_env(|env| -> jni::errors::Result<Option<(String, String)>> {
+            let group = selector_name(env, &group)?;
+            let member = selector_name(env, &member)?;
+            Ok(group.zip(member))
+        })
+        .into_outcome();
+    let Outcome::Ok(Some((group, member))) = names else {
+        return super::selection::SelectorStatus::InvalidArgument as jint;
+    };
+    if handle <= 0 || handle > java_handle(std::ffi::c_long::MAX) {
+        return super::selection::SelectorStatus::NotRunning as jint;
+    }
+    super::selection::select_outbound(handle as std::ffi::c_long, &group, &member) as jint
+}
+
+fn selector_name(
+    env: &mut jni::Env<'_>,
+    value: &JString<'_>,
+) -> jni::errors::Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let length = env
+        .call_method(value, jni::jni_str!("length"), jni::jni_sig!("()I"), &[])?
+        .i()?;
+    if !(1..=127).contains(&length) {
+        return Ok(None);
+    }
+    let mut utf16 = Vec::with_capacity(length as usize);
+    for index in 0..length {
+        utf16.push(
+            env.call_method(
+                value,
+                jni::jni_str!("charAt"),
+                jni::jni_sig!("(I)C"),
+                &[JValue::Int(index)],
+            )?
+            .c()?,
+        );
+    }
+    Ok(String::from_utf16(&utf16)
+        .ok()
+        .filter(|name| super::selection::valid_name(name)))
 }
 
 /// Check if the TUN service is running.

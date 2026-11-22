@@ -21,7 +21,7 @@ use super::common::{
     setup_log_file,
 };
 
-mod packet_flow;
+pub(super) mod packet_flow;
 #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ffi")))]
 pub use packet_flow::*;
 
@@ -34,7 +34,7 @@ struct AppleSocketProtector(ProtectSocketCallback);
 
 impl crate::tun::SocketProtector for AppleSocketProtector {
     fn protect(&self, fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
-        if (self.0)(fd as c_int) {
+        if common::with_callback(|| (self.0)(fd as c_int)) {
             Ok(())
         } else {
             Err(std::io::Error::other("Socket protection failed"))
@@ -123,7 +123,7 @@ unsafe fn start_apple(
     config_yaml: *const c_char,
     protect_callback: ProtectSocketCallback,
     source: TunnelSource,
-    packet_flow: Option<(c_long, crate::tun::PacketFlowInput)>,
+    packet_flow: Option<crate::tun::PacketFlowInput>,
 ) -> c_long {
     if packet_flow::in_callback() {
         return -1;
@@ -149,7 +149,7 @@ unsafe fn start_apple(
         config_str.len()
     );
 
-    let id = packet_flow.as_ref().map_or(1, |(id, _)| *id);
+    let id = start.id();
     if let Err(error) = start.start(
         config_str,
         source,
@@ -170,12 +170,7 @@ unsafe fn start_apple(
 #[unsafe(no_mangle)]
 pub extern "C" fn blazecore_stop(handle: c_long) {
     if !packet_flow::in_callback() {
-        common::stop_service_if(|active| {
-            active
-                .packet_flow
-                .as_ref()
-                .is_none_or(|(id, _)| handle == *id)
-        });
+        common::stop_service_if(|active| active.id == handle);
     }
 }
 
@@ -381,6 +376,10 @@ mod tests {
         current.shutdown_timeout(Duration::from_secs(2)).unwrap();
     }
 
+    fn assert_logged(path: &std::path::Path, message: &str) {
+        assert!(std::fs::read_to_string(path).unwrap().contains(message));
+    }
+
     #[test]
     fn file_logging_repeated_init_replacement_and_stop() {
         if run_in_subprocess(
@@ -397,11 +396,7 @@ mod tests {
         let writer = LOG_FILE.get().unwrap().lock().clone().unwrap();
         info!("before stop");
         blazecore_stop(0);
-        assert!(
-            std::fs::read_to_string(&first)
-                .unwrap()
-                .contains("before stop")
-        );
+        assert_logged(&first, "before stop");
         assert!(!writer.is_finished());
         assert_eq!(unsafe { blazecore_init(std::ptr::null()) }, 0);
         assert!(Arc::ptr_eq(
@@ -416,18 +411,10 @@ mod tests {
         ));
         assert_eq!(setup_log_file(second.to_str().unwrap()), 0);
         assert!(writer.is_finished());
-        assert!(
-            std::fs::read_to_string(&first)
-                .unwrap()
-                .contains("after repeated init")
-        );
+        assert_logged(&first, "after repeated init");
         common::write_to_log_file(log::Level::Info, "test", "new\n\u{1b}[31m record");
         blazecore_stop(0);
-        assert!(
-            std::fs::read_to_string(&second)
-                .unwrap()
-                .contains("new\\n\\u{1b}[31m record")
-        );
+        assert_logged(&second, "new\\n\\u{1b}[31m record");
         let writer = LOG_FILE.get().unwrap().lock().take().unwrap();
         writer
             .shutdown_timeout(crate::logging::FILE_LOG_FLUSH_TIMEOUT)

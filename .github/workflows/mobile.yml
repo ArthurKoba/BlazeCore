@@ -84,7 +84,7 @@ jobs:
             library="target/$target/release/libblazecore.so"
             test -s "$library"
             symbols="$(readelf -W --dyn-syms "$library" | awk '$7 != "UND" { print $8 }')"
-            for entry in startWithFd isRunning stop; do
+            for entry in startWithFd isRunning stop getCapabilities selectOutbound; do
               symbol="Java_com_blazecore_BlazeCoreNative_$entry"
               if ! grep -Fxq "$symbol" <<< "$symbols"; then
                 printf 'Missing JNI entry point %s in %s\n' "$symbol" "$library" >&2

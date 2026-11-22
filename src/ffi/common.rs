@@ -28,11 +28,34 @@ pub static LOGGER_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub static TUN_SERVICE: OnceLock<parking_lot::Mutex<Option<TunServiceHandle>>> = OnceLock::new();
 
 /// Global flag to track initialization.
+#[cfg(not(target_os = "android"))]
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static SERVICE_LIFECYCLE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static NEXT_SESSION: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(2);
+
+thread_local! {
+    static IN_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn in_callback() -> bool {
+    IN_CALLBACK.get()
+}
+
+pub(super) fn with_callback<T>(call: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_CALLBACK.set(self.0);
+        }
+    }
+    let _reset = Reset(IN_CALLBACK.replace(true));
+    call()
+}
 
 /// Handle to a running TUN service.
 pub struct TunServiceHandle {
+    pub id: std::ffi::c_long,
+    pub(super) selection: Arc<super::selection::SessionSelection>,
     /// Tokio runtime running the service.
     pub runtime: tokio::runtime::Runtime,
     /// Channel to signal shutdown.
@@ -61,6 +84,30 @@ pub(super) enum TunnelSource {
 }
 
 impl TunnelSource {
+    #[cfg(unix)]
+    async fn run(
+        self,
+        config: crate::config::ResolvedTunConfig,
+        shutdown: oneshot::Receiver<()>,
+        resolver: Arc<dyn crate::resolver::Resolver>,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::ConfiguredFd => run_tun_from_config(config, shutdown, false, resolver).await,
+            #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
+            Self::AttachedFd(fd) => {
+                crate::tun::run_mobile_tun_fd(config, fd, shutdown, resolver).await
+            }
+            #[cfg(any(
+                target_os = "ios",
+                all(target_os = "macos", feature = "ffi"),
+                all(test, unix, feature = "ffi")
+            ))]
+            Self::PacketFlow(device) => {
+                crate::tun::run_packet_flow(config, device, shutdown, resolver).await
+            }
+        }
+    }
+
     fn check_config(&self, config: &crate::config::ResolvedTunConfig) -> std::io::Result<()> {
         if matches!(self, Self::ConfiguredFd) && config.device_fd.is_none() {
             return Err(std::io::Error::new(
@@ -74,11 +121,16 @@ impl TunnelSource {
 
 #[cfg(unix)]
 pub(super) struct ServiceStart {
+    id: std::ffi::c_long,
     _lifecycle: parking_lot::MutexGuard<'static, ()>,
 }
 
 #[cfg(unix)]
 impl ServiceStart {
+    pub(super) fn id(&self) -> std::ffi::c_long {
+        self.id
+    }
+
     pub(super) fn acquire() -> Option<Self> {
         if !is_lifecycle_thread() {
             return None;
@@ -91,7 +143,15 @@ impl ServiceStart {
             log::error!("Stop the previous blazecore service before starting another");
             return None;
         }
+        // The lifecycle guard serializes allocation across every start entry.
+        let id = NEXT_SESSION.load(Ordering::Relaxed);
+        if id >= std::ffi::c_long::MAX as u64 {
+            return None;
+        }
+        NEXT_SESSION.store(id + 1, Ordering::Relaxed);
+        let id = id as std::ffi::c_long;
         Some(Self {
+            id,
             _lifecycle: lifecycle,
         })
     }
@@ -106,8 +166,8 @@ impl ServiceStart {
             all(target_os = "macos", feature = "ffi"),
             all(test, unix, feature = "ffi")
         ))]
-        packet_flow: Option<(std::ffi::c_long, crate::tun::PacketFlowInput)>,
-    ) -> std::io::Result<()> {
+        packet_flow: Option<crate::tun::PacketFlowInput>,
+    ) -> std::io::Result<std::ffi::c_long> {
         const WORKERS: usize = 2;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(WORKERS)
@@ -118,11 +178,20 @@ impl ServiceStart {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let running = Arc::new(AtomicBool::new(true));
-        let task =
-            spawn_service_with_source(&runtime, config, shutdown_rx, running.clone(), source);
+        let selection = super::selection::SessionSelection::new();
+        let task = spawn_service_with_source(
+            &runtime,
+            config,
+            shutdown_rx,
+            running.clone(),
+            source,
+            selection.clone(),
+        );
         *TUN_SERVICE
             .get_or_init(|| parking_lot::Mutex::new(None))
             .lock() = Some(TunServiceHandle {
+            id: self.id,
+            selection,
             runtime,
             shutdown_tx: Some(shutdown_tx),
             running,
@@ -132,13 +201,14 @@ impl ServiceStart {
                 all(target_os = "macos", feature = "ffi"),
                 all(test, unix, feature = "ffi")
             ))]
-            packet_flow,
+            packet_flow: packet_flow.map(|input| (self.id, input)),
         });
-        Ok(())
+        Ok(self.id)
     }
 }
 
 struct ServiceRunGuard {
+    selection: Arc<super::selection::SessionSelection>,
     running: Arc<AtomicBool>,
     #[cfg(unix)]
     protector: Arc<dyn crate::tun::SocketProtector>,
@@ -146,6 +216,7 @@ struct ServiceRunGuard {
 
 impl Drop for ServiceRunGuard {
     fn drop(&mut self) {
+        self.selection.close();
         self.running.store(false, Ordering::SeqCst);
         #[cfg(unix)]
         crate::tun::clear_global_socket_protector_if_current(&self.protector);
@@ -159,15 +230,17 @@ fn spawn_service_with_source(
     shutdown: oneshot::Receiver<()>,
     running: Arc<AtomicBool>,
     source: TunnelSource,
+    selection: Arc<super::selection::SessionSelection>,
 ) -> JoinHandle<std::io::Result<()>> {
     let guard = ServiceRunGuard {
+        selection: selection.clone(),
         running,
         #[cfg(unix)]
         protector: crate::tun::get_global_socket_protector(),
     };
     runtime.spawn(async move {
         let _guard = guard;
-        let result = start_from_source(&config, shutdown, source).await;
+        let result = run_with_selection(&config, shutdown, source, selection).await;
         if let Err(e) = &result {
             log::error!("BlazeCore service failed: {e}");
         }
@@ -224,6 +297,7 @@ pub fn setup_log_file(path_str: &str) -> i32 {
 }
 
 /// Write a log message to the log file if configured.
+#[cfg(test)]
 pub fn write_to_log_file(level: log::Level, target: &str, message: &str) {
     let writer = LOG_FILE.get().and_then(|slot| slot.lock().clone());
     if let Some(writer) = writer {
@@ -245,7 +319,7 @@ pub fn flush_log_file() {
 /// Stop the TUN service and wait for shutdown.
 ///
 /// This is the common shutdown logic used by both iOS and Android.
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 pub fn stop_service() -> bool {
     stop_service_if(|_| true)
 }
@@ -268,6 +342,7 @@ pub(super) fn stop_service_if(should_stop: impl FnOnce(&TunServiceHandle) -> boo
     };
 
     if let Some(mut handle) = handle {
+        handle.selection.close();
         if let Some(tx) = handle.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -295,7 +370,7 @@ pub(super) fn stop_service_if(should_stop: impl FnOnce(&TunServiceHandle) -> boo
 }
 
 pub fn is_lifecycle_thread() -> bool {
-    if tokio::runtime::Handle::try_current().is_ok() {
+    if in_callback() || tokio::runtime::Handle::try_current().is_ok() {
         log::error!("Synchronous service lifecycle calls require a thread outside Tokio");
         false
     } else {
@@ -327,11 +402,25 @@ pub async fn start_from_config(
     start_from_source(config_yaml, shutdown, TunnelSource::ConfiguredFd).await
 }
 
+#[cfg(test)]
 async fn start_from_source(
     config_yaml: &str,
-    mut shutdown_rx: oneshot::Receiver<()>,
+    shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
 ) -> std::io::Result<()> {
+    run_with_selection(
+        config_yaml,
+        shutdown_rx,
+        source,
+        super::selection::SessionSelection::new(),
+    )
+    .await
+}
+
+async fn prepare_config(
+    config_yaml: &str,
+    attached_tun: bool,
+) -> std::io::Result<crate::config::ValidatedConfigs> {
     info!("Parsing config for TUN server");
 
     let config_yaml = config_yaml.to_owned();
@@ -367,10 +456,10 @@ async fn start_from_source(
         all(target_os = "macos", feature = "ffi"),
         all(test, unix, feature = "ffi")
     ))]
-    let mut validated = if matches!(&source, TunnelSource::ConfiguredFd) {
-        crate::config::compile_configs(configs).await?
-    } else {
+    let validated = if attached_tun {
         crate::config::compile_configs_with_attached_tun(configs).await?
+    } else {
+        crate::config::compile_configs(configs).await?
     };
     #[cfg(not(any(
         target_os = "android",
@@ -378,107 +467,205 @@ async fn start_from_source(
         all(target_os = "macos", feature = "ffi"),
         all(test, unix, feature = "ffi")
     )))]
-    let mut validated = crate::config::compile_configs(configs).await?;
+    let validated = crate::config::compile_configs(configs).await?;
     validated.validate_ffi_support()?;
     crate::dns::check_interception(&validated.configs, &validated.dns_groups).await?;
-    let mut certificates = crate::certificates::Registry::prepare(&mut validated, None).await?;
-    #[cfg(unix)]
-    let wireguard = crate::wireguard::Prepared::new(&mut validated).await?;
-    let crate::config::ValidatedConfigs {
-        configs: validated_configs,
-        dns_groups,
-        global_limits,
-        ntp,
-        ..
-    } = validated;
-    crate::resources::configure(global_limits)?;
-    let _resource_reporter = crate::resources::ResourceReporter::start();
+    Ok(validated)
+}
 
-    // Build DNS registry from expanded groups
-    let synthetic_endpoints: Vec<_> = crate::config::tun_endpoint_ips(&validated_configs).collect();
-    let protect_tun_endpoints = validated_configs.iter().any(
-        |config| matches!(config, ResolvedConfig::TunServer(tun) if tun.dns_hijack == Some(true)),
-    );
-    let mut dns_registry = build_dns_registry_for_runtime(
-        dns_groups,
-        global_limits,
-        None,
-        &synthetic_endpoints,
-        protect_tun_endpoints,
-    )
-    .await?;
-    let dns_snapshots = dns_registry.snapshot_task();
-
-    // Separate the single mobile TUN from optional listener configurations.
-    let mut tun_config = None;
-    let mut server_configs = Vec::new();
-
-    for config in validated_configs {
+fn split_listeners(
+    configs: Vec<ResolvedConfig>,
+    source: &TunnelSource,
+) -> std::io::Result<(
+    crate::config::ResolvedTunConfig,
+    Vec<crate::config::ResolvedServerConfig>,
+)> {
+    let mut tun = None;
+    let mut servers = Vec::new();
+    for config in configs {
         match config {
-            ResolvedConfig::TunServer(tc) => {
-                if tun_config.is_some() {
+            ResolvedConfig::TunServer(config) => {
+                if tun.is_some() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "Multiple TUN configs found - only one is allowed for mobile",
                     ));
                 }
-                source.check_config(&tc)?;
+                source.check_config(&config)?;
                 info!(
                     "Mobile TUN config: mtu={}, tcp={}, udp={}, icmp={}",
-                    tc.mtu, tc.tcp_enabled, tc.udp_enabled, tc.icmp_enabled
+                    config.mtu, config.tcp_enabled, config.udp_enabled, config.icmp_enabled
                 );
-                tun_config = Some(tc);
+                tun = Some(config);
             }
-            ResolvedConfig::Server(sc) => {
-                server_configs.push(sc);
-            }
+            ResolvedConfig::Server(config) => servers.push(config),
         }
     }
-
-    let tun_config = tun_config.ok_or_else(|| {
+    let tun = tun.ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "No TUN config found")
     })?;
+    Ok((tun, servers))
+}
 
-    let prepared_ntp = crate::ntp::Prepared::new(ntp, None);
-    let mut ntp = tokio::select! {
+async fn start_ntp(
+    config: Option<crate::config::NtpConfig>,
+    shutdown: &mut oneshot::Receiver<()>,
+    forbidden: Arc<[ipnetwork::IpNetwork]>,
+) -> Option<crate::ntp::Running> {
+    let prepared = crate::ntp::Prepared::new(config, None);
+    tokio::select! {
         biased;
-        _ = &mut shutdown_rx => return Ok(()),
-        running = prepared_ntp.start(dns_registry.forbidden_ranges().to_vec().into()) => running,
+        _ = shutdown => None,
+        running = prepared.start(forbidden) => Some(running),
+    }
+}
+
+async fn start_listeners(
+    configs: Vec<crate::config::ResolvedServerConfig>,
+    dns: &mut crate::dns::DnsRegistry,
+    tasks: &mut ServerTasks,
+) -> std::io::Result<()> {
+    for config in configs {
+        let resolver = dns.get_for_server(config.dns.as_ref());
+        tasks
+            .0
+            .extend(start_servers(ResolvedConfig::Server(config), resolver).await?);
+    }
+    Ok(())
+}
+
+async fn checkpoint_on_failure(dns: &mut crate::dns::DnsRegistry) {
+    if let Err(error) = dns.shutdown_checkpoint().await {
+        log::warn!("Final Fake DNS checkpoint failed: {error}");
+    }
+}
+
+async fn rollback_runtime(
+    ntp: &mut crate::ntp::Running,
+    servers: &mut ServerTasks,
+    dns: &mut crate::dns::DnsRegistry,
+    #[cfg(unix)] wireguard: &mut crate::wireguard::Running,
+) {
+    ntp.stop().await;
+    servers.stop().await;
+    #[cfg(unix)]
+    wireguard.stop().await;
+    checkpoint_on_failure(dns).await;
+}
+
+struct PreparedRuntime {
+    config: crate::config::ValidatedConfigs,
+    certificates: crate::certificates::Registry,
+    dns: crate::dns::DnsRegistry,
+    #[cfg(unix)]
+    wireguard: crate::wireguard::Prepared,
+    reporter: crate::resources::ResourceReporter,
+}
+
+async fn prepare_runtime(
+    config_yaml: &str,
+    attached_tun: bool,
+) -> std::io::Result<PreparedRuntime> {
+    let mut validated = prepare_config(config_yaml, attached_tun).await?;
+    let certificates = crate::certificates::Registry::prepare(&mut validated, None).await?;
+    #[cfg(unix)]
+    let wireguard = crate::wireguard::Prepared::new(&mut validated).await?;
+    crate::resources::configure(validated.global_limits)?;
+    let reporter = crate::resources::ResourceReporter::start();
+    let dns = prepare_dns(&mut validated).await?;
+    Ok(PreparedRuntime {
+        config: validated,
+        certificates,
+        dns,
+        #[cfg(unix)]
+        wireguard,
+        reporter,
+    })
+}
+
+async fn prepare_dns(
+    validated: &mut crate::config::ValidatedConfigs,
+) -> std::io::Result<crate::dns::DnsRegistry> {
+    let synthetic_endpoints: Vec<_> = crate::config::tun_endpoint_ips(&validated.configs).collect();
+    let protect_tun_endpoints = validated.configs.iter().any(
+        |config| matches!(config, ResolvedConfig::TunServer(tun) if tun.dns_hijack == Some(true)),
+    );
+    build_dns_registry_for_runtime(
+        std::mem::take(&mut validated.dns_groups),
+        validated.global_limits,
+        None,
+        &synthetic_endpoints,
+        protect_tun_endpoints,
+    )
+    .await
+}
+
+async fn run_with_selection(
+    config_yaml: &str,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    source: TunnelSource,
+    selection: Arc<super::selection::SessionSelection>,
+) -> std::io::Result<()> {
+    let attached_tun = !matches!(&source, TunnelSource::ConfiguredFd);
+    let PreparedRuntime {
+        config,
+        mut certificates,
+        dns: mut dns_registry,
+        #[cfg(unix)]
+        wireguard,
+        reporter: _resource_reporter,
+    } = prepare_runtime(config_yaml, attached_tun).await?;
+    let crate::config::ValidatedConfigs {
+        configs: validated_configs,
+        ntp,
+        catalog,
+        ..
+    } = config;
+    let dns_snapshots = dns_registry.snapshot_task();
+
+    let (tun_config, server_configs) = split_listeners(validated_configs, &source)?;
+
+    selection.publish(catalog)?;
+    let Some(mut ntp) = start_ntp(
+        ntp,
+        &mut shutdown_rx,
+        dns_registry.forbidden_ranges().to_vec().into(),
+    )
+    .await
+    else {
+        return Ok(());
     };
 
     #[cfg(unix)]
     let mut wireguard_running = crate::wireguard::Running::default();
+    let mut join_handles = ServerTasks(Vec::new());
     #[cfg(unix)]
     if let Err(error) = wireguard
         .start(&mut dns_registry, &mut wireguard_running)
         .await
     {
-        ntp.stop().await;
-        wireguard_running.stop().await;
-        if let Err(error) = dns_registry.shutdown_checkpoint().await {
-            log::warn!("Final Fake DNS checkpoint failed: {error}");
-        }
+        rollback_runtime(
+            &mut ntp,
+            &mut join_handles,
+            &mut dns_registry,
+            &mut wireguard_running,
+        )
+        .await;
         return Err(error);
     }
 
     // Start TCP servers (like mixed)
-    let mut join_handles = ServerTasks(Vec::new());
-
-    for server_config in server_configs {
-        let resolver = dns_registry.get_for_server(server_config.dns.as_ref());
-        match start_servers(ResolvedConfig::Server(server_config), resolver).await {
-            Ok(tasks) => join_handles.0.extend(tasks),
-            Err(error) => {
-                ntp.stop().await;
-                join_handles.stop().await;
-                #[cfg(unix)]
-                wireguard_running.stop().await;
-                if let Err(error) = dns_registry.shutdown_checkpoint().await {
-                    log::warn!("Final Fake DNS checkpoint failed: {error}");
-                }
-                return Err(error);
-            }
-        }
+    if let Err(error) = start_listeners(server_configs, &mut dns_registry, &mut join_handles).await
+    {
+        rollback_runtime(
+            &mut ntp,
+            &mut join_handles,
+            &mut dns_registry,
+            #[cfg(unix)]
+            &mut wireguard_running,
+        )
+        .await;
+        return Err(error);
     }
 
     certificates.start().await;
@@ -486,23 +673,7 @@ async fn start_from_source(
     #[cfg(unix)]
     let result = {
         let resolver = dns_registry.get_for_server(tun_config.dns.as_ref());
-        match source {
-            TunnelSource::ConfiguredFd => {
-                run_tun_from_config(tun_config, shutdown_rx, false, resolver).await
-            }
-            #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
-            TunnelSource::AttachedFd(fd) => {
-                crate::tun::run_mobile_tun_fd(tun_config, fd, shutdown_rx, resolver).await
-            }
-            #[cfg(any(
-                target_os = "ios",
-                all(target_os = "macos", feature = "ffi"),
-                all(test, unix, feature = "ffi")
-            ))]
-            TunnelSource::PacketFlow(device) => {
-                crate::tun::run_packet_flow(tun_config, device, shutdown_rx, resolver).await
-            }
-        }
+        source.run(tun_config, shutdown_rx, resolver).await
     };
     #[cfg(not(unix))]
     let result = Err(std::io::Error::new(
@@ -628,6 +799,22 @@ mod tests {
         assert!(is_lifecycle_thread());
     }
 
+    #[test]
+    fn session_handles_fail_closed_at_exhaustion() {
+        const NAME: &str = "ffi::common::tests::session_handles_fail_closed_at_exhaustion";
+        const CHILD: &str = "BLAZECORE_FFI_HANDLE_EXHAUSTION";
+        if std::env::var_os(CHILD).is_none() {
+            blazecore_test_support::isolated::run_isolated(NAME, CHILD, "1");
+            return;
+        }
+        NEXT_SESSION.store(std::ffi::c_long::MAX as u64 - 1, Ordering::Relaxed);
+        let start = ServiceStart::acquire().unwrap();
+        assert_eq!(start.id(), std::ffi::c_long::MAX - 1);
+        drop(start);
+        assert!(ServiceStart::acquire().is_none());
+        assert!(ServiceStart::acquire().is_none());
+    }
+
     pub(super) fn start_test_service(
         config: String,
         protector: Arc<dyn crate::tun::SocketProtector>,
@@ -639,6 +826,13 @@ mod tests {
         let service = TUN_SERVICE.get().unwrap().lock();
         let handle = service.as_ref().unwrap();
         (handle.running.clone(), handle.task.abort_handle())
+    }
+
+    fn assert_no_socket_protector() {
+        assert_eq!(
+            crate::tun::protect_socket(-1).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected,
+        );
     }
 
     #[test]
@@ -687,10 +881,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_secs(9));
         assert!(!old_running.load(Ordering::SeqCst));
         assert!(!is_service_running());
-        assert_eq!(
-            crate::tun::protect_socket(-1).unwrap_err().kind(),
-            std::io::ErrorKind::NotConnected,
-        );
+        assert_no_socket_protector();
 
         let calls = Arc::new(AtomicUsize::new(0));
         let callback_calls = calls.clone();
@@ -720,20 +911,14 @@ mod tests {
         );
         assert!(calls.load(Ordering::SeqCst) >= 2);
         assert!(!new_running.load(Ordering::SeqCst));
-        assert_eq!(
-            crate::tun::protect_socket(-1).unwrap_err().kind(),
-            std::io::ErrorKind::NotConnected,
-        );
+        assert_no_socket_protector();
 
         let (failed_running, _) =
             start_test_service("[]".into(), Arc::new(crate::tun::NoOpSocketProtector));
         let handle = TUN_SERVICE.get().unwrap().lock().take().unwrap();
         assert!(handle.runtime.block_on(handle.task).unwrap().is_err());
         assert!(!failed_running.load(Ordering::SeqCst));
-        assert_eq!(
-            crate::tun::protect_socket(-1).unwrap_err().kind(),
-            std::io::ErrorKind::NotConnected,
-        );
+        assert_no_socket_protector();
     }
 }
 #[cfg(unix)]

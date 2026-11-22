@@ -9,6 +9,7 @@ header = """/**
 include_guard = "BLAZECORE_H"
 no_includes = true
 sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+after_includes = "#define BLAZECORE_CAP_SELECTOR_CONTROL UINT64_C(1)"
 usize_is_size_t = true
 
 [export]

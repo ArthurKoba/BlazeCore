@@ -1,28 +1,15 @@
-use std::{
-    cell::Cell,
-    ffi::{c_char, c_long},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::ffi::{c_char, c_long};
 
 use crate::tun::{PacketFlowDevice, PacketFlowInput};
 
 use super::{ProtectSocketCallback, TUN_SERVICE, TunnelSource, start_apple};
 
-static NEXT_PACKET_FLOW: AtomicUsize = AtomicUsize::new(2);
-
-thread_local! {
-    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
-}
-
 pub(super) fn in_callback() -> bool {
-    IN_CALLBACK.get()
+    super::common::in_callback()
 }
 
 fn with_callback<T>(call: impl FnOnce() -> T) -> T {
-    let was_in_callback = IN_CALLBACK.replace(true);
-    let result = call();
-    IN_CALLBACK.set(was_in_callback);
-    result
+    super::common::with_callback(call)
 }
 
 /// IP packet borrowed for the duration of a submit call.
@@ -91,9 +78,6 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
     if context != 0 && release.is_none() {
         return -1;
     }
-    let Ok(id) = c_long::try_from(NEXT_PACKET_FLOW.fetch_add(1, Ordering::Relaxed)) else {
-        return -1;
-    };
     let (device, input) = match PacketFlowDevice::new(move |packet| callbacks.write(packet)) {
         Ok(flow) => flow,
         Err(error) => {
@@ -106,7 +90,7 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
             config_yaml,
             protect_callback,
             TunnelSource::PacketFlow(device),
-            Some((id, input)),
+            Some(input),
         )
     }
 }

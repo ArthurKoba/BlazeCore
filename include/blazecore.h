@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#define BLAZECORE_CAP_SELECTOR_CONTROL UINT64_C(1)
 
 /**
  * Socket protector callback type.
@@ -38,6 +39,23 @@ typedef struct BlazeCorePacket {
   const uint8_t *data;
   size_t length;
 } BlazeCorePacket;
+
+/**
+ * Return supported embedded capabilities without starting a session.
+ * Bit 0 enables session-scoped, in-memory selector control.
+ */
+uint64_t blazecore_get_capabilities(void);
+
+/**
+ * Select a named member for new connections in the matching live session.
+ * Names contain 1-127 UTF-8 bytes and no control characters.
+ * Returns 0 on publication, or a SelectorStatus negative error code.
+ * Calls from protected callbacks return -7. Busy calls are never queued.
+ *
+ * # Safety
+ * group and member must point to readable NUL-terminated strings for this call.
+ */
+int32_t blazecore_select_outbound(long handle, const char *group, const char *member);
 
 /**
  * Initialize the blazecore library.

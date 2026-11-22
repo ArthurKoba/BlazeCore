@@ -33,6 +33,24 @@
 )]
 mod common;
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
+mod selection;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi")
+))]
+pub use selection::{
+    BLAZECORE_CAP_SELECTOR_CONTROL, SelectorStatus, blazecore_get_capabilities,
+    blazecore_select_outbound,
+};
+
 #[cfg(target_os = "android")]
 mod android;
 

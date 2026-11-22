@@ -2,6 +2,7 @@ use std::{
     ffi::CString,
     io,
     net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
