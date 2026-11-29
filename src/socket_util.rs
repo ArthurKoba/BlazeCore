@@ -11,51 +11,25 @@ use std::path::Path;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+mod egress;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use egress::EgressSockets;
+
+#[cfg(all(test, windows))]
 pub fn new_udp_socket(
     is_ipv6: bool,
     bind_interface: Option<String>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = new_outbound_socket2_udp_socket(
-        is_ipv6,
-        bind_interface,
-        Some(get_unspecified_socket_addr(is_ipv6)),
-    )?;
-
-    into_tokio_udp_socket(socket)
+    EgressSockets::Standalone.udp(is_ipv6, bind_interface)
 }
 
-pub(crate) fn new_udp_socket_for(
-    peer: SocketAddr,
-    bind_interface: Option<String>,
-) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = new_outbound_socket2_udp_socket_for(
-        peer.is_ipv6(),
-        bind_interface,
-        Some(get_unspecified_socket_addr(peer.is_ipv6())),
-        Some(peer),
-    )?;
-    into_tokio_udp_socket(socket)
-}
-
+#[cfg(test)]
 pub fn new_hostname_udp_socket(
     bind_interface: Option<String>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = prefer_ipv6_socket(|ipv6| {
-        new_udp_socket_inner(
-            ipv6,
-            bind_interface.clone(),
-            Some(get_unspecified_socket_addr(ipv6)),
-            false,
-            None,
-            Some(false),
-        )
-    })?;
-    #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(socket.as_raw_fd())?;
-    into_tokio_udp_socket(socket)
+    EgressSockets::Standalone.hostname_udp(bind_interface)
 }
 
 fn prefer_ipv6_socket(
@@ -88,12 +62,19 @@ fn bind_udp_interface(
     ipv6: bool,
     interface: Option<&str>,
     egress: Option<bool>,
+    owner: &EgressSockets,
 ) -> std::io::Result<()> {
     #[cfg(not(windows))]
-    let _ = (ipv6, egress);
+    let _ = (ipv6, egress, owner);
     #[cfg(windows)]
     if egress.is_some() || interface.is_some() {
-        return windows::bind_udp(socket, ipv6, interface, egress.unwrap_or(false));
+        return windows::bind_udp(
+            socket,
+            ipv6,
+            interface,
+            egress.unwrap_or(false),
+            owner.windows_policy(),
+        );
     }
     if let Some(interface) = interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -117,37 +98,6 @@ fn bind_udp_interface(
     Ok(())
 }
 
-pub fn new_outbound_socket2_udp_socket(
-    is_ipv6: bool,
-    bind_interface: Option<String>,
-    bind_address: Option<SocketAddr>,
-) -> std::io::Result<Socket> {
-    new_outbound_socket2_udp_socket_for(is_ipv6, bind_interface, bind_address, None)
-}
-
-pub(crate) fn new_outbound_socket2_udp_socket_for(
-    is_ipv6: bool,
-    bind_interface: Option<String>,
-    bind_address: Option<SocketAddr>,
-    peer: Option<SocketAddr>,
-) -> std::io::Result<Socket> {
-    let local = bind_address
-        .into_iter()
-        .chain(peer)
-        .any(|address| address.ip().to_canonical().is_loopback());
-    let socket = new_udp_socket_inner(
-        is_ipv6,
-        bind_interface,
-        bind_address,
-        false,
-        None,
-        Some(local),
-    )?;
-    #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(socket.as_raw_fd())?;
-    Ok(socket)
-}
-
 fn get_unspecified_socket_addr(is_ipv6: bool) -> SocketAddr {
     if !is_ipv6 {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0)
@@ -166,12 +116,31 @@ pub fn new_socket2_udp_socket(
     new_socket2_udp_socket_with_buffer_size(is_ipv6, bind_interface, bind_address, reuse_port, None)
 }
 
+#[cfg(test)]
 pub fn new_socket2_udp_socket_with_buffer_size(
     is_ipv6: bool,
     bind_interface: Option<String>,
     bind_address: Option<SocketAddr>,
     reuse_port: bool,
     buffer_size: Option<usize>,
+) -> std::io::Result<socket2::Socket> {
+    new_udp_listener(
+        is_ipv6,
+        bind_interface,
+        bind_address,
+        reuse_port,
+        buffer_size,
+        &EgressSockets::Standalone,
+    )
+}
+
+pub(crate) fn new_udp_listener(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    reuse_port: bool,
+    buffer_size: Option<usize>,
+    owner: &EgressSockets,
 ) -> std::io::Result<socket2::Socket> {
     new_udp_socket_inner(
         is_ipv6,
@@ -180,6 +149,7 @@ pub fn new_socket2_udp_socket_with_buffer_size(
         reuse_port,
         buffer_size,
         None,
+        owner,
     )
 }
 
@@ -190,10 +160,11 @@ fn new_udp_socket_inner(
     reuse_port: bool,
     buffer_size: Option<usize>,
     egress: Option<bool>,
+    owner: &EgressSockets,
 ) -> std::io::Result<socket2::Socket> {
     let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
+    owner.apply_mark(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
     if is_ipv6 {
         socket.set_only_v6(false)?;
@@ -216,7 +187,7 @@ fn new_udp_socket_inner(
         ));
     }
 
-    bind_udp_interface(&socket, is_ipv6, bind_interface.as_deref(), egress)?;
+    bind_udp_interface(&socket, is_ipv6, bind_interface.as_deref(), egress, owner)?;
 
     if let Some(bind_address) = bind_address {
         socket.bind(&SockAddr::from(bind_address))?;
@@ -268,44 +239,39 @@ fn into_tokio_udp_socket(socket: socket2::Socket) -> std::io::Result<tokio::net:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub fn new_tcp_socket(
     bind_interface: Option<String>,
     is_ipv6: bool,
 ) -> std::io::Result<tokio::net::TcpSocket> {
-    new_tcp_socket_inner(bind_interface, is_ipv6, false)
-}
-
-pub(crate) fn new_tcp_socket_for(
-    bind_interface: Option<String>,
-    target: SocketAddr,
-) -> std::io::Result<tokio::net::TcpSocket> {
-    new_tcp_socket_inner(
-        bind_interface,
-        target.is_ipv6(),
-        target.ip().to_canonical().is_loopback(),
-    )
+    new_tcp_socket_inner(bind_interface, is_ipv6, false, &EgressSockets::Standalone)
 }
 
 fn new_tcp_socket_inner(
     bind_interface: Option<String>,
     is_ipv6: bool,
     local: bool,
+    egress: &EgressSockets,
 ) -> std::io::Result<tokio::net::TcpSocket> {
     let tcp_socket = if is_ipv6 {
         tokio::net::TcpSocket::new_v6()?
     } else {
         tokio::net::TcpSocket::new_v4()?
     };
-    crate::socket_policy::apply(
+    egress.apply_mark(
         socket2::SockRef::from(&tcp_socket),
         bind_interface.as_deref(),
     )?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(tcp_socket.as_raw_fd())?;
-
+    egress.protect(tcp_socket.as_raw_fd())?;
     #[cfg(windows)]
-    windows::bind_tcp(&tcp_socket, is_ipv6, bind_interface.as_deref(), local)?;
+    windows::bind_tcp(
+        &tcp_socket,
+        is_ipv6,
+        bind_interface.as_deref(),
+        local,
+        egress.windows_policy(),
+    )?;
     #[cfg(not(windows))]
     let _ = local;
     #[cfg(not(windows))]
@@ -355,10 +321,25 @@ pub fn set_tcp_keepalive(
 
 // TODO: change backlog to Option<u32> and make configuration, backlog -1 uses somaxconn on linux
 // https://github.com/rust-lang/rust/blob/3534594029ed1495290e013647a1f53da561f7f1/library/std/src/os/unix/net/listener.rs#L93
+#[cfg(test)]
 pub fn new_tcp_listener(
     bind_address: SocketAddr,
     backlog: u32,
     bind_interface: Option<String>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    new_tcp_listener_with_egress(
+        bind_address,
+        backlog,
+        bind_interface,
+        &EgressSockets::Standalone,
+    )
+}
+
+pub(crate) fn new_tcp_listener_with_egress(
+    bind_address: SocketAddr,
+    backlog: u32,
+    bind_interface: Option<String>,
+    owner: &EgressSockets,
 ) -> std::io::Result<tokio::net::TcpListener> {
     let domain = if bind_address.is_ipv6() {
         Domain::IPV6
@@ -366,7 +347,7 @@ pub fn new_tcp_listener(
         Domain::IPV4
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
+    owner.apply_mark(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
     socket.set_nonblocking(true)?;
     #[cfg(not(windows))]
@@ -378,7 +359,10 @@ pub fn new_tcp_listener(
 
         // This should be handled during config validation.
         #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
-        panic!("Could not bind to device, unsupported platform.")
+        {
+            let _ = interface;
+            panic!("Could not bind to device, unsupported platform.");
+        }
     }
 
     socket.bind(&SockAddr::from(bind_address))?;
@@ -571,31 +555,22 @@ mod protection_tests {
 
     #[tokio::test]
     async fn outbound_protection_fails_closed_without_affecting_listeners() {
-        struct Restore(Arc<dyn crate::tun::SocketProtector>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::tun::set_global_socket_protector(self.0.clone());
-            }
-        }
-        let _restore = Restore(crate::tun::get_global_socket_protector());
-        let owner = std::thread::current().id();
-        crate::tun::set_global_socket_protector(Arc::new(crate::tun::FnSocketProtector::new(
-            move |_| {
-                if std::thread::current().id() == owner {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "protection denied",
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
-        )));
-        assert!(new_tcp_socket(None, false).is_err());
-        assert!(new_udp_socket(false, None).is_err());
-        assert!(new_hostname_udp_socket(None).is_err());
+        let denied = EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "protection denied",
+            ))
+        })));
         assert!(
-            new_outbound_socket2_udp_socket(false, None, Some("0.0.0.0:0".parse().unwrap()))
+            denied
+                .tcp_for(None, "127.0.0.1:9".parse().unwrap())
+                .is_err()
+        );
+        assert!(denied.udp(false, None).is_err());
+        assert!(denied.hostname_udp(None).is_err());
+        assert!(
+            denied
+                .udp_bound(false, None, Some("0.0.0.0:0".parse().unwrap()), None)
                 .is_err()
         );
         assert!(new_tcp_listener("0.0.0.0:0".parse().unwrap(), 10, None).is_ok());

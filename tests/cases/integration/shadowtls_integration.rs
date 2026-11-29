@@ -94,6 +94,7 @@ async fn test_blazecore_shadowtls_remote_handshake_to_local_tls13_server()
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_singbox_shadowtls_server_blazecore_client() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -114,6 +115,7 @@ async fn test_singbox_shadowtls_server_blazecore_client() -> Result<(), Box<dyn 
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_blazecore_shadowtls_server_singbox_client() -> Result<(), Box<dyn std::error::Error>>
 {

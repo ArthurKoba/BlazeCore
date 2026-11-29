@@ -25,12 +25,15 @@ pub(super) const SERVICE_TARGET: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 212);
 #[tokio::test]
 #[ignore = "requires an elevated Windows terminal for Wintun and IP Helper route changes"]
 async fn managed_capture_installs_and_removes_a_specific_windows_route() -> anyhow::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let config = format!(
         "- device_name: BlazeCore-Managed-{}\n  auto_route: true\n  auto_dns: false\n  addresses: [192.0.2.181/30]\n  route_address: [198.51.100.211/32]\n  bootstrap_dns: ['203.0.113.53:53']\n  rules: block-all\n",
         std::process::id()
     );
     let configs = crate::config::load_config_str(&config)?;
-    let mut session = Session::prepare(&configs).await?.unwrap();
+    let clock = Arc::default();
+    let factory = standalone_factory(&resources, &clock);
+    let mut session = Session::prepare(&configs, &factory).await?.unwrap();
     let config = crate::config::compile_configs(configs)
         .await?
         .configs
@@ -45,11 +48,7 @@ async fn managed_capture_installs_and_removes_a_specific_windows_route() -> anyh
     let index = Some(capture.index());
     session.set_capture(NetworkCapture::Local(capture));
     assert_ne!(routes::best_interface(target).ok(), index);
-    let relay = session
-        .device()
-        .expect("opened capture has a packet device")
-        .start(tun, Arc::new(crate::resolver::NativeResolver::new()))
-        .await?;
+    let relay = start_managed_stack(&session, tun, &factory).await?;
     let relay = tokio_util::task::AbortOnDropHandle::new(relay);
     session.activate().await?;
     assert_eq!(routes::best_interface(target).ok(), index);
@@ -78,9 +77,12 @@ async fn service_capture_relays_tcp_udp_and_cleans_up_for_an_ordinary_user() -> 
 }
 
 async fn accept_service_session(graceful: bool) -> anyhow::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let udp = UdpSocket::bind("127.0.0.1:0").await?;
-    let mut session = service_session().await?;
+    let clock = Arc::default();
+    let factory = standalone_factory(&resources, &clock);
+    let mut session = service_session(&factory).await?;
     let Some(NetworkCapture::Service(client)) = session.capture.as_ref() else {
         anyhow::bail!("the process did not connect to the Windows TUN service");
     };
@@ -88,7 +90,7 @@ async fn accept_service_session(graceful: bool) -> anyhow::Result<()> {
     let target = SERVICE_TARGET.into();
     let before = routes::best_interface(target).ok();
     assert_ne!(before, Some(index), "routes must wait for stack readiness");
-    let relay = AbortOnDropHandle::new(start_service_stack(&session).await?);
+    let relay = AbortOnDropHandle::new(start_service_stack(&session, &factory).await?);
     session.activate().await?;
     assert_eq!(routes::best_interface(target)?, index);
     let traffic = timeout(TEST_TIMEOUT, async {
@@ -117,9 +119,21 @@ async fn accept_service_session(graceful: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn service_session() -> anyhow::Result<Session> {
+fn standalone_factory<'a>(
+    resources: &'a Arc<crate::resources::ResourceScope>,
+    clock: &'a Arc<crate::clock::RuntimeClock>,
+) -> ClientTransportFactory<'a> {
+    ClientTransportFactory::new(
+        resources,
+        crate::thread_util::WorkerCount::STANDALONE,
+        clock,
+        &EgressSockets::Standalone,
+    )
+}
+
+async fn service_session(factory: &ClientTransportFactory<'_>) -> anyhow::Result<Session> {
     let configs = service_configs(LOOPBACK_RELAY)?;
-    let mut session = Session::prepare(&configs)
+    let mut session = Session::prepare(&configs, factory)
         .await?
         .ok_or_else(|| io::Error::other("missing managed Windows TUN test configuration"))?;
     session.prepare_network().await?;
@@ -128,6 +142,7 @@ async fn service_session() -> anyhow::Result<Session> {
 
 async fn start_service_stack(
     session: &Session,
+    factory: &ClientTransportFactory<'_>,
 ) -> anyhow::Result<tokio::task::JoinHandle<io::Result<()>>> {
     let config = crate::config::compile_configs(service_configs(LOOPBACK_RELAY)?)
         .await?
@@ -136,11 +151,26 @@ async fn start_service_stack(
     let ResolvedConfig::TunServer(tun) = config else {
         anyhow::bail!("expected managed Windows TUN test configuration");
     };
-    Ok(session
+    Ok(start_managed_stack(session, tun, factory).await?)
+}
+
+async fn start_managed_stack(
+    session: &Session,
+    tun: ResolvedTunConfig,
+    initial: &ClientTransportFactory<'_>,
+) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
+    let egress = session.egress();
+    let factory = ClientTransportFactory::new(
+        initial.resources(),
+        initial.workers(),
+        initial.clock(),
+        &egress,
+    );
+    session
         .device()
         .expect("opened capture has a packet device")
-        .start(tun, Arc::new(crate::resolver::NativeResolver::new()))
-        .await?)
+        .start_for_workers(tun, crate::dns::scoped_native_resolver(&factory), &factory)
+        .await
 }
 
 pub(super) fn service_configs(echo: SocketAddr) -> io::Result<Vec<Config>> {

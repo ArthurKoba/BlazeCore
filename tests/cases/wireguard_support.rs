@@ -1,11 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use blazecore_test_support::test_fixture::TEST_UUID;
-use gotatun::x25519::{PublicKey, StaticSecret};
 use serde_json::{Value, json};
-
-pub fn vless_protocol() -> Value {
-    json!({"type": "vless", "user_id": TEST_UUID, "udp_enabled": true})
-}
+use x25519_dalek::{PublicKey, StaticSecret};
 
 pub fn key(n: u8) -> String {
     STANDARD.encode([n; 32])

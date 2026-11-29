@@ -51,7 +51,7 @@ and a POST body larger than the measured stdin pipe capacity. Reaping after
 cancellation is best effort, not a synchronous barrier; override scripts must
 `exec` their payload rather than leave descendants outside that ownership.
 
-The unit-test CI job also builds the [pinned AnyTLS reference peer](fixtures/anytls-peer/README.md)
+The inherited Shoes unit-test job builds the [pinned AnyTLS reference peer](fixtures/anytls-peer/README.md)
 and explicitly runs its ignored TCP/UoT pooling test. UoT packets are decoded by
 the reference library and delivered to a real loopback UDP endpoint, which checks
 message boundaries and transforms replies. This prevents a symmetric framing bug
@@ -71,15 +71,15 @@ cargo test --locked --lib vless::vless_message_stream::tests::
 
 | Target | Feature | Prerequisites and scope |
 | --- | --- | --- |
-| `integration` | `integration-tests` | Local endpoints, BlazeCore subprocesses, and sing-box for peer cases. Includes TCP/UDP protocols, chaining, sniffing, Fake DNS, resource lifecycle, and userspace WireGuard. |
+| `integration` | `integration-tests` | Mixed suite. The documented rootless filters use local sockets and BlazeCore subprocesses. In `fake_dns`, `http_host_sniffing`, `socks`, `shadowtls`, and H2MUX, the sing-box cases require `optional-peer-tests`, as does `udp_protocol_routing`. Other legacy peer cases still require sing-box. |
 | `process_contract` | None | BlazeCore subprocesses; Unix-only cases exercise signals and filesystem reloads. |
 | `rule_allocation` | None | Local rule compilation and allocation limits. |
 | `retention_allocation` | None | Isolated requested-heap retention across failed compilation, generation replacement, retained owners, and final destruction. |
 | `matcher_invariants` | None | Fixed-seed port-range membership against a linear oracle, including Boolean composition and boundary cases. |
 | `rule_properties` | None | Bounded deterministic rule parser mutations and cross-format properties; no peers or network. |
 | `optional_peer` | `optional-peer-tests` | sing-box, Mihomo, Xray, shadowsocks-rust, and Naive Caddy as required by each case. Includes carrier sharing and idle reuse. |
-| `xhttp_interop` | `integration-tests` | Local-only filters or pinned Xray and Mihomo; see [XHTTP.md](XHTTP.md). |
-| `ws_early_data` | `integration-tests` | Local WS/WSS TCP/UDP, split prefixes, automatic standard-header reception with omitted/zero server limits, remaining VLESS carrier mismatches, and SOCKS chaining. `optional-peer-tests` also runs sing-box, Xray, and Mihomo in both directions and against default BlazeCore servers, with plaintext carrier captures. Linux CI runs the full target in the optional-peer job; macOS runs the local-only target and focused unit/configuration tests. |
+| `xhttp_interop` | `integration-tests` | Local BlazeCore and direct-wire cases. `optional-peer-tests` adds pinned Xray cases and the Xray branches in mixed tests. See [XHTTP.md](XHTTP.md). |
+| `ws_early_data` | `integration-tests` | Local WS/WSS TCP/UDP, split prefixes, automatic standard-header reception with omitted/zero server limits, remaining VLESS carrier mismatches, and SOCKS chaining. `optional-peer-tests` also runs sing-box, Xray, and Mihomo in both directions and against default BlazeCore servers, with plaintext carrier captures. BlazeCore Linux CI runs the local cases. |
 | `reality_interop` | `optional-peer-tests` | Pinned Xray and local TLS camouflage endpoints. |
 | `vless_encryption_interop` | `optional-peer-tests` | Pinned Xray, Mihomo, and sing-box; see the [fixture guide](fixtures/vless_encryption/README.md). |
 | `external_network` | `external-network-tests` | Internet access and sing-box for DNS, external REALITY, and proxy cases. |
@@ -92,9 +92,9 @@ Examples:
 # Local relay contract, without an external peer binary.
 cargo test --locked --features integration-tests --test integration plain_tcp_relay:: -- --test-threads=1
 
-# The full local-protocol suite also requires sing-box.
+# The full legacy integration suite requires sing-box.
 BLAZECORE_TEST_SING_BOX_BIN=/absolute/path/to/sing-box \
-  cargo test --locked --features integration-tests --test integration -- --test-threads=1
+  cargo test --locked --features optional-peer-tests --test integration -- --test-threads=1
 
 # Includes same-name device replacement and active-flow teardown.
 cargo test --locked --features privileged-tests --test privileged tun_kernel:: -- --test-threads=1
@@ -107,6 +107,31 @@ BLAZECORE_TEST_SING_BOX_BIN=/absolute/path/to/sing-box \
     shadowsocks_identity:: -- --test-threads=1
 ```
 
+To inspect the two profiles locally, list the tests in the same target.
+
+```sh
+cargo test --locked --no-default-features --features integration-tests --test integration -- --list
+cargo test --locked --no-default-features --features optional-peer-tests --test integration -- --list
+```
+
+The first profile lists two local `fake_dns` and five local `http_host_sniffing`
+tests. The second also lists eight Fake DNS peer cases and the Hysteria2 and
+TUIC HTTP sniffing cases. For H2MUX, the first profile lists four `h2mux` cases
+and the direct-wire `h2mux_backpressure` case. The second also lists 16 peer
+cases in `h2mux` and two in `h2mux_singbox`. The library H2MUX GOAWAY and
+carrier-reuse test requires `optional-peer-tests` and the pinned sing-box
+executable.
+
+For SOCKS and ShadowTLS, the first profile lists three `socks` tests and four
+`shadowtls` tests. The second also lists three SOCKS and two ShadowTLS
+sing-box cases. The list commands require no peer executable. Running
+`socks::test_blazecore_socks_to_socks` and the four local `shadowtls` tests
+require `curl`. Set `BLAZECORE_TEST_CURL_BIN` to use a specific executable.
+Otherwise the helper uses `/usr/bin/curl` when present and searches `PATH`
+for `curl` as a fallback. The two other local SOCKS tests use Rust sockets
+directly. The ShadowTLS remote-handshake case uses a separate loopback TLS
+server as its handshake target.
+
 Use absolute peer paths to avoid accidentally testing a different installed
 version. Most fixtures accept `BLAZECORE_TEST_SING_BOX_BIN`, `BLAZECORE_TEST_MIHOMO_BIN`,
 `BLAZECORE_TEST_XRAY_BIN`, `BLAZECORE_TEST_SSSERVER_BIN`, or `BLAZECORE_TEST_NAIVE_CADDY_BIN`.
@@ -115,7 +140,7 @@ The dedicated VLESS/REALITY fixtures additionally use `XRAY_BINARY` and
 Requested but unavailable peers should fail, not silently skip.
 
 The WebSocket early-data suite requires sing-box 1.14.3 or newer because older
-clients discard bytes read ahead during the HTTP upgrade. CI pins 1.14.3 only
+clients discard bytes read ahead during the HTTP upgrade. The inherited Shoes workflow pins 1.14.3 only
 for `ws_early_data`; the other suites retain their existing peer versions.
 Mihomo uses the optional-peer job's existing 1.19.31 pin: all three client
 carriers, standard-header server reception, and default BlazeCore server reception.
@@ -143,7 +168,7 @@ The SS2022 identity tests use Xray 26.10.31, shadowsocks-rust `ssserver` 1.25.0,
 and sing-box 1.14.1 with multi-user Shadowsocks and SagerNet UoT. They cover
 both AES key sizes, concurrent users, ordered relays, wrong/missing/reordered
 identity rejection, large bidirectional transfers, half-close, server-first data,
-and TCP/UoT behind an HTTP proxy hop. CI installs all three peers for this suite;
+and TCP/UoT behind an HTTP proxy hop. The inherited Shoes workflow installs all three peers;
 `ssserver` uses `BLAZECORE_TEST_SSSERVER_BIN` locally.
 Xray and shadowsocks-rust must return the complete payload after client upload
 EOF. sing-box uses reply-first exchanges: the pinned build truncates replies
@@ -152,8 +177,9 @@ peers must deliver server-first data and clean EOF after the acknowledged exchan
 
 ## Measuring Coverage
 
-The manual `Advisory verification evidence` workflow collects Linux unit/process
-coverage with Rust 1.99.1, `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.1. It has
+The inherited `Advisory verification evidence` workflow is restricted to
+`cfal/shoes`. Its Linux unit/process coverage script uses Rust 1.99.1,
+`llvm-tools-preview`, and `cargo-llvm-cov` 0.9.1. It has
 no percentage gate. `smoke` selects one rule-loader unit test and one process
 test that verifies a child actually flushes a nonempty LLVM profile. `full` runs
 the library and process-contract suites, without optional features. Each command
@@ -207,7 +233,7 @@ full inflation; generated exact-domain rules compare the shared JSON/text subset
 with normalized queries and Mihomo's pattern case/trailing-dot normalization.
 Sing-box's intentionally different uppercase-literal behavior is not treated as
 a cross-format equivalence. Existing allocator regressions remain authoritative for actual peak
-allocations; accounting budgets are not RSS guarantees. Linux CI bounds the test
+allocations; accounting budgets are not RSS guarantees. The inherited Linux job bounds the test
 executable to 30 seconds via Cargo's host runner and adds a ten-minute outer
 deadline including compilation, not a timing performance assertion. For
 already-built smoke binaries use `timeout --kill-after=5s 30s TEST_BINARY
@@ -221,17 +247,27 @@ libFuzzer toolchain is required for this first surface.
 
 ## CI And Remaining Gaps
 
-The workflows run Linux unit, process, FFI, local-protocol, external-network,
-kernel TUN/WireGuard, and pinned-peer suites. macOS runs rootless TUN, WireGuard,
-process-watcher unit tests, and selected FFI/process contracts. Android and iOS
-jobs cross-compile the native libraries but do not exercise device VPN lifecycles.
-Only selected bounded stress cases run in CI; long-duration and performance tests
-remain explicit opt-ins. Filtered test steps run through
-`.github/require-tests.sh`, which fails a step whose filter selects no tests.
-The local-protocol job explicitly selects the bounded
-`vless_xudp_long_lived::test_content_integrity_varying_sizes` case from the stress
-target; its sustained and burst siblings remain manual. The selected case has a
-whole-test deadline as well as per-reply deadlines.
+[BlazeCore verification](../.github/workflows/verify.yml) runs the host gate with
+`ffi` on its Windows, Linux, and macOS matrix. Its Linux amd64 row also runs the
+rootless `plain_tcp_relay::`, `socks5_udp_associate::test_udp_associate_multi_destination`,
+`fake_dns::`, `http_host_sniffing::`,
+`h2mux::test_h2mux_blazecore_client_to_blazecore_server_with_padding`,
+`h2mux_backpressure::first_response_survives_one_byte_credit`,
+`socks::test_blazecore_socks_over_shadowtls`, and
+`xhttp::blazecore_default_http_versions_follow_the_transport` filters plus the
+local `ws_early_data` target. These commands use `--no-default-features` and
+`integration-tests` without installing peers. Each invocation uses
+`.github/require-tests.sh` to reject an empty test run.
+The same filters can be selected on a Windows host with its configured native
+Rust toolchain.
+
+The inherited [Test](../.github/workflows/test.yml), REALITY, VLESS interop, and
+advisory jobs shown in this checkout are restricted to `cfal/shoes`. That
+includes the pinned sing-box integration row for these peer cases, as well as
+the external-network, kernel WireGuard, and selected bounded XUDP stress jobs.
+BlazeCore has separate Linux kernel TUN and manually
+dispatched Windows TUN workflows. Android and iOS jobs cross-compile native
+libraries and check build artifacts. VPN device lifecycle is verified separately.
 
 Retain the existing suite boundaries. Prefer deterministic in-process tests for
 fragmentation, cancellation, credit accounting, and parser rejection; use
@@ -265,8 +301,8 @@ Important remaining limitations:
   Passing suites or increased percentages do not establish exhaustive coverage.
 - Android/iOS device execution and macOS Network Extension kernel-device behavior
   remain separate from host-side tests and cross-compilation.
-- Windows build entries are disabled; ARM and musl builds do not establish
-  runtime coverage. macOS does not run the full Linux protocol and IP-stack suite.
+- Native host checks and the Linux amd64 rootless filters cover distinct
+  selections. ARM and musl builds do not establish VPN runtime coverage.
 - The legacy `privileged` target's `tun::` cases are not selected by CI; the
   `tun_kernel::` cases are. Native Naive and most sustained multi-GiB stress tests
   remain manual.

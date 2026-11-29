@@ -18,6 +18,7 @@ async fn reload(peer: &Peer, config: &Value) {
     .unwrap_or_else(|e| panic!("reload: {e}\n{}", peer.logs()));
 }
 
+#[cfg(unix)]
 async fn roundtrip(stream: &mut TcpStream, payload: &[u8]) {
     timeout(LIMIT, async {
         stream.write_all(payload).await.unwrap();

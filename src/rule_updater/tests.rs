@@ -1,5 +1,6 @@
 use super::install::{FAIL_RENAME, Outcome};
 use super::*;
+use crate::resources::{ResourceScope, test_support::new_scope};
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -27,8 +28,9 @@ const OLD: &[u8] = br#"{"version":1,"rules":[{"domain":["old.example"]}]}"#;
 async fn bootstrap(
     configs: Vec<Config>,
     ranges: &[ipnetwork::IpNetwork],
+    resources: &Arc<ResourceScope>,
 ) -> io::Result<Vec<Config>> {
-    super::bootstrap(configs, ranges, Default::default(), None)
+    super::bootstrap(configs, ranges, Default::default(), None, resources)
         .await
         .map(|(configs, _)| configs)
 }
@@ -38,15 +40,19 @@ async fn refresh_once(
     configs: &[Config],
     memory: &mut MemorySources,
     lease: Option<Arc<CacheLease>>,
+    resources: &Arc<ResourceScope>,
 ) -> io::Result<bool> {
     refresh_source(
         source,
         configs,
         memory,
-        &DnsRegistry::new(),
+        &DnsRegistry::new(resources),
         GlobalLimits::default(),
         &mut http::DownloadState::default(),
-        lease,
+        RefreshOptions {
+            cache_lease: lease,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -106,11 +112,12 @@ fn bootstrap_routes_are_inline_tcp_and_preserve_dns_name_precedence() {
 
 #[tokio::test]
 async fn bootstrap_refetches_invalid_caches_and_preflights_all_required_routes() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("cache.json");
     let (url, fixture) = serve(response(200, "", VALID)).await;
     let remote = source(&url, &path);
-    let config = bootstrap(configs(&remote), &[]).await.unwrap();
+    let config = bootstrap(configs(&remote), &[], &resources).await.unwrap();
     fixture.await.unwrap();
     crate::config::compile_configs(config).await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), VALID);
@@ -118,7 +125,7 @@ async fn bootstrap_refetches_invalid_caches_and_preflights_all_required_routes()
     write_rule(&path, b"DOWNLOADED_SECRET invalid");
     let mut unsupported = remote.clone();
     unsupported.download.as_mut().unwrap().bootstrap_url = "named".into();
-    let error = bootstrap(configs(&unsupported), &[])
+    let error = bootstrap(configs(&unsupported), &[], &resources)
         .await
         .unwrap_err()
         .to_string();
@@ -128,9 +135,15 @@ async fn bootstrap_refetches_invalid_caches_and_preflights_all_required_routes()
 
     let (url, fixture) = serve(response(200, "", VALID)).await;
     let repaired = source(&url, &path);
-    let (_, memory) = super::bootstrap(configs(&repaired), &[], Default::default(), None)
-        .await
-        .unwrap();
+    let (_, memory) = super::bootstrap(
+        configs(&repaired),
+        &[],
+        Default::default(),
+        None,
+        &resources,
+    )
+    .await
+    .unwrap();
     fixture.await.unwrap();
     assert_eq!(memory[&path].digest, blake3::hash(VALID));
     assert_eq!(std::fs::read(&path).unwrap(), VALID);
@@ -146,7 +159,7 @@ async fn bootstrap_refetches_invalid_caches_and_preflights_all_required_routes()
     let mut config = configs(&remote);
     config.extend(configs(&unsupported).into_iter().skip(1));
     assert!(
-        bootstrap(config, &[])
+        bootstrap(config, &[], &resources)
             .await
             .unwrap_err()
             .to_string()
@@ -162,6 +175,7 @@ async fn bootstrap_refetches_invalid_caches_and_preflights_all_required_routes()
 
 #[tokio::test]
 async fn bootstrap_budget_counts_retained_cached_and_downloaded_sources_before_saving() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/rules.json", listener.local_addr().unwrap());
@@ -220,7 +234,7 @@ async fn bootstrap_budget_counts_retained_cached_and_downloaded_sources_before_s
             stream.write_all(&response(200, "", body)).await.unwrap();
         }
     });
-    let error = super::bootstrap(config, &[], previous, None)
+    let error = super::bootstrap(config, &[], previous, None, &resources)
         .await
         .err()
         .unwrap();
@@ -276,6 +290,7 @@ fn retained_budget_source() -> (RuleSource, Arc<MemorySource>, usize) {
 
 #[tokio::test]
 async fn remote_decode_scratch_counts_retained_sources_before_cache_or_memory_changes() {
+    let resources = new_scope(GlobalLimits::default());
     let (retained, loaded, count) = retained_budget_source();
     for mode in ["download", "cache", "refresh"] {
         let dir = directory();
@@ -308,11 +323,18 @@ async fn remote_decode_scratch_counts_retained_sources_before_cache_or_memory_ch
         let error = if mode == "refresh" {
             let previous = load_cached(&remote, None, 0).unwrap();
             memory.insert(remote.path.clone(), previous.clone());
-            let result = refresh_once(&inline_source(&remote), &configs, &mut memory, None).await;
+            let result = refresh_once(
+                &inline_source(&remote),
+                &configs,
+                &mut memory,
+                None,
+                &resources,
+            )
+            .await;
             assert!(Arc::ptr_eq(&previous, &memory[&remote.path]));
             result.unwrap_err()
         } else {
-            super::bootstrap(configs, &[], memory, None)
+            super::bootstrap(configs, &[], memory, None, &resources)
                 .await
                 .err()
                 .unwrap()
@@ -384,6 +406,7 @@ async fn local_decode_counts_remote_indexes_before_their_first_reference() {
 
 #[tokio::test]
 async fn refresh_decode_excludes_replaced_indexes_and_reuses_identical_bytes_near_budget() {
+    let resources = new_scope(GlobalLimits::default());
     let (retained, loaded, count) = retained_budget_source();
     let body = b"payload: [new.example]\n";
     for identical in [false, true] {
@@ -436,9 +459,15 @@ async fn refresh_decode_excludes_replaced_indexes_and_reuses_identical_bytes_nea
             }),
         ];
         assert_eq!(
-            refresh_once(&inline_source(&remote), &config, &mut memory, None)
-                .await
-                .unwrap(),
+            refresh_once(
+                &inline_source(&remote),
+                &config,
+                &mut memory,
+                None,
+                &resources
+            )
+            .await
+            .unwrap(),
             !identical,
         );
         fixture.await.unwrap();
@@ -452,6 +481,7 @@ async fn refresh_decode_excludes_replaced_indexes_and_reuses_identical_bytes_nea
 
 #[tokio::test]
 async fn bootstrap_can_replace_a_safe_cache_created_while_downloading() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/rules.json", listener.local_addr().unwrap());
@@ -459,7 +489,7 @@ async fn bootstrap_can_replace_a_safe_cache_created_while_downloading() {
     let second = source(&url, &dir.path().join("second.json"));
     let mut config = configs(&first);
     config.extend(configs(&second).into_iter().skip(1));
-    let task = tokio::spawn(bootstrap(config, &[]));
+    let task = tokio::spawn(async move { bootstrap(config, &[], &resources).await });
     let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
@@ -486,6 +516,7 @@ async fn bootstrap_can_replace_a_safe_cache_created_while_downloading() {
 
 #[tokio::test]
 async fn bootstrap_preserves_inline_tls_names_and_loads_local_pems() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let cache = dir.path().join("cache");
     install::create_cache_directory(&cache).unwrap();
@@ -538,7 +569,7 @@ async fn bootstrap_preserves_inline_tls_names_and_loads_local_pems() {
         stream.write_all(&response(200, "", VALID)).await.unwrap();
         stream.flush().await.unwrap();
     });
-    let config = timeout(Duration::from_secs(5), bootstrap(config, &[]))
+    let config = timeout(Duration::from_secs(5), bootstrap(config, &[], &resources))
         .await
         .unwrap()
         .unwrap();
@@ -549,6 +580,7 @@ async fn bootstrap_preserves_inline_tls_names_and_loads_local_pems() {
 
 #[tokio::test]
 async fn bootstrap_preflights_later_synthetic_endpoints_before_any_download() {
+    let resources = new_scope(GlobalLimits::default());
     for guard in ["fake-ip", "retained", "tun"] {
         for endpoint in ["destination", "proxy", "DNS"] {
             let dir = directory();
@@ -591,10 +623,13 @@ async fn bootstrap_preflights_later_synthetic_endpoints_before_any_download() {
                 );
                 Vec::new()
             };
-            let error = timeout(Duration::from_secs(3), bootstrap(config, &ranges))
-                .await
-                .unwrap()
-                .unwrap_err();
+            let error = timeout(
+                Duration::from_secs(3),
+                bootstrap(config, &ranges, &resources),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
             assert!(
                 error.to_string().contains("synthetic"),
                 "{endpoint}: {error}"
@@ -614,6 +649,7 @@ async fn bootstrap_preflights_later_synthetic_endpoints_before_any_download() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bootstrap_preflights_managed_system_dns_before_any_download() {
+    let resources = new_scope(GlobalLimits::default());
     const CHILD: &str = "BLAZECORE_BOOTSTRAP_PREFLIGHT_TEST";
     if std::env::var_os(CHILD).is_none() {
         blazecore_test_support::isolated::run_isolated(
@@ -636,22 +672,39 @@ async fn bootstrap_preflights_managed_system_dns_before_any_download() {
     let mut configs = configs(&first);
     configs.extend(self::configs(&second).into_iter().skip(1));
     let endpoints = vec!["198.18.0.53:53".parse().unwrap()];
-    let _policy = crate::socket_policy::SocketPolicy::install(
+    let policy = crate::socket_policy::LinuxSocketPolicy::new(
         "tun-test".into(),
         1,
         1,
         vec!["10.233.0.1/30".parse().unwrap()],
-        crate::dns::controlled_bootstrap(&endpoints).unwrap(),
-        endpoints,
+        endpoints.clone(),
     )
     .unwrap();
+    let egress = crate::socket_util::EgressSockets::ManagedLinux(policy.clone());
+    let clock = Arc::default();
+    let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+        &resources,
+        WorkerCount::STANDALONE,
+        &clock,
+        &egress,
+    );
+    let managed = crate::dns::controlled_bootstrap_for(&endpoints, &factory).unwrap();
+    policy.set_bootstrap(&managed).unwrap();
     let error = timeout(
         Duration::from_secs(3),
-        bootstrap(configs, &["198.18.0.0/15".parse().unwrap()]),
+        bootstrap_for_workers(
+            configs,
+            &["198.18.0.0/15".parse().unwrap()],
+            MemorySources::new(),
+            None,
+            &factory,
+            &Dialer::Native,
+        ),
     )
     .await
     .unwrap()
-    .unwrap_err();
+    .err()
+    .unwrap();
     assert!(
         error.to_string().contains("system DNS endpoint overlaps"),
         "{error}"
@@ -667,15 +720,20 @@ async fn bootstrap_preflights_managed_system_dns_before_any_download() {
 
 #[tokio::test]
 async fn bootstrap_rejects_retained_synthetic_addresses_before_connecting() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source = source(
         &format!("http://{}/rules.json", listener.local_addr().unwrap()),
         &dir.path().join("cache.json"),
     );
-    let error = bootstrap(configs(&source), &["127.0.0.0/8".parse().unwrap()])
-        .await
-        .unwrap_err();
+    let error = bootstrap(
+        configs(&source),
+        &["127.0.0.0/8".parse().unwrap()],
+        &resources,
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("synthetic"), "{error}");
     assert!(
         timeout(Duration::from_millis(50), listener.accept())
@@ -687,6 +745,7 @@ async fn bootstrap_rejects_retained_synthetic_addresses_before_connecting() {
 
 #[tokio::test]
 async fn resolved_synthetic_targets_and_downstream_proxies_are_rejected_before_connecting() {
+    let resources = new_scope(GlobalLimits::default());
     #[derive(Debug)]
     struct Bootstrap {
         address: std::net::SocketAddr,
@@ -733,6 +792,7 @@ async fn resolved_synthetic_targets_and_downstream_proxies_are_rejected_before_c
             &configs(&source),
             &["127.0.0.1/32".parse().unwrap()],
             GlobalLimits::default(),
+            &resources,
         )
         .unwrap();
         dns.register("bootstrap".into(), resolver.clone());
@@ -845,17 +905,26 @@ fn predicates(validated: &ValidatedConfigs) -> Vec<Arc<crate::rules::Predicate>>
 
 #[tokio::test]
 async fn memory_bootstrap_reuses_compiled_sources_and_invalidates_changed_urls() {
+    let resources = new_scope(GlobalLimits::default());
     let (url, fixture) = serve(response(200, "", OLD)).await;
     let remote = source(&url, Path::new(""));
-    let (config, memory) = super::bootstrap(memory_configs(&remote), &[], Default::default(), None)
-        .await
-        .unwrap();
+    let (config, memory) = super::bootstrap(
+        memory_configs(&remote),
+        &[],
+        Default::default(),
+        None,
+        &resources,
+    )
+    .await
+    .unwrap();
     fixture.await.unwrap();
     assert_eq!(memory.len(), 1);
     let first = memory.values().next().unwrap().clone();
-    let (config, reused) = super::bootstrap(config, &[], memory, None).await.unwrap();
+    let (config, reused) = super::bootstrap(config, &[], memory, None, &resources)
+        .await
+        .unwrap();
     assert!(Arc::ptr_eq(&first, reused.values().next().unwrap()));
-    let validated = validate_memory(config.clone(), reused.clone())
+    let validated = validate_memory(config.clone(), reused.clone(), &resources)
         .await
         .unwrap();
     let refresh = Refresh::new(
@@ -870,7 +939,7 @@ async fn memory_bootstrap_reuses_compiled_sources_and_invalidates_changed_urls()
 
     let (url, fixture) = serve(response(200, "", VALID)).await;
     let changed = source(&url, Path::new(""));
-    let (_, replaced) = super::bootstrap(memory_configs(&changed), &[], reused, None)
+    let (_, replaced) = super::bootstrap(memory_configs(&changed), &[], reused, None, &resources)
         .await
         .unwrap();
     fixture.await.unwrap();
@@ -880,6 +949,7 @@ async fn memory_bootstrap_reuses_compiled_sources_and_invalidates_changed_urls()
 
 #[tokio::test]
 async fn memory_refresh_validates_changed_candidates_without_replacing_on_failure() {
+    let resources = new_scope(GlobalLimits::default());
     for (body, valid_config) in [(OLD, false), (VALID, false), (VALID, true)] {
         let (url, fixture) = serve(response(200, "", body)).await;
         let mut config = memory_configs(&source(&url, Path::new("")));
@@ -897,7 +967,14 @@ async fn memory_refresh_validates_changed_candidates_without_replacing_on_failur
                 .unwrap(),
             );
         }
-        let result = refresh_once(&inline_source(&source), &config, &mut memory, None).await;
+        let result = refresh_once(
+            &inline_source(&source),
+            &config,
+            &mut memory,
+            None,
+            &resources,
+        )
+        .await;
         fixture.await.unwrap();
         if body == OLD {
             assert!(!result.unwrap());
@@ -924,6 +1001,7 @@ async fn memory_refresh_validates_changed_candidates_without_replacing_on_failur
 
 #[tokio::test]
 async fn retained_sources_do_not_read_a_replaced_cache_namespace() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let root = dir.path().join("cache");
     create_cache_directory(&root).unwrap();
@@ -944,7 +1022,7 @@ async fn retained_sources_do_not_read_a_replaced_cache_namespace() {
     ]);
     let mut config = configs(&first);
     config.extend(configs(&second).into_iter().skip(1));
-    let original = validate_memory(config.clone(), memory.clone())
+    let original = validate_memory(config.clone(), memory.clone(), &resources)
         .await
         .unwrap();
     let moved = dir.path().join("moved");
@@ -953,11 +1031,17 @@ async fn retained_sources_do_not_read_a_replaced_cache_namespace() {
     write_rule(&first.path, VALID);
     write_rule(&second.path, VALID);
     let _other = cache_lease(&root).unwrap();
-    let (_, reused) = super::bootstrap(config.clone(), &[], memory.clone(), Some(lease.clone()))
-        .await
-        .unwrap();
+    let (_, reused) = super::bootstrap(
+        config.clone(),
+        &[],
+        memory.clone(),
+        Some(lease.clone()),
+        &resources,
+    )
+    .await
+    .unwrap();
     assert!(Arc::ptr_eq(&reused[&second.path], &memory[&second.path]));
-    let validated = validate_memory(config.clone(), reused.clone())
+    let validated = validate_memory(config.clone(), reused.clone(), &resources)
         .await
         .unwrap();
     Refresh::new(
@@ -985,6 +1069,7 @@ async fn retained_sources_do_not_read_a_replaced_cache_namespace() {
 
 #[tokio::test]
 async fn memory_refresh_validates_new_source_and_preserves_other_sources() {
+    let resources = new_scope(GlobalLimits::default());
     let (url, fixture) = serve(response(200, "", VALID)).await;
     let first = source("https://unused.invalid/a.json", Path::new(""));
     let second = source(&url, Path::new(""));
@@ -1003,9 +1088,15 @@ async fn memory_refresh_validates_new_source_and_preserves_other_sources() {
         Arc::new(crate::rule_set::load_memory(first, OLD, blake3::hash(OLD), 0).unwrap());
     let mut memory = MemorySources::from([(first.path.clone(), original.clone())]);
     assert!(
-        refresh_once(&inline_source(second), &config, &mut memory, None)
-            .await
-            .unwrap()
+        refresh_once(
+            &inline_source(second),
+            &config,
+            &mut memory,
+            None,
+            &resources
+        )
+        .await
+        .unwrap()
     );
     fixture.await.unwrap();
     assert_eq!(memory.len(), 2);
@@ -1015,12 +1106,13 @@ async fn memory_refresh_validates_new_source_and_preserves_other_sources() {
 
 #[tokio::test]
 async fn pathless_cached_sources_get_stable_names_and_restart_offline() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let (url, fixture) = serve(response(200, "", VALID)).await;
     let remote = source(&url, Path::new(""));
     let mut config = memory_configs(&remote);
     config.insert(0, cache_config(dir.path().to_path_buf()));
-    let (config, memory) = super::bootstrap(config, &[], Default::default(), None)
+    let (config, memory) = super::bootstrap(config, &[], Default::default(), None, &resources)
         .await
         .unwrap();
     fixture.await.unwrap();
@@ -1030,15 +1122,18 @@ async fn pathless_cached_sources_get_stable_names_and_restart_offline() {
     assert_eq!(sources[0].path.parent().unwrap(), dir.path());
     assert_eq!(std::fs::read(&sources[0].path).unwrap(), VALID);
     assert!(!sources[0].path.to_string_lossy().contains("http"));
-    let (restarted, memory) = super::bootstrap(config, &[], Default::default(), None)
-        .await
-        .unwrap();
+    let restarted_resources = new_scope(GlobalLimits::default());
+    let (restarted, memory) =
+        super::bootstrap(config, &[], Default::default(), None, &restarted_resources)
+            .await
+            .unwrap();
     assert_eq!(memory.len(), 1);
     crate::config::compile_configs(restarted).await.unwrap();
 }
 
 #[tokio::test]
 async fn cache_save_failure_keeps_validated_rules_and_identical_download_retries_saving() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1066,7 +1161,8 @@ async fn cache_save_failure_keeps_validated_rules_and_identical_download_retries
             &inline_source(&remote),
             &config,
             &mut memory,
-            Some(lease.clone())
+            Some(lease.clone()),
+            &resources
         )
         .await
         .unwrap()
@@ -1082,7 +1178,8 @@ async fn cache_save_failure_keeps_validated_rules_and_identical_download_retries
             &inline_source(&remote),
             &config,
             &mut memory,
-            Some(lease.clone())
+            Some(lease.clone()),
+            &resources
         )
         .await
         .unwrap()
@@ -1094,7 +1191,8 @@ async fn cache_save_failure_keeps_validated_rules_and_identical_download_retries
             &inline_source(&remote),
             &config,
             &mut memory,
-            Some(lease.clone())
+            Some(lease.clone()),
+            &resources
         )
         .await
         .is_err()
@@ -1103,7 +1201,7 @@ async fn cache_save_failure_keeps_validated_rules_and_identical_download_retries
     assert!(Arc::ptr_eq(&loaded, &memory[&path]));
     assert_eq!(std::fs::read(&path).unwrap(), VALID);
     std::fs::remove_file(&path).unwrap();
-    let (_, retained) = super::bootstrap(config, &[], memory, Some(lease))
+    let (_, retained) = super::bootstrap(config, &[], memory, Some(lease), &resources)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&loaded, &retained[&path]));
@@ -1112,6 +1210,7 @@ async fn cache_save_failure_keeps_validated_rules_and_identical_download_retries
 
 #[tokio::test]
 async fn bootstrap_can_use_downloaded_rules_when_the_cache_cannot_be_saved() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     let trap = dir.path().join("untouched");
@@ -1120,12 +1219,20 @@ async fn bootstrap_can_use_downloaded_rules_when_the_cache_cannot_be_saved() {
     let (url, fixture) = serve(response(200, "", VALID)).await;
     let remote = source(&url, &path);
     let lease = Arc::new(cache_lease(dir.path()).unwrap());
-    let (config, memory) = super::bootstrap(configs(&remote), &[], Default::default(), Some(lease))
-        .await
-        .unwrap();
+    let (config, memory) = super::bootstrap(
+        configs(&remote),
+        &[],
+        Default::default(),
+        Some(lease),
+        &resources,
+    )
+    .await
+    .unwrap();
     fixture.await.unwrap();
     assert_eq!(memory[&path].digest, blake3::hash(VALID));
-    validate_memory(config.clone(), memory).await.unwrap();
+    validate_memory(config.clone(), memory, &resources)
+        .await
+        .unwrap();
     assert!(crate::config::compile_configs(config).await.is_err());
     assert!(!path.exists());
     assert_eq!(std::fs::read(&trap).unwrap(), b"untouched");
@@ -1134,6 +1241,7 @@ async fn bootstrap_can_use_downloaded_rules_when_the_cache_cannot_be_saved() {
 
 #[tokio::test]
 async fn refresh_after_lease_loss_updates_only_memory() {
+    let resources = new_scope(GlobalLimits::default());
     for replace_root in [false, true] {
         let dir = directory();
         let root = dir.path().join("cache");
@@ -1149,10 +1257,15 @@ async fn refresh_after_lease_loss_updates_only_memory() {
         let mut config = configs(&first);
         config.extend(configs(&second).into_iter().skip(1));
         let lease = Arc::new(cache_lease(&root).unwrap());
-        let (_, mut memory) =
-            super::bootstrap(config.clone(), &[], Default::default(), Some(lease.clone()))
-                .await
-                .unwrap();
+        let (_, mut memory) = super::bootstrap(
+            config.clone(),
+            &[],
+            Default::default(),
+            Some(lease.clone()),
+            &resources,
+        )
+        .await
+        .unwrap();
         let other = memory[&second.path].clone();
         if replace_root {
             std::fs::rename(&root, dir.path().join("original")).unwrap();
@@ -1164,9 +1277,15 @@ async fn refresh_after_lease_loss_updates_only_memory() {
         write_rule(&first.path, b"replacement namespace");
         write_rule(&second.path, b"replacement namespace");
         assert!(
-            refresh_once(&inline_source(&first), &config, &mut memory, Some(lease))
-                .await
-                .unwrap()
+            refresh_once(
+                &inline_source(&first),
+                &config,
+                &mut memory,
+                Some(lease),
+                &resources
+            )
+            .await
+            .unwrap()
         );
         fixture.await.unwrap();
         assert_eq!(memory[&first.path].digest, blake3::hash(VALID));
@@ -1186,6 +1305,7 @@ async fn refresh_after_lease_loss_updates_only_memory() {
 #[tokio::test]
 async fn memory_inputs_share_predicates_across_references_and_reloads_without_replacing_local_files()
  {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let local = dir.path().join("local.json");
     write_rule(&local, OLD);
@@ -1204,12 +1324,12 @@ async fn memory_inputs_share_predicates_across_references_and_reloads_without_re
         serde_json::from_value(serde_json::json!({"path": local, "action": "block"})).unwrap();
     server.rules = crate::option_util::NoneOrSome::Some(vec![first.clone(), first, local_rule]);
     let first = predicates(
-        &validate_memory(config.clone(), memory.clone())
+        &validate_memory(config.clone(), memory.clone(), &resources)
             .await
             .unwrap(),
     );
     let second = predicates(
-        &validate_memory(config.clone(), memory.clone())
+        &validate_memory(config.clone(), memory.clone(), &resources)
             .await
             .unwrap(),
     );
@@ -1217,14 +1337,18 @@ async fn memory_inputs_share_predicates_across_references_and_reloads_without_re
     assert!(Arc::ptr_eq(&first[0], &second[0]));
     assert!(!Arc::ptr_eq(&first[0], &first[2]));
     std::fs::remove_file(local).unwrap();
-    assert!(validate_memory(config, memory).await.is_err());
+    assert!(validate_memory(config, memory, &resources).await.is_err());
 }
 
-async fn update(source: &RuleSource, limits: Limits) -> io::Result<Outcome> {
+async fn update(
+    source: &RuleSource,
+    limits: Limits,
+    resources: &Arc<ResourceScope>,
+) -> io::Result<Outcome> {
     let downloaded = download_source(
         &inline_source(source),
         None,
-        &DnsRegistry::new(),
+        &DnsRegistry::new(resources),
         GlobalLimits::default(),
         limits,
         &mut http::DownloadState::default(),
@@ -1234,6 +1358,7 @@ async fn update(source: &RuleSource, limits: Limits) -> io::Result<Outcome> {
     validate_memory(
         configs(source),
         MemorySources::from([(source.path.clone(), downloaded.loaded.clone())]),
+        resources,
     )
     .await?;
     Install::save(
@@ -1307,6 +1432,7 @@ fn assert_preserved(path: &Path, original: &Metadata) {
 
 #[tokio::test]
 async fn validated_fixture_replaces_atomically_and_unchanged_does_not_rename() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1315,7 +1441,7 @@ async fn validated_fixture_replaces_atomically_and_unchanged_does_not_rename() {
     for expected in [Outcome::Updated, Outcome::Unchanged] {
         let before = std::fs::metadata(&path).unwrap();
         let (url, fixture) = serve(response(200, "", VALID)).await;
-        let report = update(&source(&url, &path), Limits::default())
+        let report = update(&source(&url, &path), Limits::default(), &resources)
             .await
             .unwrap();
         fixture.await.unwrap();
@@ -1336,6 +1462,7 @@ async fn validated_fixture_replaces_atomically_and_unchanged_does_not_rename() {
 
 #[tokio::test]
 async fn rejects_http_and_parser_failures_without_touching_last_good() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1413,7 +1540,7 @@ async fn rejects_http_and_parser_failures_without_touching_last_good() {
     ];
     for (bytes, expected) in cases {
         let (url, fixture) = serve(bytes).await;
-        let error = update(&source(&url, &path), Limits::default())
+        let error = update(&source(&url, &path), Limits::default(), &resources)
             .await
             .expect_err(expected);
         fixture.await.unwrap();
@@ -1427,12 +1554,13 @@ async fn rejects_http_and_parser_failures_without_touching_last_good() {
 
 #[tokio::test]
 async fn empty_download_keeps_the_validation_error_and_last_good_file() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
     let original = std::fs::metadata(&path).unwrap();
     let (url, fixture) = serve(response(200, "", br#"{"version":1,"rules":[]}"#)).await;
-    let error = update(&source(&url, &path), Limits::default())
+    let error = update(&source(&url, &path), Limits::default(), &resources)
         .await
         .unwrap_err();
     fixture.await.unwrap();
@@ -1446,6 +1574,7 @@ async fn empty_download_keeps_the_validation_error_and_last_good_file() {
 
 #[tokio::test]
 async fn future_mtime_is_not_freshness_and_offline_fetch_preserves_bytes() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1460,13 +1589,13 @@ async fn future_mtime_is_not_freshness_and_offline_fetch_preserves_bytes() {
     let offline = format!("http://{}/?QUERY_SECRET", listener.local_addr().unwrap());
     drop(listener);
     assert!(
-        update(&source(&offline, &path), Limits::default())
+        update(&source(&offline, &path), Limits::default(), &resources)
             .await
             .is_err()
     );
     assert_preserved(&path, &original);
     let (url, fixture) = serve(response(200, "", OLD)).await;
-    let report = update(&source(&url, &path), Limits::default())
+    let report = update(&source(&url, &path), Limits::default(), &resources)
         .await
         .unwrap();
     fixture.await.unwrap();
@@ -1526,6 +1655,7 @@ fn ownership_lock_stale_stage_and_unsafe_paths() {
 
 #[tokio::test]
 async fn cancelled_download_never_opens_a_stage_or_update_lock() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1534,7 +1664,7 @@ async fn cancelled_download_never_opens_a_stage_or_update_lock() {
     let url = format!("http://{}/rules", listener.local_addr().unwrap());
     let options = source(&url, &path);
     {
-        let future = update(&options, Limits::default());
+        let future = update(&options, Limits::default(), &resources);
         tokio::pin!(future);
         tokio::select! {
             result = &mut future => panic!("unexpected completion: {result:?}"),
@@ -1551,6 +1681,7 @@ async fn cancelled_download_never_opens_a_stage_or_update_lock() {
 
 #[tokio::test]
 async fn idle_header_body_connect_and_overall_trickle_deadlines() {
+    let resources = new_scope(GlobalLimits::default());
     for (mode, expected) in [
         ("headers", "header deadline"),
         ("idle", "body idle"),
@@ -1594,7 +1725,9 @@ async fn idle_header_body_connect_and_overall_trickle_deadlines() {
             idle: Duration::from_millis(150),
             overall: Duration::from_millis(250),
         };
-        let error = update(&source(&url, &path), limits).await.unwrap_err();
+        let error = update(&source(&url, &path), limits, &resources)
+            .await
+            .unwrap_err();
         fixture.abort();
         let _ = fixture.await;
         assert!(error.to_string().contains(expected), "{mode}: {error}");
@@ -1605,6 +1738,7 @@ async fn idle_header_body_connect_and_overall_trickle_deadlines() {
 
 #[tokio::test]
 async fn rejects_untrusted_tls_certificate() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1629,7 +1763,7 @@ async fn rejects_untrusted_tls_certificate() {
         let (stream, _) = listener.accept().await.unwrap();
         assert!(acceptor.accept(stream).await.is_err());
     });
-    let error = update(&source(&url, &path), Limits::default())
+    let error = update(&source(&url, &path), Limits::default(), &resources)
         .await
         .unwrap_err();
     fixture.await.unwrap();
@@ -1798,6 +1932,7 @@ fn remote_format_precedence_and_strict_metadata() {
 
 #[tokio::test]
 async fn every_existing_decoder_validates_downloads() {
+    let resources = new_scope(GlobalLimits::default());
     use crate::rule_set::{Behavior, Format};
     use prost::Message;
     #[derive(Clone, PartialEq, Message)]
@@ -1891,7 +2026,9 @@ async fn every_existing_decoder_validates_downloads() {
         source.code = code.map(str::to_owned);
         crate::rule_set::load_memory(&source, &bytes, blake3::hash(&bytes), 0).unwrap();
         assert_eq!(
-            update(&source, Limits::default()).await.unwrap(),
+            update(&source, Limits::default(), &resources)
+                .await
+                .unwrap(),
             Outcome::Updated,
             "{format:?}"
         );
@@ -1902,6 +2039,7 @@ async fn every_existing_decoder_validates_downloads() {
 
 #[tokio::test]
 async fn stalled_url_address_does_not_block_another_guarded_candidate() {
+    let resources = new_scope(GlobalLimits::default());
     #[derive(Debug)]
     struct Bootstrap;
     impl crate::resolver::Resolver for Bootstrap {
@@ -1936,7 +2074,7 @@ async fn stalled_url_address_does_not_block_another_guarded_candidate() {
         "address": listener.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}
     }))
     .unwrap();
-    let mut dns = DnsRegistry::new();
+    let mut dns = DnsRegistry::new(&resources);
     dns.register("bootstrap".into(), Arc::new(Bootstrap));
     let fixture = tokio::spawn(async move {
         let mut stalled = socks(&listener, 1).await;
@@ -2009,6 +2147,7 @@ fn dangling_sidecar_aliases_and_symlink_cycles_are_rejected() {
 
 #[tokio::test]
 async fn ipv6_literal_download_reaches_the_exact_url_port() {
+    let resources = new_scope(GlobalLimits::default());
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let url = format!("http://{}/rules", listener.local_addr().unwrap());
     let fixture = tokio::spawn(async move {
@@ -2022,7 +2161,7 @@ async fn ipv6_literal_download_reaches_the_exact_url_port() {
     let dir = directory();
     let path = dir.path().join("rules.json");
     assert_eq!(
-        update(&source(&url, &path), Limits::default())
+        update(&source(&url, &path), Limits::default(), &resources)
             .await
             .unwrap(),
         Outcome::Updated
@@ -2032,6 +2171,7 @@ async fn ipv6_literal_download_reaches_the_exact_url_port() {
 
 #[tokio::test]
 async fn named_download_chain_is_used_and_failure_never_falls_back_to_direct() {
+    let resources = new_scope(GlobalLimits::default());
     use crate::control::selection::{SelectionOwner, SelectorDefinition};
     for persisted in [false, true] {
         let dir = directory();
@@ -2094,13 +2234,13 @@ async fn named_download_chain_is_used_and_failure_never_falls_back_to_direct() {
         let remote = &validated.remote_rules[0];
         let mut memory = cached_sources(std::slice::from_ref(remote));
         assert!(
-            refresh_once(remote, &config, &mut memory, None)
+            refresh_once(remote, &config, &mut memory, None, &resources)
                 .await
                 .unwrap()
         );
         fixture.await.unwrap();
         assert!(
-            refresh_once(remote, &config, &mut memory, None)
+            refresh_once(remote, &config, &mut memory, None, &resources)
                 .await
                 .is_err()
         );
@@ -2116,6 +2256,7 @@ async fn named_download_chain_is_used_and_failure_never_falls_back_to_direct() {
 
 #[tokio::test]
 async fn url_test_downloads_stay_background_after_success_and_failure() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("cache.json");
     write_rule(&path, OLD);
@@ -2168,7 +2309,7 @@ async fn url_test_downloads_stay_background_after_success_and_failure() {
     assert!(
         timeout(
             Duration::from_secs(5),
-            refresh_once(remote, &config, &mut memory, None)
+            refresh_once(remote, &config, &mut memory, None, &resources)
         )
         .await
         .unwrap()
@@ -2178,7 +2319,7 @@ async fn url_test_downloads_stay_background_after_success_and_failure() {
     assert!(
         timeout(
             Duration::from_secs(5),
-            refresh_once(remote, &config, &mut memory, None)
+            refresh_once(remote, &config, &mut memory, None, &resources)
         )
         .await
         .unwrap()
@@ -2201,6 +2342,7 @@ async fn url_test_downloads_stay_background_after_success_and_failure() {
 
 #[tokio::test]
 async fn refresh_noop_remembers_check_time_and_removal_drops_download() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -2225,7 +2367,7 @@ async fn refresh_noop_remembers_check_time_and_removal_drops_download() {
     assert!(
         timeout(
             Duration::from_secs(2),
-            refresh.changed(&DnsRegistry::new(), GlobalLimits::default())
+            refresh.changed(&DnsRegistry::new(&resources), GlobalLimits::default())
         )
         .await
         .is_err()
@@ -2252,6 +2394,7 @@ async fn refresh_noop_remembers_check_time_and_removal_drops_download() {
 
 #[tokio::test]
 async fn refresh_routes_rotate_after_success_failure_and_generation_replacement() {
+    let resources = new_scope(GlobalLimits::default());
     for outcome in ["success", "failure", "cancelled"] {
         for (replace_generation, whole_paths) in
             [(false, false), (false, true), (true, false), (true, true)]
@@ -2378,7 +2521,7 @@ async fn refresh_routes_rotate_after_success_failure_and_generation_replacement(
             for attempt in 0..attempts {
                 let cached = std::fs::read(&path).unwrap();
                 let item = &mut refresh.scheduled[0];
-                let dns = DnsRegistry::new();
+                let dns = DnsRegistry::new(&resources);
                 let future = refresh_source(
                     &item.source,
                     &config,
@@ -2386,7 +2529,7 @@ async fn refresh_routes_rotate_after_success_failure_and_generation_replacement(
                     &dns,
                     GlobalLimits::default(),
                     &mut item.download,
-                    None,
+                    RefreshOptions::default(),
                 );
                 if outcome == "cancelled" && attempt == outcome_attempt {
                     tokio::select! {
@@ -2486,6 +2629,7 @@ fn refresh_inherits_schedule_and_backoff_only_for_identical_deliveries() {
 
 #[tokio::test]
 async fn changed_download_chain_shape_resets_rotation_before_the_next_attempt() {
+    let resources = new_scope(GlobalLimits::default());
     timeout(Duration::from_secs(5), async {
         let dir = directory();
         let path = dir.path().join("cache.json");
@@ -2512,7 +2656,7 @@ async fn changed_download_chain_shape_resets_rotation_before_the_next_attempt() 
             let item = &mut refresh.scheduled[0];
             // Failed attempts retain rotation indices; changing the number of pools
             // must discard them before the next connection restores its counters.
-            let dns = DnsRegistry::new();
+            let dns = DnsRegistry::new(&resources);
             let (result, ()) = tokio::join!(
                 http::download(
                     &item.source,
@@ -2567,6 +2711,7 @@ fn cached_source_age_is_preserved_when_the_refresh_interval_changes() {
 
 #[tokio::test]
 async fn refresh_validates_the_whole_candidate_only_for_changed_bytes() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -2586,6 +2731,7 @@ async fn refresh_validates_the_whole_candidate_only_for_changed_bytes() {
             &config,
             &mut cached_sources(std::slice::from_ref(&source)),
             None,
+            &resources,
         )
         .await;
         fixture.await.unwrap();
@@ -2606,6 +2752,7 @@ async fn refresh_validates_the_whole_candidate_only_for_changed_bytes() {
 
 #[tokio::test]
 async fn runtime_validation_uses_retained_sources_and_never_falls_back_to_disk() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let mut first = source(
         "https://example.com/first.json",
@@ -2635,7 +2782,7 @@ async fn runtime_validation_uses_retained_sources_and_never_falls_back_to_disk()
         ]}
     ]))
     .unwrap();
-    let validated = validate_memory(config.clone(), memory.clone())
+    let validated = validate_memory(config.clone(), memory.clone(), &resources)
         .await
         .unwrap();
     let predicates = predicates(&validated);
@@ -2647,14 +2794,17 @@ async fn runtime_validation_uses_retained_sources_and_never_falls_back_to_disk()
     );
 
     std::fs::remove_file(&second.path).unwrap();
-    validate_memory(config.clone(), memory.clone())
+    validate_memory(config.clone(), memory.clone(), &resources)
         .await
         .unwrap();
     write_rule(&second.path, VALID);
     let mut incomplete = memory;
     incomplete.remove(&second.path);
     for memory in [incomplete, MemorySources::new()] {
-        let error = validate_memory(config.clone(), memory).await.err().unwrap();
+        let error = validate_memory(config.clone(), memory, &resources)
+            .await
+            .err()
+            .unwrap();
         assert!(
             error
                 .to_string()
@@ -2666,6 +2816,7 @@ async fn runtime_validation_uses_retained_sources_and_never_falls_back_to_disk()
 
 #[tokio::test]
 async fn explicit_bootstrap_resolves_target_without_system_dns() {
+    let resources = new_scope(GlobalLimits::default());
     #[derive(Debug)]
     struct Bootstrap {
         port: u16,
@@ -2691,7 +2842,7 @@ async fn explicit_bootstrap_resolves_target_without_system_dns() {
         port: url.port().unwrap(),
         calls: Default::default(),
     });
-    let mut dns = DnsRegistry::new();
+    let mut dns = DnsRegistry::new(&resources);
     dns.register("bootstrap".into(), resolver.clone());
     let mut source = source(
         &format!(
@@ -2726,6 +2877,7 @@ async fn explicit_bootstrap_resolves_target_without_system_dns() {
 
 #[tokio::test]
 async fn multihop_download_pins_bootstrap_answers_and_preserves_proxy_tls_names() {
+    let resources = new_scope(GlobalLimits::default());
     #[derive(Debug)]
     struct Bootstrap {
         first: std::net::SocketAddr,
@@ -2776,7 +2928,7 @@ async fn multihop_download_pins_bootstrap_answers_and_preserves_proxy_tls_names(
             first: listener.local_addr().unwrap(),
             calls: Default::default(),
         });
-        let mut dns = DnsRegistry::new();
+        let mut dns = DnsRegistry::new(&resources);
         dns.register("bootstrap".into(), resolver.clone());
         let mut source = source("http://remote.invalid:8080/rules", &path);
         let second = if tls {
@@ -2854,6 +3006,7 @@ async fn multihop_download_pins_bootstrap_answers_and_preserves_proxy_tls_names(
 
 #[tokio::test]
 async fn streaming_body_limit_preserves_last_good_cache() {
+    let resources = new_scope(GlobalLimits::default());
     timeout(Duration::from_secs(30), async {
         for chunked in [false, true] {
             let dir = directory();
@@ -2888,7 +3041,7 @@ async fn streaming_body_limit_preserves_last_good_cache() {
                     let _ = stream.write_all(b"0\r\n\r\n").await;
                 }
             });
-            let error = update(&source(&url, &path), Limits::default())
+            let error = update(&source(&url, &path), Limits::default(), &resources)
                 .await
                 .unwrap_err();
             fixture.await.unwrap();
@@ -2902,6 +3055,7 @@ async fn streaming_body_limit_preserves_last_good_cache() {
 
 #[tokio::test]
 async fn chunked_body_is_bounded_and_validated() {
+    let resources = new_scope(GlobalLimits::default());
     for length in [
         "",
         "Content-Length: 0\r\n",
@@ -2919,7 +3073,7 @@ async fn chunked_body_is_bounded_and_validated() {
         bytes.extend_from_slice(b"\r\n0\r\n\r\n");
         let (url, fixture) = serve(bytes).await;
         assert_eq!(
-            update(&source(&url, &path), Limits::default())
+            update(&source(&url, &path), Limits::default(), &resources)
                 .await
                 .unwrap(),
             Outcome::Updated
@@ -2931,6 +3085,7 @@ async fn chunked_body_is_bounded_and_validated() {
 
 #[tokio::test]
 async fn first_download_proxy_retains_bootstrap_address_fallback() {
+    let resources = new_scope(GlobalLimits::default());
     #[derive(Debug)]
     struct Bootstrap(Vec<std::net::SocketAddr>);
     impl crate::resolver::Resolver for Bootstrap {
@@ -2951,7 +3106,7 @@ async fn first_download_proxy_retains_bootstrap_address_fallback() {
         let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let refused_address = refused.local_addr().unwrap();
         drop(refused);
-        let mut dns = DnsRegistry::new();
+        let mut dns = DnsRegistry::new(&resources);
         dns.register(
             "bootstrap".into(),
             Arc::new(Bootstrap(vec![refused_address, address])),
@@ -3069,6 +3224,7 @@ fn remote_bootstrap_literals_reject_active_and_retained_synthetic_ranges() {
 
 #[tokio::test]
 async fn remote_bootstrap_group_names_take_precedence_over_url_syntax() {
+    let resources = new_scope(GlobalLimits::default());
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, VALID);
@@ -3087,7 +3243,7 @@ async fn remote_bootstrap_group_names_take_precedence_over_url_syntax() {
         validated
             .validate_network_endpoints(&["100.64.0.0/10".parse().unwrap()])
             .unwrap();
-        let dns = crate::dns::build_dns_registry(validated.dns_groups)
+        let dns = crate::dns::build_dns_registry(validated.dns_groups, &resources)
             .await
             .unwrap();
         dns.rule_bootstrap(name).await.unwrap();
@@ -3426,6 +3582,7 @@ async fn normalized_sources_preserve_url_format_hints_without_retaining_delivery
 
 #[test]
 fn bootstrap_guards_include_declared_and_retained_ranges_without_runtime_state() {
+    let resources = new_scope(GlobalLimits::default());
     let configs: Vec<Config> = serde_json::from_value(serde_json::json!([
         {"dns_group": "unavailable", "dns_servers": "system", "fake_ip": {"state_file": "/unavailable/state"}},
         {"address": "10.12.0.1", "netmask": "255.255.255.0", "device_name": "tun0", "rules": "allow-all-direct"}
@@ -3434,6 +3591,7 @@ fn bootstrap_guards_include_declared_and_retained_ranges_without_runtime_state()
         &configs,
         &["203.0.113.0/24".parse().unwrap()],
         GlobalLimits::default(),
+        &resources,
     )
     .unwrap();
     assert!(

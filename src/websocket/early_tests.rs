@@ -203,7 +203,7 @@ impl TcpServerHandler for PassThrough {
             connection_success_response: None,
             connection_failure_response: None,
             initial_remote_data: None,
-            proxy_selector: Arc::new(ClientProxySelector::new(vec![])),
+            ingress: (Arc::new(ClientProxySelector::new(vec![]))).into(),
         })
     }
 }
@@ -562,6 +562,7 @@ async fn server_factory_preserves_mixed_case_selectors_and_explicit_carrier_limi
                 &Arc::new(ClientProxySelector::new(vec![])),
                 &resolver,
                 None,
+                &crate::resources::test_support::new_scope(Default::default()),
             )
             .unwrap();
             let (mut peer, server) = tokio::io::duplex(8192);

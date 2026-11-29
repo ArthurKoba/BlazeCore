@@ -740,7 +740,7 @@ async fn numeric_literals_preserve_native_filtering_and_ports() {
     let resolver = CachingNativeResolver::new();
     for host in ["127.0.0.1", "::1"] {
         for port in [0, 80, u16::MAX] {
-            let address = Address::from(host).unwrap();
+            let address = crate::address::parse_address(host).unwrap();
             let target = NetLocation::new(address, port);
             assert_eq!(
                 resolver.resolve_location(&target).await.unwrap(),
@@ -749,7 +749,7 @@ async fn numeric_literals_preserve_native_filtering_and_ports() {
         }
     }
     for host in ["0.0.0.0", "::"] {
-        let target = NetLocation::new(Address::from(host).unwrap(), 80);
+        let target = NetLocation::new(crate::address::parse_address(host).unwrap(), 80);
         assert_eq!(
             resolver.resolve_location(&target).await.unwrap_err().kind(),
             std::io::ErrorKind::Other

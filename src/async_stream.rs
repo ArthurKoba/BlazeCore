@@ -687,6 +687,7 @@ pub mod test_streams {
     pub struct FlushGatedStream {
         stream: DuplexStream,
         pending: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
     }
 
     impl FlushGatedStream {
@@ -694,7 +695,13 @@ pub mod test_streams {
             Self {
                 stream,
                 pending: Vec::new(),
+                peer: None,
             }
+        }
+
+        pub(crate) fn with_peer_addr(mut self, address: std::net::SocketAddr) -> Self {
+            self.peer = Some(address);
+            self
         }
     }
 
@@ -753,5 +760,9 @@ pub mod test_streams {
         }
     }
 
-    impl AsyncStream for FlushGatedStream {}
+    impl AsyncStream for FlushGatedStream {
+        fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+            self.peer
+        }
+    }
 }

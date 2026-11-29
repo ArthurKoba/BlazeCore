@@ -53,10 +53,27 @@ impl fmt::Debug for RawDnsExchange {
 }
 
 impl RawDnsExchange {
+    #[cfg(test)]
     pub fn new(
         servers: Vec<NameServerConfig>,
         provider: ProxyRuntimeProvider,
         options: ResolverOpts,
+    ) -> Self {
+        Self::with_tls(
+            servers,
+            provider,
+            options,
+            crate::rustls_config_util::create_dns_client_config_at(Arc::new(
+                rustls::time_provider::DefaultTimeProvider,
+            )),
+        )
+    }
+
+    pub(super) fn with_tls(
+        servers: Vec<NameServerConfig>,
+        provider: ProxyRuntimeProvider,
+        options: ResolverOpts,
+        config: rustls::ClientConfig,
     ) -> Self {
         Self {
             upstreams: servers
@@ -72,12 +89,7 @@ impl RawDnsExchange {
                 })
                 .collect(),
             provider,
-            context: PoolContext::new(
-                options,
-                TlsConfig {
-                    config: crate::rustls_config_util::create_dns_client_config(),
-                },
-            ),
+            context: PoolContext::new(options, TlsConfig { config }),
             admission: Semaphore::new(64),
         }
     }

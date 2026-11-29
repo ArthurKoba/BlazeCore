@@ -14,6 +14,8 @@ use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientChainGroup;
 use crate::resolver::Resolver;
+use crate::resources::ResourceScope;
+use crate::socket_util::EgressSockets;
 
 #[cfg(test)]
 const TEST_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -34,15 +36,35 @@ pub struct ProxyRuntimeProvider {
 
 impl ProxyRuntimeProvider {
     /// Create with the given chain group, bootstrap resolver, and connect timeout.
+    #[cfg(test)]
     pub fn with_bootstrap(
         chain_group: Arc<ClientChainGroup>,
         bootstrap_resolver: Arc<dyn Resolver>,
         connect_timeout: Duration,
+        resources: &Arc<ResourceScope>,
+    ) -> Self {
+        Self::with_egress(
+            chain_group,
+            bootstrap_resolver,
+            connect_timeout,
+            resources,
+            &EgressSockets::Standalone,
+        )
+    }
+
+    pub(super) fn with_egress(
+        chain_group: Arc<ClientChainGroup>,
+        bootstrap_resolver: Arc<dyn Resolver>,
+        connect_timeout: Duration,
+        resources: &Arc<ResourceScope>,
+        egress: &EgressSockets,
     ) -> Self {
         let quic_binder = ProxyQuicBinder {
             chain_group: chain_group.clone(),
-            memory_bytes: crate::resources::limits().quic_dns_memory_bytes,
-            socket_buffer: crate::resources::limits().quic_socket_buffer,
+            memory_bytes: resources.limits().quic_dns_memory_bytes,
+            socket_buffer: resources.limits().quic_socket_buffer,
+            resources: resources.clone(),
+            egress: egress.clone(),
         };
         Self {
             chain_group,
@@ -153,10 +175,11 @@ impl RuntimeProvider for ProxyRuntimeProvider {
         server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
         let chain_group = self.chain_group.clone();
+        let egress = self.quic_binder.egress.clone();
 
         Box::pin(async move {
             let bind_interface = chain_group.select_bind_interface()?;
-            let socket = crate::socket_util::new_outbound_socket2_udp_socket_for(
+            let socket = egress.udp_bound(
                 local_addr.is_ipv6(),
                 bind_interface,
                 Some(local_addr),
@@ -177,6 +200,8 @@ impl RuntimeProvider for ProxyRuntimeProvider {
 #[derive(Clone)]
 struct ProxyQuicBinder {
     chain_group: Arc<ClientChainGroup>,
+    resources: Arc<ResourceScope>,
+    egress: EgressSockets,
     memory_bytes: usize,
     socket_buffer: usize,
 }
@@ -187,9 +212,11 @@ impl QuicSocketBinder for ProxyQuicBinder {
         local_addr: SocketAddr,
         server_addr: SocketAddr,
     ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, io::Error> {
-        let memory = crate::resources::try_quic_memory(self.memory_bytes)
-            .ok_or_else(|| crate::resources::quic_memory_exhausted(self.memory_bytes))?;
-        let socket = crate::socket_util::new_outbound_socket2_udp_socket_for(
+        let memory = self
+            .resources
+            .try_quic_memory(self.memory_bytes)
+            .ok_or_else(|| self.resources.quic_memory_exhausted(self.memory_bytes))?;
+        let socket = self.egress.udp_bound(
             local_addr.is_ipv6(),
             self.chain_group.select_bind_interface()?,
             Some(local_addr),

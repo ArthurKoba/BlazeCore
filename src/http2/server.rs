@@ -3,14 +3,16 @@ use std::{io, sync::Arc, time::Duration};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use subtle::ConstantTimeEq;
-use tokio::{io::AsyncWriteExt, task::JoinSet};
+use tokio::task::JoinSet;
 
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
+#[cfg(test)]
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::resolver::Resolver;
-use crate::resources::{self, Budget};
-use crate::tcp::ingress::PreparedTcp;
+use crate::resources::{Budget, ResourceScope};
+use crate::tcp::ingress::{IngressCapability, IngressService};
+mod ingress;
 
 use super::stream::H2MultiStream;
 
@@ -21,11 +23,13 @@ mod tests;
 pub(crate) async fn serve(
     stream: Box<dyn AsyncStream>,
     auth_token: Option<String>,
-    selector: Arc<ClientProxySelector>,
+    capability: impl Into<IngressCapability> + Send,
     resolver: Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
 ) -> io::Result<()> {
+    let service = capability.into().bind(resolver);
     let peer = stream.peer_addr();
-    let limit = resources::limits().max_streams_per_connection;
+    let limit = resources.limits().max_streams_per_connection;
     let budget = Arc::new(Budget::new(limit));
     let mut connection = crate::util::timeout_stream_setup(async {
         h2::server::Builder::new()
@@ -53,9 +57,9 @@ pub(crate) async fn serve(
                 connection.graceful_shutdown();
                 shutdown_deadline = Some(tokio::time::Instant::now() + crate::util::SHUTDOWN_TIMEOUT);
             }
-            accepted = connection.accept() => {
-                let Some(accepted) = accepted else { break };
-                let (mut request, mut respond) = accepted.map_err(io::Error::other)?;
+            _accepted = connection.accept() => {
+                let Some(_accepted) = _accepted else { break };
+                let (mut request, mut respond) = _accepted.map_err(io::Error::other)?;
                 if let Some(peer) = peer { request.extensions_mut().insert(peer); }
                 if auth_failed {
                     let _ = reject(&mut respond, StatusCode::PROXY_AUTHENTICATION_REQUIRED);
@@ -75,15 +79,14 @@ pub(crate) async fn serve(
                         continue;
                     }
                 };
-                let (Some(local), Some(global)) = (budget.acquire(1), resources::try_stream()) else {
+                let (Some(local), Some(global)) = (budget.acquire(1), resources.try_stream()) else {
                     respond.send_reset(h2::Reason::REFUSED_STREAM);
                     continue;
                 };
-                let selector = selector.clone();
-                let resolver = resolver.clone();
+                let service = service.clone();
                 tasks.spawn(async move {
                     let _permits = (local, global);
-                    if let Err(error) = tunnel(request, respond, target, selector, resolver).await {
+                    if let Err(error) = tunnel(request, respond, target, service).await {
                         log::debug!("HTTP/2 CONNECT stream ended: {error}");
                     }
                 });
@@ -163,107 +166,37 @@ fn reject(respond: &mut h2::server::SendResponse<Bytes>, status: StatusCode) -> 
 
 async fn tunnel(
     request: Request<h2::RecvStream>,
-    mut respond: h2::server::SendResponse<Bytes>,
+    respond: h2::server::SendResponse<Bytes>,
     target: NetLocation,
-    selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    service: IngressService,
 ) -> io::Result<()> {
-    let prepared = match PreparedTcp::new(&selector, target, Vec::new()) {
-        Ok(prepared) => {
-            prepared.with_source(request.extensions().get::<std::net::SocketAddr>().copied())
-        }
-        Err(_) => return reject(&mut respond, StatusCode::BAD_GATEWAY),
+    let Some((stream, upstream)) = ingress::setup(request, respond, target, &service).await? else {
+        return Ok(());
     };
-    if prepared.needs_sniff_read() {
-        let send = respond
-            .send_response(Response::new(()), false)
-            .map_err(io::Error::other)?;
-        let mut stream = H2MultiStream::new(send, request.into_body());
-        let reset = stream.reset();
-        let routed = tokio::select! {
-            biased;
-            _ = reset => return Ok(()),
-            result = async {
-                let route = crate::util::timeout_stream_setup(prepared.route(&mut stream, &selector, &resolver)).await?;
-                crate::util::timeout_stream_setup(route.connect(&resolver)).await
-            } => result?,
-        };
-        let Some(upstream) = routed.setup else {
-            return Ok(());
-        };
-        drop(selector);
-        drop(resolver);
-        return relay(stream, upstream, routed.prefix).await;
-    }
-    let mut no_read = tokio::io::empty();
-    let result = tokio::select! {
-        biased;
-        _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return Ok(()),
-        result = async {
-            let route = crate::util::timeout_stream_setup(prepared.route(&mut no_read, &selector, &resolver)).await?;
-            crate::util::timeout_stream_setup(route.connect(&resolver)).await
-        } => result,
-    };
-    let upstream = match result {
-        Ok(routed) => match routed.setup {
-            Some(upstream) => upstream,
-            None => return reject(&mut respond, StatusCode::FORBIDDEN),
-        },
-        Err(error) => {
-            let status = if error.kind() == io::ErrorKind::TimedOut {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            return reject(&mut respond, status);
-        }
-    };
-    let send = respond
-        .send_response(Response::new(()), false)
-        .map_err(io::Error::other)?;
-    drop(selector);
-    drop(resolver);
-    relay(
-        H2MultiStream::new(send, request.into_body()),
-        upstream,
-        Vec::new(),
-    )
-    .await
+    // The acquired stream retains the selected path, not the routing catalog.
+    drop(service);
+    relay(stream, upstream).await
 }
 
 async fn relay(
     mut stream: H2MultiStream,
     mut upstream: crate::tcp::tcp_handler::TcpClientSetupResult,
-    prefix: Vec<u8>,
 ) -> io::Result<()> {
     let reset = stream.reset();
-    let flow = upstream.client_stream.flow().cloned();
     tokio::select! {
         biased;
         _ = reset => Ok(()),
-        result = async {
-            crate::control::tracked_stream::during_flow(flow.as_deref(), crate::util::timeout_stream_setup(async {
-                if let Some(data) = upstream.early_data.take() {
-                    stream.write_all(&data).await?;
-                    stream.flush().await?;
-                }
-                if !prefix.is_empty() {
-                    upstream.client_stream.write_all(&prefix).await?;
-                    upstream.client_stream.flush().await?;
-                }
-                Ok(())
-            })).await?;
-            drop(prefix);
-            let result = crate::copy_bidirectional::copy_bidirectional(
+        _result = async {
+            let _result = crate::copy_bidirectional::copy_bidirectional(
                 &mut stream,
                 &mut upstream.client_stream,
                 false,
                 false,
             ).await;
-            if result.is_ok() {
+            if _result.is_ok() {
                 crate::util::shutdown_stream_pair(&mut stream, &mut upstream.client_stream).await;
             }
-            result.map(|_| ())
-        } => result,
+            _result.map(|_| ())
+        } => _result,
     }
 }

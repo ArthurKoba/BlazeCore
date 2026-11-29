@@ -1,17 +1,25 @@
 //! Port allocation and readiness helper for tests
 //!
 //! Provides centralized port allocation with tracking and synchronization.
-//! All tests should use PortHelper instead of directly allocating ports.
+//! Use PortHelper when a fixture needs the address before its listener can bind.
+//! Fixtures that own their socket can bind port zero and keep that socket.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+use std::collections::HashSet;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use tokio::net::TcpStream;
 use tokio::time::{Duration, Instant, sleep, timeout};
+
+const PORT_ATTEMPTS: usize = 10;
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+const FIRST_DEFAULT_EPHEMERAL_PORT: u16 = 32768;
 
 /// Helper for allocating random ports and waiting for them to be ready.
 /// Tracks all listener ports so we can wait for them to be ready before tests run.
 #[derive(Default)]
 pub struct PortHelper {
     listener_addrs: Vec<SocketAddr>,
+    allocated_ports: HashSet<u16>,
 }
 
 impl PortHelper {
@@ -21,26 +29,37 @@ impl PortHelper {
     }
 
     /// Get a random available address (IP, port) for a listening server.
-    /// Returns (IP as String, port) where IP is in range 127.0.0.1-127.0.0.255.
-    /// This address will be tracked and waited for in wait_for_all_ports().
+    /// Checks both TCP and UDP on the same IPv4 loopback address.
+    /// Releases the sockets before returning and tracks the TCP address for readiness.
     pub fn get_listener_port(&mut self) -> (String, u16) {
-        let (ip, port) = get_random_addr();
-        self.listener_addrs
-            .push(format!("{ip}:{port}").parse().unwrap());
-        (ip, port)
+        let address = self
+            .allocate_paired_port(random_loopback().into())
+            .expect("failed to allocate a test port for TCP and UDP");
+        self.track_listener(address)
     }
 
-    /// Get a random available address for a client/connector.
-    /// This address will NOT be tracked (clients don't listen).
+    /// Check a random IPv4 loopback address for both TCP and UDP availability.
+    /// Releases the sockets before returning and does not track readiness.
     pub fn get_port(&mut self) -> (String, u16) {
-        get_random_addr()
+        let address = self
+            .allocate_paired_port(random_loopback().into())
+            .expect("failed to allocate an untracked test port for TCP and UDP");
+        (address.ip().to_string(), address.port())
     }
 
     /// Get a random available address for a QUIC/UDP listener.
     /// This address will NOT be tracked for TCP readiness checks since QUIC uses UDP.
     /// Use this for Hysteria2, TUIC, and other QUIC-based servers.
     pub fn get_quic_listener_port(&mut self) -> (String, u16) {
-        get_random_udp_addr()
+        let ip = random_loopback().into();
+        let address = self
+            .allocate_port(
+                ephemeral_candidates(),
+                |port| bind_udp(ip, port),
+                |_| Ok(()),
+            )
+            .expect("failed to allocate a QUIC/UDP test port");
+        (address.ip().to_string(), address.port())
     }
 
     /// Get a random available port on 127.0.0.1 for a listening server.
@@ -52,33 +71,85 @@ impl PortHelper {
     ///
     /// Returns ("127.0.0.1", port).
     pub fn get_localhost_listener_port(&mut self) -> (String, u16) {
-        loop {
-            let listener =
-                TcpListener::bind("127.0.0.1:0").expect("failed to allocate a localhost test port");
-            let address = listener
-                .local_addr()
-                .expect("failed to read allocated localhost test port");
-            // Released reservations can be reissued before the fixture starts its listeners.
-            if self
-                .listener_addrs
-                .iter()
-                .any(|pending| pending.port() == address.port())
-            {
-                continue;
-            }
-            self.listener_addrs.push(address);
-            return (address.ip().to_string(), address.port());
-        }
+        self.allocate_tcp_listener_port(Ipv4Addr::LOCALHOST.into())
     }
 
     pub fn get_ipv6_listener_port(&mut self) -> (String, u16) {
-        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
-            .expect("failed to allocate an IPv6 test port");
-        let address = listener
-            .local_addr()
-            .expect("failed to read the allocated IPv6 test port");
+        self.allocate_tcp_listener_port(Ipv6Addr::LOCALHOST.into())
+    }
+
+    fn track_listener(&mut self, address: SocketAddr) -> (String, u16) {
         self.listener_addrs.push(address);
         (address.ip().to_string(), address.port())
+    }
+
+    fn allocate_tcp_listener_port(&mut self, ip: IpAddr) -> (String, u16) {
+        let address = self
+            .allocate_port(
+                ephemeral_candidates(),
+                |port| bind_tcp(ip, port),
+                |_| Ok(()),
+            )
+            .expect("failed to allocate a loopback TCP test port");
+        self.track_listener(address)
+    }
+
+    fn allocate_paired_port(&mut self, ip: IpAddr) -> io::Result<SocketAddr> {
+        // TCP and UDP can have different excluded ports on Windows. If TCP cannot
+        // use the UDP-assigned port, sample distinct ports outside the default pools.
+        let fallback_count = (FIRST_DEFAULT_EPHEMERAL_PORT - FIRST_UNPRIVILEGED_PORT) as usize;
+        let fallback_ports =
+            rand::seq::index::sample(&mut rand::rng(), fallback_count, PORT_ATTEMPTS - 1)
+                .into_iter()
+                .map(|index| FIRST_UNPRIVILEGED_PORT + index as u16);
+        self.allocate_port(
+            std::iter::once(0).chain(fallback_ports),
+            |port| bind_udp(ip, port),
+            |address| bind_tcp(address.ip(), address.port()).map(drop),
+        )
+    }
+
+    fn allocate_port<S>(
+        &mut self,
+        candidates: impl IntoIterator<Item = u16>,
+        bind: impl Fn(u16) -> io::Result<(S, SocketAddr)>,
+        probe: impl Fn(SocketAddr) -> io::Result<()>,
+    ) -> io::Result<SocketAddr> {
+        let mut last_error = io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "could not find a test port distinct from this fixture's allocated ports",
+        );
+        let mut held = Vec::new();
+        for port in candidates {
+            if self.allocated_ports.contains(&port) {
+                continue;
+            }
+            let (socket, address) = match bind(port) {
+                Ok(bound) => bound,
+                Err(error) if port != 0 && port_unavailable(&error) => {
+                    last_error = error;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if self.allocated_ports.contains(&address.port()) {
+                // Keep the socket bound so port zero cannot return this port again.
+                held.push(socket);
+                continue;
+            }
+            match probe(address) {
+                Ok(()) => {
+                    self.allocated_ports.insert(address.port());
+                    return Ok(address);
+                }
+                Err(error) if port_unavailable(&error) => {
+                    last_error = error;
+                    held.push(socket);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error)
     }
 
     /// Wait for all tracked listener addresses to be ready for connections.
@@ -103,43 +174,51 @@ impl PortHelper {
     }
 }
 
-/// Get a random available address (IP, port) by generating random IP in 127.0.0.1-255 range
-/// and random port. This dramatically reduces collision probability in parallel test execution
-/// by expanding the address space.
-fn get_random_addr() -> (String, u16) {
+fn random_loopback() -> Ipv4Addr {
     use rand::RngExt;
     let mut rng = rand::rng();
-
-    for _ in 0..10 {
-        // Generate random IP in 127.0.0.1-255 range
-        let ip_suffix1: u8 = rng.random_range(0..=255);
-        let ip_suffix2: u8 = rng.random_range(0..=255);
-        let ip_suffix3: u8 = rng.random_range(1..=255);
-        let ip = Ipv4Addr::new(127, ip_suffix1, ip_suffix2, ip_suffix3);
-        if ip == Ipv4Addr::LOCALHOST {
-            // don't use localhost since it might be used up
-            continue;
-        }
-
-        if let Ok(listener) = TcpListener::bind((ip, 0)) {
-            let port = listener.local_addr().unwrap().port();
-            if UdpSocket::bind((ip, port)).is_ok() {
-                return (ip.to_string(), port);
-            }
-        }
+    let ip = Ipv4Addr::new(
+        127,
+        rng.random_range(0..=255),
+        rng.random_range(0..=255),
+        rng.random_range(1..=254),
+    );
+    if ip == Ipv4Addr::LOCALHOST {
+        Ipv4Addr::new(127, 0, 0, 2)
+    } else {
+        ip
     }
-
-    unreachable!();
 }
 
-fn get_random_udp_addr() -> (String, u16) {
-    let (ip, _) = get_random_addr();
-    let socket = UdpSocket::bind(format!("{ip}:0")).expect("failed to allocate a UDP test port");
-    let port = socket
-        .local_addr()
-        .expect("failed to read allocated UDP test port")
-        .port();
-    (ip, port)
+fn ephemeral_candidates() -> impl Iterator<Item = u16> {
+    std::iter::repeat_n(0, PORT_ATTEMPTS)
+}
+
+fn bind_tcp(ip: IpAddr, port: u16) -> io::Result<(TcpListener, SocketAddr)> {
+    let requested = SocketAddr::new(ip, port);
+    let listener =
+        TcpListener::bind(requested).map_err(|error| bind_error("TCP", requested, error))?;
+    let address = listener.local_addr()?;
+    Ok((listener, address))
+}
+
+fn bind_udp(ip: IpAddr, port: u16) -> io::Result<(UdpSocket, SocketAddr)> {
+    let requested = SocketAddr::new(ip, port);
+    let socket = UdpSocket::bind(requested).map_err(|error| bind_error("UDP", requested, error))?;
+    let address = socket.local_addr()?;
+    Ok((socket, address))
+}
+
+fn bind_error(protocol: &str, address: SocketAddr, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("could not bind {protocol} test socket at {address}: {error}"),
+    )
+}
+
+fn port_unavailable(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AddrInUse
+        || (cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Wait for an address (IP, port) to be ready for connections by attempting TCP connections.
@@ -210,5 +289,25 @@ mod tests {
 
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn occupied_udp_candidate_falls_back_to_ephemeral_port() {
+        let ip = Ipv4Addr::LOCALHOST.into();
+        let (occupied, occupied_addr) = bind_udp(ip, 0).unwrap();
+        let mut helper = PortHelper::new();
+        let selected = helper
+            .allocate_port(
+                [occupied_addr.port(), 0],
+                |port| bind_udp(ip, port),
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        assert_eq!(selected.ip(), ip);
+        assert_ne!(selected.port(), 0);
+        assert_ne!(selected, occupied_addr);
+        assert_eq!(helper.allocated_ports, HashSet::from([selected.port()]));
+        drop(occupied);
     }
 }

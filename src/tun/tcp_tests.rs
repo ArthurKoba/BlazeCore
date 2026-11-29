@@ -45,6 +45,7 @@ fn reply(bytes: &[u8]) -> TcpPacket<&[u8]> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_fd_tcp_sniffs_http_and_replays_through_packet_ingress() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (wire, tun) = UnixDatagram::pair().unwrap();
     wire.set_nonblocking(true).unwrap();
     let wire = AsyncDatagram::from_std(wire).unwrap();
@@ -56,7 +57,7 @@ async fn raw_fd_tcp_sniffs_http_and_replays_through_packet_ingress() {
     ))
     .unwrap();
     let selector = Arc::new(
-        create_test_selector(vec![rule], resolver.clone())
+        create_test_selector(vec![rule], resolver.clone(), &resources)
             .unwrap()
             .with_sniff(true),
     );
@@ -66,7 +67,9 @@ async fn raw_fd_tcp_sniffs_http_and_replays_through_packet_ingress() {
         .packet_information(false);
     let (shutdown, shutdown_rx) = oneshot::channel();
     wire.send(&packet(100, None, false, &[])).await.unwrap();
-    let server = tokio::spawn(run_tun_server(config, selector, resolver, shutdown_rx));
+    let server = tokio::spawn(async move {
+        run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
+    });
     let outcome = AssertUnwindSafe(timeout(Duration::from_secs(10), async {
         let payload = crate::sniff::tests::http_request();
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";

@@ -203,6 +203,13 @@ pub fn find_naive_binary() -> Option<String> {
     None
 }
 
+/// Resolve a test host inside sing-box, including its embedded Cronet resolver.
+pub fn singbox_fixture_hosts(host: &str, address: &str) -> serde_json::Value {
+    let mut predefined = serde_json::json!({"localhost": ["127.0.0.1"]});
+    predefined[host] = serde_json::json!([address]);
+    serde_json::json!({"servers": [{"type": "hosts", "predefined": predefined}]})
+}
+
 /// Find caddy binary (with forwardproxy for NaiveProxy server) in common locations
 pub fn find_naive_caddy_binary() -> Option<String> {
     if let Ok(binary) = std::env::var("BLAZECORE_TEST_NAIVE_CADDY_BIN") {
@@ -303,6 +310,10 @@ use super::test_servers::{self, TlsVersion};
 
 /// UUID used across all tests for consistency
 pub const TEST_UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
+
+pub fn vless_protocol() -> serde_json::Value {
+    serde_json::json!({"type": "vless", "user_id": TEST_UUID, "udp_enabled": true})
+}
 
 /// Proxy role in the test chain
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -764,6 +775,8 @@ pub struct ProxyTestFixture {
     local_server: Option<LocalServerConfig>,
     ports: super::port_helper::PortHelper,
 }
+
+const NAIVE_TEST_HOST: &str = "naive.test";
 
 /// Configuration for local test HTTP/HTTPS server
 pub struct LocalServerConfig {
@@ -1501,7 +1514,7 @@ impl ProxyTestFixture {
         self.with_blazecore_naiveproxy_server_with_params(
             "naiveuser",
             "naivepass123",
-            "test.naive.local",
+            NAIVE_TEST_HOST,
         )
     }
 
@@ -1574,7 +1587,7 @@ impl ProxyTestFixture {
         self.with_blazecore_naiveproxy_server_system_ca_with_params(
             "naiveuser",
             "naivepass123",
-            "test.naive.local",
+            NAIVE_TEST_HOST,
         )
     }
 
@@ -1585,7 +1598,7 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+        let (ip, port) = self.ports.get_localhost_listener_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
         } else {
@@ -1611,7 +1624,7 @@ impl ProxyTestFixture {
         self.with_blazecore_naiveproxy_client_with_params(
             "naiveuser",
             "naivepass123",
-            "test.naive.local",
+            NAIVE_TEST_HOST,
         )
     }
 
@@ -1645,7 +1658,7 @@ impl ProxyTestFixture {
 
     /// Add a sing-box Naive server with default credentials
     pub fn with_singbox_naive_server(self) -> Self {
-        self.with_singbox_naive_server_with_params("naiveuser", "naivepass123", "test.naive.local")
+        self.with_singbox_naive_server_with_params("naiveuser", "naivepass123", NAIVE_TEST_HOST)
     }
 
     /// Add a sing-box Naive server with custom credentials
@@ -1676,7 +1689,7 @@ impl ProxyTestFixture {
 
     /// Add a sing-box Naive client with default credentials
     pub fn with_singbox_naive_client(self) -> Self {
-        self.with_singbox_naive_client_with_params("naiveuser", "naivepass123", "test.naive.local")
+        self.with_singbox_naive_client_with_params("naiveuser", "naivepass123", NAIVE_TEST_HOST)
     }
 
     /// Add a sing-box Naive client with custom credentials
@@ -1709,7 +1722,7 @@ impl ProxyTestFixture {
 
     /// Add a native NaiveProxy caddy server (forwardproxy) with default credentials
     pub fn with_naive_caddy_server(self) -> Self {
-        self.with_naive_caddy_server_with_params("naiveuser", "naivepass123", "test.naive.local")
+        self.with_naive_caddy_server_with_params("naiveuser", "naivepass123", NAIVE_TEST_HOST)
     }
 
     /// Add a native NaiveProxy caddy server (forwardproxy) with custom credentials
@@ -1719,7 +1732,11 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+        let (ip, port) = if self.uses_chromium_naive_client() {
+            self.ports.get_localhost_listener_port()
+        } else {
+            self.ports.get_listener_port()
+        };
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
         } else {
@@ -1740,7 +1757,7 @@ impl ProxyTestFixture {
 
     /// Add a native NaiveProxy client with default credentials
     pub fn with_naive_client(self) -> Self {
-        self.with_naive_client_with_params("naiveuser", "naivepass123", "test.naive.local")
+        self.with_naive_client_with_params("naiveuser", "naivepass123", NAIVE_TEST_HOST)
     }
 
     /// Add a native NaiveProxy client with custom credentials
@@ -3056,54 +3073,24 @@ impl ProxyTestFixture {
     pub async fn build(mut self) -> Result<BuiltFixture, Box<dyn std::error::Error>> {
         // Wire up proxy chain
         self.wire_proxy_chain();
+        if self.uses_chromium_naive_client()
+            && self.proxies.iter().any(|proxy| {
+                matches!(
+                    proxy.proxy_type,
+                    ProxyType::NaiveProxyCaddyServer { .. } | ProxyType::SingboxNaiveServer { .. }
+                )
+            })
+        {
+            super::certs::init_test_ca()?;
+        }
 
         let mut guards = Vec::new();
-        let mut local_servers = Vec::new();
+        let local_servers = self.start_local_server().await?;
         let mut config_files = Vec::new();
         let tun_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut tun_route = None;
         let mut tun_interface: Option<String> = None;
         let mut tun_virtual_server_ip: Option<String> = None;
-
-        // Start local server if configured
-        if let Some(ref local_config) = self.local_server {
-            match local_config.protocol {
-                LocalServerProtocol::Http => {
-                    local_servers.push(
-                        test_servers::start_local_http_server(&local_config.ip, local_config.port)
-                            .await?,
-                    );
-                }
-                LocalServerProtocol::HttpsTls12 => {
-                    let (cert, key) = generate_test_cert()?;
-                    local_servers.push(
-                        test_servers::start_local_https_server(
-                            &local_config.ip,
-                            local_config.port,
-                            AsRef::<Path>::as_ref(&cert),
-                            AsRef::<Path>::as_ref(&key),
-                            TlsVersion::Tls12Only,
-                        )
-                        .await?,
-                    );
-                    self.certs.push((cert, key));
-                }
-                LocalServerProtocol::HttpsTls13 => {
-                    let (cert, key) = generate_test_cert()?;
-                    local_servers.push(
-                        test_servers::start_local_https_server(
-                            &local_config.ip,
-                            local_config.port,
-                            AsRef::<Path>::as_ref(&cert),
-                            AsRef::<Path>::as_ref(&key),
-                            TlsVersion::Tls13Only,
-                        )
-                        .await?,
-                    );
-                    self.certs.push((cert, key));
-                }
-            }
-        }
 
         // Set up TUN entry if configured (must be done before starting proxies)
         // We start blazecore with a TUN server config that handles the TUN device
@@ -3193,24 +3180,7 @@ impl ProxyTestFixture {
 
         // Generate and start sing-box configs (each needs separate process)
         let proxies_clone = self.proxies.clone();
-        for proxy in &proxies_clone {
-            if let Some(config) = self.generate_singbox_config(proxy)? {
-                let mut config: serde_json::Value = serde_json::from_str(&config)?;
-                if self
-                    .local_server
-                    .as_ref()
-                    .is_some_and(|server| server.ip == "127.0.0.1")
-                {
-                    config["dns"] = serde_json::json!({"servers": [{
-                        "type": "hosts", "predefined": {"localhost": ["127.0.0.1"]}
-                    }]});
-                }
-                let config = serde_json::to_string(&config)?;
-                let (guard, config_file) = start_singbox_server(&config)?;
-                guards.push(guard);
-                config_files.push(config_file);
-            }
-        }
+        self.start_singbox_proxies(&proxies_clone, &mut guards, &mut config_files)?;
 
         // Generate and start native naive client/caddy configs
         for proxy in &proxies_clone {
@@ -3258,6 +3228,79 @@ impl ProxyTestFixture {
             tun_interface,
             tun_virtual_server_ip,
         })
+    }
+
+    fn start_singbox_proxies(
+        &mut self,
+        proxies: &[ProxyConfig],
+        guards: &mut Vec<ProcessGuard>,
+        config_files: &mut Vec<tempfile::NamedTempFile>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for proxy in proxies {
+            if let Some(config) = self.generate_singbox_config(proxy)? {
+                let mut config: serde_json::Value = serde_json::from_str(&config)?;
+                if config.get("dns").is_none()
+                    && self
+                        .local_server
+                        .as_ref()
+                        .is_some_and(|server| server.ip == "127.0.0.1")
+                {
+                    config["dns"] = serde_json::json!({"servers": [{
+                        "type": "hosts", "predefined": {"localhost": ["127.0.0.1"]}
+                    }]});
+                }
+                let config = serde_json::to_string(&config)?;
+                let (guard, config_file) = start_singbox_server(&config)?;
+                guards.push(guard);
+                config_files.push(config_file);
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_local_server(
+        &mut self,
+    ) -> Result<Vec<test_servers::TestServer>, Box<dyn std::error::Error>> {
+        let mut servers = Vec::new();
+        if let Some(ref local_config) = self.local_server {
+            match local_config.protocol {
+                LocalServerProtocol::Http => {
+                    servers.push(
+                        test_servers::start_local_http_server(&local_config.ip, local_config.port)
+                            .await?,
+                    );
+                }
+                LocalServerProtocol::HttpsTls12 => {
+                    let (cert, key) = generate_test_cert()?;
+                    servers.push(
+                        test_servers::start_local_https_server(
+                            &local_config.ip,
+                            local_config.port,
+                            AsRef::<Path>::as_ref(&cert),
+                            AsRef::<Path>::as_ref(&key),
+                            TlsVersion::Tls12Only,
+                        )
+                        .await?,
+                    );
+                    self.certs.push((cert, key));
+                }
+                LocalServerProtocol::HttpsTls13 => {
+                    let (cert, key) = generate_test_cert()?;
+                    servers.push(
+                        test_servers::start_local_https_server(
+                            &local_config.ip,
+                            local_config.port,
+                            AsRef::<Path>::as_ref(&cert),
+                            AsRef::<Path>::as_ref(&key),
+                            TlsVersion::Tls13Only,
+                        )
+                        .await?,
+                    );
+                    self.certs.push((cert, key));
+                }
+            }
+        }
+        Ok(servers)
     }
 
     /// Generate blazecore config for all blazecore proxies
@@ -5194,7 +5237,7 @@ impl ProxyTestFixture {
                 password,
                 sni,
             } => {
-                let (cert, key) = generate_test_cert()?;
+                let (cert, key) = self.naive_server_certificate(sni)?;
                 let cfg = format!(
                     r#"{{
   "log": {{"level": "debug"}},
@@ -5237,9 +5280,12 @@ impl ProxyTestFixture {
                 username,
                 password,
                 sni,
-            } => Some(format!(
-                r#"{{
+            } => {
+                let dns = singbox_fixture_hosts(sni, upstream_ip);
+                Some(format!(
+                    r#"{{
   "log": {{"level": "debug"}},
+  "dns": {dns},
   "inbounds": [{{
     "type": "http",
     "tag": "http-in",
@@ -5259,8 +5305,9 @@ impl ProxyTestFixture {
     }}
   }}]
 }}"#,
-                proxy.ip, proxy.port, upstream_ip, upstream_port, username, password, sni
-            )),
+                    proxy.ip, proxy.port, upstream_ip, upstream_port, username, password, sni
+                ))
+            }
 
             // Hysteria2 client (sing-box connects to blazecore Hysteria2 server)
             ProxyType::SingboxHysteria2Client {
@@ -5420,6 +5467,26 @@ impl ProxyTestFixture {
         Ok(config)
     }
 
+    fn uses_chromium_naive_client(&self) -> bool {
+        self.proxies.iter().any(|proxy| {
+            matches!(
+                proxy.proxy_type,
+                ProxyType::NaiveProxyClient { .. } | ProxyType::SingboxNaiveClient { .. }
+            )
+        })
+    }
+
+    fn naive_server_certificate(
+        &self,
+        sni: &str,
+    ) -> std::io::Result<(tempfile::TempPath, tempfile::TempPath)> {
+        if self.uses_chromium_naive_client() {
+            super::certs::generate_ca_signed_cert_files(sni)
+        } else {
+            generate_test_cert()
+        }
+    }
+
     /// Generate config for native naive client/caddy server
     fn generate_naive_config(
         &mut self,
@@ -5446,10 +5513,10 @@ impl ProxyTestFixture {
             ProxyType::NaiveProxyCaddyServer {
                 username,
                 password,
-                sni: _,
+                sni,
             } => {
                 use base64::engine::{Engine as _, general_purpose::STANDARD as BASE64};
-                let (cert, key) = generate_test_cert()?;
+                let (cert, key) = self.naive_server_certificate(sni)?;
                 // The decoded JSON bytes must retain the Base64 Authorization payload, so the
                 // credentials use base64(base64("user:pass")).
                 let credentials = format!("{}:{}", username, password);

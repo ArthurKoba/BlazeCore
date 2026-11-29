@@ -211,7 +211,7 @@ impl<C> WireguardServerRecord<C> {
         {
             format!("server:name:{}", URL_SAFE_NO_PAD.encode(name))
         } else {
-            use gotatun::x25519::{PublicKey, StaticSecret};
+            use x25519_dalek::{PublicKey, StaticSecret};
 
             let public_key = PublicKey::from(&StaticSecret::from(self.private_key.0));
             format!(
@@ -256,6 +256,7 @@ impl<C> WireguardServerRecord<C> {
         rules_empty: bool,
     ) -> io::Result<()> {
         DeviceValidation {
+            amnezia: self.amnezia.is_some(),
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -306,8 +307,26 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+pub(crate) fn require_backend(amnezia: bool) -> io::Result<()> {
+    let enabled = [cfg!(feature = "wireguard"), cfg!(feature = "amneziawg")][usize::from(amnezia)];
+    if enabled {
+        Ok(())
+    } else {
+        Err(backend_unavailable(amnezia))
+    }
+}
+
+pub(crate) fn backend_unavailable(amnezia: bool) -> io::Error {
+    let message = if amnezia {
+        "AmneziaWG requires the amneziawg Cargo feature"
+    } else {
+        "WireGuard requires the wireguard Cargo feature"
+    };
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
 impl WireguardDeviceConfig {
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
     pub(crate) fn can_reach_endpoint(&self, endpoint: SocketAddr) -> bool {
         can_reach_endpoint(self.listen, endpoint)
     }
@@ -318,6 +337,7 @@ impl WireguardDeviceConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         DeviceValidation {
+            amnezia: self.amnezia.is_some(),
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -337,6 +357,7 @@ impl WireguardDeviceConfig {
 }
 
 struct DeviceValidation<'a> {
+    amnezia: bool,
     private_key: &'a WireguardKey,
     addresses: &'a [String],
     peers: &'a [WireguardPeer],
@@ -356,6 +377,7 @@ impl DeviceValidation<'_> {
                 "WireGuard requires Unix or Windows",
             ));
         }
+        require_backend(self.amnezia)?;
         if self.peers.is_empty() || self.addresses.is_empty() {
             return Err(invalid("WireGuard requires local addresses and peers"));
         }
@@ -391,8 +413,8 @@ impl DeviceValidation<'_> {
         }
         #[cfg(any(unix, windows))]
         {
-            use gotatun::x25519::{PublicKey, StaticSecret};
             use ipnetwork::IpNetwork;
+            use x25519_dalek::{PublicKey, StaticSecret};
             let mut families = HashSet::new();
             for address in self.addresses {
                 let network: IpNetwork = address
@@ -486,10 +508,11 @@ pub(crate) fn device_limits(resource_limits: &PacketResourceLimits) -> PacketRes
 }
 
 impl<C> WireguardClientRecord<C> {
-    pub(crate) fn validate_device(
+    pub(crate) fn validate_device_with_carrier(
         &self,
         address: &crate::address::NetLocation,
         bind_interface: Option<&str>,
+        has_carrier: bool,
     ) -> io::Result<()> {
         let peer = WireguardPeer {
             public_key: self.public_key.clone(),
@@ -499,12 +522,13 @@ impl<C> WireguardClientRecord<C> {
             persistent_keepalive: self.persistent_keepalive,
         };
         DeviceValidation {
+            amnezia: self.amnezia.is_some(),
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &[peer],
             listen: None,
             bind_interface,
-            has_carrier: self.peer_client_chain.is_some(),
+            has_carrier,
             mtu: self.mtu,
             resource_limits: &self.resource_limits,
             empty_rules: false,

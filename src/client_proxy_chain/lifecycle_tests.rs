@@ -1,5 +1,6 @@
 use super::*;
 use crate::control::runtime::{ControlService, Generation};
+use crate::resources::ResourceScope;
 use blazecore_test_support::measure::{process_usage, settle};
 use serde_json::json;
 use std::io;
@@ -70,6 +71,7 @@ fn build(
     east: SocketAddr,
     west: SocketAddr,
     relay: SocketAddr,
+    resources: &Arc<ResourceScope>,
 ) -> (Arc<Generation>, ClientProxyChain) {
     let proxy = |name: &str, address: SocketAddr| json!({"name":name,"address":address.to_string(),"protocol":{"type":"socks"}});
     let mut validated = crate::config::create_server_configs(serde_json::from_value(json!([
@@ -93,6 +95,7 @@ fn build(
     let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
         client_chains.iter().next().unwrap().hops.clone(),
         resolver.clone(),
+        resources,
     )
     .unwrap();
     (
@@ -100,7 +103,7 @@ fn build(
             id,
             catalog: validated.catalog.take().unwrap(),
             rules: Vec::new(),
-            probes: crate::control::probes::ProbeState::new(resolver, Vec::new()),
+            probes: crate::control::probes::ProbeState::new(resolver, Vec::new(), resources),
             leaf_udp_support: Default::default(),
         }),
         chain,
@@ -119,8 +122,8 @@ async fn echo(stream: &mut dyn crate::async_stream::AsyncStream, marker: u8) {
     .unwrap();
 }
 
-fn sample() -> (usize, usize, usize, usize) {
-    let resources = crate::resources::snapshot();
+fn sample(resources: &ResourceScope) -> (usize, usize, usize, usize) {
+    let resources = resources.snapshot();
     (
         tokio::runtime::Handle::current()
             .metrics()
@@ -157,6 +160,7 @@ fn path_lifecycle_churn_releases_generations_tasks_and_sockets() {
 }
 
 async fn exercise() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (east, _east) = peer(Some(b'E')).await;
     let (west, _west) = peer(Some(b'W')).await;
     let (relay, _relay) = peer(None).await;
@@ -171,11 +175,12 @@ async fn exercise() {
             }))
             .unwrap(),
             resolver.clone(),
+            &resources,
         )
         .unwrap()
         .unwrap()
         .into();
-    let baseline = sample();
+    let baseline = sample(&resources);
     for cycle in 0..12 {
         let mut service = ControlService::new(Default::default()).unwrap();
         let mut old = Vec::new();
@@ -183,7 +188,7 @@ async fn exercise() {
         let mut retired = Vec::new();
         let mut selections = Vec::new();
         for index in 0..4 {
-            let (generation, chain) = build(index + 1, east, west, relay);
+            let (generation, chain) = build(index + 1, east, west, relay, &resources);
             service.runtime.begin_activation(&generation).await.unwrap();
             service.runtime.publish(generation.clone()).await.unwrap();
             service.runtime.resume().await.unwrap();
@@ -262,9 +267,12 @@ async fn exercise() {
                 .iter()
                 .all(|selection| selection.upgrade().is_none())
         );
-        let restored = settle("path churn cleanup", CLEANUP, sample, |value| {
-            *value == baseline
-        })
+        let restored = settle(
+            "path churn cleanup",
+            CLEANUP,
+            || sample(&resources),
+            |value| *value == baseline,
+        )
         .await;
         let rss = process_usage(std::process::id()).unwrap().rss_kib;
         println!(

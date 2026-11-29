@@ -140,8 +140,8 @@ with [the prebuilt binaries license](licenses/wintun-prebuilt.txt).
 
 ## WireGuard Source
 
-Unix builds, including Android and iOS libraries, link GotaTun 0.10.2 and its
-`gotatun-crypto` and `gotatun-packet` crates from upstream commit
+Unix and Windows builds with the `wireguard` Cargo feature link GotaTun 0.10.2
+and its `gotatun-crypto` and `gotatun-packet` crates from upstream commit
 `c06582e41022bcecbf33751631fd5a63d5794dc5`, an implementation of the WireGuard
 protocol. GotaTun is copyright Mullvad VPN AB
 and incorporates work copyright Cloudflare, Inc. Its source files are covered
@@ -154,18 +154,22 @@ The unmodified corresponding source is available at:
 - https://github.com/mullvad/gotatun/archive/c06582e41022bcecbf33751631fd5a63d5794dc5.tar.gz
 
 Recipients may obtain, modify, and redistribute the covered source under the
-MPL 2.0. BlazeCore does not modify GotaTun's source. BlazeCore' own source remains under
-its existing MIT license. Distributors of modified GotaTun builds must also
+MPL 2.0. BlazeCore does not modify GotaTun's source. BlazeCore's own source is
+under the MIT license. Distributors of modified GotaTun builds must also
 provide the corresponding modified covered source and retain these notices.
 Embedding a BlazeCore static or dynamic library does not remove these obligations.
+
+BlazeCore also uses x25519-dalek 2.0.1 directly for WireGuard key validation.
+Its BSD 3-Clause notice appears in `licenses/dependencies.txt`.
 
 These source-availability details supplement the reproduced dependency licenses.
 
 ## AmneziaWG Source
 
-Unix builds link awgtun 0.12.0, an implementation of the AmneziaWG protocol
-derived from Cloudflare's BoringTun. Its BSD 3-Clause license is reproduced
-in `licenses/awgtun-BSD-3-Clause.txt`.
+Unix and Windows builds with the `amneziawg` Cargo feature link awgtun 0.12.0,
+an implementation of the AmneziaWG protocol derived from Cloudflare's
+BoringTun. Its BSD 3-Clause license is reproduced in
+`licenses/awgtun-BSD-3-Clause.txt`.
 
 The corresponding code, with its local changes recorded in
 `vendor/awgtun/BLAZECORE-PATCHES.md`, is included in the BlazeCore source tree under

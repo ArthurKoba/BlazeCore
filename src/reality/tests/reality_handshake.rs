@@ -362,7 +362,13 @@ fn client_hello_carries_authenticated_reality_metadata() {
     let metadata = decrypt_session_id(session, &auth, &hello[31..43], &aad).unwrap();
     assert_eq!(metadata[..4], [1, 8, 0, 0]);
     let timestamp = u32::from_be_bytes(metadata[4..8].try_into().unwrap()) as u64;
-    assert!(timestamp.abs_diff(crate::clock::unix_seconds().unwrap()) <= 1);
+    assert!(
+        timestamp.abs_diff(
+            crate::clock::RuntimeClock::default()
+                .unix_seconds()
+                .unwrap()
+        ) <= 1
+    );
     assert_eq!(metadata[8..], short_id);
     sc.authenticate_client_hello(&hello).unwrap();
 }
@@ -379,7 +385,8 @@ fn corrected_clock_reaches_authenticated_wire_timestamp_and_server_policy() {
         return;
     }
     use crate::reality::reality_auth::{decrypt_session_id, derive_auth_key, perform_ecdh};
-    let raw = crate::clock::unix_seconds().unwrap();
+    let clock = Arc::new(crate::clock::RuntimeClock::default());
+    let raw = clock.unix_seconds().unwrap();
     let (cc, mut sc) = configs(CipherSuite::AES_128_GCM_SHA256);
     sc.max_time_diff = crate::config::common::default_reality_time_diff();
     assert_eq!(sc.max_time_diff, Some(60_000));
@@ -389,9 +396,9 @@ fn corrected_clock_reaches_authenticated_wire_timestamp_and_server_policy() {
         .unwrap()
         .write_tls(&mut uncorrected)
         .unwrap();
-    let corrected = crate::clock::test_offset(600_000_000);
+    let corrected = crate::clock::test_offset(&clock, 600_000_000);
     let mut hello = Vec::new();
-    cc.create_connection()
+    cc.create_connection_at(&clock)
         .unwrap()
         .write_tls(&mut hello)
         .unwrap();
@@ -410,8 +417,14 @@ fn corrected_clock_reaches_authenticated_wire_timestamp_and_server_policy() {
     .unwrap();
     let timestamp = u32::from_be_bytes(metadata[4..8].try_into().unwrap()) as u64;
     assert!(timestamp.abs_diff(raw + 600) <= 1);
-    sc.clone().authenticate_client_hello(&hello).unwrap();
-    assert!(sc.clone().authenticate_client_hello(&uncorrected).is_err());
+    sc.clone()
+        .authenticate_client_hello_at(&hello, &clock)
+        .unwrap();
+    assert!(
+        sc.clone()
+            .authenticate_client_hello_at(&uncorrected, &clock)
+            .is_err()
+    );
     drop(corrected);
     assert!(sc.authenticate_client_hello(&hello).is_err());
 }

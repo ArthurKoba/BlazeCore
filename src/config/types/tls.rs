@@ -191,6 +191,14 @@ impl TlsFingerprint {
     pub(crate) fn supports_reality(self) -> bool {
         self.profile().supports_reality()
     }
+
+    pub(crate) fn suppresses_alpn(self) -> bool {
+        // These vendored profiles never include the ALPN extension.
+        matches!(self, Self::Preset(profile) if matches!(
+            profile.name(),
+            "helloandroid_11_okhttp" | "randomizednoalpn" | "hellorandomizednoalpn"
+        ))
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for TlsFingerprint {

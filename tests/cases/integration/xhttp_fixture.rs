@@ -21,6 +21,7 @@ pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Peer {
     BlazeCore,
+    #[cfg(feature = "optional-peer-tests")]
     Xray,
 }
 
@@ -32,6 +33,7 @@ pub struct Case<'a> {
     pub mode: &'a str,
 }
 
+#[cfg(feature = "optional-peer-tests")]
 impl Case<'_> {
     fn alpn(&self) -> &str {
         match self.version {
@@ -102,8 +104,8 @@ async fn wait_blazecore_ready(process: &mut ProcessGuard, port: u16) -> io::Resu
                     )));
                 }
             }
-            result = &mut readiness => {
-                return result.map_err(|error| io::Error::new(
+            _result = &mut readiness => {
+                return _result.map_err(|error| io::Error::new(
                     error.kind(), format!("BlazeCore SOCKS readiness at {address}: {error}")
                 ));
             }
@@ -121,10 +123,12 @@ pub struct Fixture {
     pub matching_headers: Option<Value>,
     pub metadata: serde_json::Map<String, Value>,
     pub quic_params: Option<Value>,
+    #[cfg(feature = "optional-peer-tests")]
     pub xray_quic_params: Option<Value>,
     pub pressure: bool,
     cert: PathBuf,
     key: PathBuf,
+    #[cfg(feature = "optional-peer-tests")]
     pin: String,
     private_key: String,
     public_key: String,
@@ -142,6 +146,7 @@ pub struct Pair {
     _relay: Option<LatencyRelay>,
 }
 
+#[cfg(feature = "optional-peer-tests")]
 impl Pair {
     pub fn pids(&self) -> Vec<u32> {
         self._blazecore
@@ -173,7 +178,7 @@ impl LatencyRelay {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 let accepted = tokio::select! {
-                    accepted = listener.accept() => accepted,
+                    _accepted = listener.accept() => _accepted,
                     _ = connections.join_next(), if !connections.is_empty() => continue,
                 };
                 let Ok((incoming, _)) = accepted else { break };
@@ -229,12 +234,14 @@ async fn delayed_copy(
 }
 
 impl Fixture {
+    #[cfg(feature = "optional-peer-tests")]
     pub(super) fn download_tls_acceptor(&self) -> Result<tokio_rustls::TlsAcceptor> {
         Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(
             self.download_tls_config(b"h2")?,
         )))
     }
 
+    #[cfg(feature = "optional-peer-tests")]
     pub(super) fn download_quic_endpoint(&self) -> Result<quinn::Endpoint> {
         let crypto =
             quinn::crypto::rustls::QuicServerConfig::try_from(self.download_tls_config(b"h3")?)?;
@@ -242,6 +249,7 @@ impl Fixture {
         Ok(quinn::Endpoint::server(server, "127.0.0.1:0".parse()?)?)
     }
 
+    #[cfg(feature = "optional-peer-tests")]
     fn download_tls_config(&self, alpn: &[u8]) -> Result<rustls::ServerConfig> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let cert = CertificateDer::from_pem_file(&self.cert)?;
@@ -259,6 +267,7 @@ impl Fixture {
             .chain((0..40).map(|i| format!("fixture-{i}.local.test")))
             .collect();
         let certificate = rcgen::generate_simple_self_signed(names)?;
+        #[cfg(feature = "optional-peer-tests")]
         let pin = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate.cert.der())
             .as_ref()
             .iter()
@@ -296,10 +305,12 @@ impl Fixture {
             matching_headers: None,
             metadata: serde_json::Map::new(),
             quic_params: None,
+            #[cfg(feature = "optional-peer-tests")]
             xray_quic_params: None,
             pressure: false,
             cert,
             key,
+            #[cfg(feature = "optional-peer-tests")]
             pin,
             private_key,
             public_key,
@@ -441,6 +452,7 @@ impl Fixture {
         blazecore_config
     }
 
+    #[cfg(feature = "optional-peer-tests")]
     fn xray_config(&self, case: &Case<'_>, remote: u16, socks_port: u16) -> Value {
         let Case {
             blazecore_client,
@@ -521,9 +533,9 @@ impl Fixture {
         let Case {
             peer,
             blazecore_client,
-            protocol,
             version,
             mode,
+            ..
         } = case;
         xray::wait_socks(([127, 0, 0, 1], self.destination_ready).into()).await?;
         let remote_reservation = PortReservation::new()?;
@@ -544,8 +556,81 @@ impl Fixture {
         let readiness_reservation = PortReservation::new()?;
         let readiness = readiness_reservation.port();
         let socks = ([127, 0, 0, 1], socks_port).into();
-        let mut blazecore_config = self.blazecore_config(
+        let (blazecore_config, peer_config) = self.client_patched_configs(
             &case,
+            remote,
+            client_remote,
+            socks_port,
+            readiness,
+            patch,
+        )?;
+        if !blazecore_client || peer == Peer::BlazeCore {
+            drop(remote_reservation.take());
+        }
+        if blazecore_client {
+            drop(socks_reservation.take());
+        }
+        drop(readiness_reservation);
+        let mut blazecore = start_blazecore_server(&blazecore_config)?;
+        wait_blazecore_ready(
+            &mut blazecore.0,
+            if blazecore_client {
+                socks_port
+            } else {
+                readiness
+            },
+        )
+        .await?;
+        let pair = Pair {
+            socks,
+            _blazecore: Some(blazecore),
+            _xray: None,
+            _reference: None,
+            _relay: relay,
+        };
+        drop((remote_reservation, socks_reservation));
+        #[cfg(feature = "optional-peer-tests")]
+        let pair = match peer {
+            Peer::BlazeCore => pair,
+            Peer::Xray => {
+                let mut xray = xray::start(peer_config).await?;
+                // Xray's SOCKS readiness listener can accept before its XHTTP listener starts.
+                if blazecore_client && version != "h3" {
+                    xray.wait_tcp_listener(([127, 0, 0, 1], remote).into())
+                        .await?;
+                }
+                Pair {
+                    _xray: Some(xray),
+                    ..pair
+                }
+            }
+        };
+        #[cfg(not(feature = "optional-peer-tests"))]
+        drop(peer_config);
+        xray::wait_socks(socks)
+            .await
+            .map_err(|error| io::Error::other(format!("{peer:?} {version} {mode}: {error}")))?;
+        Ok(pair)
+    }
+
+    fn client_patched_configs(
+        &self,
+        case: &Case<'_>,
+        remote: u16,
+        client_remote: u16,
+        socks_port: u16,
+        readiness: u16,
+        patch: impl FnOnce(&mut Value),
+    ) -> Result<(String, Value)> {
+        let Case {
+            peer,
+            blazecore_client,
+            version,
+            mode,
+            ..
+        } = *case;
+        let mut blazecore_config = self.blazecore_config(
+            case,
             if blazecore_client {
                 client_remote
             } else {
@@ -556,8 +641,9 @@ impl Fixture {
         );
         let mut peer_config = match peer {
             Peer::BlazeCore => Value::Null,
+            #[cfg(feature = "optional-peer-tests")]
             Peer::Xray => self.xray_config(
-                &case,
+                case,
                 if blazecore_client {
                     remote
                 } else {
@@ -578,42 +664,10 @@ impl Fixture {
                 json!({"global_settings":{"max_streams_per_connection":1}}),
             );
         }
-        let blazecore_config = serde_yaml::to_string(&blazecore_config)?;
-        if !blazecore_client || peer == Peer::BlazeCore {
-            drop(remote_reservation.take());
-        }
-        if blazecore_client {
-            drop(socks_reservation.take());
-        }
-        drop(readiness_reservation);
-        let mut blazecore = start_blazecore_server(&blazecore_config)?;
-        wait_blazecore_ready(
-            &mut blazecore.0,
-            if blazecore_client {
-                socks_port
-            } else {
-                readiness
-            },
-        )
-        .await?;
-        let mut pair = Pair {
-            socks,
-            _blazecore: Some(blazecore),
-            _xray: None,
-            _reference: None,
-            _relay: relay,
-        };
-        drop((remote_reservation, socks_reservation));
-        match peer {
-            Peer::BlazeCore => {}
-            Peer::Xray => pair._xray = Some(xray::start(peer_config).await?),
-        }
-        xray::wait_socks(socks)
-            .await
-            .map_err(|error| io::Error::other(format!("{peer:?} {version} {mode}: {error}")))?;
-        Ok(pair)
+        Ok((serde_yaml::to_string(&blazecore_config)?, peer_config))
     }
 
+    #[cfg(feature = "optional-peer-tests")]
     pub async fn start_xray_reference(&self) -> Result<Pair> {
         let remote_reservation = PortReservation::new()?;
         let remote = remote_reservation.port();
@@ -629,7 +683,10 @@ impl Fixture {
         };
         let server_config = self.xray_config(&case, remote, socks_port);
         drop(remote_reservation);
-        let server = xray::start(server_config).await?;
+        let mut server = xray::start(server_config).await?;
+        server
+            .wait_tcp_listener(([127, 0, 0, 1], remote).into())
+            .await?;
         case.blazecore_client = false;
         let client_config = self.xray_config(&case, client_remote, socks_port);
         drop(socks_reservation);

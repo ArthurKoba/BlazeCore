@@ -25,13 +25,15 @@ use crate::config::{
 use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses, resolve_location};
+use crate::resources::ResourceScope;
+#[cfg(test)]
 use crate::rustls_config_util::try_create_client_config;
-use crate::socket_util::{
-    new_tcp_socket_for, new_udp_socket, new_udp_socket_for, set_tcp_keepalive,
-};
-use crate::thread_util::get_num_threads;
+use crate::rustls_config_util::{ClientTlsSettings, try_create_client_config_at};
+use crate::socket_util::{EgressSockets, set_tcp_keepalive};
+use crate::thread_util::WorkerCount;
 use crate::xhttp::{connector as xhttp_connector, quic_profile};
 
+use super::chain_builder::ClientTransportFactory;
 use super::socket_connector::SocketConnector;
 
 const MAX_QUIC_ENDPOINTS: usize = 32;
@@ -145,7 +147,8 @@ where
         let has_active = !attempts.is_empty();
         tokio::select! {
             biased;
-            Some((index, address, result)) = attempts.next(), if has_active => {
+            Some((_index, _address, _result)) = attempts.next(), if has_active => {
+                let (index, address, result) = (_index, _address, _result);
                 match result {
                     Ok(stream) => {
                         drop(attempts);
@@ -162,7 +165,7 @@ where
                     }
                 }
             }
-            permit = async {
+            _permit = async {
                 tokio::time::sleep_until(next_launch).await;
                 if has_active
                     && let Some(budget) = extra_attempts
@@ -173,7 +176,7 @@ where
             },
                 if candidates.len() != 0 && attempts.len() < MAX_TCP_ATTEMPTS =>
             {
-                fork_permit = permit?;
+                fork_permit = _permit?;
                 let (index, address) = candidates.next().unwrap();
                 // Socket creation, binding and protection still fail closed.
                 let attempt = connect(address)?;
@@ -206,6 +209,12 @@ enum TransportConfig {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct QuicBuffers {
+    memory_bytes: usize,
+    socket_buffer: usize,
+}
+
 #[derive(Debug)]
 enum QuicEndpoints {
     Shared {
@@ -216,32 +225,46 @@ enum QuicEndpoints {
     ChromeInitial(Box<ChromeInitialEndpoint>),
 }
 
+fn shared_quic_endpoint_count(workers: WorkerCount, native: bool) -> usize {
+    if native {
+        1
+    } else {
+        workers.get().min(MAX_QUIC_ENDPOINTS)
+    }
+}
+
 impl QuicEndpoints {
     fn shared(
         target: &NetLocation,
         bind_interface: Option<&str>,
-        is_native: bool,
+        count: usize,
         obfs: Option<&Obfuscation>,
         config: quinn::ClientConfig,
-        memory_bytes: usize,
-        socket_buffer: usize,
+        buffers: QuicBuffers,
+        factory: &ClientTransportFactory<'_>,
     ) -> std::io::Result<Self> {
-        let count = if is_native {
-            1
-        } else {
-            get_num_threads().min(MAX_QUIC_ENDPOINTS)
-        };
+        let QuicBuffers {
+            memory_bytes,
+            socket_buffer,
+        } = buffers;
         let mut endpoints = Vec::with_capacity(count);
         for _ in 0..count {
             let bind_interface = bind_interface.map(str::to_owned);
             let udp_socket = if target.address().hostname().is_some() {
-                crate::socket_util::new_hostname_udp_socket(bind_interface)?
+                factory.egress().hostname_udp(bind_interface)?
             } else {
-                new_udp_socket(target.address().is_ipv6(), bind_interface)?
+                factory
+                    .egress()
+                    .udp(target.address().is_ipv6(), bind_interface)?
             };
             let socket = wrap_quic_socket(udp_socket.into_std()?, socket_buffer, obfs)?;
-            let mut endpoint =
-                QuicEndpoint::with_abstract_socket(None, socket, memory_bytes, None)?;
+            let mut endpoint = QuicEndpoint::with_abstract_socket(
+                None,
+                socket,
+                memory_bytes,
+                None,
+                factory.resources().clone(),
+            )?;
             endpoint.set_default_client_config(config.clone());
             endpoints.push(Arc::new(endpoint));
         }
@@ -272,9 +295,11 @@ impl QuicEndpoints {
 
 #[derive(Debug)]
 struct ChromeInitialEndpoint {
+    egress: EgressSockets,
     config: quinn::ClientConfig,
     memory_bytes: usize,
     socket_buffer: usize,
+    resources: Arc<ResourceScope>,
 }
 
 impl ChromeInitialEndpoint {
@@ -284,7 +309,7 @@ impl ChromeInitialEndpoint {
         bind_interface: Option<String>,
     ) -> std::io::Result<Arc<QuicEndpoint>> {
         // A zero-length source CID needs a fresh local address for each connection.
-        let socket = new_udp_socket_for(address, bind_interface)?.into_std()?;
+        let socket = self.egress.udp_for(address, bind_interface)?.into_std()?;
         let socket = wrap_quic_socket(socket, self.socket_buffer, None)?;
         let mut endpoint = QuicEndpoint::with_endpoint_config(
             quic_profile::endpoint_config(),
@@ -292,6 +317,7 @@ impl ChromeInitialEndpoint {
             socket,
             self.memory_bytes,
             None,
+            self.resources.clone(),
         )?;
         endpoint.set_default_client_config(self.config.clone());
         Ok(Arc::new(endpoint))
@@ -300,11 +326,13 @@ impl ChromeInitialEndpoint {
 
 #[derive(Debug)]
 struct HoppingEndpoint {
+    egress: EgressSockets,
     settings: crate::config::quic_client::HoppingConfig,
     obfs: Option<Obfuscation>,
     config: quinn::ClientConfig,
     memory_bytes: usize,
     socket_buffer: usize,
+    resources: Arc<ResourceScope>,
 }
 
 impl HoppingEndpoint {
@@ -315,13 +343,21 @@ impl HoppingEndpoint {
     ) -> std::io::Result<Arc<QuicEndpoint>> {
         let obfs = self.obfs.clone();
         let socket_buffer = self.socket_buffer;
+        let egress = self.egress.clone();
         let factory = Arc::new(move || {
-            let socket = new_udp_socket_for(address, bind_interface.clone())?.into_std()?;
+            let socket = egress
+                .udp_for(address, bind_interface.clone())?
+                .into_std()?;
             wrap_quic_socket(socket, socket_buffer, obfs.as_ref())
         });
         let socket = crate::quic_client::hop::HoppingSocket::new(factory, address, &self.settings)?;
-        let mut endpoint =
-            QuicEndpoint::with_abstract_socket(None, socket, self.memory_bytes, None)?;
+        let mut endpoint = QuicEndpoint::with_abstract_socket(
+            None,
+            socket,
+            self.memory_bytes,
+            None,
+            self.resources.clone(),
+        )?;
         endpoint.set_default_client_config(self.config.clone());
         Ok(Arc::new(endpoint))
     }
@@ -351,6 +387,7 @@ fn wrap_quic_socket(
 /// - `quic_settings`
 #[derive(Debug)]
 pub struct SocketConnectorImpl {
+    egress: EgressSockets,
     bind_interface: Option<String>,
     transport: TransportConfig,
 }
@@ -369,14 +406,26 @@ impl SocketConnectorImpl {
     pub fn from_config(
         config: &ResolvedClientConfig,
         target_address: Option<&NetLocation>,
+        resources: &Arc<ResourceScope>,
     ) -> std::io::Result<Self> {
-        Self::from_config_with_limits(config, target_address, crate::resources::limits())
+        Self::from_config_with_limits(
+            config,
+            target_address,
+            resources.limits(),
+            &ClientTransportFactory::new(
+                resources,
+                WorkerCount::STANDALONE,
+                &Arc::default(),
+                &EgressSockets::Standalone,
+            ),
+        )
     }
 
     pub fn from_config_with_limits(
         config: &ResolvedClientConfig,
         target_address: Option<&NetLocation>,
         limits: crate::config::GlobalLimits,
+        factory: &ClientTransportFactory<'_>,
     ) -> std::io::Result<Self> {
         config.validate_quic_key_exchange(true)?;
         let bind_interface = config.bind_interface.clone().into_option();
@@ -461,14 +510,17 @@ impl SocketConnectorImpl {
                 } else {
                     alpn_protocols.into_vec()
                 };
-                let mut rustls_client_config = try_create_client_config(
-                    verify,
-                    server_fingerprints.into_vec(),
-                    alpn_protocols,
-                    sni_hostname.is_some(),
-                    key_and_cert_bytes,
-                    false, // tls13_only - QUIC enforces TLS 1.3 anyway
-                    &key_exchange_groups,
+                let mut rustls_client_config = try_create_client_config_at(
+                    ClientTlsSettings {
+                        verify_webpki: verify,
+                        server_fingerprints: server_fingerprints.into_vec(),
+                        alpn_protocols,
+                        enable_sni: sni_hostname.is_some(),
+                        client_key_and_cert: key_and_cert_bytes,
+                        tls13_only: false,
+                        key_exchange_groups: &key_exchange_groups,
+                    },
+                    factory.clock().time_provider(),
                 )?;
                 if chrome_initial && key_exchange_groups.is_default() {
                     quic_profile::configure_tls(&mut rustls_client_config);
@@ -501,6 +553,8 @@ impl SocketConnectorImpl {
                         config: quinn_client_config,
                         memory_bytes,
                         socket_buffer,
+                        resources: factory.resources().clone(),
+                        egress: factory.egress().clone(),
                     }))
                 } else if let Some(settings) = hopping {
                     QuicEndpoints::Hopping(Box::new(HoppingEndpoint {
@@ -509,16 +563,21 @@ impl SocketConnectorImpl {
                         config: quinn_client_config,
                         memory_bytes,
                         socket_buffer,
+                        resources: factory.resources().clone(),
+                        egress: factory.egress().clone(),
                     }))
                 } else {
                     QuicEndpoints::shared(
                         target_address,
                         bind_interface.as_deref(),
-                        is_native,
+                        shared_quic_endpoint_count(factory.workers(), is_native),
                         obfs.as_ref(),
                         quinn_client_config,
-                        memory_bytes,
-                        socket_buffer,
+                        QuicBuffers {
+                            memory_bytes,
+                            socket_buffer,
+                        },
+                        factory,
                     )?
                 };
                 TransportConfig::Quic {
@@ -530,6 +589,7 @@ impl SocketConnectorImpl {
         };
 
         Ok(Self {
+            egress: factory.egress().clone(),
             bind_interface,
             transport,
         })
@@ -541,6 +601,7 @@ impl SocketConnectorImpl {
     #[cfg(test)]
     pub fn new_tcp(bind_interface: Option<String>, no_delay: bool) -> Self {
         Self {
+            egress: EgressSockets::Standalone,
             bind_interface,
             transport: TransportConfig::Tcp { no_delay },
         }
@@ -637,7 +698,7 @@ impl SocketConnector for SocketConnectorImpl {
                 };
 
                 let stream = connect_tcp_candidates(target_addrs, |address| {
-                    let socket = new_tcp_socket_for(self.bind_interface.clone(), address)?;
+                    let socket = self.egress.tcp_for(self.bind_interface.clone(), address)?;
                     Ok(socket.connect(address))
                 })
                 .await?;
@@ -678,7 +739,9 @@ impl SocketConnector for SocketConnectorImpl {
         );
 
         let remote_addr = resolve_location(&mut target, resolver).await?;
-        let client_socket = new_udp_socket_for(remote_addr, self.bind_interface.clone())?;
+        let client_socket = self
+            .egress
+            .udp_for(remote_addr, self.bind_interface.clone())?;
 
         // Don't use connect() - wrap in UnconnectedUdpSocket instead.
         // A connected UDP socket filters incoming packets by source address,
@@ -788,6 +851,17 @@ mod tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
+    #[test]
+    fn shared_quic_client_endpoint_count_preserves_native_and_platform_limits() {
+        assert_eq!(
+            shared_quic_endpoint_count(WorkerCount::STANDALONE, false),
+            1
+        );
+        assert_eq!(shared_quic_endpoint_count(WorkerCount::new(2), false), 2);
+        assert_eq!(shared_quic_endpoint_count(WorkerCount::new(40), false), 32);
+        assert_eq!(shared_quic_endpoint_count(WorkerCount::new(40), true), 1);
+    }
+
     #[derive(Debug)]
     struct FixedResolver(Vec<SocketAddr>);
 
@@ -804,6 +878,7 @@ mod tests {
 
     #[tokio::test]
     async fn routed_ip_pins_first_answer_instead_of_dialing_an_unjudged_fallback() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use crate::address::NetLocationMask;
         use crate::client_proxy_selector::{
             ClientProxySelector, ConnectAction, ConnectDecision, ConnectRule,
@@ -818,7 +893,7 @@ mod tests {
             vec![NetLocationMask::from("127.0.0.0/8").unwrap()],
             ConnectAction::new_allow(
                 None,
-                super::super::chain_builder::build_direct_chain_group(resolver.clone()),
+                super::super::chain_builder::build_direct_chain_group(resolver.clone(), &resources),
             ),
         )]);
         let location: ResolvedLocation = NetLocation::from_str("fallback.example:443", None)
@@ -915,6 +990,7 @@ mod tests {
         succeeds: bool,
         protocols: &[&str],
     ) {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let certificate =
             rcgen::generate_simple_self_signed(vec![certificate_name.into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -970,7 +1046,8 @@ mod tests {
                 NoneOrOne::One(name) => Some(name),
             };
             let mut connector =
-                SocketConnectorImpl::from_config(&config, Some(&config.address)).unwrap();
+                SocketConnectorImpl::from_config(&config, Some(&config.address), &resources)
+                    .unwrap();
             let TransportConfig::Quic {
                 endpoints,
                 sni_hostname,
@@ -1056,6 +1133,7 @@ mod tests {
 
     #[tokio::test]
     async fn hostname_quic_prefers_ipv4_without_waiting_for_stalled_ipv6() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use tokio::io::AsyncWriteExt;
         let Ok(blackhole) = UdpSocket::bind("[::1]:0").await else {
             return;
@@ -1080,7 +1158,8 @@ mod tests {
             let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(addresses));
             let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: 'localhost:443'\ntransport: quic\nquic_settings: {verify: false}\nprotocol: {type: socks}\n").unwrap();
             let connector =
-                SocketConnectorImpl::from_config(&config, Some(&config.address)).unwrap();
+                SocketConnectorImpl::from_config(&config, Some(&config.address), &resources)
+                    .unwrap();
             tokio::time::timeout(Duration::from_secs(3), async {
                 let (client, received) = tokio::join!(
                     async {
@@ -1383,8 +1462,9 @@ mod tests {
 
     #[test]
     fn test_from_config_direct_protocol() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let config = ResolvedClientConfig::default(); // default is direct protocol
-        let connector = SocketConnectorImpl::from_config(&config, None);
+        let connector = SocketConnectorImpl::from_config(&config, None, &resources);
         assert!(connector.is_ok());
         assert!(matches!(
             connector.unwrap().transport,

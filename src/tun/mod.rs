@@ -33,6 +33,8 @@
 //! - **macOS/iOS descriptor embedding**: Supports an existing tunnel FD,
 //!   using `TunServerConfig::packet_information` to select its framing.
 
+#[cfg(unix)]
+mod descriptor;
 #[cfg(any(unix, windows))]
 mod device;
 #[cfg(any(
@@ -46,9 +48,12 @@ mod mobile;
 mod offload;
 #[cfg(unix)]
 mod retained;
-#[cfg(any(unix, windows, test))]
 use crate::ip_stack::tcp_conn;
 use crate::ip_stack::{packet, wake};
+#[cfg(all(test, windows))]
+use crate::thread_util::WorkerCount;
+#[cfg(unix)]
+use descriptor::resolve_tun_fd;
 #[cfg(unix)]
 pub(crate) use retained::RetainedDevice;
 mod runtime;
@@ -82,21 +87,31 @@ mod platform;
 )]
 pub use platform::{
     FnSocketProtector, NoOpPlatformCallbacks, NoOpSocketProtector, PlatformCallbacks,
-    PlatformInterface, SocketProtector, clear_global_socket_protector,
-    clear_global_socket_protector_if_current, get_global_socket_protector, protect_socket,
-    set_global_socket_protector,
+    PlatformInterface, SocketProtector,
 };
 
 #[cfg(unix)]
 pub use tun_server::TunServerConfig;
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
+pub(crate) use unix::run_tun_from_config_for_workers;
 #[cfg(target_os = "linux")]
 pub(crate) use unix::start_tun_server_retained;
 #[cfg(unix)]
-pub(crate) use unix::start_tun_server_with_fd_ownership;
+pub use unix::{
+    run_tun_from_config, run_tun_from_config_with_owned_fd, run_tun_server,
+    run_tun_server_with_owned_fd, start_tun_server, start_tun_server_with_owned_fd,
+};
+#[cfg(all(unix, any(target_os = "android", target_os = "ios", feature = "ffi")))]
+pub use unix::{run_tun_from_config_protected, run_tun_from_config_protected_with_owned_fd};
 #[cfg(unix)]
-pub use unix::{run_tun_from_config, run_tun_server, start_tun_server};
+pub(crate) use unix::{start_tun_server_for_workers, start_tun_server_with_fd};
 #[cfg(windows)]
-pub(crate) use windows::{start_tun_server, start_windows_tun};
+pub(crate) use windows::{start_tun_server_for_workers, start_windows_tun};
 
 use std::sync::Arc;
 
@@ -106,11 +121,16 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::client_proxy_selector::ClientProxySelector;
+#[cfg(all(test, windows))]
+use crate::clock::RuntimeClock;
 #[cfg(any(unix, windows))]
 use crate::config::ResolvedTunConfig;
 use crate::resolver::Resolver;
 #[cfg(any(unix, windows))]
-use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+use crate::tcp::{
+    chain_builder::ClientTransportFactory,
+    tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers,
+};
 
 use runtime::relay_tun;
 use tcp_stack_direct::{StackConfig, TcpStackDirect};
@@ -181,23 +201,78 @@ pub(crate) use device::windows::acceptance as windows_acceptance;
 pub(crate) use device::packet_flow::{PacketFlowDevice, PacketFlowInput};
 
 #[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
-pub(crate) use mobile::{duplicate_mobile_tun_fd, run_mobile_tun_fd};
+pub(crate) use descriptor::duplicate_tun_fd as duplicate_mobile_tun_fd;
+#[cfg(any(target_os = "android", all(test, unix, feature = "ffi")))]
+pub(crate) use mobile::run_mobile_tun_fd;
 
+#[cfg(all(test, unix, feature = "ffi"))]
+pub(crate) use mobile::run_packet_flow;
 #[cfg(any(
     target_os = "ios",
     all(target_os = "macos", feature = "ffi"),
     all(test, unix, feature = "ffi")
 ))]
-pub(crate) use mobile::run_packet_flow;
+pub(crate) use mobile::run_packet_flow_for_workers;
 
-#[cfg(any(unix, windows))]
+#[cfg(all(test, windows))]
 pub(crate) fn proxy_selector(
     config: &ResolvedTunConfig,
     resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> std::io::Result<Arc<ClientProxySelector>> {
+    proxy_selector_for_workers(
+        config,
+        resolver,
+        &ClientTransportFactory::new(
+            resources,
+            WorkerCount::STANDALONE,
+            &Arc::new(RuntimeClock::default()),
+            &crate::socket_util::EgressSockets::Standalone,
+        ),
+    )
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct TunClientFactory<'a> {
+    pub(crate) resolver: Arc<dyn Resolver>,
+    transport: &'a ClientTransportFactory<'a>,
+}
+
+#[cfg(unix)]
+impl<'a> TunClientFactory<'a> {
+    pub(crate) fn new(
+        resolver: Arc<dyn Resolver>,
+        transport: &'a ClientTransportFactory<'a>,
+    ) -> Self {
+        Self {
+            resolver,
+            transport,
+        }
+    }
+
+    pub(crate) fn build(
+        &self,
+        config: &ResolvedTunConfig,
+    ) -> std::io::Result<Arc<ClientProxySelector>> {
+        proxy_selector_for_workers(config, self.resolver.clone(), self.transport)
+    }
+
+    pub(crate) fn resources(&self) -> &'a Arc<crate::resources::ResourceScope> {
+        self.transport.resources()
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn proxy_selector_for_workers(
+    config: &ResolvedTunConfig,
+    resolver: Arc<dyn Resolver>,
+    transport: &ClientTransportFactory<'_>,
 ) -> std::io::Result<Arc<ClientProxySelector>> {
     let rules = config.rules.clone().into_vec();
     let mut selector =
-        create_tcp_client_proxy_selector(rules, resolver.clone())?.with_sniff(config.sniff);
+        create_tcp_client_proxy_selector_for_workers(rules, resolver.clone(), transport)?
+            .with_sniff(config.sniff);
     if let Some(enabled) = config.dns_hijack.or(config.auto_route.then_some(true)) {
         selector = selector.with_dns_interception(resolver, enabled);
     }
@@ -209,7 +284,7 @@ mod tests {
     use super::*;
     use crate::{address::NetLocation, routing::packet_tcp::handle_tcp_connection};
     #[cfg(unix)]
-    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::fd::AsRawFd;
     use tokio::task::JoinSet;
 
     #[cfg(unix)]
@@ -224,21 +299,26 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_acknowledges_initialization_and_returns_errors() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let invalid = compiled_config("resource_limits: {tcp_buffer_size: 0}");
         assert_eq!(
-            start_tun_server(invalid, resolver.clone())
+            start_tun_server(invalid, resolver.clone(), &resources)
                 .await
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::InvalidInput
         );
         let (_peer, device) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        let fd = device.into_raw_fd();
-        let config = compiled_config(&format!("device_fd: {fd}"));
-        let task = start_tun_server(config, resolver).await.unwrap();
+        let task = start_tun_server_with_owned_fd(
+            compiled_config("packet_information: false"),
+            device.into(),
+            resolver,
+            &resources,
+        )
+        .await
+        .unwrap();
         assert!(!task.is_finished());
-        assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
         task.abort();
         let _ = task.await;
     }
@@ -246,6 +326,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn invalid_raw_descriptors_return_errors_without_aborting() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         const CHILD: &str = "BLAZECORE_INVALID_TUN_FD_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -281,6 +362,7 @@ mod tests {
                             Arc::new(ClientProxySelector::new(Vec::new())),
                             Arc::new(crate::resolver::NativeResolver::new()),
                             stopped,
+                            &resources,
                         )
                         .await
                         .unwrap_err();
@@ -293,15 +375,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn device_failure_propagates_before_and_after_readiness() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         for fail_before_start in [false, true] {
             let (peer, tun) = std::os::unix::net::UnixStream::pair().unwrap();
             let mut peer = Some(peer);
             if fail_before_start {
                 peer.take();
             }
-            let config = compiled_config(&format!("device_fd: {}", tun.into_raw_fd()));
+            let config = compiled_config("packet_information: false");
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-            let started = start_tun_server(config, resolver).await;
+            let started =
+                start_tun_server_with_owned_fd(config, tun.into(), resolver, &resources).await;
             let error = if fail_before_start {
                 started.unwrap_err()
             } else {
@@ -319,6 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_handshake_bytes_reach_the_tun_connection_before_relay_data() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rule: crate::config::ResolvedRuleConfig = crate::config::test_support::from_yaml(&format!(
@@ -331,6 +416,7 @@ mod tests {
             crate::tcp::tcp_client_handler_factory::create_test_selector(
                 vec![rule],
                 resolver.clone(),
+                &resources,
             )
             .unwrap(),
         );
@@ -361,6 +447,7 @@ mod tests {
                 selector,
                 resolver,
                 None,
+                &resources,
             )
             .await
             .unwrap();
@@ -374,11 +461,13 @@ mod tests {
 
     #[tokio::test]
     async fn sniffed_ip_routes_and_replays_through_the_stack_connection() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut tasks = JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
-                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
+                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks, &resources)
+                    .await;
             let target = NetLocation::from_str(crate::tcp::ingress::tests::TARGET, None).unwrap();
             let control = Arc::new(tcp_conn::TcpConnectionControl::new(8192, 8192));
             let (wake, _wake_rx) = wake::Wake::new().unwrap();
@@ -386,7 +475,7 @@ mod tests {
             assert_eq!(control.enqueue_recv_data(&hello), hello.len());
             control.set_recv_state(tcp_conn::TcpSocketState::Closed);
             tasks.spawn(async move {
-                handle_tcp_connection(connection, target, selector, resolver, None)
+                handle_tcp_connection(connection, target, selector, resolver, None, &resources)
                     .await
                     .unwrap();
             });
@@ -413,16 +502,19 @@ mod tests {
                 FakeTcpCase::Plain,
                 FakeTcpCase::Unknown,
             ] {
+                let resources = crate::resources::test_support::new_scope(Default::default());
                 let mut tasks = JoinSet::new();
-                let (selector, resolver, target, payload) = case.fixture(&mut tasks).await;
+                let (selector, resolver, target, payload) =
+                    case.fixture(&mut tasks, &resources).await;
                 let control = Arc::new(tcp_conn::TcpConnectionControl::new(8192, 8192));
                 let (wake, _wake_rx) = wake::Wake::new().unwrap();
                 let connection = tcp_conn::TcpConnection::new(control.clone(), wake);
                 assert_eq!(control.enqueue_recv_data(&payload), payload.len());
                 control.set_recv_state(tcp_conn::TcpSocketState::Closed);
-                let mut task = tokio::spawn(handle_tcp_connection(
-                    connection, target, selector, resolver, None,
-                ));
+                let mut task = tokio::spawn(async move {
+                    handle_tcp_connection(connection, target, selector, resolver, None, &resources)
+                        .await
+                });
                 let mut received = Vec::new();
                 loop {
                     let mut bytes = [0; 2048];
@@ -485,13 +577,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_propagates_required_offload_validation_failure() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let (_peer, device) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let config = compiled_config(&format!(
             "device_fd: {}\nsegmentation_offload: true\n",
             device.as_raw_fd()
         ));
-        let result =
-            start_tun_server(config, Arc::new(crate::resolver::NativeResolver::new())).await;
+        let result = start_tun_server(
+            config,
+            Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
+        )
+        .await;
         match result {
             Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput),
             Ok(handle) => {
@@ -506,12 +603,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn startup_propagates_device_creation_failure() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let config = compiled_config(&format!(
             "device_name: {}\nsegmentation_offload: true\n",
             "x".repeat(libc::IFNAMSIZ + 1)
         ));
-        let result =
-            start_tun_server(config, Arc::new(crate::resolver::NativeResolver::new())).await;
+        let result = start_tun_server(
+            config,
+            Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
+        )
+        .await;
         match result {
             Err(error) => assert!(error.to_string().contains("Failed to create TUN device")),
             Ok(handle) => {
@@ -525,15 +627,24 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_initializes_device_before_returning_and_abort_releases_it() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use std::io::Read;
         let (mut peer, device) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
-        let fd = device.into_raw_fd();
-        let config = compiled_config(&format!("device_fd: {fd}\n"));
-        let handle = start_tun_server(config, Arc::new(crate::resolver::NativeResolver::new()))
-            .await
-            .unwrap();
+        let fd = device.as_raw_fd();
+        let handle = start_tun_server_with_owned_fd(
+            compiled_config("packet_information: false"),
+            device.into(),
+            Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
+        )
+        .await
+        .unwrap();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
@@ -542,36 +653,85 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn owned_tun_fd_closes_on_unpolled_drop_and_selector_failure() {
+        use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        for run in [false, true] {
+            let (mut peer, device) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut config = compiled_config("rules: [{masks: '0.0.0.0/0', action: block}]");
+            config.rules.iter_mut().next().unwrap().criteria.compiled = None;
+            let startup = start_tun_server_with_owned_fd(
+                config,
+                device.into(),
+                Arc::new(crate::resolver::NativeResolver::new()),
+                &resources,
+            );
+            if run {
+                let error = startup.await.unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                assert_eq!(
+                    error.to_string(),
+                    "routing predicates must be compiled during config preparation"
+                );
+            } else {
+                drop(startup);
+            }
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "run={run}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn borrowed_tun_fd_remains_open_after_stop() {
-        use std::io::Read;
-        let (mut peer, client) = std::os::unix::net::UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        use std::io::{Read, Write};
+        const CHILD: &str = "BLAZECORE_BORROWED_TUN_FD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            blazecore_test_support::isolated::run_isolated(
+                "tun::tests::borrowed_tun_fd_remains_open_after_stop",
+                CHILD,
+                "1",
+            );
+            return;
+        }
+
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        for close in [false, true] {
+            let (mut peer, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            let config = TunServerConfig::new()
+                .raw_fd(client.as_raw_fd())
+                .close_fd_on_drop(close);
+            let (tx, rx) = oneshot::channel();
+            tx.send(()).unwrap();
+            run_tun_server(
+                config,
+                Arc::new(ClientProxySelector::new(Vec::new())),
+                Arc::new(crate::resolver::NativeResolver::new()),
+                rx,
+                &resources,
+            )
+            .await
             .unwrap();
-        let config = TunServerConfig::new()
-            .raw_fd(client.as_raw_fd())
-            .close_fd_on_drop(false);
-        let (tx, rx) = oneshot::channel();
-        tx.send(()).unwrap();
-        run_tun_server(
-            config,
-            Arc::new(ClientProxySelector::new(Vec::new())),
-            Arc::new(crate::resolver::NativeResolver::new()),
-            rx,
-        )
-        .await
-        .unwrap();
-        assert!(unsafe { libc::fcntl(client.as_raw_fd(), libc::F_GETFD) } >= 0);
-        drop(client);
-        assert_eq!(
-            peer.read(&mut [0]).unwrap(),
-            0,
-            "stack leaked its duplicate descriptor"
-        );
+            let mut received = [0];
+            client.write_all(b"x").unwrap();
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, *b"x");
+            drop(client);
+            assert_eq!(
+                peer.read(&mut [0]).unwrap(),
+                0,
+                "stack leaked its duplicate descriptor"
+            );
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn explicit_offload_rejects_provided_fd_before_taking_ownership() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         for close in [false, true] {
             let (_peer, client) = std::os::unix::net::UnixDatagram::pair().unwrap();
             let config = TunServerConfig::new()
@@ -584,6 +744,7 @@ mod tests {
                 Arc::new(ClientProxySelector::new(Vec::new())),
                 Arc::new(crate::resolver::NativeResolver::new()),
                 rx,
+                &resources,
             )
             .await
             .unwrap_err();

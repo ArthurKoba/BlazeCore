@@ -7,6 +7,7 @@ use smoltcp::{
 use tcp_conn::{TcpConnectionControl, TcpSocketState};
 
 pub(crate) mod direct_device;
+#[cfg(any(test, feature = "wireguard", feature = "amneziawg"))]
 pub(crate) mod driver;
 pub(crate) mod packet;
 pub(crate) mod packet_io;
@@ -15,6 +16,7 @@ pub(crate) mod tcp_conn;
 pub(crate) mod test_gate;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "wireguard", feature = "amneziawg"))]
 pub(crate) mod udp;
 pub(crate) mod udp_packet;
 pub(crate) mod wake;

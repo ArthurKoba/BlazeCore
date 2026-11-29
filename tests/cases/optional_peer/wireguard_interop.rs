@@ -1,4 +1,5 @@
 use crate::wireguard_support as config;
+use blazecore_test_support::test_fixture::vless_protocol;
 use blazecore_test_support::{
     port_helper::PortHelper, process::start_singbox_server_with_binary,
     test_fixture::start_blazecore_server, wireguard::EchoTargets,
@@ -251,7 +252,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
             let (_, exit_port) = ports.get_localhost_listener_port();
             let _proxies = start_blazecore_server(&serde_yaml::to_string(&json!([
                 {"address":format!("0.0.0.0:{prefix_port}"), "protocol":{"type":"socks"}},
-                {"address":format!("0.0.0.0:{exit_port}"), "protocol":config::vless_protocol(),
+                {"address":format!("0.0.0.0:{exit_port}"), "protocol":vless_protocol(),
                  "rules":[
                     {"masks":["192.0.2.200/32", "192.0.2.1/32"], "action":"allow", "override_address":"127.0.0.1:0"}
                  ]}
@@ -330,11 +331,11 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                 {"client_group":"carrier", "type":"url-test", "lazy":true, "interval":3, "timeout":1000,
                  "url":format!("http://192.0.2.1:{probe_port}/lazy"), "client_chains":[{"name":"via-exit", "chain":[
                     {"address":format!("127.0.0.1:{carrier_port}"), "protocol":{"type":"socks"}},
-                    {"address":format!("127.0.0.1:{exit_port}"), "protocol":config::vless_protocol()}
+                    {"address":format!("127.0.0.1:{exit_port}"), "protocol":vless_protocol()}
                  ]}]},
                 {"client_group":"control", "type":"url-test", "lazy":false, "interval":1, "timeout":1000,
                  "url":format!("http://192.0.2.1:{probe_port}/control"), "client_chains":[
-                    {"address":format!("127.0.0.1:{exit_port}"), "protocol":config::vless_protocol()}
+                    {"address":format!("127.0.0.1:{exit_port}"), "protocol":vless_protocol()}
                  ]},
                 client, config::socks(entry)
             ])).unwrap())?;
@@ -488,7 +489,7 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
         let mut blazecore_config = Vec::new();
         if detour {
             let (_, outer_port) = ports.get_localhost_listener_port();
-            let protocol = config::vless_protocol();
+            let protocol = vless_protocol();
             client["client_chains"][0]["address"] = json!(format!("192.0.2.200:{relay_port}"));
             client["client_chains"][0]["protocol"]["peer_client_chain"] = json!([{"address": format!("127.0.0.1:{outer_port}"), "protocol": protocol}]);
             blazecore_config.push(json!({

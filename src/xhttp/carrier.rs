@@ -100,7 +100,7 @@ impl Timeouts {
         };
         tokio::select! {
             biased;
-            result = async { tokio::try_join!(response, uploaded).map(|(response, ())| response) } => result,
+            _result = async { tokio::try_join!(response, uploaded).map(|(response, ())| response) } => _result,
             _ = cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
         }
     }
@@ -465,7 +465,7 @@ impl Carrier {
                         let result = tokio::select! {
                             biased;
                             _ = request_cancel.cancelled() => Err(H2SendError::Local(io::ErrorKind::ConnectionAborted.into())),
-                            result = send_h2_tracked(body, &mut send, upload, &errors) => result,
+                            _result = send_h2_tracked(body, &mut send, upload, &errors) => _result,
                         };
                         if let Err(error) = result {
                             // RFC 9113 section 8.1 allows an early response followed by NO_ERROR.
@@ -542,7 +542,7 @@ impl Carrier {
                     let result = tokio::select! {
                         biased;
                         _ = request_cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
-                        result = send_h3(&mut body, &mut send, &mut sending) => result,
+                        _result = send_h3(&mut body, &mut send, &mut sending) => _result,
                     };
                     if let Err(error) = result {
                         log::debug!("XHTTP H3 upload failed: {error}");
@@ -606,12 +606,12 @@ async fn browser_request(
         Ok::<_, io::Error>(worker)
     };
     let mut worker = tokio::select! {
-        result = tokio::time::timeout(timeout, handshake) => result??,
+        _result = tokio::time::timeout(timeout, handshake) => _result??,
         _ = tasks.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
     };
     if upload.is_some() {
         tokio::select! {
-            result = tokio::time::timeout(timeouts.headers, worker.expect_ok()) => result??,
+            _result = tokio::time::timeout(timeouts.headers, worker.expect_ok()) => _result??,
             _ = tasks.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
         }
         writer.shutdown().await?;
@@ -621,7 +621,7 @@ async fn browser_request(
             tokio::pin!(closed);
             let result: io::Result<()> = async {
                 while let Some(bytes) = tokio::select! {
-                    result = worker.read() => result?,
+                    _result = worker.read() => _result?,
                     _ = &mut closed => return Ok(()),
                 } {
                     writer.write_all(&bytes).await?;
@@ -783,8 +783,8 @@ async fn send_h2_tracked(
 ) -> Result<(), H2SendError> {
     'frames: loop {
         let frame = tokio::select! {
-            frame = body.frame() => frame,
-            reset = futures::future::poll_fn(|cx| send.poll_reset(cx)) => return Err(H2SendError::Stream(io::Error::other(format!("XHTTP H2 stream reset: {reset:?}")))),
+            _frame = body.frame() => _frame,
+            _reset = futures::future::poll_fn(|cx| send.poll_reset(cx)) => return Err(H2SendError::Stream(io::Error::other(format!("XHTTP H2 stream reset: {_reset:?}")))),
         };
         let Some(frame) = frame else {
             send.send_data(Bytes::new(), true)

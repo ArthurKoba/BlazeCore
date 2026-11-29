@@ -13,12 +13,18 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::client_proxy_selector::ClientProxySelector;
+#[cfg(test)]
+use crate::clock::RuntimeClock;
 use crate::config::ResolvedTunConfig;
 use crate::resolver::Resolver;
+use crate::tun::TunClientFactory;
+#[cfg(test)]
+use crate::{tcp::chain_builder::ClientTransportFactory, thread_util::WorkerCount};
 
 use super::spec::Spec;
 
 pub(crate) struct Ingress {
+    egress: crate::socket_util::EgressSockets,
     device: Arc<crate::tun::RetainedDevice>,
     listeners: Vec<Arc<TcpListener>>,
 }
@@ -28,6 +34,7 @@ impl Ingress {
         spec: &Spec,
         device: crate::tun::RetainedDevice,
         handle: &Handle,
+        egress: &crate::socket_util::EgressSockets,
     ) -> io::Result<Self> {
         let mut listeners = Vec::new();
         if spec.redirect {
@@ -47,7 +54,7 @@ impl Ingress {
                         "loopback address is not usable on an active loopback interface",
                     ))
                 } else {
-                    crate::socket_util::new_tcp_listener(address, 1024, None)
+                    egress.tcp_listener(address, 1024, None)
                 };
                 match listener {
                     Ok(listener) => listeners.push(Arc::new(listener)),
@@ -69,6 +76,7 @@ impl Ingress {
             }
         }
         Ok(Self {
+            egress: egress.clone(),
             device: Arc::new(device),
             listeners,
         })
@@ -106,36 +114,85 @@ impl Ingress {
             .map(|limit| Arc::new(Semaphore::new(limit.min(Semaphore::MAX_PERMITS))))
     }
 
+    #[cfg(test)]
     pub(crate) async fn start(
         &self,
         config: &ResolvedTunConfig,
         resolver: Arc<dyn Resolver>,
         admission: Option<Arc<Semaphore>>,
         tasks: &mut Vec<JoinHandle<io::Result<()>>>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> io::Result<()> {
+        self.start_for_workers(
+            config,
+            admission,
+            tasks,
+            TunClientFactory::new(
+                resolver,
+                &ClientTransportFactory::new(
+                    resources,
+                    WorkerCount::STANDALONE,
+                    &Arc::new(RuntimeClock::default()),
+                    &self.egress,
+                ),
+            ),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_for_workers(
+        &self,
+        config: &ResolvedTunConfig,
+        admission: Option<Arc<Semaphore>>,
+        tasks: &mut Vec<JoinHandle<io::Result<()>>>,
+        clients: TunClientFactory<'_>,
     ) -> io::Result<()> {
         let task = crate::tun::start_tun_server_retained(
             config.clone(),
-            resolver.clone(),
             self.device.clone(),
             admission.clone(),
+            clients.clone(),
         )
         .await?;
         // Registers the TUN task for caller cleanup before fallible REDIRECT setup.
         tasks.push(task);
-        tasks.extend(self.start_redirects(config, resolver, admission)?);
+        tasks.extend(self.start_redirects_with(config, admission, clients)?);
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn start_redirects(
         &self,
         config: &ResolvedTunConfig,
         resolver: Arc<dyn Resolver>,
         admission: Option<Arc<Semaphore>>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
+        self.start_redirects_with(
+            config,
+            admission,
+            TunClientFactory::new(
+                resolver,
+                &ClientTransportFactory::new(
+                    resources,
+                    WorkerCount::STANDALONE,
+                    &Arc::new(RuntimeClock::default()),
+                    &self.egress,
+                ),
+            ),
+        )
+    }
+
+    fn start_redirects_with(
+        &self,
+        config: &ResolvedTunConfig,
+        admission: Option<Arc<Semaphore>>,
+        clients: TunClientFactory<'_>,
     ) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
         if self.listeners.is_empty() {
             return Ok(Vec::new());
         }
-        let selector = crate::tun::proxy_selector(config, resolver.clone())?;
+        let selector = clients.build(config)?;
         Ok(self
             .listeners
             .iter()
@@ -143,8 +200,10 @@ impl Ingress {
                 tokio::spawn(serve(
                     listener.clone(),
                     selector.clone(),
-                    resolver.clone(),
+                    clients.resolver.clone(),
                     admission.clone(),
+                    clients.resources().clone(),
+                    self.egress.clone(),
                 ))
             })
             .collect())
@@ -207,6 +266,8 @@ async fn serve(
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     admission: Option<Arc<Semaphore>>,
+    resources: Arc<crate::resources::ResourceScope>,
+    egress: crate::socket_util::EgressSockets,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     loop {
@@ -221,7 +282,7 @@ async fn serve(
             },
             None => None,
         };
-        let target = match original_destination(&stream) {
+        let target = match original_destination(&stream, &egress) {
             Ok(target) => target,
             Err(error) => {
                 log::debug!("Rejected redirect connection: {error}");
@@ -230,6 +291,7 @@ async fn serve(
         };
         let selector = selector.clone();
         let resolver = resolver.clone();
+        let resources = resources.clone();
         connections.spawn(async move {
             let _permit = permit;
             let _ = crate::routing::packet_tcp::handle_tcp_connection(
@@ -238,6 +300,7 @@ async fn serve(
                 selector,
                 resolver,
                 Some(source),
+                &resources,
             )
             .await;
         });
@@ -256,7 +319,10 @@ async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
     }
 }
 
-fn original_destination(stream: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
+fn original_destination(
+    stream: &tokio::net::TcpStream,
+    egress: &crate::socket_util::EgressSockets,
+) -> io::Result<SocketAddr> {
     let socket = socket2::SockRef::from(stream);
     let local = stream.local_addr()?;
     let original = if local.is_ipv6() {
@@ -278,7 +344,7 @@ fn original_destination(stream: &tokio::net::TcpStream) -> io::Result<SocketAddr
             "connection was not redirected from an eligible destination",
         ));
     }
-    crate::socket_policy::apply(socket, None)?;
+    egress.apply_mark(socket, None)?;
     Ok(target)
 }
 

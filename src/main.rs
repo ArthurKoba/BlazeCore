@@ -6,5 +6,11 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 fn main() {
+    #[cfg(unix)]
+    // At process entry, --inherit-tun-fd explicitly transfers descriptors from the launcher.
+    unsafe {
+        blazecore::cli::standalone_main();
+    }
+    #[cfg(not(unix))]
     blazecore::cli::main();
 }

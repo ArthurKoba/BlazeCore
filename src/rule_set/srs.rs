@@ -1,10 +1,11 @@
+use blazecore_matching::budget::Charge;
 use std::io;
 
 use super::binary::{Reader, inflate};
 use super::singbox::{LiteralKind, Parts, literals, port_ranges};
-use crate::rules::{Compiler, Expression, IpRanges, MAX_DEPTH, MAX_ENTRIES, invalid};
+use crate::rules::{Expression, IpRanges, MAX_DEPTH, MAX_ENTRIES, invalid, invalid_error};
 
-pub fn decode(bytes: &[u8], budget: &mut Compiler) -> io::Result<Expression> {
+pub fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Expression> {
     if bytes.len() < 4 || &bytes[..3] != b"SRS" || !(1..=5).contains(&bytes[3]) {
         return Err(invalid("expected SRS version 1-5"));
     }
@@ -104,7 +105,7 @@ fn default_rule(reader: &mut Reader<'_>, version: u8) -> io::Result<Expression> 
                     let from = reader.take(a)?;
                     let b = reader.count(false, 16, 1)?;
                     let to = reader.take(b)?;
-                    ranges.add_encoded(from, to, false)?;
+                    ranges.add_encoded(from, to, false).map_err(invalid_error)?;
                 }
                 parts.address.push(Expression::Ranges(ranges, false));
             }

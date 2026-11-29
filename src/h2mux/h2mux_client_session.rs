@@ -128,7 +128,7 @@ impl H2MuxClientSession {
         let abort_handle = tokio::spawn(async move {
             // Dropping the last owner must still flush queued DATA and END_STREAM.
             let result = tokio::select! {
-                result = &mut connection => Some(result),
+                _result = &mut connection => Some(_result),
                 _ = drain_rx => tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await.ok(),
             };
             if let Some(Err(e)) = result {
@@ -209,6 +209,7 @@ impl H2MuxClientSession {
 
     /// Get the number of active streams.
     #[allow(dead_code)]
+    #[cfg(test)]
     pub fn active_streams(&self) -> u32 {
         self.active_streams.load(Ordering::Relaxed)
     }
@@ -316,8 +317,12 @@ mod tests {
                         let (client, peer) = tokio::io::duplex(8192);
                         let (accepted_tx, accepted_rx) = oneshot::channel();
                         let server = tokio::spawn(async move {
+                            let resources =
+                                crate::resources::test_support::new_scope(Default::default());
                             let mut session =
-                                super::super::H2MuxServerSession::new(peer).await.unwrap();
+                                super::super::H2MuxServerSession::new(peer, &resources)
+                                    .await
+                                    .unwrap();
                             let inbound = session.accept().await.unwrap();
                             accepted_tx.send(inbound).ok().unwrap();
                             while session.accept().await.is_some() {}
@@ -366,7 +371,10 @@ mod tests {
         for _ in 0..16 {
             let (client, peer) = tokio::io::duplex(65536);
             let peer = tokio::spawn(async move {
-                let mut session = super::super::H2MuxServerSession::new(peer).await.unwrap();
+                let resources = crate::resources::test_support::new_scope(Default::default());
+                let mut session = super::super::H2MuxServerSession::new(peer, &resources)
+                    .await
+                    .unwrap();
                 let mut inbound = session.accept().await.unwrap();
                 let mut bytes = [0; 3];
                 inbound.stream.read_exact(&mut bytes).await.unwrap();
@@ -436,9 +444,9 @@ mod tests {
             };
             tokio::pin!(read);
             tokio::select! {
-                tail = &mut read => tail,
-                accepted = connection.accept() => {
-                    assert!(!matches!(accepted, Some(Ok(_))));
+                _tail = &mut read => _tail,
+                _accepted = connection.accept() => {
+                    assert!(!matches!(_accepted, Some(Ok(_))));
                     read.await
                 }
             }

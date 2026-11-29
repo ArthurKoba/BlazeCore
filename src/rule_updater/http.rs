@@ -109,7 +109,7 @@ async fn connect(
             "rule download destination overlaps a synthetic endpoint",
         ));
     }
-    let mut chain = crate::tcp::chain_builder::build_client_proxy_chain_with_limits(
+    let mut chain = dns.client_transports().build_chain(
         download.client_chain.hops.clone(),
         resolver.clone(),
         global,
@@ -130,7 +130,9 @@ async fn connect(
         connected.early_data.map(Vec::into_boxed_slice),
     );
     let stream: Box<dyn AsyncStream> = if url.scheme() == "https" {
-        let config = crate::rustls_config_util::create_dns_client_config();
+        let config = crate::rustls_config_util::create_dns_client_config_at(
+            dns.runtime_clock().time_provider(),
+        );
         let name = rustls::pki_types::ServerName::try_from(host)
             .map_err(|_| invalid("invalid TLS server name"))?;
         let connection = rustls::ClientConnection::new(Arc::new(config), name)
@@ -270,7 +272,7 @@ mod tests {
             let location = target(&url::Url::parse(raw).unwrap()).unwrap();
             assert_eq!(
                 location.address(),
-                &crate::address::Address::from(address).unwrap()
+                &crate::address::parse_address(address).unwrap()
             );
             assert_eq!(location.port(), port, "{raw}");
         }

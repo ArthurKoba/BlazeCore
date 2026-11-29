@@ -1,5 +1,5 @@
 use super::*;
-use crate::resolver::Resolver;
+use crate::resolver::{Resolver, resolve_location};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[derive(Debug)]
@@ -19,6 +19,17 @@ fn prepared(selector: &ClientProxySelector, location: &str) -> PreparedDestinati
         IngressTarget::Forward(target) => target,
         _ => panic!("expected forwarding target"),
     }
+}
+
+#[tokio::test]
+async fn empty_rule_matching_still_validates_the_routing_hostname() {
+    let selector = ClientProxySelector::new(vec![]);
+    let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
+    let target: ResolvedLocation =
+        NetLocation::new(Address::Hostname("invalid..example".into()), 443).into();
+    let error = selector.judge(target, &resolver).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "invalid hostname label");
 }
 
 #[tokio::test]
@@ -133,7 +144,7 @@ async fn traffic_rules_do_not_share_destination_cache_or_resolve_on_network_miss
         serde_json::json!({"not": {"not": {"protocol": "stun"}}}),
     ] {
         let mut compiler = Compiler::default();
-        compiler.source_groups.insert(
+        compiler.groups.register(
             "traffic".into(),
             Expression::from_config(condition.clone()).unwrap(),
         );
@@ -614,7 +625,7 @@ async fn fake_dns_sni_bypasses_cached_hostname_rules_without_resolving() {
     for ipv6 in [false, true] {
         let ip = context.allocate("restored.example", ipv6).unwrap();
         for address in [
-            Address::from(&ip.to_string()).unwrap(),
+            crate::address::parse_address(&ip.to_string()).unwrap(),
             Address::Hostname(ip.to_string()),
         ] {
             let wire = NetLocation::new(address, 443);
@@ -745,9 +756,14 @@ fn domain_encoded_ips_restore_without_changing_wire_identity() {
             panic!("not a forward target");
         };
         assert!(target.is_fake_dns());
-        assert_eq!(target.wire_destination, wire);
+        assert_eq!(target.destination.wire_destination(), &wire);
         assert_eq!(
-            target.connection_target.address().hostname(),
+            target
+                .destination
+                .connection_target()
+                .endpoint()
+                .address()
+                .hostname(),
             Some("encoded.example")
         );
     }
@@ -767,11 +783,12 @@ fn domain_encoded_ips_restore_without_changing_wire_identity() {
     let IngressTarget::Forward(target) = selector.prepare(wire.clone().into()).unwrap() else {
         panic!("not a forward target");
     };
-    assert_eq!(target.wire_destination, wire);
+    assert_eq!(target.destination.wire_destination(), &wire);
     assert_eq!(
         target
-            .connection_target
-            .location()
+            .destination
+            .connection_target()
+            .endpoint()
             .to_socket_addr_nonblocking(),
         Some("192.0.2.1:443".parse().unwrap())
     );
@@ -1016,7 +1033,8 @@ fn mock_chain_group() -> ClientChainGroup {
     use crate::resolver::NativeResolver;
     use crate::tcp::chain_builder::build_direct_chain_group;
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    build_direct_chain_group(resolver)
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    build_direct_chain_group(resolver, &resources)
 }
 
 fn allow_rule(masks: Vec<&str>) -> ConnectRule {
@@ -1903,14 +1921,14 @@ fn test_routing_cache_basic_operations() {
     assert!(cache.get(&location).is_none());
 
     // Insert and retrieve
-    cache.insert(&location, CachedDecision::Allow(5));
+    cache.insert(&location, RuleKey::Match(5));
     assert_eq!(cache.len(), 1);
 
     let cached = cache.get(&location);
     assert!(cached.is_some());
     match cached.unwrap() {
-        CachedDecision::Allow(idx) => assert_eq!(idx, 5),
-        CachedDecision::Block => panic!("Expected Allow"),
+        RuleKey::Match(idx) => assert_eq!(idx, 5),
+        RuleKey::NoMatch => panic!("Expected Allow"),
     }
 }
 
@@ -1919,10 +1937,10 @@ fn test_routing_cache_block_decision() {
     let cache = RoutingCache::new(100);
     let location = NetLocation::new(Address::Hostname("blocked.com".to_string()), 443);
 
-    cache.insert(&location, CachedDecision::Block);
+    cache.insert(&location, RuleKey::NoMatch);
 
     let cached = cache.get(&location);
-    assert!(matches!(cached, Some(CachedDecision::Block)));
+    assert!(matches!(cached, Some(RuleKey::NoMatch)));
 }
 
 #[test]
@@ -1931,16 +1949,16 @@ fn test_routing_cache_different_ports() {
     let loc_80 = NetLocation::new(Address::Ipv4(Ipv4Addr::new(1, 2, 3, 4)), 80);
     let loc_443 = NetLocation::new(Address::Ipv4(Ipv4Addr::new(1, 2, 3, 4)), 443);
 
-    cache.insert(&loc_80, CachedDecision::Allow(1));
-    cache.insert(&loc_443, CachedDecision::Allow(2));
+    cache.insert(&loc_80, RuleKey::Match(1));
+    cache.insert(&loc_443, RuleKey::Match(2));
 
     // Same IP, different ports should be different cache entries
     match cache.get(&loc_80).unwrap() {
-        CachedDecision::Allow(idx) => assert_eq!(idx, 1),
+        RuleKey::Match(idx) => assert_eq!(idx, 1),
         _ => panic!("Expected Allow(1)"),
     }
     match cache.get(&loc_443).unwrap() {
-        CachedDecision::Allow(idx) => assert_eq!(idx, 2),
+        RuleKey::Match(idx) => assert_eq!(idx, 2),
         _ => panic!("Expected Allow(2)"),
     }
 }
@@ -1951,7 +1969,7 @@ fn test_routing_cache_hostname_case_insensitive() {
 
     // Insert with uppercase
     let loc_upper = NetLocation::new(Address::Hostname("EXAMPLE.COM".to_string()), 443);
-    cache.insert(&loc_upper, CachedDecision::Allow(1));
+    cache.insert(&loc_upper, RuleKey::Match(1));
 
     // Retrieve with lowercase - should find it
     let loc_lower = NetLocation::new(Address::Hostname("example.com".to_string()), 443);
@@ -1969,7 +1987,7 @@ fn test_routing_cache_clear() {
     // Add some entries
     for i in 0..10 {
         let location = NetLocation::new(Address::Ipv4(Ipv4Addr::new(192, 168, 1, i)), 80);
-        cache.insert(&location, CachedDecision::Allow(i as usize));
+        cache.insert(&location, RuleKey::Match(i as usize));
     }
     assert_eq!(cache.len(), 10);
 
@@ -1993,14 +2011,14 @@ fn test_routing_cache_lru_eviction() {
     let loc2 = NetLocation::new(Address::Ipv4(Ipv4Addr::new(1, 0, 0, 2)), 80);
     let loc3 = NetLocation::new(Address::Ipv4(Ipv4Addr::new(1, 0, 0, 3)), 80);
 
-    cache.insert(&loc1, CachedDecision::Allow(1));
-    cache.insert(&loc2, CachedDecision::Allow(2));
-    cache.insert(&loc3, CachedDecision::Allow(3));
+    cache.insert(&loc1, RuleKey::Match(1));
+    cache.insert(&loc2, RuleKey::Match(2));
+    cache.insert(&loc3, RuleKey::Match(3));
     assert_eq!(cache.len(), 3);
 
     // Insert 4th entry - should evict the oldest (loc1)
     let loc4 = NetLocation::new(Address::Ipv4(Ipv4Addr::new(1, 0, 0, 4)), 80);
-    cache.insert(&loc4, CachedDecision::Allow(4));
+    cache.insert(&loc4, RuleKey::Match(4));
     assert_eq!(cache.len(), 3);
 
     // loc1 should be evicted
@@ -2017,20 +2035,20 @@ fn test_routing_cache_overwrite() {
     let location = NetLocation::new(Address::Ipv4(Ipv4Addr::new(1, 2, 3, 4)), 80);
 
     // Insert Allow
-    cache.insert(&location, CachedDecision::Allow(1));
+    cache.insert(&location, RuleKey::Match(1));
     match cache.get(&location).unwrap() {
-        CachedDecision::Allow(idx) => assert_eq!(idx, 1),
+        RuleKey::Match(idx) => assert_eq!(idx, 1),
         _ => panic!("Expected Allow(1)"),
     }
 
     // Overwrite with Block
-    cache.insert(&location, CachedDecision::Block);
-    assert!(matches!(cache.get(&location), Some(CachedDecision::Block)));
+    cache.insert(&location, RuleKey::NoMatch);
+    assert!(matches!(cache.get(&location), Some(RuleKey::NoMatch)));
 
     // Overwrite with different Allow
-    cache.insert(&location, CachedDecision::Allow(5));
+    cache.insert(&location, RuleKey::Match(5));
     match cache.get(&location).unwrap() {
-        CachedDecision::Allow(idx) => assert_eq!(idx, 5),
+        RuleKey::Match(idx) => assert_eq!(idx, 5),
         _ => panic!("Expected Allow(5)"),
     }
 }
@@ -2170,11 +2188,15 @@ async fn test_selector_judge_uncached() {
 
     let location = NetLocation::new(Address::Ipv4(Ipv4Addr::new(1, 2, 3, 4)), 80);
 
-    // Use judge_uncached - should NOT populate cache
+    let IngressTarget::Forward(target) = selector.prepare(location.into()).unwrap() else {
+        panic!("expected a forwarding target");
+    };
+    let uncached = CachePolicy::new(0, 0, false, false, false);
     let decision = selector
-        .judge_uncached(location.into(), &resolver, None, Traffic::TCP)
+        .route_target(target, None, &resolver, uncached)
         .await
-        .unwrap();
+        .unwrap()
+        .decision;
     match decision {
         ConnectDecision::Allow { .. } => {}
         ConnectDecision::Block => panic!("Expected Allow"),

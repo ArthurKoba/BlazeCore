@@ -14,7 +14,10 @@ pub(super) enum Bound {
     Unix(tokio::net::UnixListener, Arc<ClashApiConfig>, SocketOwner),
 }
 
-pub(super) async fn bind(configs: &[ClashApiConfig]) -> io::Result<Vec<Bound>> {
+pub(super) async fn bind(
+    configs: &[ClashApiConfig],
+    egress: &crate::socket_util::EgressSockets,
+) -> io::Result<Vec<Bound>> {
     let mut bound = Vec::new();
     for config in configs {
         println!("Starting Clash API controller at {}", config.bind);
@@ -22,10 +25,11 @@ pub(super) async fn bind(configs: &[ClashApiConfig]) -> io::Result<Vec<Bound>> {
         match &config.bind {
             BindLocation::Address(addresses) => {
                 let addresses = addresses.clone();
+                let resolver_policy = egress.clone();
                 let sockets = tokio::task::spawn_blocking(move || {
                     let mut sockets = Vec::new();
                     for address in addresses.iter() {
-                        sockets.extend(address.to_socket_addrs()?);
+                        sockets.extend(address.to_socket_addrs_for(&resolver_policy)?);
                     }
                     Ok::<_, io::Error>(sockets)
                 })
@@ -44,7 +48,7 @@ pub(super) async fn bind(configs: &[ClashApiConfig]) -> io::Result<Vec<Bound>> {
                         );
                     }
                     bound.push(Bound::Tcp(
-                        crate::socket_util::new_tcp_listener(socket, 1024, None)?,
+                        egress.tcp_listener(socket, 1024, None)?,
                         config.clone(),
                     ));
                 }
@@ -74,12 +78,12 @@ pub(super) async fn bind(configs: &[ClashApiConfig]) -> io::Result<Vec<Bound>> {
 pub(super) async fn serve(bound: Bound, state: Arc<ApiState>) {
     match bound {
         Bound::Tcp(listener, config) => loop {
-            let accepted = tokio::select! { _ = state.cancel.cancelled() => break, result = listener.accept() => result };
+            let accepted = tokio::select! { _ = state.cancel.cancelled() => break, _result = listener.accept() => _result };
             admit(accepted.map(|(stream, _)| stream), "TCP", &config, &state).await;
         },
         #[cfg(unix)]
         Bound::Unix(listener, config, _owner) => loop {
-            let accepted = tokio::select! { _ = state.cancel.cancelled() => break, result = listener.accept() => result };
+            let accepted = tokio::select! { _ = state.cancel.cancelled() => break, _result = listener.accept() => _result };
             admit(accepted.map(|(stream, _)| stream), "Unix", &config, &state).await;
         },
     }
@@ -251,7 +255,7 @@ mod tests {
         };
         let mut configs = vec![tcp; 16];
         configs.push(unix);
-        let error = bind(&configs)
+        let error = bind(&configs, &crate::socket_util::EgressSockets::Standalone)
             .await
             .err()
             .expect("17 sockets must be rejected");

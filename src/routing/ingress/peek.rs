@@ -2,6 +2,8 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use blazecore_application::datagram_setup::PeekRead;
+use blazecore_domain::datagram_setup::PeekLimit;
 use futures::future::poll_fn;
 use tokio::io::ReadBuf;
 
@@ -23,24 +25,46 @@ impl<S: AsyncMessageStream> PeekMessageStream<S> {
         }
     }
 
-    pub(crate) async fn peek(&mut self) -> io::Result<Option<crate::rules::Protocol>> {
-        let mut packet = crate::util::allocate_vec(65535);
+    pub(super) async fn capture(&mut self, limit: PeekLimit) -> io::Result<PeekRead<Box<[u8]>>> {
+        let mut packet = crate::util::allocate_vec(limit.buffer_bytes);
         let mut buffer = ReadBuf::new(&mut packet);
         let read = poll_fn(|cx| Pin::new(&mut self.inner).poll_read_message(cx, &mut buffer));
-        match tokio::time::timeout(crate::sniff::SNIFF_TIMEOUT, read).await {
-            Err(_) => Ok(None),
+        match tokio::time::timeout(limit.timeout, read).await {
+            Err(_) => Ok(PeekRead::TimedOut),
             Ok(result) => {
                 result?;
                 let len = buffer.filled().len();
-                if len == 0 && self.inner.read_message_eof_on_empty() {
+                packet.truncate(len);
+                Ok(PeekRead::Read {
+                    bytes: packet.into_boxed_slice(),
+                    empty_is_eof: self.inner.read_message_eof_on_empty(),
+                })
+            }
+        }
+    }
+
+    pub(super) fn replay(&mut self, packet: Option<Box<[u8]>>) {
+        self.packet = packet;
+    }
+
+    #[cfg(test)]
+    async fn peek(&mut self) -> io::Result<Option<crate::rules::Protocol>> {
+        use blazecore_domain::datagram_setup::FIRST_DATAGRAM_PEEK;
+
+        match self.capture(FIRST_DATAGRAM_PEEK).await? {
+            PeekRead::TimedOut => Ok(None),
+            PeekRead::Read {
+                bytes,
+                empty_is_eof,
+            } => {
+                if bytes.is_empty() && empty_is_eof {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "UDP stream closed before first datagram",
                     ));
                 }
-                packet.truncate(len);
-                let protocol = crate::sniff::udp::classify(&packet);
-                self.packet = Some(packet.into_boxed_slice());
+                let protocol = crate::sniff::udp::classify(&bytes);
+                self.replay(Some(bytes));
                 Ok(protocol)
             }
         }

@@ -135,8 +135,8 @@ async fn native_caddy_whole_path_prefixes_reuse_separate_sessions()
             Ok::<_, Box<dyn std::error::Error>>(())
         };
         tokio::select! {
-            result = scenario => result,
-            result = forwarding.join_next() => Err(io::Error::other(format!("prefix forwarder stopped: {result:?}")).into()),
+            _scenario_result = scenario => _scenario_result,
+            _forwarding_result = forwarding.join_next() => Err(io::Error::other(format!("prefix forwarder stopped: {_forwarding_result:?}")).into()),
         }
     }).await?
 }
@@ -220,9 +220,9 @@ async fn transport_compatibility(peer: Peer) -> Result<(), Box<dyn std::error::E
             Ok::<_, Box<dyn std::error::Error>>(())
         };
         tokio::select! {
-            result = scenario => result,
-            result = forwarding.join_next() => {
-                let error = match result.expect("carrier forwarder missing") {
+            _scenario_result = scenario => _scenario_result,
+            _forwarding_result = forwarding.join_next() => {
+                let error = match _forwarding_result.expect("carrier forwarder missing") {
                     Ok(Ok(())) => io::Error::other("carrier forwarder stopped unexpectedly"),
                     Ok(Err(error)) => io::Error::new(
                         error.kind(),
@@ -258,8 +258,8 @@ async fn forward_carriers(
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            incoming = listener.accept() => {
-                let (mut client, _) = incoming?;
+            _incoming = listener.accept() => {
+                let (mut client, _) = _incoming?;
                 count.fetch_add(1, Ordering::SeqCst);
                 connections.spawn(async move {
                     let mut upstream = TcpStream::connect(("127.0.0.1", server)).await?;
@@ -267,8 +267,8 @@ async fn forward_carriers(
                     Ok::<_, io::Error>(())
                 });
             }
-            result = connections.join_next(), if !connections.is_empty() => {
-                result.unwrap().unwrap()?;
+            _connection_result = connections.join_next(), if !connections.is_empty() => {
+                _connection_result.unwrap().unwrap()?;
             }
         }
     }

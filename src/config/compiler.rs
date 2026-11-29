@@ -1,324 +1,565 @@
-//! Private routing drafts preserve expansion-before-settings-validation ordering.
-
+//! Configuration codecs and concrete leaf settings around the pure source compiler.
+use super::resolved::{ChainPlan, ChoicePlan, HopPlan, ResolvedClientChain, ResolvedClientConfig};
+use super::{
+    ClientChainHop, ClientConfig, ClientProxyConfig, ConfigSelection, GlobalLimits, GroupType,
+};
+use crate::option_util::OneOrSome;
+use crate::xhttp::browser::Dialer;
+use blazecore_application::compile_plan::{self, CompileError, LeafCompiler};
+use blazecore_domain::graph::ChoiceKind;
+use blazecore_domain::source_plan::{
+    Chain, ExpandedGroups, Group, GroupKey, Leaf, Node, NodeBudget, PlanError, Program, Selection,
+    SourceLeaf, SourceLeafId, Stage,
+};
 use std::collections::HashMap;
 use std::io;
 
-use super::composition::{MAX_HOPS, MAX_NODES, invalid};
-use super::plan_ops;
-use super::resolved::{ChainPlan, HopPlan, ResolvedClientChain, ResolvedClientConfig};
-use super::{ClientChainHop, ClientConfig, ClientProxyConfig, ConfigSelection, GlobalLimits};
-use crate::option_util::OneOrSome;
-
 #[derive(Debug, Clone)]
 pub(super) enum DraftClient {
-    Pending {
-        source: ClientConfig,
-        carrier: Option<Box<ChainPlan<DraftClient>>>,
-    },
+    Pending(ClientConfig, bool),
     Ready(ResolvedClientConfig),
 }
-
-pub(super) type Groups = HashMap<String, HopPlan<DraftClient>>;
-
-#[derive(Default)]
-pub(super) struct NodeBudget {
-    nodes: usize,
-}
-
-impl NodeBudget {
-    pub(super) fn charge(&mut self, nodes: usize) -> io::Result<()> {
-        self.nodes = self.nodes.saturating_add(nodes);
-        if self.nodes > MAX_NODES {
-            return Err(invalid("client composition exceeds 16384 nodes"));
-        }
-        Ok(())
-    }
-}
-
 impl DraftClient {
-    pub(super) fn resolved(&self) -> &ResolvedClientConfig {
+    fn origin_mut(&mut self) -> &mut Option<crate::control::catalog::MemberOrigin> {
         match self {
-            Self::Ready(client) => client,
-            Self::Pending { .. } => unreachable!("group settings have been validated"),
-        }
-    }
-
-    pub(super) fn resolved_mut(&mut self) -> &mut ResolvedClientConfig {
-        match self {
-            Self::Ready(client) => client,
-            Self::Pending { .. } => unreachable!("group settings have been validated"),
-        }
-    }
-
-    pub(super) fn origin_mut(&mut self) -> &mut Option<crate::control::catalog::MemberOrigin> {
-        match self {
-            Self::Pending { source, .. } => &mut source.control,
+            Self::Pending(source, _) => &mut source.control,
             Self::Ready(client) => &mut client.control,
         }
     }
-}
-
-fn draft_client(
-    source: ClientConfig,
-    groups: &Groups,
-    budget: &mut NodeBudget,
-) -> io::Result<DraftClient> {
-    budget.charge(1)?;
-    let carrier = match &source.protocol {
-        ClientProxyConfig::Wireguard(config) => config
-            .peer_client_chain
-            .as_ref()
-            .map(|chain| expand(chain.hops.clone(), groups, budget).map(Box::new))
-            .transpose()?,
-        _ => None,
-    };
-    Ok(DraftClient::Pending { source, carrier })
-}
-
-pub(super) fn expand(
-    hops: OneOrSome<ClientChainHop>,
-    groups: &Groups,
-    budget: &mut NodeBudget,
-) -> io::Result<ChainPlan<DraftClient>> {
-    expand_with(hops, groups, budget, &mut Ok)
-}
-
-pub(super) fn compile_client(
-    client: ClientConfig,
-    groups: &Groups,
-    pems: &HashMap<String, String>,
-    limits: GlobalLimits,
-) -> io::Result<ResolvedClientConfig> {
-    let chain = compile_chain(
-        OneOrSome::One(ClientChainHop::Single(ConfigSelection::Config(client))),
-        groups,
-        pems,
-        limits,
-    )?;
-    match chain.hops {
-        OneOrSome::One(HopPlan::Single(client)) => Ok(client),
-        _ => unreachable!("an inline client compiles to a single hop"),
+    fn resolved(&self) -> &ResolvedClientConfig {
+        match self {
+            Self::Ready(client) => client,
+            _ => unreachable!("settings were lowered"),
+        }
+    }
+    fn resolved_mut(&mut self) -> &mut ResolvedClientConfig {
+        match self {
+            Self::Ready(client) => client,
+            _ => unreachable!("settings were lowered"),
+        }
     }
 }
-
+pub(super) struct Groups {
+    plans: ExpandedGroups,
+    leaves: Box<[Option<DraftClient>]>,
+    browser: Dialer,
+    kinds: HashMap<String, GroupType>,
+}
+#[cfg(test)]
+impl Default for Groups {
+    fn default() -> Self {
+        Self {
+            plans: ExpandedGroups::validate(HashMap::new()).unwrap(),
+            leaves: Vec::new().into_boxed_slice(),
+            kinds: HashMap::new(),
+            browser: Dialer::Native,
+        }
+    }
+}
+impl Groups {
+    #[cfg(test)]
+    pub(super) fn from_ready_client(name: &str, client: ResolvedClientConfig) -> Self {
+        let metrics = blazecore_domain::source_plan::leaf_metrics(&client);
+        let key = GroupKey(name.into());
+        let plans = ExpandedGroups::validate(HashMap::from([(
+            key.clone(),
+            Node::Leaf(Leaf::ready(SourceLeafId(0), metrics)),
+        )]))
+        .unwrap();
+        Self {
+            plans,
+            leaves: vec![Some(DraftClient::Ready(client))].into_boxed_slice(),
+            kinds: HashMap::from([(key.0, GroupType::RoundRobin)]),
+            browser: Dialer::Native,
+        }
+    }
+    #[cfg(unix)]
+    pub(super) fn direct(browser: &Dialer) -> Self {
+        let key = GroupKey("direct".into());
+        let plans = ExpandedGroups::validate(HashMap::from([(
+            key.clone(),
+            Node::Leaf(Leaf::new(SourceLeafId(0), None)),
+        )]))
+        .unwrap();
+        Self {
+            plans,
+            leaves: vec![Some(DraftClient::Ready(ResolvedClientConfig::default()))]
+                .into_boxed_slice(),
+            browser: browser.clone(),
+            kinds: HashMap::from([(key.0, GroupType::RoundRobin)]),
+        }
+    }
+    pub(super) fn visit_clients(&self, visit: &mut impl FnMut(&ResolvedClientConfig)) {
+        for node in self.plans.plans().values() {
+            visit_keys(node, &mut |id| {
+                visit(self.leaves[id.0].as_ref().unwrap().resolved())
+            });
+        }
+    }
+    pub(super) fn validate_browser_probes(&self, api_enabled: bool) -> io::Result<()> {
+        if !self.browser.enabled() {
+            return Ok(());
+        }
+        let probes = self.plans.plans().iter().filter(|(name, _)| {
+            api_enabled || matches!(self.kinds.get(&name.0), Some(GroupType::UrlTest(_)))
+        });
+        for (_, node) in probes {
+            blazecore_domain::source_plan::visit_node_positions(
+                std::iter::once(node),
+                0,
+                &mut |leaf, offset| {
+                    let client = self.leaves[leaf.value.0].as_ref().unwrap().resolved();
+                    super::composition::validate_browser_client(client, offset)
+                },
+            )?;
+        }
+        Ok(())
+    }
+    pub(super) fn visit_named_clients(
+        &mut self,
+        visit: &mut impl FnMut(&mut ResolvedClientConfig) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let empty = ExpandedGroups::validate(HashMap::new()).unwrap();
+        let mut plans = std::mem::replace(&mut self.plans, empty).into_plans();
+        let result = {
+            let mut sorted: Vec<_> = plans.iter_mut().collect();
+            sorted.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0));
+            sorted
+                .into_iter()
+                .try_for_each(|(_, node)| refresh_named_bindings(node, &mut self.leaves, visit))
+        };
+        match ExpandedGroups::validate(plans) {
+            Ok(plans) => self.plans = plans,
+            Err(error) => return result.and(Err(plan_error(error))),
+        }
+        result
+    }
+}
+fn refresh_named_bindings(
+    node: &mut Node<SourceLeafId>,
+    leaves: &mut [Option<DraftClient>],
+    visit: &mut impl FnMut(&mut ResolvedClientConfig) -> io::Result<()>,
+) -> io::Result<()> {
+    match node {
+        Node::Leaf(leaf) => {
+            let id = leaf.value;
+            let client = leaves[id.0].as_mut().unwrap().resolved_mut();
+            let result = visit(client);
+            // A normalizer may consume carrier wrappers; retain the updated shape only.
+            let metrics = blazecore_domain::source_plan::leaf_metrics(client);
+            *leaf = Leaf::ready(id, metrics);
+            result
+        }
+        Node::Choice(choice) => {
+            for chain in &mut choice.members {
+                for node in &mut chain.stages {
+                    refresh_named_bindings(node, leaves, visit)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+fn visit_keys(node: &Node<SourceLeafId>, visit: &mut impl FnMut(SourceLeafId)) {
+    match node {
+        Node::Leaf(leaf) => visit(leaf.value),
+        Node::Choice(choice) => {
+            for chain in &choice.members {
+                for node in &chain.stages {
+                    visit_keys(node, visit);
+                }
+            }
+        }
+    }
+}
+struct Catalog<'a> {
+    base: &'a [Option<DraftClient>],
+    local: Vec<Option<DraftClient>>,
+    free: Vec<usize>,
+}
+impl Catalog<'_> {
+    fn insert(&mut self, client: DraftClient) -> SourceLeafId {
+        if let Some(index) = self.free.pop() {
+            assert!(
+                self.local[index].is_none(),
+                "only consumed local keys can be reused"
+            );
+            self.local[index] = Some(client);
+            return SourceLeafId(self.base.len() + index);
+        }
+        let id = SourceLeafId(self.base.len() + self.local.len());
+        self.local.push(Some(client));
+        id
+    }
+    fn get(&self, id: SourceLeafId) -> &DraftClient {
+        let value = if id.0 < self.base.len() {
+            &self.base[id.0]
+        } else {
+            &self.local[id.0 - self.base.len()]
+        };
+        value.as_ref().expect("live compiler leaf key")
+    }
+    fn get_mut(&mut self, id: SourceLeafId) -> &mut DraftClient {
+        self.local[id.0 - self.base.len()]
+            .as_mut()
+            .expect("owned compiler leaf key")
+    }
+    fn take(&mut self, id: SourceLeafId) -> DraftClient {
+        let index =
+            id.0.checked_sub(self.base.len())
+                .expect("base group keys are immutable");
+        let client = self.local[index]
+            .take()
+            .expect("owned compiler leaf key is consumed once");
+        self.free.push(index);
+        client
+    }
+}
+struct Compiler<'a> {
+    catalog: Catalog<'a>,
+    kinds: &'a HashMap<String, GroupType>,
+    pems: &'a HashMap<String, String>,
+    limits: GlobalLimits,
+    browser: &'a Dialer,
+}
+impl LeafCompiler for Compiler<'_> {
+    type Prepared = DraftClient;
+    type Binding = ResolvedClientConfig;
+    type Error = io::Error;
+    fn prepare(&mut self, id: SourceLeafId) -> io::Result<DraftClient> {
+        match self.catalog.take(id) {
+            DraftClient::Ready(client) => Ok(DraftClient::Ready(client)),
+            DraftClient::Pending(source, has_carrier) => {
+                super::validate::prepare_client_config(source, has_carrier)
+                    .map(|source| DraftClient::Pending(source, has_carrier))
+            }
+        }
+    }
+    fn finish(
+        &mut self,
+        prepared: DraftClient,
+        carrier: Option<Chain<ResolvedClientConfig>>,
+    ) -> io::Result<ResolvedClientConfig> {
+        match prepared {
+            DraftClient::Ready(client) => Ok(client),
+            DraftClient::Pending(source, _) => super::validate::finish_client_config(
+                source,
+                carrier.map(|chain| encode_chain(chain, self.kinds)),
+                self.pems,
+                self.limits,
+                self.browser,
+            ),
+        }
+    }
+    fn fork(&mut self, id: SourceLeafId) -> SourceLeafId {
+        let client = self.catalog.get(id).clone();
+        self.catalog.insert(client)
+    }
+    fn ready(&mut self, binding: ResolvedClientConfig) -> SourceLeafId {
+        self.catalog.insert(DraftClient::Ready(binding))
+    }
+    fn position(&mut self, id: SourceLeafId, offset: usize) -> io::Result<()> {
+        match self.catalog.get(id) {
+            DraftClient::Ready(client) => super::composition::validate_position(client, offset),
+            DraftClient::Pending(source, _) => {
+                source.validate_quic_key_exchange(offset == 0)?;
+                crate::quic_client::validate(source, offset == 0)?;
+                super::composition::validate_position_flags(
+                    source.protocol.is_direct(),
+                    source.protocol.is_wireguard(),
+                    source.transport == super::Transport::Quic
+                        && super::validate::source_contains_xhttp(&source.protocol),
+                    offset,
+                )
+            }
+        }
+    }
+    fn prepend_origin(&mut self, id: SourceLeafId, group: &str, member: &str) {
+        if let Some(origin) = self.catalog.get_mut(id).origin_mut() {
+            origin.path.insert(0, (group.to_owned(), member.to_owned()));
+        }
+    }
+}
+fn decode_chain(hops: OneOrSome<ClientChainHop>, catalog: &mut Catalog<'_>) -> Program {
+    let is_list = matches!(hops, OneOrSome::Some(_));
+    let stages = hops
+        .into_vec()
+        .into_iter()
+        .map(|hop| match hop {
+            ClientChainHop::Single(value) => Stage::Single(decode_selection(value, catalog)),
+            ClientChainHop::Pool(values) => Stage::Pool(
+                values
+                    .into_vec()
+                    .into_iter()
+                    .map(|value| decode_selection(value, catalog))
+                    .collect(),
+            ),
+        })
+        .collect();
+    Program { stages, is_list }
+}
+fn decode_selection(value: ConfigSelection<ClientConfig>, catalog: &mut Catalog<'_>) -> Selection {
+    match value {
+        ConfigSelection::GroupName(name) => Selection::Reference(GroupKey(name)),
+        ConfigSelection::Config(mut source) => {
+            let carrier = match &mut source.protocol {
+                ClientProxyConfig::Wireguard(config) => config
+                    .peer_client_chain
+                    .take()
+                    .map(|chain| decode_chain(chain.hops, catalog)),
+                _ => None,
+            };
+            let id = catalog.insert(DraftClient::Pending(source, carrier.is_some()));
+            Selection::Leaf(SourceLeaf { id, carrier })
+        }
+    }
+}
+fn encode_chain(
+    chain: Chain<ResolvedClientConfig>,
+    kinds: &HashMap<String, GroupType>,
+) -> ResolvedClientChain {
+    let hops = chain
+        .stages
+        .into_iter()
+        .map(|node| encode_node(node, kinds))
+        .collect();
+    ChainPlan {
+        hops: encode_sequence(hops, chain.is_list),
+    }
+}
+fn encode_node(
+    node: Node<ResolvedClientConfig>,
+    kinds: &HashMap<String, GroupType>,
+) -> HopPlan<ResolvedClientConfig> {
+    match node {
+        Node::Leaf(leaf) => HopPlan::Single(leaf.value),
+        Node::Choice(choice) => HopPlan::Choice(Box::new(ChoicePlan {
+            group_type: if choice.name.is_empty() {
+                GroupType::RoundRobin
+            } else {
+                kinds[&choice.name].clone()
+            },
+            name: choice.name,
+            labels: choice.labels,
+            members: choice
+                .members
+                .into_iter()
+                .map(|chain| encode_chain(chain, kinds))
+                .collect(),
+        })),
+    }
+}
+fn encode_sequence<T>(mut values: Vec<T>, is_list: bool) -> OneOrSome<T> {
+    if is_list || values.len() != 1 {
+        OneOrSome::Some(values)
+    } else {
+        OneOrSome::One(values.pop().expect("single sequence has a stage"))
+    }
+}
+pub(super) fn compile_groups(
+    raw: HashMap<String, (GroupType, OneOrSome<super::ClientGroupMember>)>,
+    pems: &HashMap<String, String>,
+    limits: GlobalLimits,
+    browser: &Dialer,
+) -> io::Result<Groups> {
+    let mut catalog = Catalog {
+        base: &[],
+        local: Vec::new(),
+        free: Vec::new(),
+    };
+    let (source, kinds) = decode_groups(raw, &mut catalog);
+    let mut compiler = Compiler {
+        catalog,
+        kinds: &kinds,
+        pems,
+        limits,
+        browser,
+    };
+    let expanded = compile_plan::expand_groups(source, &mut compiler).map_err(compile_error)?;
+    let plans = compile_plan::lower_groups(expanded, &mut compiler).map_err(compile_error)?;
+    let (plans, leaves) = compact_catalog(plans, compiler.catalog.local)?;
+    Ok(Groups {
+        plans,
+        leaves,
+        kinds,
+        browser: browser.clone(),
+    })
+}
+fn compact_catalog(
+    plans: ExpandedGroups,
+    mut slots: Vec<Option<DraftClient>>,
+) -> io::Result<(ExpandedGroups, Box<[Option<DraftClient>]>)> {
+    let mut remap = vec![usize::MAX; slots.len()];
+    let mut next = 0usize;
+    for index in 0..slots.len() {
+        if let Some(client) = slots[index].take() {
+            debug_assert!(matches!(&client, DraftClient::Ready(_)));
+            assert!(
+                slots[next].is_none(),
+                "compaction only writes consumed slots"
+            );
+            slots[next] = Some(client);
+            remap[index] = next;
+            next += 1;
+        }
+    }
+    slots.truncate(next);
+    let mut plans = plans.into_plans();
+    for node in plans.values_mut() {
+        remap_keys(node, &remap);
+    }
+    Ok((
+        ExpandedGroups::validate(plans).map_err(plan_error)?,
+        slots.into_boxed_slice(),
+    ))
+}
+fn remap_keys(node: &mut Node<SourceLeafId>, remap: &[usize]) {
+    match node {
+        Node::Leaf(leaf) => {
+            let index = remap[leaf.value.0];
+            assert_ne!(
+                index,
+                usize::MAX,
+                "every published key retains a ready binding"
+            );
+            leaf.value = SourceLeafId(index);
+        }
+        Node::Choice(choice) => {
+            for chain in &mut choice.members {
+                for node in &mut chain.stages {
+                    remap_keys(node, remap);
+                }
+            }
+        }
+    }
+}
+fn decode_groups(
+    raw: HashMap<String, (GroupType, OneOrSome<super::ClientGroupMember>)>,
+    catalog: &mut Catalog<'_>,
+) -> (HashMap<GroupKey, Group>, HashMap<String, GroupType>) {
+    let mut kinds = HashMap::new();
+    let groups = raw
+        .into_iter()
+        .map(|(name, (kind, values))| {
+            let mut labels = Vec::new();
+            let mut members = Vec::new();
+            for (index, member) in values.into_vec().into_iter().enumerate() {
+                labels.push(
+                    crate::control::catalog::group_member_name(&member)
+                        .unwrap_or_else(|| format!("{name}-chain-{}", index + 1)),
+                );
+                members.push(decode_chain(member.into_chain().hops, catalog));
+            }
+            let key = GroupKey(name);
+            let group = Group {
+                annotate_origin: key.0 != "direct",
+                key: key.clone(),
+                kind: choice_kind(&kind),
+                labels,
+                members,
+            };
+            kinds.insert(key.0.clone(), kind);
+            (key, group)
+        })
+        .collect();
+    (groups, kinds)
+}
+fn choice_kind(kind: &GroupType) -> ChoiceKind {
+    match kind {
+        GroupType::RoundRobin => ChoiceKind::RoundRobin,
+        GroupType::Selector => ChoiceKind::Manual,
+        GroupType::UrlTest(_) => ChoiceKind::Automatic,
+    }
+}
 pub(super) fn compile_chain(
     hops: OneOrSome<ClientChainHop>,
     groups: &Groups,
     pems: &HashMap<String, String>,
     limits: GlobalLimits,
 ) -> io::Result<ResolvedClientChain> {
-    let draft = expand_with(hops, groups, &mut NodeBudget::default(), &mut |client| {
-        lower_client(client, pems, limits).map(DraftClient::Ready)
-    })?;
-    lower_chain(draft, pems, limits)
+    let chain = lower_chain(hops, groups, pems, limits)?;
+    if groups.browser.enabled() {
+        super::composition::validate_browser_chain(&chain)?;
+    }
+    Ok(chain)
 }
 
-fn expand_with(
+fn lower_chain(
     hops: OneOrSome<ClientChainHop>,
     groups: &Groups,
-    budget: &mut NodeBudget,
-    inline: &mut impl FnMut(DraftClient) -> io::Result<DraftClient>,
-) -> io::Result<ChainPlan<DraftClient>> {
-    fn selection(
-        value: ConfigSelection<ClientConfig>,
-        groups: &Groups,
-        budget: &mut NodeBudget,
-    ) -> io::Result<ConfigSelection<DraftClient>> {
-        Ok(match value {
-            ConfigSelection::Config(client) => {
-                ConfigSelection::Config(draft_client(client, groups, budget)?)
-            }
-            ConfigSelection::GroupName(name) => ConfigSelection::GroupName(name),
-        })
-    }
-    let pending = plan_ops::map_one(hops, &mut |hop| {
-        let (pool, values) = match hop {
-            ClientChainHop::Single(value) => {
-                (false, OneOrSome::One(selection(value, groups, budget)?))
-            }
-            ClientChainHop::Pool(values) => {
-                budget.charge(1)?;
-                (
-                    true,
-                    plan_ops::map_one(values, &mut |value| selection(value, groups, budget))?,
-                )
-            }
-        };
-        // Carrier expansion for the whole stage precedes inline settings validation.
-        let values = plan_ops::map_one(values, &mut |value| {
-            Ok::<_, io::Error>(match value {
-                ConfigSelection::Config(client) => ConfigSelection::Config(inline(client)?),
-                ConfigSelection::GroupName(name) => ConfigSelection::GroupName(name),
-            })
-        })?;
-        for value in values.iter() {
-            if let ConfigSelection::GroupName(name) = value
-                && !groups.contains_key(name)
-            {
-                return Err(invalid(format!("Unknown client group: {name}")));
-            }
-        }
-        Ok::<_, io::Error>((pool, values))
-    })?;
-    // Inline nodes and carriers share the budget; referenced subtrees are charged before cloning.
-    let mut nodes = 0usize;
-    let mut length = 0usize;
-    for (pool, values) in pending.iter() {
-        let mut longest = 0usize;
-        nodes = nodes.saturating_add(usize::from(*pool));
-        for value in values.iter() {
-            let (count, hops) = match value {
-                ConfigSelection::Config(client) => (client_nodes(client, usize::from(*pool))?, 1),
-                ConfigSelection::GroupName(name) => {
-                    let size = measure(&groups[name], usize::from(*pool))?;
-                    budget.charge(size.0)?;
-                    size
-                }
-            };
-            nodes = nodes.saturating_add(count);
-            longest = longest.max(hops);
-            if nodes > MAX_NODES {
-                return Err(invalid("client composition exceeds 16384 nodes"));
-            }
-        }
-        length = length.saturating_add(longest);
-        if length > MAX_HOPS {
-            return Err(invalid("client composition exceeds 16384 nodes or 64 hops"));
-        }
-    }
-    let hops = plan_ops::map_one(pending, &mut |(pool, values)| {
-        let mut hops = values.into_vec().into_iter().map(|value| match value {
-            ConfigSelection::Config(client) => HopPlan::Single(client),
-            ConfigSelection::GroupName(name) => {
-                #[cfg(test)]
-                tests::CLONED_NODES.with(|count| {
-                    count.set(count.get() + measure(&groups[&name], 0).unwrap().0);
-                });
-                groups[&name].clone()
-            }
-        });
-        Ok::<_, io::Error>(if pool {
-            plan_ops::pool_choice(
-                hops.map(|hop| ChainPlan {
-                    hops: OneOrSome::One(hop),
-                })
-                .collect(),
-            )
-        } else {
-            hops.next().expect("single stage has one selection")
-        })
-    })?;
-    plan_ops::validate(&hops, client_nodes, validate_position)?;
-    Ok(ChainPlan { hops })
-}
-
-pub(super) fn measure(hop: &HopPlan<DraftClient>, depth: usize) -> io::Result<(usize, usize)> {
-    plan_ops::measure(hop, depth, client_nodes)
-}
-
-fn client_nodes(client: &DraftClient, depth: usize) -> io::Result<usize> {
-    match client {
-        DraftClient::Ready(client) => super::composition::client_nodes(client, depth),
-        DraftClient::Pending { carrier, .. } => {
-            let mut nodes = 1usize;
-            if let Some(chain) = carrier {
-                for hop in chain.hops.iter() {
-                    nodes = nodes.saturating_add(measure(hop, depth + 1)?.0);
-                }
-            }
-            if nodes > MAX_NODES {
-                return Err(invalid("client composition exceeds 16384 nodes"));
-            }
-            Ok(nodes)
-        }
-    }
-}
-
-fn validate_position(client: &DraftClient, offset: usize) -> io::Result<()> {
-    match client {
-        DraftClient::Ready(client) => super::composition::validate_position(client, offset),
-        DraftClient::Pending { source, .. } => {
-            source.validate_quic_key_exchange(offset == 0)?;
-            crate::quic_client::validate(source, offset == 0)?;
-            super::composition::validate_position_flags(
-                source.protocol.is_direct(),
-                source.protocol.is_wireguard(),
-                source.transport == super::Transport::Quic
-                    && super::validate::source_contains_xhttp(&source.protocol),
-                offset,
-            )
-        }
-    }
-}
-
-pub(super) fn lower_chain(
-    chain: ChainPlan<DraftClient>,
     pems: &HashMap<String, String>,
     limits: GlobalLimits,
 ) -> io::Result<ResolvedClientChain> {
-    plan_ops::map_chain(chain, &mut |client| lower_client(client, pems, limits))
+    let mut compiler = Compiler {
+        catalog: Catalog {
+            base: &groups.leaves,
+            local: Vec::new(),
+            free: Vec::new(),
+        },
+        kinds: &groups.kinds,
+        pems,
+        limits,
+        browser: &groups.browser,
+    };
+    let program = decode_chain(hops, &mut compiler.catalog);
+    let mut budget = NodeBudget::default();
+    let expanded = compile_plan::expand(
+        program,
+        groups.plans.plans(),
+        &mut budget,
+        &mut compiler,
+        true,
+    );
+    #[cfg(test)]
+    tests::CLONED_NODES.with(|count| count.set(count.get() + budget.cloned_nodes()));
+    let expanded = expanded.map_err(compile_error)?;
+    let lowered = compile_plan::lower(expanded, &mut compiler)?;
+    Ok(encode_chain(lowered, &groups.kinds))
 }
-
-pub(super) fn lower_client(
-    client: DraftClient,
+pub(super) fn compile_client(
+    client: ClientConfig,
+    groups: &Groups,
     pems: &HashMap<String, String>,
     limits: GlobalLimits,
 ) -> io::Result<ResolvedClientConfig> {
-    match client {
-        DraftClient::Ready(client) => Ok(client),
-        DraftClient::Pending { source, carrier } => super::validate::resolve_client_config(
-            source,
-            carrier.map(|chain| *chain),
-            pems,
-            limits,
+    let chain = lower_chain(
+        OneOrSome::One(ClientChainHop::Single(ConfigSelection::Config(client))),
+        groups,
+        pems,
+        limits,
+    )?;
+    let OneOrSome::One(HopPlan::Single(client)) = chain.hops else {
+        unreachable!("single inline client")
+    };
+    Ok(client)
+}
+pub(super) fn plan_error(error: PlanError) -> io::Error {
+    let message = match error {
+        PlanError::EmptyChain => "chain cannot be empty".into(),
+        PlanError::InvalidChoice => "choice requires nonempty, labeled members".into(),
+        PlanError::DepthLimit => "client composition exceeds 64 levels".into(),
+        PlanError::NodeLimit => "client composition exceeds 16384 nodes".into(),
+        PlanError::NodeOrHopLimit => "client composition exceeds 16384 nodes or 64 hops".into(),
+        PlanError::UnknownGroup(key) => format!("Unknown client group: {}", key.0),
+        PlanError::UnknownDependency { group, dependency } => format!(
+            "Client group '{}' references unknown group '{}'",
+            group.0, dependency.0
         ),
+        PlanError::Cycle(keys) => format!(
+            "Circular dependency detected in client groups: {}",
+            keys.into_iter()
+                .map(|key| key.0)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    super::composition::invalid(message)
+}
+fn compile_error(error: CompileError<io::Error>) -> io::Error {
+    match error {
+        CompileError::Plan(error) => plan_error(error),
+        CompileError::Leaf(error) => error,
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    thread_local! {
-        pub(super) static CLONED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    #[test]
-    fn inline_carriers_share_the_containing_materialization_budget() {
-        let leaf = DraftClient::Pending {
-            source: ClientConfig::default(),
-            carrier: None,
-        };
-        let group = plan_ops::pool_choice(vec![
-            ChainPlan {
-                hops: OneOrSome::One(HopPlan::Single(leaf))
-            };
-            MAX_NODES / 2 - 2
-        ]);
-        assert_eq!(measure(&group, 0).unwrap().0, 8191);
-        let groups = Groups::from([("large".into(), group)]);
-        let client = serde_json::from_value(serde_json::json!({
-            "address":"192.0.2.1:51820","protocol":{
-                "type":"wireguard","private_key":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
-                "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                "addresses":["10.77.0.2/32"],"peer_client_chain":"large"
-            }
-        }))
-        .unwrap();
-        CLONED_NODES.set(0);
-        let error = expand(
-            OneOrSome::One(ClientChainHop::Pool(OneOrSome::Some(vec![
-                ConfigSelection::Config(client); 3
-            ]))),
-            &groups,
-            &mut NodeBudget::default(),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("16384 nodes"), "{error}");
-        assert_eq!(
-            CLONED_NODES.get(),
-            8191,
-            "only the first carrier subtree may be cloned"
-        );
-    }
-}
+mod tests;

@@ -349,7 +349,7 @@ mod tests {
                                     "protocol": {"type": "xhttp", "protocol": protocol}
                                 }))
                                 .unwrap();
-                                crate::xhttp::connector::build(&config, resolver)
+                                crate::xhttp::connector::build(&config, resolver, &crate::resources::test_support::new_scope(Default::default()))
                                     .unwrap()
                                     .unwrap()
                                     .1

@@ -106,8 +106,9 @@ For advanced access control (IP allowlist/blocklists), see [tobaru](https://gith
 
 ## Installation
 
-Building blazecore requires Rust 1.99.1 or newer. Unix WireGuard builds include
-MPL-2.0-covered GotaTun code; binary and library distributors must retain
+Building BlazeCore requires Rust 1.99.1 or newer. On Unix and Windows, builds
+with the `wireguard` feature include MPL-2.0-covered GotaTun code. Binary and
+library distributors must retain
 [the dependency notices and corresponding source information](THIRD_PARTY_NOTICES.md).
 See [dependency maintenance](DEPENDENCIES.md) for protected forks, update
 constraints and required integration checks.
@@ -179,12 +180,48 @@ After updating the H3 pins, run the empty-DATA and idle-stream regressions:
 CARGO_BUILD_JOBS=1 cargo test --locked --lib --features ffi h3_ -- --test-threads=1
 ```
 
+### WireGuard build options
+
+The default features include both plain WireGuard (`wireguard`) and
+AmneziaWG (`amneziawg`). To select a single backend or omit both, use one of
+these commands.
+
+| Build | Command |
+| --- | --- |
+| Plain WireGuard only | `cargo build --locked --release --no-default-features --features wireguard` |
+| AmneziaWG only | `cargo build --locked --release --no-default-features --features amneziawg` |
+| Neither backend | `cargo build --locked --release --no-default-features` |
+
+A configuration that uses a disabled backend fails validation with
+`Unsupported`. The CLI's `check` and `--dry-run` report the required Cargo
+feature. If an existing embedder sets `default-features = false`, explicitly
+enable the backend its configuration selects. The `ffi` feature can be
+combined with any of these builds.
+
 ### Mobile Embedding
 
 Android and iOS embedding remains supported through the Rust JNI/C interfaces.
 This repository does not ship Kotlin wrappers, AARs, or XCFrameworks. Applications
 own their platform glue and packaging, including Android `VpnService` or iOS
 Network Extension setup.
+
+Socket protection now belongs to each service. Rust embedders that previously
+installed a global protector should call
+`tun::run_tun_from_config_protected(config, shutdown_rx, close_fd_on_drop, resolver, protector, resources)`
+and pass an `Arc<dyn Resolver>` and an `Arc<dyn SocketProtector>`. The supplied
+resolver is responsible for its DNS I/O, including any DNS socket protection.
+The protector covers outbound sockets created by the core for the lifetime of
+the run future.
+
+Unix Rust APIs duplicate numeric TUN descriptors, including when a legacy
+`close_fd_on_drop` setting is supplied. The caller retains the original and
+must keep it open until BlazeCore duplicates it during startup. To
+transfer ownership, use an API that accepts `std::os::fd::OwnedFd`, such as
+`tun::run_tun_from_config_with_owned_fd` or
+`tun::run_tun_from_config_protected_with_owned_fd`, and omit `device_fd`
+from the configuration. Synchronous setup on Linux and macOS accepts a
+transferred descriptor through
+`tun::TunServerConfig::create_sync_device_with_owned_fd`.
 
 For Android, install `cargo-ndk` 4.1.2, set `ANDROID_NDK_HOME` to an installed Android
 NDK, and build the native libraries:

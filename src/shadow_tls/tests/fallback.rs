@@ -38,6 +38,7 @@ async fn authentication_fallback_preserves_preread_and_live_bytes() {
                         SocketConnectorImpl::from_config(
                             &crate::config::ResolvedClientConfig::default(),
                             None,
+                            &crate::resources::test_support::new_scope(Default::default()),
                         )
                         .unwrap(),
                     ))],

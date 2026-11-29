@@ -185,7 +185,7 @@ async fn start_options(
     }
     command
         .env("GOMAXPROCS", "1")
-        .env("RUST_LOG", "blazecore=debug")
+        .env("RUST_LOG", "blazecore=debug,shoes=debug")
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
@@ -444,8 +444,8 @@ async fn tap_both(upstream: u16) -> (u16, Captures, Captures, Task) {
         let mut children = JoinSet::new();
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let Ok((client, _)) = result else { break };
+                _incoming = listener.accept() => {
+                    let Ok((client, _)) = _incoming else { break };
                     let uplink = uplink.clone();
                     let downlink = downlink.clone();
                     children.spawn(async move {
@@ -483,8 +483,8 @@ async fn echo() -> (u16, Arc<AtomicUsize>, Task) {
         let mut children = JoinSet::new();
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let Ok((mut io, _)) = result else { break };
+                _incoming = listener.accept() => {
+                    let Ok((mut io, _)) = _incoming else { break };
                     count.fetch_add(1, Ordering::SeqCst);
                     children.spawn(async move {
                         let (mut r, mut w) = io.split();
@@ -572,37 +572,9 @@ async fn run_case(peer: Kind, peer_client: bool, mode: &str, auth: &[&str], visi
         client_config(client_kind, client_port, tap_port, &encryption, vision),
     )
     .await;
-    for resumed in [false, true] {
-        exchange(client_port, target, b"native VLESS encryption interop")
-            .await
-            .unwrap_or_else(|error| panic!("{error}\n{}", pair_logs(&client, &server)));
-        let lengths: Vec<_> = captures.lock().unwrap().iter().map(Vec::len).collect();
-        assert_eq!(lengths.len(), if resumed { 2 } else { 1 });
-        assert_eq!(
-            *lengths.last().unwrap() < fresh_min,
-            resumed,
-            "abbreviated wire proof: {lengths:?}, fresh minimum {fresh_min}"
-        );
-    }
+    assert_fresh_and_resumed(client_port, target, fresh_min, &captures, &client, &server).await;
     if server_kind == Kind::BlazeCore {
-        let replay = captures.lock().unwrap()[1].clone();
-        let mut attacker = TcpStream::connect(("127.0.0.1", server_port))
-            .await
-            .unwrap();
-        attacker.write_all(&replay).await.unwrap();
-        let mut byte = [0];
-        let outcome = timeout(LIMIT, attacker.read(&mut byte))
-            .await
-            .expect("replay did not close");
-        assert!(
-            matches!(outcome, Ok(0) | Err(_)),
-            "duplicate replay must close without a response"
-        );
-        assert_eq!(
-            connections.load(Ordering::SeqCst),
-            2,
-            "replay reached destination"
-        );
+        assert_duplicate_replay_rejected(server_port, &captures, &connections).await;
     }
     let data: Vec<_> = (0..131072).map(|n| (n % 251) as u8).collect();
     exchange(client_port, target, &data)
@@ -612,6 +584,53 @@ async fn run_case(peer: Kind, peer_client: bool, mode: &str, auth: &[&str], visi
     drop((client, server));
     tap_task.stop().await;
     target_task.stop().await;
+}
+
+async fn assert_fresh_and_resumed(
+    client_port: u16,
+    target: u16,
+    fresh_min: usize,
+    captures: &Captures,
+    client: &Peer,
+    server: &Peer,
+) {
+    for resumed in [false, true] {
+        exchange(client_port, target, b"native VLESS encryption interop")
+            .await
+            .unwrap_or_else(|error| panic!("{error}\n{}", pair_logs(client, server)));
+        let lengths: Vec<_> = captures.lock().unwrap().iter().map(Vec::len).collect();
+        assert_eq!(lengths.len(), if resumed { 2 } else { 1 });
+        assert_eq!(
+            *lengths.last().unwrap() < fresh_min,
+            resumed,
+            "abbreviated wire proof: {lengths:?}, fresh minimum {fresh_min}"
+        );
+    }
+}
+
+async fn assert_duplicate_replay_rejected(
+    server_port: u16,
+    captures: &Captures,
+    connections: &AtomicUsize,
+) {
+    let replay = captures.lock().unwrap()[1].clone();
+    let mut attacker = TcpStream::connect(("127.0.0.1", server_port))
+        .await
+        .unwrap();
+    attacker.write_all(&replay).await.unwrap();
+    let mut byte = [0];
+    let outcome = timeout(LIMIT, attacker.read(&mut byte))
+        .await
+        .expect("replay did not close");
+    assert!(
+        matches!(outcome, Ok(0) | Err(_)),
+        "duplicate replay must close without a response"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "replay reached destination"
+    );
 }
 
 #[tokio::test]
@@ -737,8 +756,8 @@ async fn tls_echo(tls12: bool) -> (u16, tokio_rustls::TlsConnector, Task) {
         let mut children = JoinSet::new();
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let Ok((stream, _)) = result else { break };
+                _incoming = listener.accept() => {
+                    let Ok((stream, _)) = _incoming else { break };
                     let acceptor = acceptor.clone();
                     children.spawn(async move {
                         let mut stream = acceptor.accept(stream).await?;

@@ -1,9 +1,10 @@
+use blazecore_matching::budget::Charge;
 use std::io;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::rules::{Compiler, Expression, MAX_DEPTH, MAX_STRING_BYTES, domain, invalid};
+use crate::rules::{Expression, MAX_DEPTH, MAX_STRING_BYTES, domain, invalid};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -54,7 +55,7 @@ struct LogicalRule {
     invert: bool,
 }
 
-pub fn decode(bytes: &[u8], budget: &mut Compiler) -> io::Result<Expression> {
+pub fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Expression> {
     let source: Source = serde_json::from_value(super::json::decode(bytes, budget)?)
         .map_err(|e| invalid(format!("sing-box JSON: {e}")))?;
     if !(1..=5).contains(&source.version) {

@@ -76,6 +76,15 @@ struct Ws<'a> {
 }
 
 fn config(kind: Kind, server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value {
+    match kind {
+        Kind::BlazeCore => blazecore_config(server, port, remote, ws),
+        Kind::SingBox => singbox_config(server, port, remote, ws),
+        Kind::Mihomo => mihomo_config(server, port, remote, ws),
+        Kind::Xray => xray_config(server, port, remote, ws),
+    }
+}
+
+fn blazecore_config(server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value {
     let Ws {
         max,
         header,
@@ -83,204 +92,224 @@ fn config(kind: Kind, server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value
         cert,
         key,
     } = ws;
-    match kind {
-        Kind::BlazeCore => {
-            let mut transport = json!({
-                "matching_path": "/ws",
-                "protocol": {"type": "vless", "user_id": UUID, "udp_enabled": true}
-            });
-            if max > 0 || !server {
-                transport["max_early_data"] = max.into();
-            }
-            if let Some(header) = header {
-                transport["early_data_header_name"] = header.into();
-            }
-            let mut protocol = if server {
-                json!({"type": "ws", "targets": [transport]})
-            } else {
-                transport["type"] = "ws".into();
-                transport["matching_headers"] = json!({"Host": "localhost"});
-                transport
-            };
-            if tls {
-                protocol = if server {
-                    json!({
-                        "type": "tls",
-                        "default_target": {"cert": cert, "key": key, "protocol": protocol}
-                    })
-                } else {
-                    json!({
-                        "type": "tls",
-                        "verify": false,
-                        "sni_hostname": "localhost",
-                        "protocol": protocol
-                    })
-                };
-            }
-            if server {
-                json!([{"address": format!("0.0.0.0:{port}"), "protocol": protocol}])
-            } else {
-                json!([{
-                    "address": format!("0.0.0.0:{port}"),
-                    "protocol": {"type": "socks", "udp_enabled": true},
-                    "rules": [{
-                        "masks": "0.0.0.0/0",
-                        "action": "allow",
-                        "client_chain": {
-                            "address": format!("127.0.0.1:{remote}"),
-                            "protocol": protocol
-                        }
-                    }]
-                }])
-            }
-        }
-        Kind::SingBox => {
-            let mut transport = json!({"type": "ws", "path": "/ws", "max_early_data": max});
-            if let Some(header) = header {
-                transport["early_data_header_name"] = header.into();
-            }
-            let mut endpoint = if server {
-                json!({
-                    "type": "vless",
-                    "listen": "0.0.0.0",
-                    "listen_port": port,
-                    "users": [{"uuid": UUID}],
-                    "transport": transport
-                })
-            } else {
-                json!({
-                    "type": "vless",
-                    "server": "127.0.0.1",
-                    "server_port": remote,
-                    "uuid": UUID,
-                    "packet_encoding": "",
-                    "transport": transport
-                })
-            };
-            if tls {
-                endpoint["tls"] = if server {
-                    json!({"enabled": true, "certificate_path": cert, "key_path": key})
-                } else {
-                    json!({"enabled": true, "server_name": "localhost", "insecure": true})
-                };
-            }
-            if server {
-                json!({
-                    "log": {"level": "warn"},
-                    "inbounds": [endpoint],
-                    "outbounds": [{"type": "direct"}]
-                })
-            } else {
-                json!({
-                    "log": {"level": "warn"},
-                    "inbounds": [{"type": "socks", "listen": "0.0.0.0", "listen_port": port}],
-                    "outbounds": [endpoint]
-                })
-            }
-        }
-        Kind::Mihomo => {
-            if server {
-                // Mihomo servers accept only the standard early-data header, automatically.
-                assert_eq!(header, Some("Sec-WebSocket-Protocol"));
-                let mut listener = json!({
-                    "name": "vless-in", "type": "vless", "listen": "0.0.0.0", "port": port,
-                    "users": [{"username": "test", "uuid": UUID}],
-                    "ws-path": "/ws", "allow-insecure": !tls
-                });
-                if tls {
-                    listener["certificate"] = std::fs::read_to_string(cert).unwrap().into();
-                    listener["private-key"] = std::fs::read_to_string(key).unwrap().into();
+    let mut transport = json!({
+        "matching_path": "/ws",
+        "protocol": {"type": "vless", "user_id": UUID, "udp_enabled": true}
+    });
+    if max > 0 || !server {
+        transport["max_early_data"] = max.into();
+    }
+    if let Some(header) = header {
+        transport["early_data_header_name"] = header.into();
+    }
+    let mut protocol = if server {
+        json!({"type": "ws", "targets": [transport]})
+    } else {
+        transport["type"] = "ws".into();
+        transport["matching_headers"] = json!({"Host": "localhost"});
+        transport
+    };
+    if tls {
+        protocol = if server {
+            json!({
+                "type": "tls",
+                "default_target": {"cert": cert, "key": key, "protocol": protocol}
+            })
+        } else {
+            json!({
+                "type": "tls",
+                "verify": false,
+                "sni_hostname": "localhost",
+                "protocol": protocol
+            })
+        };
+    }
+    if server {
+        json!([{"address": format!("0.0.0.0:{port}"), "protocol": protocol}])
+    } else {
+        json!([{
+            "address": format!("0.0.0.0:{port}"),
+            "protocol": {"type": "socks", "udp_enabled": true},
+            "rules": [{
+                "masks": "0.0.0.0/0",
+                "action": "allow",
+                "client_chain": {
+                    "address": format!("127.0.0.1:{remote}"),
+                    "protocol": protocol
                 }
-                json!({
-                    "log-level": "warning", "mode": "rule", "rules": ["MATCH,DIRECT"],
-                    "listeners": [listener]
-                })
-            } else {
-                let mut options = json!({"path": "/ws", "max-early-data": max});
-                if let Some(header) = header {
-                    options["early-data-header-name"] = header.into();
-                }
-                json!({
-                    "socks-port": port, "allow-lan": true, "bind-address": "0.0.0.0",
-                    "log-level": "warning", "mode": "rule", "rules": ["MATCH,vless-out"],
-                    "proxies": [{
-                        "name": "vless-out", "type": "vless", "server": "127.0.0.1", "port": remote,
-                        "uuid": UUID, "udp": true, "network": "ws", "ws-opts": options,
-                        "tls": tls, "servername": "localhost", "skip-cert-verify": true
-                    }]
-                })
-            }
+            }]
+        }])
+    }
+}
+
+fn singbox_config(server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value {
+    let Ws {
+        max,
+        header,
+        tls,
+        cert,
+        key,
+    } = ws;
+    let mut transport = json!({"type": "ws", "path": "/ws", "max_early_data": max});
+    if let Some(header) = header {
+        transport["early_data_header_name"] = header.into();
+    }
+    let mut endpoint = if server {
+        json!({
+            "type": "vless",
+            "listen": "0.0.0.0",
+            "listen_port": port,
+            "users": [{"uuid": UUID}],
+            "transport": transport
+        })
+    } else {
+        json!({
+            "type": "vless",
+            "server": "127.0.0.1",
+            "server_port": remote,
+            "uuid": UUID,
+            "packet_encoding": "",
+            "transport": transport
+        })
+    };
+    if tls {
+        endpoint["tls"] = if server {
+            json!({"enabled": true, "certificate_path": cert, "key_path": key})
+        } else {
+            json!({"enabled": true, "server_name": "localhost", "insecure": true})
+        };
+    }
+    if server {
+        json!({
+            "log": {"level": "warn"},
+            "inbounds": [endpoint],
+            "outbounds": [{"type": "direct"}]
+        })
+    } else {
+        json!({
+            "log": {"level": "warn"},
+            "inbounds": [{"type": "socks", "listen": "0.0.0.0", "listen_port": port}],
+            "outbounds": [endpoint]
+        })
+    }
+}
+
+fn mihomo_config(server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value {
+    let Ws {
+        max,
+        header,
+        tls,
+        cert,
+        key,
+    } = ws;
+    if server {
+        // Mihomo servers accept only the standard early-data header, automatically.
+        assert_eq!(header, Some("Sec-WebSocket-Protocol"));
+        let mut listener = json!({
+            "name": "vless-in", "type": "vless", "listen": "0.0.0.0", "port": port,
+            "users": [{"username": "test", "uuid": UUID}],
+            "ws-path": "/ws", "allow-insecure": !tls
+        });
+        if tls {
+            listener["certificate"] = std::fs::read_to_string(cert).unwrap().into();
+            listener["private-key"] = std::fs::read_to_string(key).unwrap().into();
         }
-        Kind::Xray => {
-            let path = if server || max == 0 {
-                "/ws".into()
-            } else {
-                format!("/ws?ed={max}")
-            };
-            let mut transport = json!({"network": "ws", "wsSettings": {"path": path}});
-            if tls {
-                transport["security"] = "tls".into();
-                transport["tlsSettings"] = if server {
-                    json!({"certificates": [{"certificateFile": cert, "keyFile": key}]})
-                } else {
-                    use rustls::pki_types::{CertificateDer, pem::PemObject};
-                    let pem = std::fs::read(cert).unwrap();
-                    let der = CertificateDer::from_pem_slice(&pem).unwrap();
-                    let pin: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der)
-                        .as_ref()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect();
-                    json!({
-                        "serverName": "localhost",
-                        "pinnedPeerCertSha256": pin,
-                        "alpn": ["http/1.1"]
-                    })
-                };
-            }
-            let endpoint = if server {
-                json!({
-                    "listen": "0.0.0.0",
-                    "port": port,
-                    "protocol": "vless",
-                    "settings": {"clients": [{"id": UUID}], "decryption": "none"},
-                    "streamSettings": transport
-                })
-            } else {
-                json!({
-                    "protocol": "vless",
-                    "settings": {
-                        "vnext": [{
-                            "address": "127.0.0.1",
-                            "port": remote,
-                            "users": [{"id": UUID, "encryption": "none"}]
-                        }]
-                    },
-                    "streamSettings": transport
-                })
-            };
-            if server {
-                json!({
-                    "log": {"loglevel": "warning"},
-                    "inbounds": [endpoint],
-                    "outbounds": [{
-                        "protocol": "freedom",
-                        "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1"]}]}
-                    }]
-                })
-            } else {
-                json!({
-                    "log": {"loglevel": "warning"},
-                    "inbounds": [{
-                        "listen": "0.0.0.0",
-                        "port": port,
-                        "protocol": "socks",
-                        "settings": {"auth": "noauth", "udp": true}
-                    }],
-                    "outbounds": [endpoint]
-                })
-            }
+        json!({
+            "log-level": "warning", "mode": "rule", "rules": ["MATCH,DIRECT"],
+            "listeners": [listener]
+        })
+    } else {
+        let mut options = json!({"path": "/ws", "max-early-data": max});
+        if let Some(header) = header {
+            options["early-data-header-name"] = header.into();
         }
+        json!({
+            "socks-port": port, "allow-lan": true, "bind-address": "0.0.0.0",
+            "log-level": "warning", "mode": "rule", "rules": ["MATCH,vless-out"],
+            "proxies": [{
+                "name": "vless-out", "type": "vless", "server": "127.0.0.1", "port": remote,
+                "uuid": UUID, "udp": true, "network": "ws", "ws-opts": options,
+                "tls": tls, "servername": "localhost", "skip-cert-verify": true
+            }]
+        })
+    }
+}
+
+fn xray_config(server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value {
+    let Ws {
+        max,
+        header: _,
+        tls,
+        cert,
+        key,
+    } = ws;
+    let path = if server || max == 0 {
+        "/ws".into()
+    } else {
+        format!("/ws?ed={max}")
+    };
+    let mut transport = json!({"network": "ws", "wsSettings": {"path": path}});
+    if tls {
+        transport["security"] = "tls".into();
+        transport["tlsSettings"] = if server {
+            json!({"certificates": [{"certificateFile": cert, "keyFile": key}]})
+        } else {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            let pem = std::fs::read(cert).unwrap();
+            let der = CertificateDer::from_pem_slice(&pem).unwrap();
+            let pin: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            json!({
+                "serverName": "localhost",
+                "pinnedPeerCertSha256": pin,
+                "alpn": ["http/1.1"]
+            })
+        };
+    }
+    let endpoint = if server {
+        json!({
+            "listen": "0.0.0.0",
+            "port": port,
+            "protocol": "vless",
+            "settings": {"clients": [{"id": UUID}], "decryption": "none"},
+            "streamSettings": transport
+        })
+    } else {
+        json!({
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "127.0.0.1",
+                    "port": remote,
+                    "users": [{"id": UUID, "encryption": "none"}]
+                }]
+            },
+            "streamSettings": transport
+        })
+    };
+    if server {
+        json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [endpoint],
+            "outbounds": [{
+                "protocol": "freedom",
+                "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1"]}]}
+            }]
+        })
+    } else {
+        json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "listen": "0.0.0.0",
+                "port": port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": true}
+            }],
+            "outbounds": [endpoint]
+        })
     }
 }
 
@@ -296,8 +325,8 @@ async fn capture(
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (mut client, _) = accepted.unwrap();
+                _accepted = listener.accept() => {
+                    let (mut client, _) = _accepted.unwrap();
                     let sender = sender.clone();
                     connections.spawn(async move {
                         let mut server =
@@ -317,8 +346,8 @@ async fn capture(
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
                     });
                 }
-                result = connections.join_next(), if !connections.is_empty() => {
-                    result.unwrap().unwrap();
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    _result.unwrap().unwrap();
                 }
             }
         }

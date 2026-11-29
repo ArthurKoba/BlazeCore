@@ -8,6 +8,7 @@ const TRANSPORT_DATA: &[u8] = b"transport";
 
 #[test]
 fn url_test_nested_groups_and_each_chain_hop_preserve_udp_eligibility() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for route in ["outer", "[inner, inner]"] {
         let yaml = format!(
             "
@@ -48,9 +49,12 @@ fn url_test_nested_groups_and_each_chain_hop_preserve_udp_eligibility() {
             panic!()
         };
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let group =
-            crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver)
-                .unwrap();
+        let group = crate::tcp::chain_builder::try_build_client_chain_group(
+            client_chains,
+            resolver,
+            &resources,
+        )
+        .unwrap();
         let chain = &group.chains[0];
         let auto = &catalog.selection.automatic;
         auto.record("http", "http://inner.invalid/", Some(10));
@@ -75,6 +79,7 @@ fn url_test_nested_groups_and_each_chain_hop_preserve_udp_eligibility() {
 
 #[test]
 fn url_test_deep_udp_selection_survives_dashboard_reads() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use serde_json::json;
     let mut configs: Vec<_> = (0..128)
         .map(|index| {
@@ -109,15 +114,18 @@ fn url_test_deep_udp_selection_survives_dashboard_reads() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+        &resources,
+    )
+    .unwrap();
     let generation = crate::control::runtime::Generation {
         id: 1,
-        leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
+        leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog),
         catalog,
         rules: Vec::new(),
-        probes: crate::clash_api::probes::ProbeState::new(resolver, Vec::new()),
+        probes: crate::clash_api::probes::ProbeState::new(resolver, Vec::new(), &resources),
     };
     let chain = &group.chains[0];
     assert_eq!(chain.select_indices(true).unwrap(), [0]);
@@ -128,6 +136,7 @@ fn url_test_deep_udp_selection_survives_dashboard_reads() {
 
 #[test]
 fn nonterminal_url_test_udp_selection_survives_dashboard_reads() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use serde_json::json;
 
     let mut validated = crate::config::create_server_configs(
@@ -166,15 +175,18 @@ fn nonterminal_url_test_udp_selection_survives_dashboard_reads() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+        &resources,
+    )
+    .unwrap();
     let generation = crate::control::runtime::Generation {
         id: 1,
-        leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
+        leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog),
         catalog,
         rules: Vec::new(),
-        probes: crate::clash_api::probes::ProbeState::new(resolver, Vec::new()),
+        probes: crate::clash_api::probes::ProbeState::new(resolver, Vec::new(), &resources),
     };
     let chain = &group.chains[0];
     assert_eq!(chain.select_indices(true).unwrap(), [0, 0]);
@@ -213,6 +225,7 @@ fn unselected_large_pools_keep_constant_time_round_robin() {
 
 #[test]
 fn selectors_preserve_declared_branch_weights_and_duplicate_tickets() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let yaml = "
 - client_group: leaves
   client_chains:
@@ -244,8 +257,12 @@ fn selectors_preserve_declared_branch_weights_and_duplicate_tickets() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver).unwrap();
+    let group = crate::tcp::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver,
+        &resources,
+    )
+    .unwrap();
     let chain = &group.chains[0];
     for index in [0, 2, 4, 1, 3, 4, 0, 2, 4, 1, 3, 4] {
         assert_eq!(chain.select_indices(false).unwrap(), [index]);
@@ -262,6 +279,7 @@ fn selectors_preserve_declared_branch_weights_and_duplicate_tickets() {
 
 #[tokio::test]
 async fn udp_selection_rejects_ineligible_member_without_falling_back() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let tcp_only = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let udp_capable = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     for listener in [&tcp_only, &udp_capable] {
@@ -300,9 +318,12 @@ async fn udp_selection_rejects_ineligible_member_without_falling_back() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+        &resources,
+    )
+    .unwrap();
     let chain = &group.chains[0];
     let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
     owner.activate(catalog.selection.clone()).unwrap();

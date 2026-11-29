@@ -152,73 +152,66 @@ fn tls_reads_leave_output_and_writer_readiness_untouched() {
                 WriteOperation::Shutdown,
                 WriteOperation::DrainTls,
             ] {
-                let state = Arc::new(Mutex::new(WriteReadiness::default()));
-                let io = SingleWriteWaiter(state.clone());
-                let (session, mut peer) = if reality {
-                    let (client, server) = crate::reality::established_pair();
-                    (server, client)
-                } else {
-                    completed_ordinary_connections()
-                };
-                let mut stream = CryptoTlsStream::new(io, session, None);
-                let writer = Arc::new(WakeCount::default());
-                let reader = Arc::new(WakeCount::default());
-                let (write_waker, read_waker) = (writer.clone().into(), reader.clone().into());
-                let mut write_cx = Context::from_waker(&write_waker);
-                let mut read_cx = Context::from_waker(&read_waker);
-                saturate_tls_output(&mut stream, &mut write_cx);
-                assert!(
-                    operation
-                        .poll(&mut stream, &mut write_cx, &BACKPRESSURE_PAYLOAD)
-                        .is_pending(),
-                    "expected {operation:?} to block"
-                );
-                assert_eq!(writer.0.load(Ordering::Relaxed), 0);
-                peer.writer().write_all(b"incoming").unwrap();
-                let polls = {
-                    let mut state = state.lock().unwrap();
-                    peer.write_tls(&mut state.input).unwrap();
-                    if output_ready {
-                        state.allowance = usize::MAX;
-                    }
-                    (state.write_polls, state.flush_polls)
-                };
-                let mut bytes = [0; 8];
-                let mut buf = ReadBuf::new(&mut bytes);
-                assert!(matches!(
-                    Pin::new(&mut stream).poll_read(&mut read_cx, &mut buf),
-                    Poll::Ready(Ok(()))
-                ));
-                assert_eq!(buf.filled(), b"incoming");
-                assert!(
-                    Pin::new(&mut stream)
-                        .poll_read(&mut read_cx, &mut ReadBuf::new(&mut [0]))
-                        .is_pending()
-                );
-                let readiness = {
-                    let mut state = state.lock().unwrap();
-                    assert_eq!((state.write_polls, state.flush_polls), polls);
-                    state.waker.take().unwrap()
-                };
-                assert_eq!(writer.0.load(Ordering::Relaxed), 0);
-                assert!(readiness.will_wake(&write_waker));
-                // Cancel the reader; transport readiness must still reach only the writer.
-                readiness.wake();
-                assert_eq!(writer.0.load(Ordering::Relaxed), 1);
-                assert_eq!(reader.0.load(Ordering::Relaxed), 0);
-                state.lock().unwrap().allowance = usize::MAX;
-                assert!(matches!(
-                    Pin::new(&mut stream).poll_flush(&mut write_cx),
-                    Poll::Ready(Ok(()))
-                ));
+                assert_tls_read_preserves_writer(reality, output_ready, operation);
             }
         }
     }
 }
 
+fn assert_tls_read_preserves_writer(reality: bool, output_ready: bool, operation: WriteOperation) {
+    let state = Arc::new(Mutex::new(WriteReadiness::default()));
+    let io = SingleWriteWaiter(state.clone());
+    let (session, mut peer) = if reality {
+        let (client, server) = crate::reality::established_pair();
+        (server, client)
+    } else {
+        completed_ordinary_connections()
+    };
+    let mut stream = CryptoTlsStream::new(io, session, None);
+    let writer = Arc::new(WakeCount::default());
+    let reader = Arc::new(WakeCount::default());
+    let (write_waker, read_waker) = (writer.clone().into(), reader.clone().into());
+    let mut write_cx = Context::from_waker(&write_waker);
+    let mut read_cx = Context::from_waker(&read_waker);
+    saturate_tls_output(&mut stream, &mut write_cx);
+    assert!(
+        operation
+            .poll(&mut stream, &mut write_cx, &BACKPRESSURE_PAYLOAD)
+            .is_pending(),
+        "expected {operation:?} to block"
+    );
+    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
+    peer.writer().write_all(b"incoming").unwrap();
+    let polls = {
+        let mut state = state.lock().unwrap();
+        peer.write_tls(&mut state.input).unwrap();
+        if output_ready {
+            state.allowance = usize::MAX;
+        }
+        (state.write_polls, state.flush_polls)
+    };
+    assert_incoming_tls_read(&mut stream, &mut read_cx);
+    let readiness = {
+        let mut state = state.lock().unwrap();
+        assert_eq!((state.write_polls, state.flush_polls), polls);
+        state.waker.take().unwrap()
+    };
+    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
+    assert!(readiness.will_wake(&write_waker));
+    // Cancel the reader; transport readiness must still reach only the writer.
+    readiness.wake();
+    assert_eq!(writer.0.load(Ordering::Relaxed), 1);
+    assert_eq!(reader.0.load(Ordering::Relaxed), 0);
+    state.lock().unwrap().allowance = usize::MAX;
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut write_cx),
+        Poll::Ready(Ok(()))
+    ));
+}
+
 #[test]
 fn masked_tls_reads_leave_output_and_writer_readiness_untouched() {
-    use crate::sudoku_mask::{Role, SudokuMaskConfig, SudokuStream};
+    use crate::sudoku_mask::Role;
 
     for reality in [false, true] {
         for (role, peer_role) in [(Role::Client, Role::Server), (Role::Server, Role::Client)] {
@@ -231,81 +224,106 @@ fn masked_tls_reads_leave_output_and_writer_readiness_untouched() {
                     WriteOperation::DrainTls,
                     WriteOperation::Ping,
                 ] {
-                    let state = Arc::new(Mutex::new(WriteReadiness::default()));
-                    let config: SudokuMaskConfig<()> =
-                        serde_json::from_value(serde_json::json!({"protocol":null})).unwrap();
-                    let config = config.prepare().unwrap();
-                    let io = SudokuStream::new(
-                        Box::new(SingleWriteWaiter(state.clone())),
-                        config.clone(),
+                    assert_masked_tls_read_preserves_writer(
+                        reality,
                         role,
+                        peer_role,
+                        output_ready,
+                        operation,
                     );
-                    let (session, mut peer) = if reality {
-                        let (client, server) = crate::reality::established_pair();
-                        (server, client)
-                    } else {
-                        completed_ordinary_connections()
-                    };
-                    let mut stream = CryptoTlsStream::new(io, session, None);
-                    let writer = Arc::new(WakeCount::default());
-                    let reader = Arc::new(WakeCount::default());
-                    let (write_waker, read_waker) = (writer.clone().into(), reader.clone().into());
-                    let mut write_cx = Context::from_waker(&write_waker);
-                    let mut read_cx = Context::from_waker(&read_waker);
-                    saturate_tls_output(&mut stream, &mut write_cx);
-                    assert!(
-                        operation
-                            .poll(&mut stream, &mut write_cx, &BACKPRESSURE_PAYLOAD)
-                            .is_pending(),
-                        "expected {operation:?} to block"
-                    );
-                    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
-                    peer.writer().write_all(b"incoming").unwrap();
-                    let mut tls_wire = Vec::new();
-                    peer.write_tls(&mut tls_wire).unwrap();
-                    let polls = {
-                        let mut state = state.lock().unwrap();
-                        state.input = mask_wire(config, peer_role, &tls_wire);
-                        if output_ready {
-                            state.allowance = usize::MAX;
-                        }
-                        (state.write_polls, state.flush_polls, state.output.len())
-                    };
-                    let mut bytes = [0; 8];
-                    let mut buf = ReadBuf::new(&mut bytes);
-                    assert!(matches!(
-                        Pin::new(&mut stream).poll_read(&mut read_cx, &mut buf),
-                        Poll::Ready(Ok(()))
-                    ));
-                    assert_eq!(buf.filled(), b"incoming");
-                    assert!(
-                        Pin::new(&mut stream)
-                            .poll_read(&mut read_cx, &mut ReadBuf::new(&mut [0]))
-                            .is_pending()
-                    );
-                    let readiness = {
-                        let mut state = state.lock().unwrap();
-                        assert_eq!(
-                            (state.write_polls, state.flush_polls, state.output.len()),
-                            polls
-                        );
-                        state.waker.take().unwrap()
-                    };
-                    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
-                    assert!(readiness.will_wake(&write_waker));
-                    // Reader cancellation cannot consume or replace transport write readiness.
-                    readiness.wake();
-                    assert_eq!(writer.0.load(Ordering::Relaxed), 1);
-                    assert_eq!(reader.0.load(Ordering::Relaxed), 0);
-                    state.lock().unwrap().allowance = usize::MAX;
-                    assert!(matches!(
-                        Pin::new(&mut stream).poll_flush(&mut write_cx),
-                        Poll::Ready(Ok(()))
-                    ));
                 }
             }
         }
     }
+}
+
+fn assert_masked_tls_read_preserves_writer(
+    reality: bool,
+    role: crate::sudoku_mask::Role,
+    peer_role: crate::sudoku_mask::Role,
+    output_ready: bool,
+    operation: WriteOperation,
+) {
+    use crate::sudoku_mask::{SudokuMaskConfig, SudokuStream};
+
+    let state = Arc::new(Mutex::new(WriteReadiness::default()));
+    let config: SudokuMaskConfig<()> =
+        serde_json::from_value(serde_json::json!({"protocol":null})).unwrap();
+    let config = config.prepare().unwrap();
+    let io = SudokuStream::new(
+        Box::new(SingleWriteWaiter(state.clone())),
+        config.clone(),
+        role,
+    );
+    let (session, mut peer) = if reality {
+        let (client, server) = crate::reality::established_pair();
+        (server, client)
+    } else {
+        completed_ordinary_connections()
+    };
+    let mut stream = CryptoTlsStream::new(io, session, None);
+    let writer = Arc::new(WakeCount::default());
+    let reader = Arc::new(WakeCount::default());
+    let (write_waker, read_waker) = (writer.clone().into(), reader.clone().into());
+    let mut write_cx = Context::from_waker(&write_waker);
+    let mut read_cx = Context::from_waker(&read_waker);
+    saturate_tls_output(&mut stream, &mut write_cx);
+    assert!(
+        operation
+            .poll(&mut stream, &mut write_cx, &BACKPRESSURE_PAYLOAD)
+            .is_pending(),
+        "expected {operation:?} to block"
+    );
+    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
+    peer.writer().write_all(b"incoming").unwrap();
+    let mut tls_wire = Vec::new();
+    peer.write_tls(&mut tls_wire).unwrap();
+    let polls = {
+        let mut state = state.lock().unwrap();
+        state.input = mask_wire(config, peer_role, &tls_wire);
+        if output_ready {
+            state.allowance = usize::MAX;
+        }
+        (state.write_polls, state.flush_polls, state.output.len())
+    };
+    assert_incoming_tls_read(&mut stream, &mut read_cx);
+    let readiness = {
+        let mut state = state.lock().unwrap();
+        assert_eq!(
+            (state.write_polls, state.flush_polls, state.output.len()),
+            polls
+        );
+        state.waker.take().unwrap()
+    };
+    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
+    assert!(readiness.will_wake(&write_waker));
+    // Reader cancellation cannot consume or replace transport write readiness.
+    readiness.wake();
+    assert_eq!(writer.0.load(Ordering::Relaxed), 1);
+    assert_eq!(reader.0.load(Ordering::Relaxed), 0);
+    state.lock().unwrap().allowance = usize::MAX;
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut write_cx),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+fn assert_incoming_tls_read<IO: AsyncStream>(
+    stream: &mut CryptoTlsStream<IO>,
+    cx: &mut Context<'_>,
+) {
+    let mut bytes = [0; 8];
+    let mut buf = ReadBuf::new(&mut bytes);
+    assert!(matches!(
+        Pin::new(&mut *stream).poll_read(cx, &mut buf),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(buf.filled(), b"incoming");
+    assert!(
+        Pin::new(&mut *stream)
+            .poll_read(cx, &mut ReadBuf::new(&mut [0]))
+            .is_pending()
+    );
 }
 
 fn mask_wire(
@@ -550,74 +568,89 @@ fn raw_flush_retains_prefix_until_transport_flush_completes() {
 
 #[test]
 fn key_update_response_precedes_the_next_application_write() {
-    use std::io::Read;
-
-    for (drain_first, (session, mut peer)) in [
+    for (drain_first, (session, peer)) in [
         (false, completed_ordinary_connections()),
         (false, crate::reality::established_pair()),
         (true, completed_ordinary_connections()),
         (true, crate::reality::established_pair()),
     ] {
-        let state = Arc::new(Mutex::new(WriteReadiness {
-            allowance: usize::MAX,
-            ..Default::default()
-        }));
-        let mut stream = CryptoTlsStream::new(SingleWriteWaiter(state.clone()), session, None);
-        let mut cx = Context::from_waker(noop_waker_ref());
-        peer.refresh_traffic_keys().unwrap();
-        peer.write_tls(&mut state.lock().unwrap().input).unwrap();
-        assert!(
-            Pin::new(&mut stream)
-                .poll_read(&mut cx, &mut ReadBuf::new(&mut [0]))
-                .is_pending()
-        );
-        peer.writer().write_all(b"new keys").unwrap();
-        peer.write_tls(&mut state.lock().unwrap().input).unwrap();
-        let mut bytes = [0; 8];
-        let mut buf = ReadBuf::new(&mut bytes);
-        assert!(matches!(
-            Pin::new(&mut stream).poll_read(&mut cx, &mut buf),
-            Poll::Ready(Ok(()))
-        ));
-        assert_eq!(buf.filled(), b"new keys");
-        {
-            let state = state.lock().unwrap();
-            assert_eq!((state.write_polls, state.flush_polls), (0, 0));
-        }
-
-        if drain_first {
-            state.lock().unwrap().allowance = 0;
-            assert!(stream.poll_drain_tls(&mut cx).is_pending());
-            assert!(stream.session.wants_write());
-            state.lock().unwrap().allowance = usize::MAX;
-            assert!(matches!(
-                stream.poll_drain_tls(&mut cx),
-                Poll::Ready(Ok(()))
-            ));
-        }
-
-        assert!(matches!(
-            Pin::new(&mut stream).poll_write(&mut cx, b"reply"),
-            Poll::Ready(Ok(5))
-        ));
-        assert!(matches!(
-            Pin::new(&mut stream).poll_flush(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
-        let mut deframer = TlsDeframer::new();
-        deframer.feed(&state.lock().unwrap().output);
-        let records = deframer.next_records().unwrap();
-        assert_eq!(records.len(), 2);
-        peer.feed(&records[0]).unwrap();
-        assert_eq!(
-            peer.reader().read(&mut [0]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        peer.feed(&records[1]).unwrap();
-        let mut reply = [0; 5];
-        peer.reader().read_exact(&mut reply).unwrap();
-        assert_eq!(&reply, b"reply");
+        assert_key_update_response_order(drain_first, session, peer);
     }
+}
+
+fn assert_key_update_response_order(
+    drain_first: bool,
+    session: TlsConnection,
+    mut peer: TlsConnection,
+) {
+    let state = Arc::new(Mutex::new(WriteReadiness {
+        allowance: usize::MAX,
+        ..Default::default()
+    }));
+    let mut stream = CryptoTlsStream::new(SingleWriteWaiter(state.clone()), session, None);
+    let mut cx = Context::from_waker(noop_waker_ref());
+    peer.refresh_traffic_keys().unwrap();
+    peer.write_tls(&mut state.lock().unwrap().input).unwrap();
+    assert!(
+        Pin::new(&mut stream)
+            .poll_read(&mut cx, &mut ReadBuf::new(&mut [0]))
+            .is_pending()
+    );
+    peer.writer().write_all(b"new keys").unwrap();
+    peer.write_tls(&mut state.lock().unwrap().input).unwrap();
+    let mut bytes = [0; 8];
+    let mut buf = ReadBuf::new(&mut bytes);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_read(&mut cx, &mut buf),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(buf.filled(), b"new keys");
+    {
+        let state = state.lock().unwrap();
+        assert_eq!((state.write_polls, state.flush_polls), (0, 0));
+    }
+
+    if drain_first {
+        state.lock().unwrap().allowance = 0;
+        assert!(stream.poll_drain_tls(&mut cx).is_pending());
+        assert!(stream.session.wants_write());
+        state.lock().unwrap().allowance = usize::MAX;
+        assert!(matches!(
+            stream.poll_drain_tls(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"reply"),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let mut deframer = TlsDeframer::new();
+    deframer.feed(&state.lock().unwrap().output);
+    assert_peer_receives_key_update_before_reply(&mut peer, deframer);
+}
+
+fn assert_peer_receives_key_update_before_reply(
+    peer: &mut TlsConnection,
+    mut deframer: TlsDeframer,
+) {
+    use std::io::Read;
+
+    let records = deframer.next_records().unwrap();
+    assert_eq!(records.len(), 2);
+    peer.feed(&records[0]).unwrap();
+    assert_eq!(
+        peer.reader().read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    peer.feed(&records[1]).unwrap();
+    let mut reply = [0; 5];
+    peer.reader().read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"reply");
 }
 
 #[tokio::test]

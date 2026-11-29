@@ -22,6 +22,29 @@ impl Peer {
     pub fn id(&self) -> u32 {
         self._process.id()
     }
+
+    pub async fn wait_tcp_listener(&mut self, address: SocketAddr) -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = self._process.try_wait()? {
+                    return Err(io::Error::other(format!(
+                        "Xray exited before listening on {address}: {status}"
+                    )));
+                }
+                if tokio::net::TcpStream::connect(address).await.is_ok() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Xray TCP readiness at {address}: {error}"),
+            )
+        })?
+    }
 }
 
 pub fn binary() -> io::Result<PathBuf> {

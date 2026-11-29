@@ -24,6 +24,20 @@ Script [initialize.ps1](../downstream/scripts/initialize.ps1) устанавли
 
     pwsh -NoProfile -File downstream/scripts/verify.ps1
 
+[Архитектурная проверка](../downstream/scripts/architecture.ps1) запускается
+перед Rust-проверками. Она требует `blazecore-domain` без зависимостей и
+разрешает `blazecore-application` только обычные безусловные локальные
+зависимости от domain и matching. `blazecore-matching` зависит от локального
+domain, `aho-corasick`, `ipnetwork`, `regex` и `regex-automata` с
+проверяемыми наборами features. Gate проверяет транзитивное направление
+зависимостей и исходники внутренних crates. OS drivers, concrete
+runtime/protocol types, включение внешних исходников и неявные обращения к
+часам в production отклоняются. `tests.rs` может задавать время и
+использовать синхронизацию и task primitives для fake ports. Compiler
+проверяет изоляцию crates. [Fixtures](../downstream/scripts/test-architecture.ps1)
+проверяют source и dependency guards. Критерии переноса описаны
+в [контракте миграции](clean-architecture.md).
+
 Gate включает: whitespace unstaged/staged/new files и всего передаваемого commit range; cargo fmt --all -- --check; cargo check --workspace --all-targets --all-features --locked; Clippy JSON с контролируемыми upstream exceptions; cargo test --workspace --locked --features ffi -- --test-threads=1; native build с ffi. Check/Clippy компилируют all-features, но тесты не включают external/peer/privileged/stress features.
 
 Safe native suite запускает lib/bin, объявленные default integration targets process_contract/rule_allocation/retention_allocation/matcher_invariants/rule_properties и doc tests с ffi. Это полный набор текущего локального bootstrap; kernel/privileged/внешние interop suites имеют отдельные стенды и не подменяются им.
@@ -54,6 +68,13 @@ Native Windows upstream не проходит обычный -D warnings без 
 Baseline не обновляется verify автоматически. Explicit capture scripts требуют принятую upstream HEAD и неизменённые Rust source/manifest/lock; обновление baseline — отдельный reviewed diff. Общий source manifest не означает, что Linux/macOS diagnostics уже выполнялись: не наблюдавшийся обычный warning там остановит gate.
 
 [test-bootstrap.ps1](../downstream/scripts/test-bootstrap.ps1) — ограниченные fixtures вне upstream source: реальные Clippy scores 15/16, force-warn поверх allow, неизменённый/изменённый fingerprint, новый warning, malformed/missing/failed JSON stream и multiple primary spans/Windows paths. Это targeted проверка scripts, без повторного запуска продуктового Rust suite.
+
+Для Unix-only FFI проверок из Windows используется тот же checkout в WSL,
+без повторного clone и без переиспользования MSVC cache. Отдельный постоянный
+Linux cache — `target/wsl-linux`; перед запуском его абсолютный путь проверяется
+на принадлежность checkout. Cargo выполняется последовательно с Windows.
+Эта проверка подтверждает только проверенные Unix FFI сценарии, а не Android/iOS
+или весь Linux data path.
 
 ## CI и артефакты
 

@@ -1,9 +1,12 @@
+#[cfg(test)]
+use crate::rules::Compiler;
+use blazecore_matching::budget::Charge;
 use std::io;
 
 use prost::Message;
 use prost::encoding::{WireType, decode_key, decode_varint};
 
-use crate::rules::{Compiler, Expression, IpRanges, MAX_ENTRIES, MAX_STRING_BYTES, invalid};
+use crate::rules::{Expression, IpRanges, MAX_ENTRIES, MAX_STRING_BYTES, invalid, invalid_error};
 
 // Minimal bindings for Xray common/geodata/geodat.proto. Unknown enums remain
 // numeric until validation; absent enum values keep the proto3 substring default.
@@ -97,7 +100,7 @@ pub(super) fn decode(
     geoip: bool,
     code: &str,
     attributes: &[String],
-    budget: &mut Compiler,
+    budget: &mut dyn Charge,
 ) -> io::Result<Expression> {
     selector(code, true)?;
     for attr in attributes {
@@ -145,7 +148,7 @@ fn category_entries(
     category: &[u8],
     geoip: bool,
     attributes: &[String],
-    budget: &mut Compiler,
+    budget: &mut dyn Charge,
 ) -> io::Result<Expression> {
     let mut count = 0;
     let mut rules = Vec::new();
@@ -160,7 +163,9 @@ fn category_entries(
                 if count > MAX_ENTRIES {
                     return Err(invalid("DAT entry limit exceeded"));
                 }
-                budget.charge(item.len().saturating_mul(8).saturating_add(256), 1)?;
+                budget
+                    .charge(item.len().saturating_mul(8).saturating_add(256), 1)
+                    .map_err(invalid_error)?;
                 if geoip {
                     cidr(item, &mut ips)?;
                 } else if let Some(rule) = domain(item, attributes, budget)? {
@@ -181,7 +186,7 @@ fn category_entries(
 fn domain(
     bytes: &[u8],
     attributes: &[String],
-    budget: &mut Compiler,
+    budget: &mut dyn Charge,
 ) -> io::Result<Option<Expression>> {
     let mut kind_seen = false;
     let mut value_seen = false;
@@ -197,7 +202,9 @@ fn domain(
             (3, Field::Bytes(attr)) => {
                 // Prost grows the repeated field geometrically; include old and
                 // new vector storage before decoding even an empty attribute.
-                budget.charge(4 * std::mem::size_of::<Attribute>(), 1)?;
+                budget
+                    .charge(4 * std::mem::size_of::<Attribute>(), 1)
+                    .map_err(invalid_error)?;
                 validate_attribute(attr)?;
             }
             _ => return Err(invalid("unsupported DAT domain field or enum")),
@@ -258,12 +265,12 @@ fn cidr(bytes: &[u8], ranges: &mut IpRanges) -> io::Result<()> {
         4 if cidr.prefix <= 32 => {
             let ip = u32::from_be_bytes(cidr.ip.as_slice().try_into().unwrap());
             let mask = u32::MAX.checked_shl(32 - cidr.prefix).unwrap_or(0);
-            ranges.add_v4(ip & mask, ip | !mask)
+            ranges.add_v4(ip & mask, ip | !mask).map_err(invalid_error)
         }
         16 if cidr.prefix <= 128 => {
             let ip = u128::from_be_bytes(cidr.ip.as_slice().try_into().unwrap());
             let mask = u128::MAX.checked_shl(128 - cidr.prefix).unwrap_or(0);
-            ranges.add_v6(ip & mask, ip | !mask)
+            ranges.add_v6(ip & mask, ip | !mask).map_err(invalid_error)
         }
         _ => Err(invalid("invalid DAT CIDR family or prefix")),
     }

@@ -504,7 +504,7 @@ use tokio::net::UdpSocket;
 /// Traffic flow:
 /// ```text
 /// UDP Client (tokio UdpSocket)
-///   -> TUN device (blazecore_udp_tun)
+///   -> TUN device (blazecore_udp)
 ///      -> our smoltcp stack (UDP handler)
 ///         -> blazecore TUN server with UdpRouter
 ///            -> blazecore VLESS server (UDP-over-TCP)
@@ -542,7 +542,7 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
     // don't need it because the VLESS server is on a separate machine.
     // ==========================================================================
 
-    let tun_name = "blazecore_udp_tun";
+    let tun_name = "blazecore_udp";
     let tun_ip = "10.200.250.1";
     let tun_target_ip = "10.200.250.2"; // What test client sends to (goes through TUN)
     let echo_ip = "127.0.0.1"; // Where echo server actually listens

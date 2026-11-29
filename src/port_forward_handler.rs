@@ -46,7 +46,7 @@ impl TcpServerHandler for PortForwardServerHandler {
             connection_success_response: None,
             connection_failure_response: None,
             initial_remote_data: None,
-            proxy_selector: self.proxy_selector.clone(),
+            ingress: (self.proxy_selector.clone()).into(),
         })
     }
 }

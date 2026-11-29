@@ -69,6 +69,7 @@ pub(crate) struct QuicEndpoint {
     inner: quinn::Endpoint,
     // Transport windows belong to this endpoint, not the latest config generation.
     memory_bytes: usize,
+    resources: Arc<crate::resources::ResourceScope>,
     _driver_retirement: Option<DropGuard>,
 }
 
@@ -78,12 +79,14 @@ impl QuicEndpoint {
         config: Option<quinn::ServerConfig>,
         socket: std::net::UdpSocket,
         memory_bytes: usize,
+        resources: Arc<crate::resources::ResourceScope>,
     ) -> io::Result<Self> {
         Self::with_abstract_socket(
             config,
             quinn::TokioRuntime.wrap_udp_socket(socket)?,
             memory_bytes,
             None,
+            resources,
         )
     }
 
@@ -92,6 +95,7 @@ impl QuicEndpoint {
         config: quinn::ServerConfig,
         socket: std::net::UdpSocket,
         memory_bytes: usize,
+        resources: Arc<crate::resources::ResourceScope>,
     ) -> io::Result<(Self, oneshot::Receiver<()>)> {
         let (release, released) = oneshot::channel();
         let endpoint = Self::with_endpoint_config(
@@ -100,6 +104,7 @@ impl QuicEndpoint {
             quinn::TokioRuntime.wrap_udp_socket(socket)?,
             memory_bytes,
             Some(release),
+            resources,
         )?;
         Ok((endpoint, released))
     }
@@ -109,6 +114,7 @@ impl QuicEndpoint {
         socket: Arc<dyn AsyncUdpSocket>,
         memory_bytes: usize,
         release: Option<oneshot::Sender<()>>,
+        resources: Arc<crate::resources::ResourceScope>,
     ) -> io::Result<Self> {
         Self::with_endpoint_config(
             quinn::EndpointConfig::default(),
@@ -116,6 +122,7 @@ impl QuicEndpoint {
             socket,
             memory_bytes,
             release,
+            resources,
         )
     }
 
@@ -125,6 +132,7 @@ impl QuicEndpoint {
         socket: Arc<dyn AsyncUdpSocket>,
         memory_bytes: usize,
         release: Option<oneshot::Sender<()>>,
+        resources: Arc<crate::resources::ResourceScope>,
     ) -> io::Result<Self> {
         let (runtime, retirement): (Arc<dyn Runtime>, _) = if release.is_some() {
             let retired = CancellationToken::new();
@@ -150,6 +158,7 @@ impl QuicEndpoint {
         .map(|inner| Self {
             inner,
             memory_bytes,
+            resources,
             _driver_retirement: retirement,
         })
     }
@@ -159,8 +168,10 @@ impl QuicEndpoint {
     }
 
     pub fn connect(&self, address: SocketAddr, name: &str) -> io::Result<quinn::Connecting> {
-        let memory = crate::resources::try_quic_memory(self.memory_bytes)
-            .ok_or_else(|| crate::resources::quic_memory_exhausted(self.memory_bytes))?;
+        let memory = self
+            .resources
+            .try_quic_memory(self.memory_bytes)
+            .ok_or_else(|| self.resources.quic_memory_exhausted(self.memory_bytes))?;
         self.connect_with_memory(address, name, memory)
     }
 
@@ -179,6 +190,7 @@ impl QuicEndpoint {
         self.inner.accept().await.map(|inner| Incoming {
             inner,
             memory_bytes: self.memory_bytes,
+            resources: self.resources.clone(),
         })
     }
 
@@ -200,6 +212,7 @@ impl QuicEndpoint {
 pub(crate) struct Incoming {
     inner: quinn::Incoming,
     memory_bytes: usize,
+    resources: Arc<crate::resources::ResourceScope>,
 }
 
 impl Incoming {
@@ -212,8 +225,8 @@ impl Incoming {
     }
 
     pub fn accept(self) -> io::Result<quinn::Connecting> {
-        let Some(memory) = crate::resources::try_quic_memory(self.memory_bytes) else {
-            let error = crate::resources::quic_memory_exhausted(self.memory_bytes);
+        let Some(memory) = self.resources.try_quic_memory(self.memory_bytes) else {
+            let error = self.resources.quic_memory_exhausted(self.memory_bytes);
             self.refuse();
             return Err(error);
         };

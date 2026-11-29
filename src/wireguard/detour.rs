@@ -12,7 +12,6 @@ use std::{
 };
 
 use futures::future::poll_fn;
-use gotatun::packet::{Packet, PacketBufPool};
 use parking_lot::Mutex;
 use tokio::{
     io::ReadBuf,
@@ -73,14 +72,6 @@ impl Receiver {
             .recv()
             .await
             .ok_or(io::ErrorKind::BrokenPipe.into())
-    }
-
-    pub async fn recv_from(
-        &mut self,
-        pool: &mut PacketBufPool,
-    ) -> io::Result<(Packet, SocketAddr)> {
-        let (packet, source) = self.recv_datagram().await?;
-        Ok((pool.get().overwrite_with(packet.as_slice()), source))
     }
 }
 

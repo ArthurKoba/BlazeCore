@@ -4,51 +4,44 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use log::{debug, error};
+#[cfg(test)]
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
-use super::tcp_server_handler_factory::create_tcp_server_handler;
+use super::tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers;
+#[cfg(target_family = "unix")]
+use super::tcp_server_handler_factory::create_tcp_server_handler_for_workers;
 
-use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
+use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
-use crate::quic_server::start_quic_servers;
+use crate::quic_server::start_quic_servers_for_workers;
 use crate::resolver::Resolver;
-use crate::routing::{ServerStream, run_udp_routing};
-use crate::socket_util::{new_tcp_listener, set_tcp_keepalive};
-use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult};
+use crate::routing::ingress::PeekMessageStream;
+use crate::routing::ingress::fixed::{
+    DeadlineProfile, EarlyAction, FixedError, FixedRequest, FixedSetup, FixedUdpStream,
+    into_io_error,
+};
+use crate::socket_util::set_tcp_keepalive;
+use crate::tcp::chain_builder::ClientTransportFactory;
+use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
+#[cfg(test)]
+use crate::thread_util::WorkerCount;
 #[cfg(any(unix, windows))]
-use crate::tun::start_tun_server;
-use crate::util::write_all;
-
-async fn send_connect_failure(
-    stream: &mut Box<dyn AsyncStream>,
-    response: Option<fn(std::io::ErrorKind) -> Vec<u8>>,
-    kind: std::io::ErrorKind,
-) {
-    let _ = timeout(crate::util::SHUTDOWN_TIMEOUT, async {
-        if let Some(response) = response
-            && stream.write_all(&response(kind)).await.is_ok()
-        {
-            let _ = stream.flush().await;
-        }
-        stream.shutdown().await
-    })
-    .await;
-}
+use crate::tun::start_tun_server_for_workers;
 
 async fn run_tcp_server(
     listener: Arc<tokio::net::TcpListener>,
     tcp_config: TcpConfig,
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
+    resources: Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<()> {
     let TcpConfig { no_delay } = tcp_config;
 
-    let mut tasks = crate::listener_tasks::ListenerTasks::new();
+    let mut tasks = crate::listener_tasks::ListenerTasks::new(&resources);
 
     loop {
         let accepted = tokio::select! {
@@ -63,7 +56,7 @@ async fn run_tcp_server(
                 continue;
             }
         };
-        let Some(permit) = crate::resources::try_connection(Some(addr.ip())) else {
+        let Some(permit) = resources.try_connection(Some(addr.ip())) else {
             continue;
         };
 
@@ -83,7 +76,14 @@ async fn run_tcp_server(
         let cloned_handler = server_handler.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            if let Err(e) = process_stream(stream, cloned_handler, cloned_resolver).await {
+            if let Err(e) = process_stream(
+                stream,
+                cloned_handler,
+                cloned_resolver,
+                _permit.resource_scope(),
+            )
+            .await
+            {
                 error!("{}:{} finished with error: {:?}", addr.ip(), addr.port(), e);
             } else {
                 debug!("{}:{} finished successfully", addr.ip(), addr.port());
@@ -97,8 +97,9 @@ async fn run_unix_server(
     listener: tokio::net::UnixListener,
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
+    resources: Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<()> {
-    let mut tasks = crate::listener_tasks::ListenerTasks::new();
+    let mut tasks = crate::listener_tasks::ListenerTasks::new(&resources);
 
     loop {
         let accepted = tokio::select! {
@@ -113,7 +114,7 @@ async fn run_unix_server(
                 continue;
             }
         };
-        let Some(permit) = crate::resources::try_connection(None) else {
+        let Some(permit) = resources.try_connection(None) else {
             continue;
         };
 
@@ -121,7 +122,14 @@ async fn run_unix_server(
         let cloned_handler = server_handler.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            if let Err(e) = process_stream(stream, cloned_handler, cloned_resolver).await {
+            if let Err(e) = process_stream(
+                stream,
+                cloned_handler,
+                cloned_resolver,
+                _permit.resource_scope(),
+            )
+            .await
+            {
                 error!("{addr:?} finished with error: {e:?}");
             } else {
                 debug!("{addr:?} finished successfully");
@@ -145,17 +153,21 @@ pub async fn process_stream<AS>(
     stream: AS,
     server_handler: Arc<dyn TcpServerHandler>,
     resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<()>
 where
     AS: AsyncStream + 'static,
 {
-    let permit = crate::resources::try_stream().ok_or_else(crate::resources::exhausted)?;
+    let permit = resources
+        .try_stream()
+        .ok_or_else(crate::resources::exhausted)?;
     process_stream_with_permit(
         stream,
         server_handler,
         resolver,
         permit,
         Duration::from_secs(60),
+        resources,
     )
     .await
 }
@@ -166,6 +178,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
     resolver: Arc<dyn Resolver>,
     _permit: crate::resources::BudgetPermit,
     setup_timeout: Duration,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<()> {
     let source = stream.peer_addr();
     let setup_server_stream_future =
@@ -190,205 +203,67 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
     match setup_result {
         TcpServerSetupResult::TcpForward {
             remote_location,
-            stream: mut server_stream,
-            need_initial_flush: server_need_initial_flush,
-            proxy_selector,
-            mut connection_success_response,
-            mut connection_failure_response,
+            stream: server_stream,
+            need_initial_flush,
+            ingress,
+            connection_success_response,
+            connection_failure_response,
             initial_remote_data,
         } => {
-            let setup_client_stream_future = async {
-                let route = timeout(setup_timeout, async {
-                    let prepared = super::ingress::PreparedTcp::new(
-                        &proxy_selector,
-                        remote_location.clone(),
-                        initial_remote_data.map_or_else(Vec::new, |data| data.into_vec()),
-                    )?
-                    .with_source(source);
-                    if prepared.needs_sniff_read() {
-                        crate::util::timeout_stream_setup(async {
-                            let response = connection_success_response.take();
-                            connection_failure_response = None;
-                            let flush = response.is_some() || server_need_initial_flush;
-                            if let Some(data) = response {
-                                write_all(&mut server_stream, &data).await?;
-                            }
-                            if flush {
-                                server_stream.flush().await?;
-                            }
-                            Ok(())
-                        })
-                        .await?;
-                    }
-                    prepared
-                        .route(&mut server_stream, &proxy_selector, &resolver)
-                        .await
-                })
-                .await?;
-                match route {
-                    Ok(route) => timeout(setup_timeout, route.connect(&resolver)).await,
-                    Err(error) => Ok(Err(error)),
-                }
+            let service = ingress.bind(resolver.clone());
+            let request = super::ingress::raw::Request {
+                target: remote_location,
+                source,
+                prefix: initial_remote_data.map_or_else(Vec::new, |data| data.into_vec()),
+                success: connection_success_response,
+                failure: connection_failure_response,
+                need_flush: need_initial_flush,
+                timeout: setup_timeout,
             };
-
-            let routed = match setup_client_stream_future.await {
-                Ok(Ok(routed)) => routed,
-                Ok(Err(e)) => {
-                    send_connect_failure(&mut server_stream, connection_failure_response, e.kind())
-                        .await;
-                    return Err(std::io::Error::new(
-                        e.kind(),
-                        format!("failed to setup client stream to {remote_location}: {e}"),
-                    ));
-                }
-                Err(elapsed) => {
-                    send_connect_failure(
-                        &mut server_stream,
-                        connection_failure_response,
-                        std::io::ErrorKind::TimedOut,
-                    )
-                    .await;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("client setup to {remote_location} timed out: {elapsed}"),
-                    ));
-                }
-            };
-            drop(proxy_selector);
-            drop(resolver);
-            let Some(TcpClientSetupResult {
-                mut client_stream,
-                early_data,
-            }) = routed.setup
+            let Some((mut server_stream, routed)) =
+                super::ingress::raw::setup(&service, server_stream, request).await?
             else {
-                send_connect_failure(
-                    &mut server_stream,
-                    connection_failure_response,
-                    std::io::ErrorKind::PermissionDenied,
-                )
-                .await;
                 return Ok(());
             };
-            log::debug!("TCP setup completed for {}", routed.wire_destination);
-
-            let flow = client_stream.flow().cloned();
-            crate::control::tracked_stream::during_flow(
-                flow.as_deref(),
-                crate::util::timeout_stream_setup(async {
-                    let flush_server = server_need_initial_flush || early_data.is_some();
-                    if let Some(data) = connection_success_response {
-                        write_all(&mut server_stream, &data).await?;
-                    }
-                    if let Some(data) = early_data {
-                        write_all(&mut server_stream, &data).await?;
-                    }
-                    if flush_server {
-                        server_stream.flush().await?;
-                    }
-                    if !routed.is_local_dns && !routed.prefix.is_empty() {
-                        write_all(&mut client_stream, &routed.prefix).await?;
-                        client_stream.flush().await?;
-                    }
-                    Ok(())
-                }),
-            )
-            .await?;
-            // Local DNS can produce replies before it consumes a pipelined prefix.
-            if routed.is_local_dns {
-                server_stream = Box::new(crate::prepend_stream::PrependStream::new(
-                    server_stream,
-                    Some(routed.prefix.into_boxed_slice()),
-                ));
-            } else {
-                drop(routed.prefix);
-            }
-
-            let copy_result =
+            // The selected stream owns its route; release the catalog before the relay.
+            drop(service);
+            drop(resolver);
+            let mut client_stream = routed.setup.unwrap().client_stream;
+            let result =
                 copy_bidirectional(&mut server_stream, &mut client_stream, false, false).await;
-
             crate::util::shutdown_stream_pair(&mut server_stream, &mut client_stream).await;
-
-            copy_result?;
+            result?;
             Ok(())
         }
-        TcpServerSetupResult::BidirectionalUdp {
+        TcpServerSetupResult::FixedUdp {
             remote_location,
-            stream: server_stream,
-            need_initial_flush: mut server_need_initial_flush,
-            proxy_selector,
+            stream,
+            need_initial_flush,
+            ingress,
         } => {
-            let mut server_stream = crate::routing::ingress::PeekMessageStream::new(server_stream);
-            let setup = crate::util::timeout_stream_setup(async {
-                let prepared =
-                    crate::routing::ingress::PreparedUdp::new(&proxy_selector, remote_location)?;
-                if prepared.needs_sniff(&proxy_selector) && server_need_initial_flush {
-                    futures::future::poll_fn(|cx| {
-                        std::pin::Pin::new(&mut server_stream).poll_flush_message(cx)
-                    })
-                    .await?;
-                    server_need_initial_flush = false;
-                }
-                prepared
-                    .route(&mut server_stream, &proxy_selector, &resolver)
-                    .await?
-                    .with_source(source)
-                    .connect(&resolver)
-                    .await
-                    .map(|setup| setup.stream)
-            })
-            .await
-            .map_err(|error| {
-                if crate::routing::ingress::is_policy_block(&error) {
-                    std::io::Error::new(
-                        std::io::ErrorKind::ConnectionRefused,
-                        "Blocked bidirectional udp forward",
-                    )
-                } else {
-                    error
-                }
-            });
-            let client_stream = match setup {
-                Ok(stream) => stream,
-                Err(error) => {
-                    crate::util::shutdown_message_stream(&mut server_stream).await;
-                    return Err(error);
-                }
-            };
-            run_udp_copy(
-                server_stream,
-                client_stream,
-                server_need_initial_flush,
-                false,
-            )
-            .await
+            let mut stream = PeekMessageStream::new(stream);
+            let request = fixed_udp_request(remote_location, source, need_initial_flush);
+            let setup = ingress.setup(&mut stream, &resolver, request).await;
+            drop(resolver);
+            relay_fixed_udp(stream, setup, need_initial_flush).await
         }
         TcpServerSetupResult::MultiDirectionalUdp {
-            stream: server_stream,
+            stream,
             need_initial_flush,
-            proxy_selector,
+            ingress,
         } => {
-            // Per-destination routing: each packet is routed based on its destination
-            run_udp_routing(
-                ServerStream::Targeted(server_stream),
-                proxy_selector,
-                resolver,
-                need_initial_flush,
-            )
-            .await
+            ingress
+                .run(stream, resolver, need_initial_flush, resources)
+                .await
         }
         TcpServerSetupResult::SessionBasedUdp {
-            stream: server_stream,
+            stream,
             need_initial_flush,
-            proxy_selector,
+            ingress,
         } => {
-            // Per-destination routing: each session is routed based on its destination
-            run_udp_routing(
-                ServerStream::Session(server_stream),
-                proxy_selector,
-                resolver,
-                need_initial_flush,
-            )
-            .await
+            ingress
+                .run(stream, resolver, need_initial_flush, resources)
+                .await
         }
         TcpServerSetupResult::Session(session) => {
             drop(resolver);
@@ -396,6 +271,51 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             Ok(())
         }
     }
+}
+
+fn fixed_udp_request(
+    destination: crate::address::NetLocation,
+    source: Option<std::net::SocketAddr>,
+    need_initial_flush: bool,
+) -> FixedRequest {
+    FixedRequest {
+        destination,
+        source,
+        early_action: if need_initial_flush {
+            EarlyAction::Flush
+        } else {
+            EarlyAction::None
+        },
+        deadlines: DeadlineProfile::WholeSetup,
+    }
+}
+
+async fn relay_fixed_udp(
+    mut stream: FixedUdpStream,
+    setup: Result<FixedSetup, FixedError>,
+    need_initial_flush: bool,
+) -> std::io::Result<()> {
+    let setup = match setup.map_err(into_io_error) {
+        Ok(setup) => setup,
+        Err(error) => {
+            crate::util::shutdown_message_stream(&mut stream).await;
+            return Err(if crate::routing::ingress::is_policy_block(&error) {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "Blocked bidirectional udp forward",
+                )
+            } else {
+                error
+            });
+        }
+    };
+    run_udp_copy(
+        stream,
+        setup.outbound.stream,
+        need_initial_flush && !setup.initial_flush_done,
+        false,
+    )
+    .await
 }
 
 /// Unified function to run the appropriate UDP copy based on the setup result.
@@ -439,17 +359,27 @@ pub async fn run_udp_copy<S: AsyncMessageStream, C: AsyncMessageStream>(
     copy_result
 }
 
-#[cfg(any(
-    test,
-    target_os = "android",
-    target_os = "ios",
-    all(target_os = "macos", feature = "ffi")
-))]
+#[cfg(test)]
 pub async fn start_servers(
     config: ResolvedConfig,
     resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
-    start_servers_with_listeners(config, resolver, &mut TcpListeners::default()).await
+    let security = crate::tcp::tcp_server_handler_factory::ServerSecurity::new(Arc::default());
+    let factory = ClientTransportFactory::new(
+        resources,
+        WorkerCount::STANDALONE,
+        security.clock(),
+        &crate::socket_util::EgressSockets::Standalone,
+    );
+    start_servers_with_listeners(
+        config,
+        resolver,
+        &mut TcpListeners::default(),
+        &factory,
+        &security,
+    )
+    .await
 }
 
 /// Socket ownership is independent of handlers and routing generations.
@@ -462,10 +392,25 @@ pub(crate) struct TcpListeners {
 }
 
 impl TcpListeners {
+    #[cfg(test)]
     pub(crate) fn prepare(
         configs: &[ResolvedConfig],
         previous: &Self,
         retiring_http: &[SocketAddr],
+    ) -> std::io::Result<Self> {
+        Self::prepare_with_egress(
+            configs,
+            previous,
+            retiring_http,
+            &crate::socket_util::EgressSockets::Standalone,
+        )
+    }
+
+    pub(crate) fn prepare_with_egress(
+        configs: &[ResolvedConfig],
+        previous: &Self,
+        retiring_http: &[SocketAddr],
+        egress: &crate::socket_util::EgressSockets,
     ) -> std::io::Result<Self> {
         let mut next = Self::default();
         next.defer_admission();
@@ -481,7 +426,7 @@ impl TcpListeners {
                 continue;
             };
             for address in addresses.iter() {
-                for address in address.to_socket_addrs()? {
+                for address in address.to_socket_addrs_for(egress)? {
                     if address.port() == 0 {
                         continue;
                     }
@@ -518,7 +463,7 @@ impl TcpListeners {
                     if overlaps_retiring_listener {
                         continue;
                     }
-                    next.bind(address)?;
+                    next.bind_with_egress(address, egress)?;
                 }
             }
         }
@@ -544,11 +489,20 @@ impl TcpListeners {
         }
     }
 
+    #[cfg(test)]
     fn bind(&mut self, address: SocketAddr) -> std::io::Result<Arc<tokio::net::TcpListener>> {
+        self.bind_with_egress(address, &crate::socket_util::EgressSockets::Standalone)
+    }
+
+    fn bind_with_egress(
+        &mut self,
+        address: SocketAddr,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> std::io::Result<Arc<tokio::net::TcpListener>> {
         if let Some(listener) = self.sockets.get(&address) {
             return Ok(listener.clone());
         }
-        let listener = Arc::new(new_tcp_listener(address, 4096, None)?);
+        let listener = Arc::new(egress.tcp_listener(address, 4096, None)?);
         if address.port() != 0 {
             self.sockets.insert(address, listener.clone());
         } else {
@@ -564,12 +518,14 @@ pub(crate) async fn start_servers_with_listeners(
     config: ResolvedConfig,
     resolver: Arc<dyn Resolver>,
     listeners: &mut TcpListeners,
+    factory: &ClientTransportFactory<'_>,
+    security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     match config {
         #[cfg(any(unix, windows))]
         ResolvedConfig::TunServer(tun_config) => {
             let task = tokio_util::task::AbortOnDropHandle::new(
-                start_tun_server(tun_config, resolver).await?,
+                start_tun_server_for_workers(tun_config, resolver, factory).await?,
             );
             Ok(vec![tokio::spawn(async move {
                 if let Err(error) = task
@@ -586,7 +542,7 @@ pub(crate) async fn start_servers_with_listeners(
             "TUN server is not supported on this platform",
         )),
         ResolvedConfig::Server(server_config) => {
-            start_tcp_or_quic_servers(server_config, resolver, listeners).await
+            start_tcp_or_quic_servers(server_config, resolver, listeners, factory, security).await
         }
     }
 }
@@ -595,11 +551,15 @@ async fn start_tcp_or_quic_servers(
     config: ResolvedServerConfig,
     resolver: Arc<dyn Resolver>,
     listeners: &mut TcpListeners,
+    factory: &ClientTransportFactory<'_>,
+    security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let bind_location = config.bind_location.to_string();
     let join_handles = match config.transport {
-        Transport::Tcp => start_tcp_servers(config, resolver, listeners).await?,
-        Transport::Quic => start_quic_servers(config, resolver).await?,
+        Transport::Tcp => start_tcp_servers(config, resolver, listeners, factory, security).await?,
+        Transport::Quic => {
+            start_quic_servers_for_workers(config, resolver, factory, security).await?
+        }
         Transport::Udp => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -622,6 +582,8 @@ async fn start_tcp_servers(
     config: ResolvedServerConfig,
     resolver: Arc<dyn Resolver>,
     sockets: &mut TcpListeners,
+    factory: &ClientTransportFactory<'_>,
+    security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let ResolvedServerConfig {
         bind_location,
@@ -639,9 +601,11 @@ async fn start_tcp_servers(
     assert!(!rules.is_empty());
 
     let tcp_config = tcp_settings.unwrap_or_else(TcpConfig::default);
+    let resources = factory.resources();
 
     let client_proxy_selector = Arc::new(
-        create_tcp_client_proxy_selector(rules.clone(), resolver.clone())?.with_sniff(sniff),
+        create_tcp_client_proxy_selector_for_workers(rules.clone(), resolver.clone(), factory)?
+            .with_sniff(sniff),
     );
 
     let mut handles = vec![];
@@ -653,18 +617,19 @@ async fn start_tcp_servers(
         BindLocation::Address(addresses) => {
             // Shares protocol state across ports without reusing an interface-specific UDP bind IP.
             let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
-            let mut services = super::tcp_server_handler_factory::HandlerServices::default();
+            let mut services =
+                super::tcp_server_handler_factory::HandlerServices::for_workers(factory, security);
             let mut listeners = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for address in addresses.into_vec() {
-                for socket_addr in address.to_socket_addrs()? {
+                for socket_addr in address.to_socket_addrs_for(factory.egress())? {
                     if socket_addr.port() != 0 && !seen.insert(socket_addr) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::AddrInUse,
                             format!("duplicate TCP listener at {socket_addr}"),
                         ));
                     }
-                    let listener = sockets.bind(socket_addr)?;
+                    let listener = sockets.bind_with_egress(socket_addr, factory.egress())?;
                     let tcp_handler = match handlers.entry(socket_addr.ip()) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
@@ -686,13 +651,14 @@ async fn start_tcp_servers(
                 let tcp_config = tcp_config.clone();
                 let resolver = resolver.clone();
                 let admission = sockets.admission.clone();
+                let resources = resources.clone();
                 handles.push(tokio::spawn(async move {
                     // Uncommitted flows must not outlive rollback through graceful draining.
                     if let Some(admission) = admission {
                         admission.cancelled().await;
                     }
                     if let Err(error) =
-                        run_tcp_server(listener, tcp_config, resolver, tcp_handler).await
+                        run_tcp_server(listener, tcp_config, resolver, tcp_handler, resources).await
                     {
                         error!("TCP listener stopped: {error}");
                     }
@@ -700,6 +666,8 @@ async fn start_tcp_servers(
             }
         }
         BindLocation::Path(path_buf) => {
+            #[cfg(not(target_family = "unix"))]
+            let _ = &path_buf;
             #[cfg(target_family = "unix")]
             {
                 if tokio::fs::symlink_metadata(&path_buf).await.is_ok() {
@@ -710,15 +678,24 @@ async fn start_tcp_servers(
                     tokio::fs::remove_file(&path_buf).await?;
                 }
                 let listener = crate::socket_util::new_unix_listener(path_buf, 4096)?;
-                let tcp_handler: Arc<dyn TcpServerHandler> =
-                    create_tcp_server_handler(protocol, &client_proxy_selector, &resolver, None)?
-                        .into();
+                let tcp_handler: Arc<dyn TcpServerHandler> = create_tcp_server_handler_for_workers(
+                    protocol,
+                    &client_proxy_selector,
+                    &resolver,
+                    None,
+                    factory,
+                    security,
+                )?
+                .into();
                 let admission = sockets.admission.clone();
+                let resources = resources.clone();
                 let handle = tokio::spawn(async move {
                     if let Some(admission) = admission {
                         admission.cancelled().await;
                     }
-                    if let Err(error) = run_unix_server(listener, resolver, tcp_handler).await {
+                    if let Err(error) =
+                        run_unix_server(listener, resolver, tcp_handler, resources).await
+                    {
                         error!("Unix listener stopped: {error}");
                     }
                 });
@@ -726,8 +703,7 @@ async fn start_tcp_servers(
             }
             #[cfg(not(target_family = "unix"))]
             {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
+                return Err(std::io::Error::other(
                     "Unix sockets are not supported on this platform",
                 ));
             }

@@ -55,11 +55,32 @@ pub struct RealityServerTarget {
 ///   - Auth failed: forward dest's response, continue bidirectional copy
 ///   - Auth succeeded: build REALITY response matching dest's structure
 #[inline]
+#[cfg(test)]
 pub async fn setup_reality_server_stream(
     server_stream: Box<dyn AsyncStream>,
     target: &RealityServerTarget,
     parsed_client_hello: ParsedClientHello,
     resolver: &Arc<dyn Resolver>,
+) -> std::io::Result<TcpServerSetupResult> {
+    setup_reality_server_stream_at(
+        server_stream,
+        target,
+        parsed_client_hello,
+        resolver,
+        &Arc::new(crate::clock::RuntimeClock::default()),
+        &crate::socket_util::EgressSockets::Standalone,
+    )
+    .await
+}
+
+#[inline]
+pub(crate) async fn setup_reality_server_stream_at(
+    server_stream: Box<dyn AsyncStream>,
+    target: &RealityServerTarget,
+    parsed_client_hello: ParsedClientHello,
+    resolver: &Arc<dyn Resolver>,
+    clock: &Arc<crate::clock::RuntimeClock>,
+    egress: &crate::socket_util::EgressSockets,
 ) -> std::io::Result<TcpServerSetupResult> {
     let client_hello_frame = &parsed_client_hello.client_hello_frame;
     let client_pending = Bytes::copy_from_slice(parsed_client_hello.client_reader.unparsed_data());
@@ -119,8 +140,8 @@ pub async fn setup_reality_server_stream(
         cipher_suites: target.cipher_suites.clone(),
     };
 
-    let auth_result =
-        reality_config.authenticate_client_hello(&parsed_client_hello.client_hello_record);
+    let auth_result = reality_config
+        .authenticate_client_hello_at(&parsed_client_hello.client_hello_record, clock);
 
     let TargetFlight {
         records: dest_records,
@@ -170,7 +191,8 @@ pub async fn setup_reality_server_stream(
 
     log::debug!("REALITY: Auth succeeded, building response matching dest structure");
 
-    let Some(connection) = forward_unsupported(authenticated.into_connection(&dest_records))?
+    let Some(connection) =
+        forward_unsupported(authenticated.into_connection_at(&dest_records, clock))?
     else {
         return Ok(start_forward_to_dest(
             server_stream,
@@ -182,12 +204,31 @@ pub async fn setup_reality_server_stream(
     };
     drop(dest_stream);
 
+    finish_reality_handshake(
+        server_stream,
+        connection,
+        target,
+        resolver,
+        &client_pending,
+        egress,
+    )
+    .await
+}
+
+async fn finish_reality_handshake(
+    server_stream: Box<dyn AsyncStream>,
+    connection: crate::crypto::TlsConnection,
+    target: &RealityServerTarget,
+    resolver: &Arc<dyn Resolver>,
+    client_pending: &[u8],
+    egress: &crate::socket_util::EgressSockets,
+) -> std::io::Result<TcpServerSetupResult> {
     let mode = match target.inner_protocol {
         InnerProtocol::VisionVless(_) => TlsReadMode::PreserveRecords,
         _ => TlsReadMode::Stream,
     };
     let tls_stream =
-        CryptoTlsStream::handshake(server_stream, connection, mode, &client_pending).await?;
+        CryptoTlsStream::handshake(server_stream, connection, mode, client_pending).await?;
     log::debug!(
         "REALITY: TLS 1.3 handshake completed successfully, negotiated_group={:?}",
         tls_stream.negotiated_group()
@@ -196,13 +237,12 @@ pub async fn setup_reality_server_stream(
     let mut setup_result = match &target.inner_protocol {
         InnerProtocol::Normal(handler) => handler.setup_server_stream(Box::new(tls_stream)).await,
         InnerProtocol::VisionVless(vision_cfg) => {
-            crate::vless::vless_server_handler::setup_custom_tls_vision_vless_server_stream(
+            crate::vless::vless_server_handler::setup_tls_vision_with_egress(
                 tls_stream,
-                &vision_cfg.user_id,
-                vision_cfg.udp_enabled,
+                vision_cfg,
                 target.effective_selector.clone(),
                 resolver,
-                vision_cfg.fallback.clone(),
+                egress,
             )
             .await
         }
@@ -212,6 +252,7 @@ pub async fn setup_reality_server_stream(
                 naive_cfg,
                 target.effective_selector.clone(),
                 resolver.clone(),
+                &naive_cfg.resources,
             )
             .await
         }
@@ -247,20 +288,8 @@ async fn read_target_flight(
             }
             Ok(Ok(n)) => {
                 deframer.feed(&buf[..n]);
-                loop {
-                    match deframer.next_record() {
-                        Ok(Some(record)) => {
-                            dest_records.push(record);
-                            if dest_records.len() > 7 {
-                                break 'collect;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            log::debug!("REALITY: Invalid target record: {e}");
-                            break 'collect;
-                        }
-                    }
+                if collect_target_records(&mut deframer, &mut dest_records) {
+                    break 'collect;
                 }
             }
             Ok(Err(e)) => {
@@ -276,44 +305,15 @@ async fn read_target_flight(
         };
 
         // When we get the first record (ServerHello), check if dest supports TLS 1.3
-        if first_read && !dest_records.is_empty() {
-            match parse_server_hello(&dest_records[0]) {
-                Ok(parsed) => {
-                    if !parsed.is_tls13 || validate_server_key_share(&dest_records[0]).is_err() {
-                        log::log!(
-                            if authenticated {
-                                log::Level::Warn
-                            } else {
-                                log::Level::Debug
-                            },
-                            "REALITY: Dest {} has an unsupported TLS hello, forwarding transparently",
-                            dest
-                        );
-                        return Ok(TargetFlight {
-                            records: dest_records,
-                            remaining: deframer.into_remaining_data(),
-                            usable: false,
-                        });
-                    }
-                    log::debug!("REALITY: Dest confirmed TLS 1.3");
-                }
-                Err(e) => {
-                    log::log!(
-                        if authenticated {
-                            log::Level::Warn
-                        } else {
-                            log::Level::Debug
-                        },
-                        "REALITY: Failed to parse dest ServerHello: {}, forwarding transparently",
-                        e
-                    );
-                    return Ok(TargetFlight {
-                        records: dest_records,
-                        remaining: deframer.into_remaining_data(),
-                        usable: false,
-                    });
-                }
-            }
+        if first_read
+            && !dest_records.is_empty()
+            && !target_supports_tls13(&dest_records[0], dest, authenticated)
+        {
+            return Ok(TargetFlight {
+                records: dest_records,
+                remaining: deframer.into_remaining_data(),
+                usable: false,
+            });
         }
 
         // Separate mode: first encrypted record is small, need more records
@@ -366,6 +366,54 @@ async fn read_target_flight(
         remaining: remaining_data,
         usable,
     })
+}
+
+fn target_supports_tls13(record: &[u8], dest: &NetLocation, authenticated: bool) -> bool {
+    let level = if authenticated {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    };
+    match parse_server_hello(record) {
+        Ok(parsed) => {
+            if !parsed.is_tls13 || validate_server_key_share(record).is_err() {
+                log::log!(
+                    level,
+                    "REALITY: Dest {} has an unsupported TLS hello, forwarding transparently",
+                    dest
+                );
+                return false;
+            }
+            log::debug!("REALITY: Dest confirmed TLS 1.3");
+            true
+        }
+        Err(error) => {
+            log::log!(
+                level,
+                "REALITY: Failed to parse dest ServerHello: {}, forwarding transparently",
+                error
+            );
+            false
+        }
+    }
+}
+
+fn collect_target_records(deframer: &mut TlsDeframer, records: &mut Vec<Bytes>) -> bool {
+    loop {
+        match deframer.next_record() {
+            Ok(Some(record)) => {
+                records.push(record);
+                if records.len() > 7 {
+                    return true;
+                }
+            }
+            Ok(None) => return false,
+            Err(error) => {
+                log::debug!("REALITY: Invalid target record: {error}");
+                return true;
+            }
+        }
+    }
 }
 
 fn forward_unsupported<T>(response: std::io::Result<T>) -> std::io::Result<Option<T>> {

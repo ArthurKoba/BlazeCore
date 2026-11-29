@@ -1,8 +1,8 @@
 //! Relays traffic from the TUN stack and owns its async forwarding tasks.
 
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
-use log::{debug, info, warn};
+use log::{debug, info};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -27,8 +27,9 @@ pub(super) async fn relay_tun(
     config: StackConfig,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-    mut shutdown_rx: oneshot::Receiver<()>,
+    shutdown_rx: oneshot::Receiver<()>,
     ready: &mut Option<oneshot::Sender<std::io::Result<()>>>,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<()> {
     // Get UDP receiver (stack thread filters UDP and sends here)
     let udp_from_stack_rx = tcp_stack.take_udp_rx().expect("udp_rx already taken");
@@ -44,20 +45,22 @@ pub(super) async fn relay_tun(
     if config.tcp_enabled {
         let proxy_selector = proxy_selector.clone();
         let resolver = resolver.clone();
+        let resources = Arc::clone(resources);
 
         tasks.spawn(async move {
             info!("Starting TCP connection handler");
             let mut connections = JoinSet::new();
             loop {
                 let new_conn = tokio::select! {
-                    conn = tcp_conn_rx.recv() => match conn {
-                        Some(conn) => conn,
+                    _conn = tcp_conn_rx.recv() => match _conn {
+                        Some(_conn) => _conn,
                         None => break,
                     },
                     _ = connections.join_next(), if !connections.is_empty() => continue,
                 };
                 let proxy_selector = proxy_selector.clone();
                 let resolver = resolver.clone();
+                let resources = Arc::clone(&resources);
 
                 connections.spawn(async move {
                     let remote_addr = new_conn.remote_addr;
@@ -71,6 +74,7 @@ pub(super) async fn relay_tun(
                         proxy_selector,
                         resolver,
                         Some(new_conn.source_addr),
+                        &resources,
                     )
                     .await
                     {
@@ -80,6 +84,7 @@ pub(super) async fn relay_tun(
             }
 
             debug!("TCP connection handler ended");
+            Ok(())
         });
     }
 
@@ -98,7 +103,7 @@ pub(super) async fn relay_tun(
                 limits,
                 wake,
             )
-            .await;
+            .await
         });
     }
 
@@ -107,23 +112,49 @@ pub(super) async fn relay_tun(
         let _ = ready.send(Ok(()));
     }
 
-    // Wait for shutdown signal or stack thread exit
-    let result = tokio::select! {
-        _ = &mut shutdown_rx => {
-            info!("TUN server shutdown requested");
-            Ok(())
-        }
-        result = tcp_stack.finished() => result.and_then(|()| {
-            Err(std::io::Error::other("TUN stack stopped unexpectedly"))
-        }),
-    };
-
-    tasks.shutdown().await;
+    let result = supervise_relay(shutdown_rx, tcp_stack.finished(), tasks).await;
 
     // tcp_stack is dropped here, which stops the stack thread
 
     info!("TUN server stopped");
     result
+}
+
+async fn supervise_relay(
+    mut shutdown_rx: oneshot::Receiver<()>,
+    stack_finished: impl Future<Output = io::Result<()>>,
+    mut tasks: JoinSet<io::Result<()>>,
+) -> io::Result<()> {
+    tokio::pin!(stack_finished);
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => {
+                info!("TUN server shutdown requested");
+                break Ok(());
+            }
+            _result = &mut stack_finished => break unexpected_stack_exit(_result),
+            Some(_result) = tasks.join_next(), if !tasks.is_empty() => {
+                let error = match _result {
+                    // A closed stack input also ends its handler; use the stack's result.
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error,
+                    Err(error) => io::Error::other(error),
+                };
+                // The stack thread may have published its result during this select poll.
+                if let std::task::Poll::Ready(result) = futures::poll!(&mut stack_finished) {
+                    break unexpected_stack_exit(result);
+                }
+                break Err(error);
+            },
+        }
+    };
+    tasks.shutdown().await;
+    result
+}
+
+fn unexpected_stack_exit(result: io::Result<()>) -> io::Result<()> {
+    result.and_then(|()| Err(io::Error::other("TUN stack stopped unexpectedly")))
 }
 
 /// Handle UDP packets from the stack thread.
@@ -139,7 +170,7 @@ async fn handle_udp_packets(
     resolver: Arc<dyn Resolver>,
     limits: PacketResourceLimits,
     wake: Wake,
-) {
+) -> io::Result<()> {
     info!("Starting UDP handler (session-based)");
 
     let udp_handler = UdpHandler::new(from_stack_rx, to_stack_tx, wake);
@@ -147,9 +178,97 @@ async fn handle_udp_packets(
 
     let manager = PacketUdpManager::new(reader, writer, proxy_selector, resolver, limits);
 
-    if let Err(e) = manager.run().await {
-        warn!("UDP handler error: {}", e);
+    let result = manager.run().await;
+    info!("UDP handler stopped");
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::pending, time::Duration};
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_failure_stops_relay_and_reaps_sibling_with_stack_live() {
+        let (_shutdown, shutdown_rx) = oneshot::channel();
+        let (sibling, mut sibling_closed) = oneshot::channel::<()>();
+        let (started, sibling_started) = oneshot::channel::<()>();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _sibling = sibling;
+            started.send(()).unwrap();
+            pending().await
+        });
+        tasks.spawn(async move {
+            sibling_started.await.unwrap();
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "UDP relay failed",
+            ))
+        });
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            supervise_relay(shutdown_rx, pending(), tasks),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "UDP relay failed");
+        assert_eq!(
+            sibling_closed.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
     }
 
-    info!("UDP handler stopped");
+    #[tokio::test(start_paused = true)]
+    async fn closed_worker_input_leaves_stack_failure_as_relay_result() {
+        let (_shutdown, shutdown_rx) = oneshot::channel();
+        let (closed_worker, worker_finished) = oneshot::channel::<()>();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            closed_worker.send(()).unwrap();
+            Ok(())
+        });
+        let stack_finished = async {
+            worker_finished.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Err(io::Error::new(io::ErrorKind::InvalidData, "stack failed"))
+        };
+
+        let error = supervise_relay(shutdown_rx, stack_finished, tasks)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "stack failed");
+    }
+
+    #[tokio::test]
+    async fn stack_failure_takes_precedence_over_consequent_worker_error() {
+        use std::task::Poll;
+
+        let (_shutdown, shutdown_rx) = oneshot::channel();
+        let mut tasks = JoinSet::new();
+        let worker = tasks.spawn(std::future::ready(Err(io::ErrorKind::BrokenPipe.into())));
+        while !worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut polls = 0;
+        let stack_finished = std::future::poll_fn(|_| {
+            polls += 1;
+            match polls {
+                1 => Poll::Pending,
+                _ => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stack failed",
+                ))),
+            }
+        });
+        let error = supervise_relay(shutdown_rx, stack_finished, tasks)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "stack failed");
+    }
 }

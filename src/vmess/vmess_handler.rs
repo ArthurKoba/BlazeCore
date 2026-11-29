@@ -25,6 +25,8 @@ use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
 use crate::resolver::Resolver;
+use crate::routing::ingress::fixed::FixedUdpIngress;
+use crate::routing::ingress::session::SessionUdpIngress;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
     TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
@@ -42,8 +44,8 @@ pub(super) fn unix_time_secs(time: SystemTime) -> std::io::Result<u64> {
         .map_err(|_| std::io::Error::other("system clock is before the Unix epoch"))
 }
 
-fn random_auth_id_timestamp() -> std::io::Result<u64> {
-    let now = unix_time_secs(crate::clock::now()?)?;
+fn random_auth_id_timestamp(clock: &crate::clock::RuntimeClock) -> std::io::Result<u64> {
+    let now = unix_time_secs(clock.now()?)?;
     Ok(rand::rng().random_range(
         now.saturating_sub(AUTH_ID_TIME_WINDOW_SECS)..=now.saturating_add(AUTH_ID_TIME_WINDOW_SECS),
     ))
@@ -82,12 +84,23 @@ impl TryFrom<&str> for DataCipher {
 }
 
 pub struct VmessTcpServerHandler {
+    replay: Arc<super::Replay>,
+    resources: Arc<crate::resources::ResourceScope>,
     data_cipher: DataCipher,
     instruction_key: [u8; 16],
     aead_decrypting_key: CipherDecryptingKey,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
+    fixed_udp: FixedUdpIngress,
+    session_udp: SessionUdpIngress,
     resolver: Arc<dyn Resolver>,
+    legacy_xudp_resolver: Option<Arc<dyn Resolver>>,
+}
+
+pub(crate) struct VmessRoutes {
+    pub selector: Arc<ClientProxySelector>,
+    pub fixed_udp: FixedUdpIngress,
+    pub session_udp: SessionUdpIngress,
 }
 
 impl std::fmt::Debug for VmessTcpServerHandler {
@@ -100,13 +113,51 @@ impl std::fmt::Debug for VmessTcpServerHandler {
 }
 
 impl VmessTcpServerHandler {
+    #[cfg(test)]
     pub fn new(
         cipher_name: &str,
         user_id: &str,
         udp_enabled: bool,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> std::io::Result<Self> {
+        let clock = Arc::default();
+        let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+            resources,
+            crate::thread_util::WorkerCount::STANDALONE,
+            &clock,
+            &crate::socket_util::EgressSockets::Standalone,
+        );
+        Self::with_replay(
+            cipher_name,
+            user_id,
+            udp_enabled,
+            VmessRoutes {
+                fixed_udp: FixedUdpIngress::new(proxy_selector.clone()),
+                session_udp: SessionUdpIngress::new(proxy_selector.clone()),
+                selector: proxy_selector,
+            },
+            resolver,
+            &factory,
+            Arc::new(super::Replay::new(clock.clone())),
+        )
+    }
+
+    pub(crate) fn with_replay(
+        cipher_name: &str,
+        user_id: &str,
+        udp_enabled: bool,
+        routes: VmessRoutes,
+        resolver: Arc<dyn Resolver>,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+        replay: Arc<super::Replay>,
+    ) -> std::io::Result<Self> {
+        let VmessRoutes {
+            selector: proxy_selector,
+            fixed_udp,
+            session_udp,
+        } = routes;
         let mut user_id_bytes = parse_uuid(user_id)?;
         user_id_bytes.extend(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
         let instruction_key: [u8; 16] = compute_md5(&user_id_bytes);
@@ -116,11 +167,20 @@ impl VmessTcpServerHandler {
         let aead_decrypting_key = CipherDecryptingKey::ecb(unbound_key).unwrap();
 
         Ok(Self {
+            resources: factory.resources().clone(),
+            legacy_xudp_resolver: crate::xudp::legacy_resolver(
+                udp_enabled,
+                &proxy_selector,
+                factory,
+            ),
+            replay,
             data_cipher: DataCipher::try_from(cipher_name)?,
             aead_decrypting_key,
             instruction_key,
             udp_enabled,
             proxy_selector,
+            fixed_udp,
+            session_udp,
             resolver,
         })
     }
@@ -163,7 +223,8 @@ impl TcpServerHandler for VmessTcpServerHandler {
         }
 
         let time_secs = u64::from_be_bytes(aead_bytes[0..8].try_into().unwrap());
-        super::replay::admit(self.instruction_key, cert_hash, time_secs)?;
+        self.replay
+            .admit(self.instruction_key, cert_hash, time_secs)?;
 
         let mut encrypted_payload_length = [0u8; 18];
         stream_reader
@@ -312,7 +373,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
                     // Although this is supposed to be a hostname, some clients will pass
                     // ipv4 and ipv6 addresses as well, so parse it rather than directly
                     // using Address:Hostname enum.
-                    NetLocation::new(Address::from(address_str)?, port)
+                    NetLocation::new(crate::address::parse_address(address_str)?, port)
                 }
                 3 => {
                     // 16 byte ipv6 address
@@ -563,6 +624,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
                     let proxy_selector = self.proxy_selector.clone();
                     let resolver = self.resolver.clone();
                     let udp_enabled = self.udp_enabled;
+                    let resources = self.resources.clone();
 
                     return Ok(TcpServerSetupResult::Session(Box::pin(async move {
                         if let Err(e) = handle_h2mux_session(
@@ -571,6 +633,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
                             udp_enabled,
                             proxy_selector,
                             resolver,
+                            &resources,
                         )
                         .await
                         {
@@ -605,7 +668,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
                     connection_success_response: None,
                     connection_failure_response: None,
                     initial_remote_data: None,
-                    proxy_selector: self.proxy_selector.clone(),
+                    ingress: (self.proxy_selector.clone()).into(),
                 })
             }
             COMMAND_UDP => {
@@ -634,11 +697,11 @@ impl TcpServerHandler for VmessTcpServerHandler {
 
                 let server_stream = Box::new(vmess_stream);
 
-                Ok(TcpServerSetupResult::BidirectionalUdp {
+                Ok(TcpServerSetupResult::FixedUdp {
                     remote_location,
                     stream: server_stream,
                     need_initial_flush: false,
-                    proxy_selector: self.proxy_selector.clone(),
+                    ingress: self.fixed_udp.clone(),
                 })
             }
             COMMAND_MUX => {
@@ -668,7 +731,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
 
                 // Wrap VmessStream with XudpMessageStream for session multiplexing
                 let xudp_stream = XudpMessageStream::new(Box::new(vmess_stream))
-                    .with_legacy_resolution(!self.proxy_selector.fake_dns_enabled());
+                    .with_legacy_resolution(self.legacy_xudp_resolver.clone());
 
                 // No unparsed data to feed since VmessStream already consumed it
                 // (XUDP framing starts after VMess header)
@@ -676,7 +739,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
                 Ok(TcpServerSetupResult::SessionBasedUdp {
                     stream: Box::new(xudp_stream),
                     need_initial_flush: false,
-                    proxy_selector: self.proxy_selector.clone(),
+                    ingress: self.session_udp.clone(),
                 })
             }
             unknown_protocol_type => Err(std::io::Error::new(
@@ -714,6 +777,7 @@ impl AeadHeaderReader {
 }
 
 pub struct VmessTcpClientHandler {
+    clock: Arc<crate::clock::RuntimeClock>,
     data_cipher: DataCipher,
     instruction_key: [u8; 16],
     aead_encrypting_key: CipherEncryptingKey,
@@ -730,7 +794,22 @@ impl std::fmt::Debug for VmessTcpClientHandler {
 }
 
 impl VmessTcpClientHandler {
+    #[cfg(test)]
     pub fn new(cipher_name: &str, user_id: &str, udp_enabled: bool) -> std::io::Result<Self> {
+        Self::with_clock(
+            cipher_name,
+            user_id,
+            udp_enabled,
+            Arc::new(crate::clock::RuntimeClock::default()),
+        )
+    }
+
+    pub(crate) fn with_clock(
+        cipher_name: &str,
+        user_id: &str,
+        udp_enabled: bool,
+        clock: Arc<crate::clock::RuntimeClock>,
+    ) -> std::io::Result<Self> {
         let mut user_id_bytes = parse_uuid(user_id)?;
         user_id_bytes.extend(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
         let instruction_key: [u8; 16] = compute_md5(&user_id_bytes);
@@ -740,6 +819,7 @@ impl VmessTcpClientHandler {
         let aead_encrypting_key = CipherEncryptingKey::ecb(unbound_key).unwrap();
 
         Ok(Self {
+            clock,
             data_cipher: DataCipher::try_from(cipher_name)?,
             aead_encrypting_key,
             instruction_key,
@@ -757,7 +837,7 @@ impl TcpClientHandler for VmessTcpClientHandler {
     ) -> std::io::Result<TcpClientSetupResult> {
         // AEAD allows 120 second delta from the current time.
         // See authid.go in v2ray-core.
-        let time_secs = random_auth_id_timestamp()?;
+        let time_secs = random_auth_id_timestamp(&self.clock)?;
 
         let mut aead_bytes = [0u8; 16];
         let time_bytes = time_secs.to_be_bytes();
@@ -1038,7 +1118,7 @@ impl VmessTcpClientHandler {
         // Same as TCP setup but with command=2 and is_udp=true for VmessStream.
 
         // AEAD allows 120 second delta from the current time.
-        let time_secs = random_auth_id_timestamp()?;
+        let time_secs = random_auth_id_timestamp(&self.clock)?;
 
         let mut aead_bytes = [0u8; 16];
         let time_bytes = time_secs.to_be_bytes();
@@ -1274,6 +1354,171 @@ impl VmessTcpClientHandler {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+    use crate::async_stream::{AsyncShutdownMessageExt, test_streams::FlushGatedStream};
+    use crate::prepend_stream::PrependStream;
+    use crate::resolver::NativeResolver;
+    use crate::routing::ingress::{
+        UdpSetup,
+        fixed::{
+            DeadlineProfile, EarlyAction, FixedError, FixedInbound, FixedRequest, FixedSetup,
+            FixedUdpIngress, FixedUdpSetup,
+        },
+        session::SessionUdpIngress,
+    };
+    use crate::socket_util::EgressSockets;
+    use crate::tcp::chain_builder::ClientTransportFactory;
+    use crate::thread_util::WorkerCount;
+    use crate::vless::VlessMessageStream;
+    use parking_lot::Mutex;
+    use std::future::poll_fn;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
+
+    struct TestFixedUdpSetup {
+        destination: NetLocation,
+        source: SocketAddr,
+        resolver: Arc<dyn Resolver>,
+        outbound: Mutex<Option<DuplexStream>>,
+    }
+
+    #[async_trait]
+    impl FixedUdpSetup for TestFixedUdpSetup {
+        async fn setup(
+            &self,
+            _: &mut dyn FixedInbound,
+            resolver: &Arc<dyn Resolver>,
+            request: FixedRequest,
+        ) -> Result<FixedSetup, FixedError> {
+            assert!(Arc::ptr_eq(resolver, &self.resolver));
+            assert_eq!(request.destination, self.destination);
+            assert_eq!(request.source, Some(self.source));
+            assert_eq!(request.early_action, EarlyAction::None);
+            assert_eq!(request.deadlines, DeadlineProfile::WholeSetup);
+            let outbound = self.outbound.lock().take().expect("one fixed UDP setup");
+            Ok(FixedSetup {
+                outbound: UdpSetup {
+                    stream: Box::new(VlessMessageStream::new(outbound)),
+                    reply_identity: request.destination,
+                },
+                reply: Default::default(),
+                initial_flush_done: false,
+            })
+        }
+    }
+
+    async fn exercise_command_two(udp_enabled: bool) {
+        let uuid = crate::uuid_util::generate_uuid();
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let clock = Arc::default();
+        let factory = ClientTransportFactory::new(
+            &resources,
+            WorkerCount::STANDALONE,
+            &clock,
+            &EgressSockets::Standalone,
+        );
+        let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+        let source = "198.51.100.7:24000".parse().unwrap();
+        let destination = NetLocation::from_str("192.0.2.10:5353", None).unwrap();
+        let (outbound, mut target) = tokio::io::duplex(256);
+        let setup = Arc::new(TestFixedUdpSetup {
+            destination: destination.clone(),
+            source,
+            resolver: resolver.clone(),
+            outbound: Mutex::new(Some(outbound)),
+        });
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let handler = VmessTcpServerHandler::with_replay(
+            "aes-128-gcm",
+            &uuid,
+            udp_enabled,
+            VmessRoutes {
+                session_udp: SessionUdpIngress::new(selector.clone()),
+                selector,
+                fixed_udp: FixedUdpIngress::new(setup.clone()),
+            },
+            Arc::new(NativeResolver::new()),
+            &factory,
+            Arc::new(super::super::Replay::new(clock.clone())),
+        )
+        .unwrap();
+        let client_handler = VmessTcpClientHandler::new("aes-128-gcm", &uuid, true).unwrap();
+        let (transport, mut wire) = tokio::io::duplex(4096);
+        let mut client = client_handler
+            .setup_client_udp_bidirectional(Box::new(transport), ResolvedLocation::new(destination))
+            .await
+            .unwrap();
+        poll_fn(|cx| Pin::new(&mut *client).poll_write_message(cx, b"data"))
+            .await
+            .unwrap();
+        poll_fn(|cx| Pin::new(&mut *client).poll_flush_message(cx))
+            .await
+            .unwrap();
+
+        // Deliver the command and first datagram together in the server's initial read.
+        let mut request = Vec::with_capacity(4096);
+        wire.read_buf(&mut request).await.unwrap();
+        let mut auth_id: [u8; 16] = request[..16].try_into().unwrap();
+        handler
+            .aead_decrypting_key
+            .decrypt(&mut auth_id, DecryptionContext::None)
+            .unwrap();
+        // Keep the randomized AuthID away from the replay window's edge.
+        let timestamp =
+            i64::try_from(u64::from_be_bytes(auth_id[..8].try_into().unwrap())).unwrap();
+        let now = i64::try_from(unix_time_secs(SystemTime::now()).unwrap()).unwrap();
+        let _clock_sample = crate::clock::test_offset(&clock, (timestamp - now) * 1_000_000);
+        let inbound = PrependStream::new(
+            FlushGatedStream::new(wire).with_peer_addr(source),
+            Some(request.into_boxed_slice()),
+        );
+        let driver = crate::tcp::tcp_server::process_stream(
+            inbound,
+            Arc::new(handler),
+            resolver,
+            &resources,
+        );
+        if !udp_enabled {
+            let error = driver.await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("UDP not enabled"), "{error}");
+            assert!(setup.outbound.lock().is_some());
+            return;
+        }
+
+        let exchange = async {
+            let mut forwarded = [0; 6];
+            target.read_exact(&mut forwarded).await.unwrap();
+            assert_eq!(&forwarded, b"\x00\x04data");
+            target.write_all(b"\x00\x05reply").await.unwrap();
+
+            let mut bytes = [0; 32];
+            let mut received = ReadBuf::new(&mut bytes);
+            poll_fn(|cx| Pin::new(&mut *client).poll_read_message(cx, &mut received))
+                .await
+                .unwrap();
+            assert_eq!(received.filled(), b"reply");
+
+            client.shutdown_message().await.unwrap();
+            let mut remaining = Vec::new();
+            target.read_to_end(&mut remaining).await.unwrap();
+            assert!(remaining.is_empty(), "first datagram was replayed twice");
+        };
+        let (result, ()) = tokio::join!(driver, exchange);
+        result.unwrap();
+        assert!(setup.outbound.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn command_two_preserves_fixed_udp_wire_contract() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            exercise_command_two(true).await;
+            exercise_command_two(false).await;
+        })
+        .await
+        .expect("VMess command 2 did not complete");
+    }
 
     #[tokio::test]
     async fn corrected_clock_drives_generation_and_preserves_replay_high_water() {
@@ -1286,19 +1531,34 @@ mod header_tests {
             );
             return;
         }
-        use tokio::io::AsyncReadExt;
         let uuid = crate::uuid_util::generate_uuid();
-        let client = VmessTcpClientHandler::new("none", &uuid, true).unwrap();
-        let server = VmessTcpServerHandler::new(
+        let clock = Arc::new(crate::clock::RuntimeClock::default());
+        let replay = Arc::new(super::super::Replay::new(clock.clone()));
+        let client = VmessTcpClientHandler::with_clock("none", &uuid, true, clock.clone()).unwrap();
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+            &resources,
+            crate::thread_util::WorkerCount::STANDALONE,
+            &clock,
+            &crate::socket_util::EgressSockets::Standalone,
+        );
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let server = VmessTcpServerHandler::with_replay(
             "none",
             &uuid,
             true,
-            Arc::new(ClientProxySelector::new(vec![])),
+            VmessRoutes {
+                selector: selector.clone(),
+                fixed_udp: FixedUdpIngress::new(selector.clone()),
+                session_udp: SessionUdpIngress::new(selector),
+            },
             Arc::new(crate::resolver::NativeResolver::new()),
+            &factory,
+            replay.clone(),
         )
         .unwrap();
         let raw = unix_time_secs(SystemTime::now()).unwrap();
-        let _first = crate::clock::test_offset(600_000_000);
+        let _first = crate::clock::test_offset(&clock, 600_000_000);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             for udp in [false, true] {
                 let (transport, mut wire) = tokio::io::duplex(4096);
@@ -1340,18 +1600,25 @@ mod header_tests {
         .expect("VMess setup did not produce an AuthID");
         let identity = rand::random();
         let auth_id = rand::random();
-        super::super::replay::admit(identity, auth_id, raw + 600).unwrap();
-        assert!(super::super::replay::admit(identity, auth_id, raw + 600).is_err());
-        let _forward = crate::clock::test_offset(1_200_000_000);
-        assert!(super::super::replay::admit(identity, rand::random(), 0).is_err());
-        let _backward = crate::clock::test_offset(600_000_000);
-        let error = super::super::replay::admit(identity, rand::random(), raw + 600).unwrap_err();
+        replay.admit(identity, auth_id, raw + 600).unwrap();
+        assert!(replay.admit(identity, auth_id, raw + 600).is_err());
+        let independent = Arc::new(crate::clock::RuntimeClock::default());
+        let independent_replay = super::super::Replay::new(independent.clone());
+        independent_replay
+            .admit(identity, auth_id, independent.unix_seconds().unwrap())
+            .unwrap();
+        let _forward = crate::clock::test_offset(&clock, 1_200_000_000);
+        assert!(replay.admit(identity, rand::random(), 0).is_err());
+        let _backward = crate::clock::test_offset(&clock, 600_000_000);
+        let error = replay
+            .admit(identity, rand::random(), raw + 600)
+            .unwrap_err();
         assert!(error.to_string().contains("clock rollback"));
-        let _recovered = crate::clock::test_offset(1_200_000_000);
-        let timestamp = crate::clock::unix_seconds().unwrap();
+        let _recovered = crate::clock::test_offset(&clock, 1_200_000_000);
+        let timestamp = clock.unix_seconds().unwrap();
         let auth_id = rand::random();
-        super::super::replay::admit(identity, auth_id, timestamp).unwrap();
-        assert!(super::super::replay::admit(identity, auth_id, timestamp).is_err());
+        replay.admit(identity, auth_id, timestamp).unwrap();
+        assert!(replay.admit(identity, auth_id, timestamp).is_err());
     }
 
     #[test]
@@ -1375,6 +1642,7 @@ mod header_tests {
                 false,
                 Arc::new(ClientProxySelector::new(vec![])),
                 Arc::new(crate::resolver::NativeResolver::new()),
+                &crate::resources::test_support::new_scope(Default::default()),
             );
             let client = VmessTcpClientHandler::new(name, &uuid, false);
             for error in [
@@ -1390,8 +1658,26 @@ mod header_tests {
 
     #[tokio::test]
     async fn replay_protection_survives_handler_recreation() {
+        use crate::config::ResolvedServerProxyConfig;
+        use crate::socket_util::EgressSockets;
+        use crate::tcp::chain_builder::ClientTransportFactory;
+        use crate::tcp::tcp_server_handler_factory::{
+            ServerSecurity, create_tcp_server_handler_for_workers,
+        };
+        use crate::thread_util::WorkerCount;
+
         let uuid = crate::uuid_util::generate_uuid();
         let client = VmessTcpClientHandler::new("none", &uuid, false).unwrap();
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let security = ServerSecurity::new(Arc::default());
+        let factory = ClientTransportFactory::new(
+            &resources,
+            WorkerCount::STANDALONE,
+            security.clock(),
+            &EgressSockets::Standalone,
+        );
+        let selector = Arc::new(ClientProxySelector::new(vec![]));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let make_auth_id = |valid_checksum: bool, timestamp: u64| {
             let mut id = [0; 16];
             id[..8].copy_from_slice(&timestamp.to_be_bytes());
@@ -1419,12 +1705,17 @@ mod header_tests {
                 std::io::ErrorKind::PermissionDenied,
             ),
         ] {
-            let handler = VmessTcpServerHandler::new(
-                "none",
-                &uuid,
-                false,
-                Arc::new(ClientProxySelector::new(vec![])),
-                Arc::new(crate::resolver::NativeResolver::new()),
+            let handler = create_tcp_server_handler_for_workers(
+                ResolvedServerProxyConfig::Vmess {
+                    cipher: "none".into(),
+                    user_id: uuid.clone(),
+                    udp_enabled: false,
+                },
+                &selector,
+                &resolver,
+                None,
+                &factory,
+                &security,
             )
             .unwrap();
             let (server, mut peer) = tokio::io::duplex(64);

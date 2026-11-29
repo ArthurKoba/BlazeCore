@@ -1,12 +1,16 @@
 # Generated notices retain upstream whitespace and line endings.
 licenses/dependencies.txt -text -whitespace
 licenses/curve25519-dalek-4.1.3-BSD-3-Clause.txt -text -whitespace
+licenses/MPL-2.0.txt text eol=lf
 licenses/awgtun-BSD-3-Clause.txt text eol=lf
+licenses/gotatun-CLOUDFLARE.txt text eol=lf
 vendor/awgtun/LICENSE.md text eol=lf
 
 /.githooks/* text eol=lf
 /.gitattributes text eol=lf
 /.github/workflows/*.yml text eol=lf
+/.github/require-tests.sh text eol=lf
+/benches/*.sh text eol=lf
 /downstream/scripts/*.ps1 text eol=lf
 /downstream/quality/*.json text eol=lf
 /downstream/quality/*.toml text eol=lf

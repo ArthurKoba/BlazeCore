@@ -104,4 +104,4 @@ jobs:
           BLAZECORE_TEST_XRAY_BIN: ${{ runner.temp }}/xray
         run: |
           .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop blazecore_to_blazecore_modes_and_transports -- --test-threads=1
-          .github/require-tests.sh cargo test --locked --features integration-tests --test xhttp_interop all_modes_and_versions -- --test-threads=1
+          .github/require-tests.sh cargo test --locked --features optional-peer-tests --test xhttp_interop all_modes_and_versions -- --test-threads=1

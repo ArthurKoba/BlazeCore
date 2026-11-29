@@ -132,7 +132,10 @@ pub async fn parse_remote_location_from_reader<S: AsyncReadExt + Unpin>(
                 )
             })?;
 
-            Ok(NetLocation::new(Address::from(address_str)?, port))
+            Ok(NetLocation::new(
+                crate::address::parse_address(address_str)?,
+                port,
+            ))
         }
         3 => {
             // 16 byte ipv6 address

@@ -11,6 +11,10 @@ use crate::config::{Config, GlobalLimits, ValidatedConfigs};
 use crate::dns::DnsRegistry;
 use crate::rule_set::{MemorySource, MemorySources, ResolvedRuleSource, RuleSource};
 use crate::rules::invalid;
+use crate::tcp::chain_builder::ClientTransportFactory;
+#[cfg(test)]
+use crate::thread_util::WorkerCount;
+use crate::xhttp::browser::Dialer;
 use install::Install;
 use tokio::time::{Instant, timeout};
 
@@ -33,7 +37,33 @@ impl Default for Limits {
     }
 }
 
-pub(crate) use bootstrap::prepare as bootstrap;
+pub(crate) use bootstrap::prepare as bootstrap_for_workers;
+
+#[cfg(test)]
+async fn bootstrap(
+    configs: Vec<Config>,
+    retained_ranges: &[ipnetwork::IpNetwork],
+    previous: MemorySources,
+    lease: Option<Arc<CacheLease>>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<(Vec<Config>, MemorySources)> {
+    let clock = Arc::default();
+    let factory = ClientTransportFactory::new(
+        resources,
+        WorkerCount::STANDALONE,
+        &clock,
+        &crate::socket_util::EgressSockets::Standalone,
+    );
+    bootstrap_for_workers(
+        configs,
+        retained_ranges,
+        previous,
+        lease,
+        &factory,
+        &Dialer::Native,
+    )
+    .await
+}
 pub(crate) use install::{CacheLease, cache_file, cache_lease, create_cache_directory};
 
 struct Downloaded {
@@ -123,20 +153,45 @@ async fn save_cache<C>(
     }
 }
 
+#[cfg(test)]
 async fn validate_memory(
     configs: Vec<Config>,
     memory: MemorySources,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> io::Result<ValidatedConfigs> {
-    let validated = crate::config::compile_configs_with_memory(configs, Some(memory))
-        .await
-        .map_err(|error| {
-            invalid(format!(
-                "download rejected by whole configuration validation: {error}"
-            ))
-        })?;
+    let clock = Arc::default();
+    let factory = ClientTransportFactory::new(
+        resources,
+        WorkerCount::STANDALONE,
+        &clock,
+        &crate::socket_util::EgressSockets::Standalone,
+    );
+    validate_memory_for_workers(configs, memory, &factory, Dialer::Native).await
+}
+
+async fn validate_memory_for_workers(
+    configs: Vec<Config>,
+    memory: MemorySources,
+    factory: &ClientTransportFactory<'_>,
+    browser: Dialer,
+) -> io::Result<ValidatedConfigs> {
+    let validated = crate::config::compile_for_runtime(
+        configs,
+        Some(memory),
+        false,
+        factory.workers(),
+        browser,
+    )
+    .await
+    .map_err(|error| {
+        invalid(format!(
+            "download rejected by whole configuration validation: {error}"
+        ))
+    })?;
+    let egress = factory.egress().clone();
     tokio::task::spawn_blocking(move || {
         if validated.catalog.is_some() {
-            crate::control::validation::validate_resources(&validated)?;
+            crate::control::validation::validate_resources(&validated, &egress)?;
         }
         Ok(validated)
     })
@@ -152,6 +207,12 @@ struct Scheduled {
     download: http::DownloadState,
 }
 
+#[derive(Default)]
+struct RefreshOptions {
+    cache_lease: Option<Arc<CacheLease>>,
+    browser: Dialer,
+}
+
 async fn refresh_source(
     source: &ResolvedRuleSource,
     configs: &[Config],
@@ -159,7 +220,7 @@ async fn refresh_source(
     dns: &DnsRegistry,
     global: GlobalLimits,
     state: &mut http::DownloadState,
-    lease: Option<Arc<CacheLease>>,
+    options: RefreshOptions,
 ) -> io::Result<bool> {
     let mut budget = crate::rules::Compiler::default();
     for (path, loaded) in memory.iter() {
@@ -182,12 +243,18 @@ async fn refresh_source(
     if changed {
         let mut candidate = memory.clone();
         candidate.insert(source.path.clone(), loaded.clone());
-        validate_memory(configs.to_vec(), candidate).await?;
+        validate_memory_for_workers(
+            configs.to_vec(),
+            candidate,
+            &dns.client_transports(),
+            options.browser,
+        )
+        .await?;
         memory.insert(source.path.clone(), loaded.clone());
     }
     if crate::rule_set::cache_directory(configs)?.is_some() {
         // Identical downloads also retry persistence after a previous cache failure.
-        save_cache(source, bytes, loaded.digest, lease).await;
+        save_cache(source, bytes, loaded.digest, options.cache_lease).await;
     }
     Ok(changed)
 }
@@ -198,16 +265,35 @@ pub(crate) struct Refresh {
     configs: Vec<Config>,
     scheduled: Vec<Scheduled>,
     pub(crate) memory: MemorySources,
-    cache_lease: Option<Arc<CacheLease>>,
+    options: RefreshOptions,
 }
 
 impl Refresh {
+    #[cfg(test)]
     pub(crate) fn new(
         configs: Vec<Config>,
         sources: &[ResolvedRuleSource],
         memory: MemorySources,
         previous: Option<&Self>,
         cache_lease: Option<Arc<CacheLease>>,
+    ) -> io::Result<Self> {
+        Self::for_process(
+            configs,
+            sources,
+            memory,
+            previous,
+            cache_lease,
+            Dialer::Native,
+        )
+    }
+
+    pub(crate) fn for_process(
+        configs: Vec<Config>,
+        sources: &[ResolvedRuleSource],
+        memory: MemorySources,
+        previous: Option<&Self>,
+        cache_lease: Option<Arc<CacheLease>>,
+        browser: Dialer,
     ) -> io::Result<Self> {
         let mut scheduled = Vec::new();
         for source in sources {
@@ -239,7 +325,10 @@ impl Refresh {
             configs,
             scheduled,
             memory,
-            cache_lease,
+            options: RefreshOptions {
+                cache_lease,
+                browser,
+            },
         })
     }
 
@@ -257,7 +346,10 @@ impl Refresh {
                 dns,
                 global,
                 &mut item.download,
-                self.cache_lease.clone(),
+                RefreshOptions {
+                    cache_lease: self.options.cache_lease.clone(),
+                    browser: self.options.browser.clone(),
+                },
             )
             .await;
             let interval = item.source.interval().expect("validated interval");

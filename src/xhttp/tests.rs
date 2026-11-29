@@ -21,8 +21,8 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
         let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                result = echo.accept() => {
-                    let (mut socket, _) = result.unwrap();
+                _result = echo.accept() => {
+                    let (mut socket, _) = _result.unwrap();
                     clients.spawn(async move {
                         let (mut read, mut write) = socket.split();
                         let _ = tokio::io::copy(&mut read, &mut write).await;
@@ -72,6 +72,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
         ("h3", 128, 1),
     ] {
         for mode in ["packet-up", "stream-up", "stream-one"] {
+            let resources = crate::resources::test_support::new_scope(Default::default());
             eprintln!(
                 "testing {version} {mode}, peer limit {peer_limit}, local limit {local_limit}"
             );
@@ -112,13 +113,16 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                 .next()
                 .unwrap();
             drop((reserved_tcp, reserved_udp));
-            let handles = crate::tcp::tcp_server::start_servers(server, resolver.clone())
-                .await
-                .unwrap();
+            let handles =
+                crate::tcp::tcp_server::start_servers(server, resolver.clone(), &resources)
+                    .await
+                    .unwrap();
             let config: crate::config::ResolvedClientConfig =
                 crate::config::test_support::from_json(client_value.clone()).unwrap();
-            let socket = SocketConnectorImpl::from_config(&config, Some(&config.address)).unwrap();
-            let proxy = ProxyConnectorImpl::from_config(config, resolver.clone())
+            let socket =
+                SocketConnectorImpl::from_config(&config, Some(&config.address), &resources)
+                    .unwrap();
+            let proxy = ProxyConnectorImpl::from_config(config, resolver.clone(), &resources)
                 .unwrap()
                 .unwrap();
             let chain = ClientProxyChain::new(
@@ -140,22 +144,27 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                     .configs
                     .remove(0);
                 drop(listener);
-                let handles = crate::tcp::tcp_server::start_servers(server, resolver.clone())
-                    .await
-                    .unwrap();
+                let handles =
+                    crate::tcp::tcp_server::start_servers(server, resolver.clone(), &resources)
+                        .await
+                        .unwrap();
                 let upstream: crate::config::ResolvedClientConfig =
                     crate::config::test_support::from_json(
                         json!({"address":format!("127.0.0.1:{port}"),"protocol":{"type":"socks"}}),
                     )
                     .unwrap();
-                let socket =
-                    SocketConnectorImpl::from_config(&upstream, Some(&upstream.address)).unwrap();
-                let proxy = ProxyConnectorImpl::from_config(upstream, resolver.clone())
+                let socket = SocketConnectorImpl::from_config(
+                    &upstream,
+                    Some(&upstream.address),
+                    &resources,
+                )
+                .unwrap();
+                let proxy = ProxyConnectorImpl::from_config(upstream, resolver.clone(), &resources)
                     .unwrap()
                     .unwrap();
                 let config: crate::config::ResolvedClientConfig =
                     crate::config::test_support::from_json(client_value).unwrap();
-                let xhttp = ProxyConnectorImpl::from_config(config, resolver.clone())
+                let xhttp = ProxyConnectorImpl::from_config(config, resolver.clone(), &resources)
                     .unwrap()
                     .unwrap();
                 (

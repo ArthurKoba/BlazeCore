@@ -31,8 +31,11 @@ pub struct ApiService {
 }
 
 impl ApiService {
-    pub async fn start(runtime: Arc<ControlRuntime>) -> io::Result<Self> {
-        let binds = listener::bind(&runtime.config.listeners).await?;
+    pub async fn start(
+        runtime: Arc<ControlRuntime>,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> io::Result<Self> {
+        let binds = listener::bind(&runtime.config.listeners, egress).await?;
         let (sender, samples) = watch::channel(streams::Sample::initial());
         let state = Arc::new(ApiState {
             cancel: runtime.shutdown.child_token(),

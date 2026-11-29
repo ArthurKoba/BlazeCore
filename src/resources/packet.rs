@@ -29,34 +29,29 @@ impl Default for TunResourceLimits {
 }
 
 impl TunResourceLimits {
+    fn policy(&self) -> blazecore_domain::resources::PacketPolicy {
+        blazecore_domain::resources::PacketPolicy {
+            tcp_buffer_size: self.tcp_buffer_size,
+            tcp_memory_bytes: self.tcp_memory_bytes,
+            max_tcp_connections: self.max_tcp_connections,
+            max_udp_sessions: self.max_udp_sessions,
+            max_udp_destinations: self.max_udp_destinations,
+            max_udp_destinations_per_session: self.max_udp_destinations_per_session,
+            max_udp_queued_bytes: self.max_udp_queued_bytes,
+        }
+    }
+
     pub fn validate(&self) -> std::io::Result<()> {
-        if !(1024..=16 * 1024 * 1024).contains(&self.tcp_buffer_size)
-            || self
-                .tcp_memory_bytes
-                .is_some_and(|bytes| bytes / 4 < self.tcp_buffer_size)
-            || self.max_tcp_connections == Some(0)
-            || self.max_udp_sessions == Some(0)
-            || self.max_udp_destinations == Some(0)
-            || self.max_udp_destinations_per_session == Some(0)
-            || self.max_udp_queued_bytes.is_some_and(|bytes| bytes < 65535)
-        {
-            return Err(std::io::Error::new(
+        self.policy().validate().map_err(|_| {
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid TUN resource limits",
-            ));
-        }
-        Ok(())
+            )
+        })
     }
 
     pub fn tcp_connection_limit(&self) -> Option<usize> {
-        let memory_limit = self
-            .tcp_memory_bytes
-            .map(|bytes| bytes / 4 / self.tcp_buffer_size);
-        match (self.max_tcp_connections, memory_limit) {
-            (Some(count), Some(memory)) => Some(count.min(memory)),
-            (count, None) => count,
-            (None, memory) => memory,
-        }
+        self.policy().tcp_connection_limit()
     }
 }
 

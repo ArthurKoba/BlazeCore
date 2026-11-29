@@ -9,11 +9,13 @@ fn request(host: &str) -> Vec<u8> {
     format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes()
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn hysteria2_wire_ingress_sniffs_http() -> io::Result<()> {
     wire_ingress_sniffs_http("hysteria2").await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn tuic_wire_ingress_sniffs_http() -> io::Result<()> {
     wire_ingress_sniffs_http("tuic").await
@@ -26,6 +28,7 @@ async fn naive_tls_h2_wire_ingress_sniffs_http() -> io::Result<()> {
 
 async fn wire_ingress_sniffs_http(protocol: &str) -> io::Result<()> {
     use blazecore_test_support::certs::generate_test_cert_files;
+    #[cfg(feature = "optional-peer-tests")]
     use blazecore_test_support::process::start_singbox_server;
 
     timeout(Duration::from_secs(30), async {
@@ -61,8 +64,8 @@ async fn wire_ingress_sniffs_http(protocol: &str) -> io::Result<()> {
             };
         }
         let (_server, _server_config) = start_blazecore_server(&json!([server]).to_string())?;
-        let (_client, _client_config) = if protocol == "naiveproxy" {
-            start_blazecore_server(&json!([
+        let (_client, _client_config) = match protocol {
+            "naiveproxy" => start_blazecore_server(&json!([
                 {"client_group": "upstream", "client_chains": [{
                     "address": format!("127.0.0.1:{server_port}"),
                     "protocol": {"type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
@@ -70,21 +73,24 @@ async fn wire_ingress_sniffs_http(protocol: &str) -> io::Result<()> {
                 }]},
                 {"address": format!("0.0.0.0:{client_port}"), "protocol": {"type": "http"},
                  "rules": [{"mask": "0.0.0.0/0", "client_chain": "upstream"}]},
-            ]).to_string())?
-        } else {
-            let mut outbound = json!({
-                "type": protocol, "tag": "upstream", "server": "127.0.0.1", "server_port": server_port,
-                "password": "pass", "tls": {"enabled": true, "insecure": true, "server_name": "test.local", "alpn": ["h3"]},
-            });
-            if protocol == "tuic" {
-                outbound["uuid"] = UUID.into();
-                outbound["congestion_control"] = "cubic".into();
+            ]).to_string())?,
+            #[cfg(feature = "optional-peer-tests")]
+            "hysteria2" | "tuic" => {
+                let mut outbound = json!({
+                    "type": protocol, "tag": "upstream", "server": "127.0.0.1", "server_port": server_port,
+                    "password": "pass", "tls": {"enabled": true, "insecure": true, "server_name": "test.local", "alpn": ["h3"]},
+                });
+                if protocol == "tuic" {
+                    outbound["uuid"] = UUID.into();
+                    outbound["congestion_control"] = "cubic".into();
+                }
+                start_singbox_server(&json!({
+                    "log": {"level": "warn"},
+                    "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": client_port}],
+                    "outbounds": [outbound], "route": {"final": "upstream"},
+                }).to_string())?
             }
-            start_singbox_server(&json!({
-                "log": {"level": "warn"},
-                "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": client_port}],
-                "outbounds": [outbound], "route": {"final": "upstream"},
-            }).to_string())?
+            _ => unreachable!("unknown HTTP sniffing test protocol: {protocol}"),
         };
         ports.wait_for_all_ports().await?;
         let payload = b"POST /wire HTTP/1.1\r\nHost: sniff.invalid\r\nContent-Length: 4\r\n\r\nbody";

@@ -14,9 +14,26 @@ fn raw_seconds() -> u64 {
 }
 
 #[track_caller]
-fn assert_system_clock() {
-    let corrected = crate::clock::unix_seconds().unwrap();
+fn assert_system_clock(clock: &RuntimeClock) {
+    let corrected = clock.unix_seconds().unwrap();
     assert!(corrected.abs_diff(raw_seconds()) <= 1);
+}
+
+async fn start_with_clock(
+    config: &str,
+    shutdown: oneshot::Receiver<()>,
+    clock: Arc<RuntimeClock>,
+) -> std::io::Result<()> {
+    run_with_security(
+        config,
+        shutdown,
+        TunnelSource::ConfiguredFd,
+        super::super::selection::SessionSelection::new(),
+        ServerSecurity::new(clock),
+        crate::resources::test_support::new_scope(Default::default()),
+        EgressSockets::Standalone,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -30,6 +47,7 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
         );
         return;
     }
+    let clock = Arc::new(RuntimeClock::default());
     let (_peer, tun) = UnixDatagram::pair().unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let config = format!(
@@ -39,7 +57,8 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
     );
     let (shutdown, receiver) = oneshot::channel();
     let source = config.clone();
-    let task = tokio::spawn(async move { start_from_config(&source, receiver).await });
+    let active_clock = clock.clone();
+    let task = tokio::spawn(async move { start_with_clock(&source, receiver, active_clock).await });
     let mut request = [0; 48];
     timeout(Duration::from_secs(3), socket.recv_from(&mut request))
         .await
@@ -51,7 +70,7 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_system_clock();
+    assert_system_clock(&clock);
 
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
@@ -78,20 +97,22 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
         directory.path().join("missing/listener.sock").display()
     );
     let (_shutdown, receiver) = oneshot::channel();
-    assert!(start_from_config(&invalid, receiver).await.is_err());
+    assert!(
+        start_with_clock(&invalid, receiver, clock.clone())
+            .await
+            .is_err()
+    );
     assert_eq!(requests.load(Ordering::Relaxed), 1);
-    assert_system_clock();
+    assert_system_clock(&clock);
 
     for abort in [false, true] {
         let (shutdown, receiver) = oneshot::channel();
         let source = config.clone();
-        let task = tokio::spawn(async move { start_from_config(&source, receiver).await });
+        let active_clock = clock.clone();
+        let task =
+            tokio::spawn(async move { start_with_clock(&source, receiver, active_clock).await });
         timeout(Duration::from_secs(3), async {
-            while crate::clock::unix_seconds()
-                .unwrap()
-                .abs_diff(raw_seconds() + 600)
-                > 2
-            {
+            while clock.unix_seconds().unwrap().abs_diff(raw_seconds() + 600) > 2 {
                 sleep(Duration::from_millis(10)).await;
             }
         })
@@ -108,13 +129,15 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
                 .unwrap()
                 .unwrap();
         }
-        assert_system_clock();
+        assert_system_clock(&clock);
     }
     let disabled = format!("- device_fd: {}\n", tun.as_raw_fd());
     let (shutdown, receiver) = oneshot::channel();
-    let task = tokio::spawn(async move { start_from_config(&disabled, receiver).await });
+    let disabled_clock = clock.clone();
+    let task =
+        tokio::spawn(async move { start_with_clock(&disabled, receiver, disabled_clock).await });
     sleep(Duration::from_millis(50)).await;
-    assert_system_clock();
+    assert_system_clock(&clock);
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
     responder.abort();

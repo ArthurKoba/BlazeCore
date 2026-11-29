@@ -1,62 +1,94 @@
+#[cfg(feature = "wireguard")]
+mod gotatun_io;
+
 use std::io;
 
+#[cfg(feature = "wireguard")]
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(feature = "wireguard")]
 use gotatun::{
     device::{Device, DeviceBuilder, Peer},
-    x25519::StaticSecret,
+    x25519::{PublicKey, StaticSecret},
 };
+#[cfg(feature = "amneziawg")]
 use tokio::task::JoinSet;
 
+#[cfg(feature = "amneziawg")]
+use super::amnezia;
 use crate::config::wireguard::WireguardDeviceConfig;
+#[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
+use crate::config::wireguard::backend_unavailable;
 
 use super::{
-    amnezia,
+    PeerSettings,
     io::{Factory, IpSink, IpSource},
 };
 
+#[cfg(feature = "wireguard")]
+fn gotatun_peer(settings: PeerSettings) -> Peer {
+    let mut peer = Peer::new(PublicKey::from(settings.public_key.0));
+    peer.allowed_ips = settings.allowed_ips;
+    peer.endpoint = settings.endpoint;
+    peer.preshared_key = settings.preshared_key.map(|key| key.0);
+    peer.keepalive = settings.keepalive;
+    peer
+}
+
 pub(super) enum Backend {
+    #[cfg(feature = "wireguard")]
     Wireguard(Device<(Factory, IpSink, IpSource)>),
+    #[cfg(feature = "amneziawg")]
     Amnezia(JoinSet<()>),
 }
 
 impl Backend {
     pub async fn start(
         config: &WireguardDeviceConfig,
-        peers: Vec<Peer>,
+        peers: Vec<PeerSettings>,
         udp: Factory,
         sink: IpSink,
         source: IpSource,
     ) -> io::Result<Self> {
-        if let Some(profile) = &config.amnezia {
-            let device = amnezia::Device::new(
-                profile.provider_config(config.mtu)?,
-                config.private_key.0,
-                peers,
-            )?;
-            let (sender, receiver) = udp.into_pair();
-            let mut tasks = JoinSet::new();
-            let name = config.id.clone();
-            tasks.spawn(async move {
-                if let Err(error) = device.run(&name, sender, receiver, sink, source).await {
-                    log::error!("AmneziaWG endpoint {name} failed: {error}");
-                }
-            });
-            return Ok(Self::Amnezia(tasks));
+        match &config.amnezia {
+            #[cfg(feature = "amneziawg")]
+            Some(profile) => {
+                let device = amnezia::Device::new(
+                    profile.provider_config(config.mtu)?,
+                    config.private_key.0,
+                    peers,
+                )?;
+                let (sender, receiver) = udp.into_pair();
+                let mut tasks = JoinSet::new();
+                let name = config.id.clone();
+                tasks.spawn(async move {
+                    if let Err(error) = device.run(&name, sender, receiver, sink, source).await {
+                        log::error!("AmneziaWG endpoint {name} failed: {error}");
+                    }
+                });
+                Ok(Self::Amnezia(tasks))
+            }
+            #[cfg(feature = "wireguard")]
+            None => DeviceBuilder::new()
+                .with_udp(udp)
+                .with_private_key(StaticSecret::from(config.private_key.0))
+                .with_peers(peers.into_iter().map(gotatun_peer))
+                .with_ip_pair(sink, source)
+                .build()
+                .await
+                .map(Self::Wireguard)
+                .map_err(|error| {
+                    io::Error::other(format!("WireGuard device startup failed: {error}"))
+                }),
+            #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
+            _ => Err(backend_unavailable(config.amnezia.is_some())),
         }
-        DeviceBuilder::new()
-            .with_udp(udp)
-            .with_private_key(StaticSecret::from(config.private_key.0))
-            .with_peers(peers)
-            .with_ip_pair(sink, source)
-            .build()
-            .await
-            .map(Self::Wireguard)
-            .map_err(|error| io::Error::other(format!("WireGuard device startup failed: {error}")))
     }
 
     pub async fn wait(&mut self) {
         match self {
+            #[cfg(feature = "wireguard")]
             Self::Wireguard(device) => device.wait().await,
+            #[cfg(feature = "amneziawg")]
             Self::Amnezia(tasks) => {
                 let _ = tasks.join_next().await;
             }
@@ -64,22 +96,31 @@ impl Backend {
     }
 
     pub async fn report(&self, name: &str) {
-        if let Self::Wireguard(device) = self {
-            for peer in device.peers().await {
-                log::info!(
-                    "WireGuard endpoint {name} peer={} handshake_age={:?} rx_bytes={} tx_bytes={}",
-                    STANDARD.encode(peer.peer.public_key.as_bytes()),
-                    peer.stats.last_handshake,
-                    peer.stats.rx_bytes,
-                    peer.stats.tx_bytes,
-                );
+        #[cfg(feature = "wireguard")]
+        match self {
+            Self::Wireguard(device) => {
+                for peer in device.peers().await {
+                    log::info!(
+                        "WireGuard endpoint {name} peer={} handshake_age={:?} rx_bytes={} tx_bytes={}",
+                        STANDARD.encode(peer.peer.public_key.as_bytes()),
+                        peer.stats.last_handshake,
+                        peer.stats.rx_bytes,
+                        peer.stats.tx_bytes,
+                    );
+                }
             }
+            #[cfg(feature = "amneziawg")]
+            Self::Amnezia(_) => {}
         }
+        #[cfg(not(feature = "wireguard"))]
+        let _ = name;
     }
 
     pub async fn stop(self) {
         match self {
+            #[cfg(feature = "wireguard")]
             Self::Wireguard(device) => device.stop().await,
+            #[cfg(feature = "amneziawg")]
             Self::Amnezia(mut tasks) => tasks.shutdown().await,
         }
     }

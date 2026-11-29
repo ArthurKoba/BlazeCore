@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use blazecore_domain::{Health, Policy, SelectionState};
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::time::Duration;
 
@@ -35,27 +36,11 @@ pub fn remote_failure(error: &io::Error) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Sample {
-    at: Instant,
-    delay: Option<u16>,
-}
-
-#[derive(Debug, Default)]
-struct State {
-    revision: u64,
-    samples: HashMap<String, Sample>,
-    incumbent: [Option<String>; 2],
-    last_touch: Option<Instant>,
-    last_check: Option<Instant>,
-    recheck: bool,
-}
-
 #[derive(Debug)]
 pub struct AutomaticGroup {
     pub config: UrlTestConfig,
     pub members: Vec<String>,
-    state: Mutex<State>,
+    state: Mutex<SelectionState>,
 }
 
 #[derive(Debug, Default)]
@@ -93,13 +78,9 @@ impl AutomaticGroups {
     pub fn record(&self, member: &str, url: &str, delay: Option<u16>) {
         for group in self.0.values() {
             if group.config.url == url && group.members.iter().any(|name| name == member) {
-                group.state.lock().samples.insert(
-                    member.into(),
-                    Sample {
-                        at: Instant::now(),
-                        delay,
-                    },
-                );
+                let mut state = group.state.lock();
+                let revision = state.revision();
+                state.record_if_current(member, revision, delay, Instant::now().into_std());
             }
         }
     }
@@ -110,17 +91,13 @@ impl AutomaticGroups {
             .filter(|group| {
                 group.config.url == url && group.members.iter().any(|name| name == member)
             })
-            .map(|group| (group, group.state.lock().revision))
+            .map(|group| (group, group.state.lock().revision()))
             .collect()
     }
 
     pub(crate) fn choices_changed(&self) {
         for group in self.0.values() {
-            let mut state = group.state.lock();
-            state.revision = state.revision.wrapping_add(1);
-            state.samples.clear();
-            state.incumbent = [None, None];
-            state.last_check = None;
+            group.state.lock().choices_changed();
         }
     }
 
@@ -128,127 +105,73 @@ impl AutomaticGroups {
         if !is_background()
             && let Some(group) = self.0.get(name)
         {
-            let mut state = group.state.lock();
-            state.last_touch = Some(Instant::now());
-            state.recheck |= failed;
+            group.state.lock().touch(failed, Instant::now().into_std());
         }
     }
 }
 
 impl AutomaticGroup {
+    fn policy(&self) -> Policy {
+        Policy {
+            interval: Duration::from_secs(self.config.interval),
+            timeout: Duration::from_millis(self.config.timeout),
+            tolerance: self.config.tolerance,
+            lazy: self.config.lazy,
+        }
+    }
+
     pub(crate) fn revision(&self) -> u64 {
-        self.state.lock().revision
+        self.state.lock().revision()
     }
 
     pub(crate) fn record_if_current(&self, member: &str, revision: u64, delay: Option<u16>) {
-        let mut state = self.state.lock();
-        if state.revision == revision {
-            state.samples.insert(
-                member.into(),
-                Sample {
-                    at: Instant::now(),
-                    delay,
-                },
-            );
-        }
-    }
-    fn fresh(&self, sample: &Sample, now: Instant) -> bool {
-        now.duration_since(sample.at)
-            <= Duration::from_secs(self.config.interval * 2)
-                + Duration::from_millis(self.config.timeout)
+        self.state
+            .lock()
+            .record_if_current(member, revision, delay, Instant::now().into_std());
     }
 
     pub fn choose(&self, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
-        let now = Instant::now();
-        let mut state = self.state.lock();
-        let selected = self.select_member(&state, eligible, udp, now);
-        state.incumbent[usize::from(udp)] = selected.clone();
-        selected
+        self.state.lock().choose(
+            self.policy(),
+            &self.members,
+            eligible,
+            udp,
+            Instant::now().into_std(),
+        )
     }
 
     pub(crate) fn peek(&self, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
-        let now = Instant::now();
-        self.select_member(&self.state.lock(), eligible, udp, now)
-    }
-
-    fn select_member(
-        &self,
-        state: &State,
-        eligible: &HashSet<&str>,
-        udp: bool,
-        now: Instant,
-    ) -> Option<String> {
-        let delay = |name: &str| {
-            state
-                .samples
-                .get(name)
-                .filter(|sample| self.fresh(sample, now))
-                .and_then(|sample| sample.delay)
-        };
-        let best = self
-            .members
-            .iter()
-            .filter(|name| eligible.contains(name.as_str()))
-            .filter_map(|name| delay(name).map(|delay| (name, delay)))
-            .min_by_key(|(_, delay)| *delay);
-        let incumbent = state.incumbent[usize::from(udp)]
-            .as_ref()
-            .filter(|name| eligible.contains(name.as_str()));
-        match (best, incumbent) {
-            (Some((best, best_delay)), Some(current)) => {
-                if delay(current).is_some_and(|delay| {
-                    u32::from(delay) <= u32::from(best_delay) + u32::from(self.config.tolerance)
-                }) {
-                    Some(current.clone())
-                } else {
-                    Some(best.clone())
-                }
-            }
-            (Some((best, _)), None) => Some(best.clone()),
-            (None, Some(current)) => Some(current.clone()),
-            (None, None) => self
-                .members
-                .iter()
-                .find(|name| eligible.contains(name.as_str()))
-                .cloned(),
-        }
+        self.state.lock().peek(
+            self.policy(),
+            &self.members,
+            eligible,
+            udp,
+            Instant::now().into_std(),
+        )
     }
 
     pub fn health(&self, member: &str) -> &'static str {
-        let state = self.state.lock();
-        match state.samples.get(member) {
-            None => "unprobed",
-            Some(sample) if !self.fresh(sample, Instant::now()) => "stale",
-            Some(Sample { delay: Some(_), .. }) => "healthy",
-            Some(_) => "dead",
+        match self
+            .state
+            .lock()
+            .health(self.policy(), member, Instant::now().into_std())
+        {
+            Health::Unprobed => "unprobed",
+            Health::Stale => "stale",
+            Health::Healthy => "healthy",
+            Health::Dead => "dead",
         }
     }
 
     pub fn due_members(&self, now: Instant) -> Option<std::ops::Range<usize>> {
-        let mut state = self.state.lock();
-        let interval = Duration::from_secs(self.config.interval);
-        if let Some(last_check) = state.last_check {
-            let elapsed = now.duration_since(last_check);
-            let recheck_due = state.recheck && elapsed >= Duration::from_secs(1);
-            if !recheck_due {
-                if elapsed < interval {
-                    return None;
-                }
-                let idle = state
-                    .last_touch
-                    .is_none_or(|touch| now.duration_since(touch) >= interval);
-                if self.config.lazy && idle {
-                    return None;
-                }
-            }
-        }
-        state.last_check = Some(now);
-        state.recheck = false;
-        Some(0..self.members.len())
+        self.state
+            .lock()
+            .check_due(self.policy(), now.into_std())
+            .then_some(0..self.members.len())
     }
 
     pub fn cancel_check(&self) {
-        self.state.lock().last_check = None;
+        self.state.lock().cancel_check();
     }
 }
 
@@ -279,6 +202,15 @@ mod tests {
         groups
     }
 
+    fn start_checks_with_healthy_member(groups: &AutomaticGroups, eligible: &HashSet<&str>) {
+        for group in groups.0.values() {
+            groups.record("b", &group.config.url, Some(5));
+            assert_eq!(group.choose(eligible, false).as_deref(), Some("b"));
+            assert_eq!(group.choose(eligible, true).as_deref(), Some("b"));
+            assert!(group.due_members(Instant::now()).is_some());
+        }
+    }
+
     #[test]
     fn every_selector_change_invalidates_all_groups_but_noops_preserve_samples() {
         use crate::control::selection::{SelectionOwner, SelectorDefinition};
@@ -299,12 +231,7 @@ mod tests {
         let groups = &view.automatic;
         let group = &groups.0["one"];
         let eligible = HashSet::from(["a", "b"]);
-        for group in groups.0.values() {
-            groups.record("b", &group.config.url, Some(5));
-            assert_eq!(group.choose(&eligible, false).as_deref(), Some("b"));
-            assert_eq!(group.choose(&eligible, true).as_deref(), Some("b"));
-            assert!(group.due_members(Instant::now()).is_some());
-        }
+        start_checks_with_healthy_member(groups, &eligible);
         let (_, revision) = groups.tickets("b", &group.config.url)[0];
         owner.select("unrelated", "a").unwrap();
         assert_eq!(group.revision(), revision);
@@ -375,13 +302,8 @@ mod tests {
         groups.record("b", &group.config.url, Some(140));
         for udp in [false, true] {
             assert_eq!(group.peek(&only_b, udp).as_deref(), Some("b"));
-            assert_eq!(group.state.lock().incumbent[usize::from(udp)], None);
             assert_eq!(group.choose(&both, udp).as_deref(), Some("a"));
             assert_eq!(group.peek(&only_b, udp).as_deref(), Some("b"));
-            assert_eq!(
-                group.state.lock().incumbent[usize::from(udp)].as_deref(),
-                Some("a")
-            );
             assert_eq!(group.choose(&both, udp).as_deref(), Some("a"));
             assert_eq!(group.choose(&only_b, udp).as_deref(), Some("b"));
             assert!(group.peek(&HashSet::new(), udp).is_none());

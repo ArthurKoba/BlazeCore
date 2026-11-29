@@ -44,13 +44,41 @@ impl QuicRetirements {
 pub(crate) struct QuicListener(pub crate::quic_endpoint::QuicEndpoint);
 
 impl QuicListener {
+    #[cfg(test)]
     pub fn bind_all(
         address: std::net::SocketAddr,
         config: quinn::ServerConfig,
         count: usize,
         memory_bytes: usize,
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> std::io::Result<Vec<Self>> {
-        Self::bind_all_with_endpoint_config(address, config, count, memory_bytes, |_| {})
+        Self::bind_all_with_egress(
+            address,
+            config,
+            count,
+            memory_bytes,
+            resources,
+            &crate::socket_util::EgressSockets::Standalone,
+        )
+    }
+
+    pub(crate) fn bind_all_with_egress(
+        address: std::net::SocketAddr,
+        config: quinn::ServerConfig,
+        count: usize,
+        memory_bytes: usize,
+        resources: &Arc<crate::resources::ResourceScope>,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> std::io::Result<Vec<Self>> {
+        Self::bind_all_with_endpoint_config(
+            address,
+            config,
+            count,
+            memory_bytes,
+            |_| {},
+            resources,
+            egress,
+        )
     }
 
     pub fn bind_all_with_endpoint_config(
@@ -59,6 +87,8 @@ impl QuicListener {
         count: usize,
         memory_bytes: usize,
         configure_endpoint: impl Fn(&mut quinn::EndpointConfig),
+        resources: &Arc<crate::resources::ResourceScope>,
+        egress: &crate::socket_util::EgressSockets,
     ) -> std::io::Result<Vec<Self>> {
         let reuse_port = cfg!(all(
             unix,
@@ -67,12 +97,12 @@ impl QuicListener {
         let count = if reuse_port { count } else { count.min(1) };
         (0..count)
             .map(|_| {
-                let socket = crate::socket_util::new_socket2_udp_socket_with_buffer_size(
+                let socket = egress.udp_listener(
                     address.is_ipv6(),
                     None,
                     Some(address),
                     reuse_port,
-                    Some(crate::resources::limits().quic_socket_buffer),
+                    Some(resources.limits().quic_socket_buffer),
                 )?;
                 let mut endpoint_config = quinn::EndpointConfig::default();
                 configure_endpoint(&mut endpoint_config);
@@ -81,6 +111,7 @@ impl QuicListener {
                     config.clone(),
                     socket.into(),
                     memory_bytes,
+                    resources.clone(),
                 )?;
                 let _ = QUIC_RETIREMENTS.try_with(|retirements| {
                     retirements.0.lock().push(released);
@@ -117,10 +148,8 @@ impl ListenerTasks {
         Self::with_grace(Duration::ZERO)
     }
 
-    pub fn new() -> Self {
-        Self::with_grace(Duration::from_secs(
-            crate::resources::limits().reload_grace_secs,
-        ))
+    pub fn new(resources: &Arc<crate::resources::ResourceScope>) -> Self {
+        Self::with_grace(Duration::from_secs(resources.limits().reload_grace_secs))
     }
 
     fn with_grace(grace: Duration) -> Self {
@@ -196,6 +225,7 @@ mod tests {
 
     #[tokio::test]
     async fn retirement_does_not_wait_for_a_slow_peer_close_timer() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
@@ -210,7 +240,7 @@ mod tests {
         let retirements = QuicRetirements::default();
         let listener = retirements
             .track(async {
-                QuicListener::bind_all("127.0.0.1:0".parse().unwrap(), config, 1, 1)
+                QuicListener::bind_all("127.0.0.1:0".parse().unwrap(), config, 1, 1, &resources)
                     .unwrap()
                     .pop()
                     .unwrap()
@@ -280,6 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn quic_reload_disconnects_connections_and_accepts_new_peers() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         // Concurrent harness forks can retain even CLOEXEC sockets until exec completes.
         if std::env::var_os("BLAZECORE_QUIC_RETIREMENT_TEST_CHILD").is_none() {
             blazecore_test_support::isolated::run_isolated(
@@ -297,7 +328,12 @@ mod tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
         )
         .unwrap();
-        let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
+        let memory_bytes = crate::resources::configure_quic_with_limits(
+            &mut server_config,
+            100,
+            0,
+            resources.limits(),
+        );
         let client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
         #[cfg(windows)]
         assert_eq!(
@@ -306,6 +342,7 @@ mod tests {
                 server_config.clone(),
                 4,
                 memory_bytes,
+                &resources,
             )
             .unwrap()
             .len(),
@@ -318,11 +355,12 @@ mod tests {
                 server_config.clone(),
                 1,
                 memory_bytes,
+                &resources,
             )
             .is_err()
         );
         let create_listener = |address| {
-            QuicListener::bind_all(address, server_config.clone(), 1, memory_bytes)
+            QuicListener::bind_all(address, server_config.clone(), 1, memory_bytes, &resources)
                 .unwrap()
                 .pop()
                 .unwrap()

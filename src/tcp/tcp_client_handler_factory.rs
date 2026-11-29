@@ -9,7 +9,7 @@ use crate::anytls::{AnyTlsClientHandler, PaddingFactory};
 use crate::client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule};
 use crate::config::{
     ResolvedClientProxyConfig, ResolvedRuleActionConfig, ResolvedRuleConfig,
-    ResolvedTlsClientConfig, ResolvedWebsocketClientConfig, ShadowsocksConfig,
+    ResolvedWebsocketClientConfig, ShadowsocksConfig,
 };
 use crate::h2mux::H2MuxClientHandler;
 use crate::http_handler::HttpTcpClientHandler;
@@ -17,13 +17,18 @@ use crate::naiveproxy::NaiveProxyTcpClientHandler;
 use crate::port_forward_handler::PortForwardClientHandler;
 use crate::reality::RealityClientHandler;
 use crate::resolver::Resolver;
-use crate::rustls_config_util::try_create_client_config;
+pub(crate) use crate::rustls_config_util::tls_verification_name;
+use crate::rustls_config_util::{
+    ClientTls, ClientTlsSettings, PreparedClientTls, try_create_client_config_at,
+};
 use crate::shadow_tls::ShadowTlsClientHandler;
 use crate::shadowsocks::ShadowsocksTcpHandler;
 use crate::snell::snell_handler::SnellClientHandler;
 use crate::socks_handler::SocksTcpClientHandler;
-use crate::tcp::chain_builder::try_build_client_chain_group;
+use crate::tcp::chain_builder::ClientTransportFactory;
 use crate::tcp::tcp_handler::TcpClientHandler;
+#[cfg(test)]
+use crate::thread_util::WorkerCount;
 use crate::tls_client_handler::TlsClientHandler;
 use crate::trojan_handler::TrojanTcpHandler;
 use crate::uuid_util::parse_uuid;
@@ -41,10 +46,25 @@ fn create_auth_credentials(
     }
 }
 
+#[cfg(test)]
 pub fn create_tcp_client_handler(
     client_proxy_config: ResolvedClientProxyConfig,
     hop_location: &NetLocation,
     resolver: Arc<dyn Resolver>,
+) -> std::io::Result<Box<dyn TcpClientHandler>> {
+    create_tcp_client_handler_at(
+        client_proxy_config,
+        hop_location,
+        resolver,
+        ClientTls::new(&Arc::new(crate::clock::RuntimeClock::default()), None),
+    )
+}
+
+pub(crate) fn create_tcp_client_handler_at(
+    client_proxy_config: ResolvedClientProxyConfig,
+    hop_location: &NetLocation,
+    resolver: Arc<dyn Resolver>,
+    client_tls: ClientTls<'_>,
 ) -> std::io::Result<Box<dyn TcpClientHandler>> {
     let default_sni_hostname = hop_location.address().hostname().map(str::to_owned);
     create_with_hop_context(
@@ -52,15 +72,8 @@ pub fn create_tcp_client_handler(
         hop_location,
         default_sni_hostname,
         resolver,
+        client_tls,
     )
-}
-
-pub(crate) fn tls_verification_name(
-    sni: Option<String>,
-    hop: &NetLocation,
-) -> std::io::Result<rustls::pki_types::ServerName<'static>> {
-    let identity = sni.unwrap_or_else(|| hop.address().to_string());
-    rustls::pki_types::ServerName::try_from(identity).map_err(std::io::Error::other)
 }
 
 pub(crate) fn create_with_hop_context(
@@ -68,7 +81,9 @@ pub(crate) fn create_with_hop_context(
     hop_location: &NetLocation,
     default_sni_hostname: Option<String>,
     resolver: Arc<dyn Resolver>,
+    client_tls: ClientTls<'_>,
 ) -> std::io::Result<Box<dyn TcpClientHandler>> {
+    let clock = client_tls.clock();
     Ok(match client_proxy_config {
         ResolvedClientProxyConfig::Hysteria2(_) | ResolvedClientProxyConfig::Tuic(_) => {
             return Err(std::io::Error::new(
@@ -85,6 +100,7 @@ pub(crate) fn create_with_hop_context(
                     hop_location,
                     default_sni_hostname,
                     resolver,
+                    client_tls,
                 )?,
             })
         }
@@ -142,6 +158,7 @@ pub(crate) fn create_with_hop_context(
                 &key_bytes,
                 identity_keys,
                 udp_enabled,
+                clock.clone(),
             )),
         },
         ResolvedClientProxyConfig::Snell {
@@ -208,24 +225,16 @@ pub(crate) fn create_with_hop_context(
                 handler
             }
         }
-        ResolvedClientProxyConfig::Tls(tls_client_config) => {
-            let ResolvedTlsClientConfig {
-                fingerprint,
-                key_exchange_groups,
-                verify,
-                server_fingerprints,
-                sni_hostname,
-                alpn_protocols,
-                tls_buffer_size,
-                protocol,
-                key,
-                cert,
-                vision,
-            } = tls_client_config;
-            key_exchange_groups.validate_vision(vision)?;
-            crate::config::validate_resolved_client_vision_protocol(vision, &protocol, "TLS")?;
+        ResolvedClientProxyConfig::Tls(mut tls) => {
+            tls.key_exchange_groups.validate_vision(tls.vision)?;
+            crate::config::validate_resolved_client_vision_protocol(
+                tls.vision,
+                &tls.protocol,
+                "TLS",
+            )?;
 
-            let sni_hostname = if sni_hostname.is_unspecified() {
+            let configured_sni = std::mem::take(&mut tls.sni_hostname);
+            let sni = if configured_sni.is_unspecified() {
                 if let Some(ref hostname) = default_sni_hostname {
                     debug!(
                         "Using default sni hostname for TLS client connection: {}",
@@ -234,32 +243,16 @@ pub(crate) fn create_with_hop_context(
                 }
                 default_sni_hostname
             } else {
-                sni_hostname.into_option()
+                configured_sni.into_option()
             };
-
-            let key_and_cert_bytes = key.zip(cert).map(|(key, cert)| {
-                // Certificates are already embedded as PEM data during config validation
-                let cert_bytes = cert.as_bytes().to_vec();
-                let key_bytes = key.as_bytes().to_vec();
-
-                (key_bytes, cert_bytes)
-            });
-
-            let mut client_config = try_create_client_config(
-                verify,
-                server_fingerprints.into_vec(),
-                alpn_protocols.into_vec(),
-                sni_hostname.is_some(),
-                key_and_cert_bytes,
-                false, // tls13_only
-                &key_exchange_groups,
-            )?;
-            if let Some(fingerprint) = fingerprint {
-                fingerprint.apply(&mut client_config);
-            }
-            let client_config = Arc::new(client_config);
-
-            let server_name = tls_verification_name(sni_hostname, hop_location)?;
+            let alpn = std::mem::take(&mut tls.alpn_protocols).into_vec();
+            let PreparedClientTls {
+                config: client_config,
+                name: server_name,
+                buffer_size: tls_buffer_size,
+            } = client_tls.prepare(&tls, hop_location, sni, alpn)?;
+            let protocol = tls.protocol;
+            let vision = tls.vision;
 
             if vision {
                 let ResolvedClientProxyConfig::Vless {
@@ -282,8 +275,13 @@ pub(crate) fn create_with_hop_context(
                     *udp_enabled,
                 ))
             } else {
-                let handler =
-                    create_with_hop_context(*protocol, hop_location, None, resolver.clone())?;
+                let handler = create_with_hop_context(
+                    *protocol,
+                    hop_location,
+                    None,
+                    resolver.clone(),
+                    client_tls,
+                )?;
 
                 Box::new(TlsClientHandler::new(
                     client_config,
@@ -335,27 +333,34 @@ pub(crate) fn create_with_hop_context(
                     .expect("Invalid user_id UUID")
                     .into_boxed_slice();
                 Box::new(
-                    RealityClientHandler::new_vision_vless(
+                    RealityClientHandler::vision_with_clock(
                         public_key_bytes,
                         short_id_bytes,
                         server_name,
                         cipher_suites,
                         user_id_bytes,
                         *udp_enabled,
+                        clock.clone(),
                     )
                     .with_mldsa65_verify(mldsa65_verify)
                     .with_fingerprint(fingerprint),
                 )
             } else {
-                let inner_handler =
-                    create_with_hop_context(*protocol, hop_location, None, resolver.clone())?;
+                let inner_handler = create_with_hop_context(
+                    *protocol,
+                    hop_location,
+                    None,
+                    resolver.clone(),
+                    client_tls,
+                )?;
                 Box::new(
-                    RealityClientHandler::new(
+                    RealityClientHandler::with_clock(
                         public_key_bytes,
                         short_id_bytes,
                         server_name,
                         cipher_suites,
                         inner_handler,
+                        clock.clone(),
                     )
                     .with_mldsa65_verify(mldsa65_verify)
                     .with_fingerprint(fingerprint),
@@ -382,17 +387,26 @@ pub(crate) fn create_with_hop_context(
             // an HMAC tag, and rustls doesn't validate session_id echo for TLS 1.3 ServerHello.
             // TLS 1.2 would fail anyway (no supported_versions extension), but restricting
             // here provides defense in depth and fails fast at the TLS level.
-            let client_config = Arc::new(try_create_client_config(
-                false,      // No WebPKI verification needed for ShadowTLS
-                Vec::new(), // No fingerprints
-                Vec::new(), // No ALPN
-                enable_sni, // Enable SNI if hostname provided
-                None,       // No client cert
-                true,       // tls13_only - required for ShadowTLS v3
-                &Default::default(),
+            let client_config = Arc::new(try_create_client_config_at(
+                ClientTlsSettings {
+                    verify_webpki: false,
+                    server_fingerprints: Vec::new(),
+                    alpn_protocols: Vec::new(),
+                    enable_sni,
+                    client_key_and_cert: None,
+                    tls13_only: true,
+                    key_exchange_groups: &Default::default(),
+                },
+                clock.time_provider(),
             )?);
 
-            let handler = create_with_hop_context(*protocol, hop_location, None, resolver.clone())?;
+            let handler = create_with_hop_context(
+                *protocol,
+                hop_location,
+                None,
+                resolver.clone(),
+                client_tls,
+            )?;
 
             Box::new(ShadowTlsClientHandler::new(
                 password,
@@ -407,8 +421,12 @@ pub(crate) fn create_with_hop_context(
             udp_enabled,
             h2mux,
         } => {
-            let handler: Box<dyn TcpClientHandler> =
-                Box::new(VmessTcpClientHandler::new(&cipher, &user_id, udp_enabled)?);
+            let handler: Box<dyn TcpClientHandler> = Box::new(VmessTcpClientHandler::with_clock(
+                &cipher,
+                &user_id,
+                udp_enabled,
+                clock.clone(),
+            )?);
             if let Some(h2mux_config) = h2mux {
                 Box::new(H2MuxClientHandler::new(
                     Arc::from(handler),
@@ -436,7 +454,13 @@ pub(crate) fn create_with_hop_context(
                 protocol,
             } = websocket_client_config;
 
-            let handler = create_with_hop_context(*protocol, hop_location, None, resolver.clone())?;
+            let handler = create_with_hop_context(
+                *protocol,
+                hop_location,
+                None,
+                resolver.clone(),
+                client_tls,
+            )?;
 
             Box::new(
                 WebsocketTcpClientHandler::new(
@@ -488,9 +512,10 @@ pub(crate) fn create_with_hop_context(
     })
 }
 
-pub fn create_tcp_client_proxy_selector(
+pub(crate) fn create_tcp_client_proxy_selector_for_workers(
     rules: Vec<ResolvedRuleConfig>,
     resolver: Arc<dyn Resolver>,
+    factory: &ClientTransportFactory<'_>,
 ) -> std::io::Result<ClientProxySelector> {
     let rules = rules
         .into_iter()
@@ -503,9 +528,13 @@ pub fn create_tcp_client_proxy_selector(
                     override_address,
                     client_chains,
                 } => {
-                    let chain_group =
-                        try_build_client_chain_group(client_chains, resolver.clone())?
-                            .with_description(criteria.description.clone());
+                    let chain_group = factory
+                        .build_group(
+                            client_chains,
+                            resolver.clone(),
+                            factory.resources().limits(),
+                        )?
+                        .with_description(criteria.description.clone());
                     ConnectAction::new_allow(override_address, chain_group)
                 }
                 ResolvedRuleActionConfig::Block => ConnectAction::new_block(),
@@ -522,18 +551,39 @@ pub fn create_tcp_client_proxy_selector(
             ))
         })
         .collect::<std::io::Result<Vec<_>>>()?;
-    ClientProxySelector::new(rules).with_fake_dns_context(resolver.fake_dns_context())
+    ClientProxySelector::new(rules)
+        .with_egress(factory.egress())
+        .with_fake_dns_context(resolver.fake_dns_context())
+}
+
+#[cfg(test)]
+fn create_tcp_client_proxy_selector(
+    rules: Vec<ResolvedRuleConfig>,
+    resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> std::io::Result<ClientProxySelector> {
+    create_tcp_client_proxy_selector_for_workers(
+        rules,
+        resolver,
+        &ClientTransportFactory::new(
+            resources,
+            WorkerCount::STANDALONE,
+            &Arc::default(),
+            &crate::socket_util::EgressSockets::Standalone,
+        ),
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn create_test_selector(
     mut rules: Vec<ResolvedRuleConfig>,
     resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<ClientProxySelector> {
     for rule in &mut rules {
         rule.compile(&mut crate::rules::Compiler::default())?;
     }
-    create_tcp_client_proxy_selector(rules, resolver)
+    create_tcp_client_proxy_selector(rules, resolver, resources)
 }
 
 #[cfg(test)]
@@ -542,10 +592,12 @@ mod tests {
 
     #[test]
     fn selector_requires_precompiled_rules() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let mut rule = ResolvedRuleConfig::default();
         let error =
-            create_tcp_client_proxy_selector(vec![rule.clone()], resolver.clone()).unwrap_err();
+            create_tcp_client_proxy_selector(vec![rule.clone()], resolver.clone(), &resources)
+                .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(
             error.to_string(),
@@ -553,6 +605,6 @@ mod tests {
         );
         rule.compile(&mut crate::rules::Compiler::default())
             .unwrap();
-        create_tcp_client_proxy_selector(vec![rule], resolver).unwrap();
+        create_tcp_client_proxy_selector(vec![rule], resolver, &resources).unwrap();
     }
 }

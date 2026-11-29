@@ -1164,6 +1164,7 @@ impl crate::tcp::socket_connector::SocketConnector for Dialer {
 
 #[tokio::test]
 async fn chains_reuse_tls_once_per_selected_prefix_for_tcp_and_udp() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::{
         client_proxy_chain::{ClientProxyChain, InitialHopEntry},
         tcp::proxy_connector_impl::ProxyConnectorImpl,
@@ -1255,7 +1256,7 @@ async fn chains_reuse_tls_once_per_selected_prefix_for_tcp_and_udp() {
                 }
             }))
             .unwrap();
-            ProxyConnectorImpl::from_config(config, resolver.clone())
+            ProxyConnectorImpl::from_config(config, resolver.clone(), &resources)
                 .unwrap()
                 .unwrap()
         };
@@ -1329,6 +1330,7 @@ async fn dropping_chained_idle_pools_closes_every_carrier() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         for two_hops in [false, true] {
+            let resources = crate::resources::test_support::new_scope(Default::default());
             let resolver: Arc<dyn crate::resolver::Resolver> =
                 Arc::new(crate::resolver::NativeResolver::new());
             let (socket, mut sockets) = dialer(1);
@@ -1347,6 +1349,7 @@ async fn dropping_chained_idle_pools_closes_every_carrier() {
                     selector,
                     false,
                     None,
+                    &resources,
                 );
                 let task = tokio::spawn(async move {
                     let io = sockets.recv().await.unwrap();
@@ -1372,7 +1375,7 @@ async fn dropping_chained_idle_pools_closes_every_carrier() {
                     }
                 }))
                 .unwrap();
-                ProxyConnectorImpl::from_config(config, resolver.clone())
+                ProxyConnectorImpl::from_config(config, resolver.clone(), &resources)
                     .unwrap()
                     .unwrap()
             };
@@ -1440,15 +1443,23 @@ async fn check_negotiated_padding(stop: &str) {
     peer.send(Command::Psh, 1, b"ready").await;
     stream.read_exact(&mut [0; 5]).await.unwrap();
     let next = connect(&handler, &dialer).await;
-    let mut io = peers.recv().await.unwrap();
+    assert_session_padding(peers.recv().await.unwrap(), &scheme).await;
+    drop((stream, next));
+}
+
+async fn assert_session_padding(mut io: tokio::io::DuplexStream, scheme: &str) {
     let mut auth = [0; 34];
     io.read_exact(&mut auth).await.unwrap();
     assert_eq!(u16::from_be_bytes([auth[32], auth[33]]), 41);
     io.read_exact(&mut [0; 41]).await.unwrap();
-    let mut peer = Peer {
+    let peer = Peer {
         io,
         buffer: BytesMut::new(),
     };
+    assert_negotiated_padding_frames(peer, scheme).await;
+}
+
+async fn assert_negotiated_padding_frames(mut peer: Peer, scheme: &str) {
     let settings = peer.frame().await;
     assert_eq!(settings.cmd, Command::Settings);
     assert!(
@@ -1462,7 +1473,6 @@ async fn check_negotiated_padding(stop: &str) {
     let remainder = peer.frame().await;
     assert_eq!(remainder.cmd, Command::Waste);
     assert!(remainder.data.len() > 1000);
-    drop((stream, next));
 }
 
 #[tokio::test]
@@ -1564,25 +1574,10 @@ async fn check_failed_warm_open(cancel: bool) {
     let mut stream = connect(&handler, &dialer).await;
     let mut peer = Peer::new(peers.recv().await.unwrap()).await;
     peer.opened(1).await;
-    // Force the warm writer to block before its flush barrier completes.
-    peer.send(
-        Command::UpdatePaddingScheme,
-        0,
-        b"stop=100\n0=0-0\n2=1048576-1048576\n3=1048576-1048576\n4=1048576-1048576",
-    )
-    .await;
-    peer.send(Command::Fin, 1, b"").await;
-    assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    block_warm_writer(&mut peer, &mut *stream).await;
     // Retain the terminal handle so last-owner Drop cannot substitute for retirement.
     let mut opening = Box::pin(handler.connect_client_udp(transport(&dialer), target()));
-    tokio::select! {
-        result = &mut opening => {
-            panic!("warm UoT open completed before its blocked flush: {:?}", result.err());
-        }
-        frame = peer.frame() => {
-            assert_eq!((frame.cmd, frame.stream_id), (Command::Syn, 2));
-        }
-    }
+    assert_warm_open_waits_for_flush(&mut peer, opening.as_mut()).await;
     if !cancel {
         peer.io.shutdown().await.unwrap();
         assert!(opening.as_mut().await.is_err());
@@ -1593,6 +1588,32 @@ async fn check_failed_warm_open(cancel: bool) {
     let _next = connect(&handler, &dialer).await;
     assert_eq!(dialer.calls.load(Ordering::Relaxed), 2);
     drop(stream);
+}
+
+async fn block_warm_writer(peer: &mut Peer, stream: &mut dyn AsyncStream) {
+    // Force the warm writer to block before its flush barrier completes.
+    peer.send(
+        Command::UpdatePaddingScheme,
+        0,
+        b"stop=100\n0=0-0\n2=1048576-1048576\n3=1048576-1048576\n4=1048576-1048576",
+    )
+    .await;
+    peer.send(Command::Fin, 1, b"").await;
+    assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+}
+
+async fn assert_warm_open_waits_for_flush<T>(
+    peer: &mut Peer,
+    opening: std::pin::Pin<&mut impl std::future::Future<Output = io::Result<T>>>,
+) {
+    tokio::select! {
+        _result = opening => {
+            panic!("warm UoT open completed before its blocked flush: {:?}", _result.err());
+        }
+        _frame = peer.frame() => {
+            assert_eq!((_frame.cmd, _frame.stream_id), (Command::Syn, 2));
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -7,6 +7,7 @@ use common::test_fixture::ProxyTestFixture;
 
 // SOCKS Server Tests (blazecore as server, sing-box as client)
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_blazecore_socks_server() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
@@ -18,6 +19,7 @@ async fn test_blazecore_socks_server() -> Result<(), Box<dyn std::error::Error>>
 
 // SOCKS Client Tests (blazecore as client, sing-box as server)
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_blazecore_socks_client() -> Result<(), Box<dyn std::error::Error>> {
     ProxyTestFixture::new()
@@ -92,6 +94,7 @@ fn socks_chain_listener(inbound_port: u16, upstream_port: u16, protocol: &str) -
     )
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_blazecore_socks_client_with_auth_to_singbox() -> Result<(), Box<dyn std::error::Error>>
 {

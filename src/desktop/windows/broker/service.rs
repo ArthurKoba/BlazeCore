@@ -87,7 +87,7 @@ fn serve(service: &Service, handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
         });
         tokio::pin!(task);
         tokio::select! {
-            result = &mut task => result,
+            _result = &mut task => _result,
             _ = service.stop.cancelled() => {
                 let status = report(handle, SERVICE_STOP_PENDING, 0, false);
                 task.await.and(status)

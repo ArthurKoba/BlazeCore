@@ -15,6 +15,7 @@ use crate::async_stream::{AsyncMessageStream, AsyncReadMessage};
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
 use crate::resolver::Resolver;
+use crate::routing::ingress::targeted::TargetedUdpIngress;
 use crate::shadowsocks::{
     ShadowsocksCipher, ShadowsocksKey, ShadowsocksStream, ShadowsocksStreamType,
 };
@@ -82,10 +83,12 @@ impl ShadowsocksKey for SnellKey {
 
 #[derive(Debug)]
 pub struct SnellServerHandler {
+    resources: Arc<crate::resources::ResourceScope>,
     cipher: ShadowsocksCipher,
     key: Arc<Box<dyn ShadowsocksKey>>,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
+    targeted_udp: TargetedUdpIngress,
     resolver: Arc<dyn Resolver>,
 }
 
@@ -95,7 +98,9 @@ impl SnellServerHandler {
         password: &str,
         udp_enabled: bool,
         proxy_selector: Arc<ClientProxySelector>,
+        targeted_udp: TargetedUdpIngress,
         resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
         let key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(Box::new(SnellKey::new(
             password,
@@ -106,7 +111,9 @@ impl SnellServerHandler {
             key,
             udp_enabled,
             proxy_selector,
+            targeted_udp,
             resolver,
+            resources: resources.clone(),
         }
     }
 }
@@ -194,7 +201,8 @@ impl TcpServerHandler for SnellServerHandler {
             let port =
                 u16::from_be_bytes(hostname_and_port_bytes[hostname_len..].try_into().unwrap());
 
-            let remote_location = NetLocation::new(Address::from(hostname_str)?, port);
+            let remote_location =
+                NetLocation::new(crate::address::parse_address(hostname_str)?, port);
 
             // Checks for h2mux magic destination
             if let Address::Hostname(host) = remote_location.address()
@@ -208,6 +216,7 @@ impl TcpServerHandler for SnellServerHandler {
                 let proxy_selector = self.proxy_selector.clone();
                 let resolver = self.resolver.clone();
                 let udp_enabled = self.udp_enabled;
+                let resources = self.resources.clone();
 
                 let initial_data = stream_reader.unparsed_data_owned();
 
@@ -218,6 +227,7 @@ impl TcpServerHandler for SnellServerHandler {
                         udp_enabled,
                         proxy_selector,
                         resolver,
+                        &resources,
                     )
                     .await
                     {
@@ -235,7 +245,7 @@ impl TcpServerHandler for SnellServerHandler {
                 connection_success_response: Some(TCP_TUNNEL_RESPONSE.to_vec().into_boxed_slice()),
                 connection_failure_response: None,
                 initial_remote_data: stream_reader.unparsed_data_owned(),
-                proxy_selector: self.proxy_selector.clone(),
+                ingress: (self.proxy_selector.clone()).into(),
             })
         } else {
             write_all(&mut server_stream, UDP_READY_RESPONSE).await?;
@@ -250,7 +260,7 @@ impl TcpServerHandler for SnellServerHandler {
             Ok(TcpServerSetupResult::MultiDirectionalUdp {
                 stream: Box::new(udp_stream),
                 need_initial_flush: true,
-                proxy_selector: self.proxy_selector.clone(),
+                ingress: self.targeted_udp.clone(),
             })
         }
     }
@@ -397,5 +407,128 @@ impl TcpClientHandler for SnellClientHandler {
             SnellFixedTargetStream::new(snell_udp_client_stream, target.into_location());
 
         Ok(Box::new(fixed_target_stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::async_stream::{AsyncTargetedMessageStream, test_streams::FlushGatedStream};
+    use crate::resolver::NativeResolver;
+    use crate::resources::ResourceScope;
+    use crate::routing::ingress::targeted::{TargetedUdpIngress, TargetedUdpSetup};
+    use parking_lot::Mutex;
+    use std::{future::poll_fn, io, net::SocketAddr, time::Duration};
+    use tokio::sync::{Notify, oneshot};
+    use tokio_util::task::AbortOnDropHandle;
+
+    const DESTINATION: &str = "192.0.2.10:5353";
+
+    struct TestTargetedUdpSetup {
+        resolver: Arc<dyn Resolver>,
+        resources: Arc<ResourceScope>,
+        source: SocketAddr,
+        received: Notify,
+        lifetime: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    #[async_trait]
+    impl TargetedUdpSetup for TestTargetedUdpSetup {
+        async fn run(
+            self: Arc<Self>,
+            mut stream: Box<dyn AsyncTargetedMessageStream>,
+            resolver: Arc<dyn Resolver>,
+            need_initial_flush: bool,
+            resources: &Arc<ResourceScope>,
+        ) -> io::Result<()> {
+            assert!(need_initial_flush, "Snell UDP_READY is still buffered");
+            assert!(Arc::ptr_eq(&resolver, &self.resolver));
+            assert!(Arc::ptr_eq(resources, &self.resources));
+            assert_eq!(stream.peer_addr(), Some(self.source));
+            let lifetime = self.lifetime.lock().take().expect("one targeted relay");
+
+            poll_fn(|cx| Pin::new(&mut *stream).poll_flush_message(cx)).await?;
+            let mut bytes = [0; 32];
+            let mut packet = ReadBuf::new(&mut bytes);
+            let destination =
+                poll_fn(|cx| Pin::new(&mut *stream).poll_read_targeted_message(cx, &mut packet))
+                    .await?;
+            assert_eq!(
+                destination,
+                NetLocation::from_str(DESTINATION, None).unwrap()
+            );
+            assert_eq!(packet.filled(), b"first datagram");
+            self.received.notify_one();
+            let result = std::future::pending().await;
+            drop(lifetime);
+            result
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_ready_flushes_through_targeted_ingress() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let resources =
+                crate::resources::test_support::new_scope(crate::config::GlobalLimits {
+                    max_streams: Some(1),
+                    ..Default::default()
+                });
+            let handler_resources = crate::resources::test_support::new_scope(Default::default());
+            let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+            let source = "198.51.100.7:24000".parse().unwrap();
+            let (lifetime, dropped) = oneshot::channel();
+            let setup = Arc::new(TestTargetedUdpSetup {
+                resolver: resolver.clone(),
+                resources: resources.clone(),
+                source,
+                received: Notify::new(),
+                lifetime: Mutex::new(Some(lifetime)),
+            });
+            let cipher = ShadowsocksCipher::try_from("aes-256-gcm").unwrap();
+            let handler = SnellServerHandler::new(
+                cipher,
+                "test password",
+                true,
+                Arc::new(ClientProxySelector::new(Vec::new())),
+                TargetedUdpIngress::new(setup.clone()),
+                Arc::new(NativeResolver::new()),
+                &handler_resources,
+            );
+            let (client, server) = tokio::io::duplex(4096);
+            let driver_resources = resources.clone();
+            let driver = AbortOnDropHandle::new(tokio::spawn(async move {
+                crate::tcp::tcp_server::process_stream(
+                    FlushGatedStream::new(server).with_peer_addr(source),
+                    Arc::new(handler),
+                    resolver,
+                    &driver_resources,
+                )
+                .await
+            }));
+            let client_handler = SnellClientHandler::new(cipher, "test password", true);
+            let destination = NetLocation::from_str(DESTINATION, None).unwrap();
+            // The real client won't return until it reads the encrypted UDP_READY response.
+            let mut client = client_handler
+                .setup_client_udp_bidirectional(Box::new(client), destination.into())
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut *client).poll_write_message(cx, b"first datagram"))
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut *client).poll_flush_message(cx))
+                .await
+                .unwrap();
+            setup.received.notified().await;
+            assert_eq!(resources.snapshot().streams.active, 1);
+            assert!(!driver.is_finished());
+
+            driver.abort();
+            assert!(driver.await.unwrap_err().is_cancelled());
+            assert!(dropped.await.is_err());
+            assert_eq!(resources.snapshot().streams.active, 0);
+            drop(client);
+        })
+        .await
+        .expect("Snell UDP_READY must flush and the driver must own targeted routing");
     }
 }

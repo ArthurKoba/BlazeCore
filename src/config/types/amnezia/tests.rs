@@ -61,7 +61,7 @@ fn missing_profiles_are_omitted_and_explicit_null_is_invalid() {
     assert!(serde_json::from_value::<WireguardServerRecord<()>>(server).is_err());
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
 #[test]
 fn converts_and_redacts_the_complete_profile() {
     let key = "ac".repeat(32);
@@ -96,7 +96,7 @@ fn converts_and_redacts_the_complete_profile() {
     assert_eq!(config.init_packets.active_chains().count(), 5);
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
 #[test]
 fn provider_rejects_invalid_or_oversized_profiles_without_echoing_fields() {
     for field in [

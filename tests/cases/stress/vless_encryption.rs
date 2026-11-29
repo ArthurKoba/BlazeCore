@@ -102,21 +102,7 @@ async fn run() {
         let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let target = listener.local_addr().unwrap().port();
         let mut tasks = JoinSet::new();
-        tasks.spawn(async move {
-            let mut clients = JoinSet::new();
-            loop {
-                tokio::select! {
-                    result = listener.accept() => {
-                        let (mut stream, _) = result.unwrap();
-                        clients.spawn(async move {
-                            let (mut read, mut write) = stream.split();
-                            let _ = tokio::io::copy(&mut read, &mut write).await;
-                        });
-                    }
-                    _ = clients.join_next(), if !clients.is_empty() => {}
-                }
-            }
-        });
+        tasks.spawn(echo_until_stopped(listener));
         let server_port = port().await;
         let proxy = port().await;
         let directory = tempfile::Builder::new()
@@ -171,69 +157,13 @@ async fn run() {
         #[cfg(target_os = "linux")]
         let initial_memory = high_water_kib(process.id());
 
-        let mut failures = 0;
-        let mut rate = interval(Duration::from_millis(2));
-        for _ in 0..256 {
-            rate.tick().await;
-            if timeout(LIMIT, probe(proxy, target)).await.unwrap().is_err() {
-                failures += 1;
-                // A capacity failure rejects this request; the next independent request must recover.
-                timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap();
-            }
-            let mut abandoned = TcpStream::connect(("127.0.0.1", server_port))
-                .await
-                .unwrap();
-            abandoned.write_all(&[0; 17]).await.unwrap();
-        }
+        let failures = apply_replay_pressure(proxy, target, server_port).await;
         assert!(
             failures > 16,
             "replay pressure was not exercised: {failures}"
         );
 
-        for _ in 0..4 {
-            let mut transfers = JoinSet::new();
-            // Establish sequentially so deliberate cache invalidations do not mask transfer failures.
-            for index in 0..16u8 {
-                let stream = match timeout(LIMIT, probe(proxy, target)).await.unwrap() {
-                    Ok(stream) => stream,
-                    Err(_) => timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap(),
-                };
-                transfers.spawn(async move {
-                    let (mut read, mut write) = stream.into_split();
-                    let data = [index; 16384];
-                    let transfer = async {
-                        tokio::try_join!(
-                            async {
-                                for _ in 0..128 {
-                                    write.write_all(&data).await?;
-                                }
-                                write.shutdown().await
-                            },
-                            async {
-                                let mut reply = [0; 16384];
-                                for block in 0..128 {
-                                    read.read_exact(&mut reply).await?;
-                                    assert_eq!(reply, data);
-                                    if block % 16 == 0 {
-                                        tokio::time::sleep(Duration::from_millis(1)).await;
-                                    }
-                                }
-                                Ok::<_, io::Error>(())
-                            }
-                        )?;
-                        Ok::<_, io::Error>(())
-                    };
-                    if index % 4 == 0 {
-                        assert!(timeout(Duration::from_millis(1), transfer).await.is_err());
-                    } else {
-                        timeout(LIMIT, transfer).await.unwrap().unwrap();
-                    }
-                });
-            }
-            while let Some(result) = transfers.join_next().await {
-                result.unwrap();
-            }
-        }
+        verify_slow_duplex_under_cancellation(proxy, target).await;
         // New handshakes must remain available after all cancelled and slow connections.
         if timeout(LIMIT, probe(proxy, target)).await.unwrap().is_err() {
             timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap();
@@ -255,5 +185,88 @@ async fn run() {
             );
         }
         tasks.shutdown().await;
+    }
+}
+
+async fn echo_until_stopped(listener: TcpListener) {
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            _incoming = listener.accept() => {
+                let (mut stream, _) = _incoming.unwrap();
+                clients.spawn(async move {
+                    let (mut read, mut write) = stream.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+            _ = clients.join_next(), if !clients.is_empty() => {}
+        }
+    }
+}
+
+async fn apply_replay_pressure(proxy: u16, target: u16, server_port: u16) -> usize {
+    let mut failures = 0;
+    let mut rate = interval(Duration::from_millis(2));
+    for _ in 0..256 {
+        rate.tick().await;
+        if timeout(LIMIT, probe(proxy, target)).await.unwrap().is_err() {
+            failures += 1;
+            // A capacity failure rejects this request; the next independent request must recover.
+            timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap();
+        }
+        let mut abandoned = TcpStream::connect(("127.0.0.1", server_port))
+            .await
+            .unwrap();
+        abandoned.write_all(&[0; 17]).await.unwrap();
+    }
+    failures
+}
+
+async fn verify_slow_duplex_under_cancellation(proxy: u16, target: u16) {
+    for _ in 0..4 {
+        let mut transfers = JoinSet::new();
+        // Establish sequentially so deliberate cache invalidations do not mask transfer failures.
+        for index in 0..16u8 {
+            let stream = match timeout(LIMIT, probe(proxy, target)).await.unwrap() {
+                Ok(stream) => stream,
+                Err(_) => timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap(),
+            };
+            transfers.spawn(verify_slow_transfer(stream, index));
+        }
+        while let Some(result) = transfers.join_next().await {
+            result.unwrap();
+        }
+    }
+}
+
+async fn verify_slow_transfer(stream: TcpStream, index: u8) {
+    let (mut read, mut write) = stream.into_split();
+    let data = [index; 16384];
+    let transfer = async {
+        tokio::try_join!(
+            async {
+                for _ in 0..128 {
+                    write.write_all(&data).await?;
+                }
+                write.shutdown().await
+            },
+            async {
+                let mut reply = [0; 16384];
+                for block in 0..128 {
+                    read.read_exact(&mut reply).await?;
+                    assert_eq!(reply, data);
+                    if block % 16 == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                Ok::<_, io::Error>(())
+            }
+        )?;
+        Ok::<_, io::Error>(())
+    };
+    if index.is_multiple_of(4) {
+        assert!(timeout(Duration::from_millis(1), transfer).await.is_err());
+    } else {
+        timeout(LIMIT, transfer).await.unwrap().unwrap();
     }
 }

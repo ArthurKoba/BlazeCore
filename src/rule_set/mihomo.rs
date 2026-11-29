@@ -1,9 +1,10 @@
+use blazecore_matching::budget::Charge;
 use std::io;
 
 use serde::{Deserialize, Serialize};
 
 use crate::rules::{
-    Compiler, Expression, IpRanges, MAX_ENTRIES, MAX_STRING_BYTES, domain, invalid,
+    Expression, IpRanges, MAX_ENTRIES, MAX_STRING_BYTES, domain, invalid, invalid_error,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -18,7 +19,7 @@ pub(super) fn decode(
     bytes: &[u8],
     yaml: bool,
     behavior: Behavior,
-    budget: &mut Compiler,
+    budget: &mut dyn Charge,
 ) -> io::Result<Expression> {
     let entries = if yaml {
         super::yaml::decode(bytes, budget)?
@@ -33,7 +34,9 @@ pub(super) fn decode(
                 if entry.len() > MAX_STRING_BYTES {
                     return Err(invalid("provider entry exceeds 64 KiB"));
                 }
-                budget.charge(entry.len() * 4 + 256, 1)?;
+                budget
+                    .charge(entry.len() * 4 + 256, 1)
+                    .map_err(invalid_error)?;
                 Ok(entry.to_owned())
             })
             .collect::<io::Result<Vec<_>>>()?
@@ -85,7 +88,7 @@ pub(super) fn domain_entry(value: &str) -> io::Result<Expression> {
 
 fn ip(value: &str, no_resolve: bool) -> io::Result<Expression> {
     let mut ranges = IpRanges::default();
-    ranges.add_cidr(value)?;
+    ranges.add_cidr(value).map_err(invalid_error)?;
     Ok(Expression::Ranges(ranges, no_resolve))
 }
 

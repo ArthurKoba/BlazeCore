@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ApiState, Body, auth, dto, error, full, no_content, probes, streams};
 use crate::config::{ClashApiConfig, GroupType};
-use crate::control::catalog::CatalogNode;
+use crate::control::{catalog::CatalogNode, runtime::Generation};
 
 pub async fn serve(
     mut request: Request<Incoming>,
@@ -259,37 +259,7 @@ async fn route(
             }
         }
         (&Method::GET, [kind, name, "delay"]) if *kind == "proxies" || *kind == "group" => {
-            let Some(node) = generation.catalog.nodes.get(*name) else {
-                return error(StatusCode::NOT_FOUND, "Not found");
-            };
-            let group = *kind == "group";
-            let query = match probes::ProbeQuery::parse(query, group) {
-                Ok(query) => query,
-                Err(error_value) => return io_error(error_value),
-            };
-            if group {
-                let CatalogNode::Group { members, .. } = node else {
-                    return error(StatusCode::NOT_FOUND, "Not found");
-                };
-                if members.len() > 1024 {
-                    return error(StatusCode::BAD_REQUEST, "group exceeds probe member limit");
-                }
-                match probes::probe_group(&state.runtime, &generation, members, &query).await {
-                    Ok(successes) => super::json(StatusCode::OK, &successes),
-                    Err(error_value) => io_error(error_value),
-                }
-            } else {
-                match probes::probe(&state.runtime, &generation, name, &query).await {
-                    Ok(delay) => super::json(StatusCode::OK, &json!({"delay":delay})),
-                    Err(error_value) if error_value.kind() == std::io::ErrorKind::TimedOut => {
-                        error(StatusCode::GATEWAY_TIMEOUT, "Timeout")
-                    }
-                    Err(_) => error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "delay test failed or unavailable",
-                    ),
-                }
-            }
+            probe_delay(state, &generation, *kind == "group", name, query).await
         }
         (&Method::GET, ["rules"]) => {
             super::json(StatusCode::OK, &json!({"rules":generation.rules}))
@@ -320,6 +290,45 @@ async fn route(
             "operation is not supported by BlazeCore",
         ),
         _ => error(StatusCode::NOT_FOUND, "Not found"),
+    }
+}
+
+async fn probe_delay(
+    state: &ApiState,
+    generation: &Generation,
+    group: bool,
+    name: &str,
+    query: &HashMap<String, String>,
+) -> Response<Body> {
+    let Some(node) = generation.catalog.nodes.get(name) else {
+        return error(StatusCode::NOT_FOUND, "Not found");
+    };
+    let query = match probes::ProbeQuery::parse(query, group) {
+        Ok(query) => query,
+        Err(error_value) => return io_error(error_value),
+    };
+    if group {
+        let CatalogNode::Group { members, .. } = node else {
+            return error(StatusCode::NOT_FOUND, "Not found");
+        };
+        if members.len() > 1024 {
+            return error(StatusCode::BAD_REQUEST, "group exceeds probe member limit");
+        }
+        match probes::probe_group(&state.runtime, generation, members, &query).await {
+            Ok(successes) => super::json(StatusCode::OK, &successes),
+            Err(error_value) => io_error(error_value),
+        }
+    } else {
+        match probes::probe(&state.runtime, generation, name, &query).await {
+            Ok(delay) => super::json(StatusCode::OK, &json!({"delay":delay})),
+            Err(error_value) if error_value.kind() == std::io::ErrorKind::TimedOut => {
+                error(StatusCode::GATEWAY_TIMEOUT, "Timeout")
+            }
+            Err(_) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "delay test failed or unavailable",
+            ),
+        }
     }
 }
 

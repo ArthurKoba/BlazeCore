@@ -32,6 +32,7 @@
 //! ```
 
 use std::net::IpAddr;
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 
 use log::info;
 use tun::{Configuration as TunConfiguration, Device};
@@ -78,10 +79,8 @@ pub struct TunServerConfig {
     /// - **Android**: Required (from `VpnService.Builder.establish()`)
     /// - **iOS**: Required (from `NEPacketTunnelProvider.packetFlow`)
     pub raw_fd: Option<i32>,
-    /// Whether to close the FD when the device is dropped.
-    /// Default: true
-    ///
-    /// Set to `false` if the FD is owned by the platform (e.g., Android VpnService).
+    /// Legacy compatibility field. Numeric descriptors are always duplicated.
+    /// Use an API that accepts `OwnedFd` to transfer ownership.
     #[allow(dead_code)] // Used on non-Linux platforms
     pub close_fd_on_drop: bool,
     /// Enable packet information header.
@@ -132,8 +131,15 @@ impl TunServerConfig {
     }
 
     pub(crate) fn offload_enabled(&self) -> std::io::Result<bool> {
-        let eligible =
-            cfg!(target_os = "linux") && self.raw_fd.is_none() && !self.packet_information;
+        self.offload_for_attachment(self.raw_fd.is_some())
+    }
+
+    pub(super) fn offload_for_attached(&self) -> std::io::Result<bool> {
+        self.offload_for_attachment(true)
+    }
+
+    fn offload_for_attachment(&self, attached: bool) -> std::io::Result<bool> {
+        let eligible = cfg!(target_os = "linux") && !attached && !self.packet_information;
         if self.segmentation_offload == Some(true) && !eligible {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -193,7 +199,7 @@ impl TunServerConfig {
         self
     }
 
-    /// Set whether to close the FD on drop.
+    /// Set the legacy close flag. Numeric descriptors are always duplicated.
     #[allow(dead_code)] // Used on non-Linux platforms
     pub fn close_fd_on_drop(mut self, close: bool) -> Self {
         self.close_fd_on_drop = close;
@@ -233,10 +239,31 @@ impl TunServerConfig {
     /// Returns ordinary IP framing. Segmentation offload is managed by `run_tun_server`.
     #[allow(dead_code)] // Public library API.
     pub fn create_sync_device(&self) -> std::io::Result<Device> {
-        self.create_device(false)
+        self.create_sync_device_with_optional_fd(None)
+    }
+
+    /// Create an ordinary-framing synchronous device with a transferred descriptor.
+    pub fn create_sync_device_with_owned_fd(&self, fd: OwnedFd) -> std::io::Result<Device> {
+        self.create_sync_device_with_optional_fd(Some(fd))
+    }
+
+    fn create_sync_device_with_optional_fd(&self, fd: Option<OwnedFd>) -> std::io::Result<Device> {
+        #[cfg(target_os = "freebsd")]
+        if self.raw_fd.is_some() || fd.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "attached synchronous TUN descriptors are unsupported on FreeBSD",
+            ));
+        }
+        let fd = super::resolve_tun_fd(self.raw_fd, fd)?;
+        self.create_device_with_fd(false, fd)
     }
 
     pub(super) fn create_device(&self, offload: bool) -> std::io::Result<Device> {
+        self.create_device_with_fd(offload, None)
+    }
+
+    fn create_device_with_fd(&self, offload: bool, fd: Option<OwnedFd>) -> std::io::Result<Device> {
         #[cfg(not(target_os = "linux"))]
         let _ = offload;
         let mut config = TunConfiguration::default();
@@ -273,7 +300,7 @@ impl TunServerConfig {
         #[cfg(target_os = "android")]
         {
             // Android requires raw_fd from VpnService.Builder.establish()
-            if self.raw_fd.is_none() {
+            if fd.is_none() {
                 return Err(std::io::Error::other(
                     "Android requires raw_fd from VpnService.Builder.establish()",
                 ));
@@ -286,19 +313,12 @@ impl TunServerConfig {
             }
         }
 
-        if let Some(fd) = self.raw_fd {
-            info!("Creating TUN device from raw FD: {}", fd);
-            #[cfg(unix)]
-            {
-                config.raw_fd(fd);
-                config.close_fd_on_drop(self.close_fd_on_drop);
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(std::io::Error::other(
-                    "raw_fd is only supported on Unix platforms",
-                ));
-            }
+        if let Some(fd) = fd {
+            // The pinned tun constructors on descriptor-supported platforms wrap the
+            // descriptor before any fallible operations and close it on drop.
+            info!("Creating TUN device from owned FD: {}", fd.as_raw_fd());
+            config.raw_fd(fd.into_raw_fd());
+            config.close_fd_on_drop(true);
         }
 
         tun::create(&config)
@@ -330,6 +350,56 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn synchronous_factory_owns_the_moved_descriptor() {
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let (mut peer, moved) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let device = TunServerConfig::new()
+            .create_sync_device_with_owned_fd(moved.into())
+            .unwrap();
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(device);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn synchronous_factory_rejection_closes_only_the_moved_descriptor() {
+        use std::{
+            io::{Read, Write},
+            os::fd::AsRawFd,
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+
+        let (mut moved_peer, moved) = UnixStream::pair().unwrap();
+        let (mut retained_peer, mut retained) = UnixStream::pair().unwrap();
+        moved_peer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        retained_peer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let config = TunServerConfig::new().raw_fd(retained.as_raw_fd());
+
+        let error = config
+            .create_sync_device_with_owned_fd(moved.into())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(moved_peer.read(&mut [0]).unwrap(), 0);
+        let mut byte = [0];
+        retained.write_all(b"x").unwrap();
+        retained_peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
     }
 
     #[test]

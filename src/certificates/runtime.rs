@@ -9,9 +9,11 @@ use tokio::task::JoinHandle;
 
 use super::{ChallengeConfig, Input, Source, Spec, acme, challenge, visit_resolved};
 use crate::config::{BindLocation, ResolvedConfig, Transport, ValidatedConfigs};
+use crate::dns::RuntimeDns;
+use crate::tcp::chain_builder::ClientTransportFactory;
 
-#[derive(Default)]
 pub(crate) struct Registry {
+    runtime: Arc<RuntimeDns>,
     workers: Vec<Arc<Worker>>,
     replacements: Mutex<Vec<Arc<Worker>>>,
 }
@@ -50,6 +52,7 @@ impl Drop for Worker {
 }
 
 impl Registry {
+    #[cfg(test)]
     pub(crate) async fn prepare(
         validated: &mut ValidatedConfigs,
         previous: Option<&Self>,
@@ -57,12 +60,40 @@ impl Registry {
         Self::prepare_with_retiring(validated, previous, &[]).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn prepare_with_retiring(
         validated: &mut ValidatedConfigs,
         previous: Option<&Self>,
         retiring: &[ResolvedConfig],
     ) -> io::Result<Self> {
-        let mut registry = Self::default();
+        let runtime = previous.map_or_else(acme::test_runtime, |registry| registry.runtime.clone());
+        Self::prepare_with_runtime(validated, previous, retiring, runtime).await
+    }
+
+    pub(crate) async fn prepare_with_retiring_at(
+        validated: &mut ValidatedConfigs,
+        previous: Option<&Self>,
+        retiring: &[ResolvedConfig],
+        factory: &ClientTransportFactory<'_>,
+    ) -> io::Result<Self> {
+        let runtime = previous.map_or_else(
+            || RuntimeDns::new(factory),
+            |registry| registry.runtime.clone(),
+        );
+        Self::prepare_with_runtime(validated, previous, retiring, runtime).await
+    }
+
+    async fn prepare_with_runtime(
+        validated: &mut ValidatedConfigs,
+        previous: Option<&Self>,
+        retiring: &[ResolvedConfig],
+        runtime: Arc<RuntimeDns>,
+    ) -> io::Result<Self> {
+        let mut registry = Self {
+            runtime,
+            workers: Vec::new(),
+            replacements: Mutex::default(),
+        };
         let mut claimed_storage = std::collections::HashSet::new();
         for source in &mut validated.certificates {
             let reused = previous.and_then(|previous| {
@@ -140,7 +171,10 @@ impl Registry {
                                     listeners.push(listener);
                                 }
                                 None => {
-                                    match crate::socket_util::new_tcp_listener(*address, 1024, None)
+                                    match registry
+                                        .runtime
+                                        .egress()
+                                        .tcp_listener(*address, 1024, None)
                                     {
                                         Ok(listener) => listeners.push(Arc::new(listener)),
                                         Err(error)
@@ -206,7 +240,10 @@ impl Registry {
                     .iter()
                     .any(|listener| listener.local_addr().ok().as_ref() == Some(address));
                 if !bound {
-                    let listener = crate::socket_util::new_tcp_listener(*address, 1024, None)
+                    let listener = self
+                        .runtime
+                        .egress()
+                        .tcp_listener(*address, 1024, None)
                         .map_err(|error| http_bind_error(&worker.source, *address, error))?;
                     worker.listeners.lock().push(Arc::new(listener));
                 }
@@ -252,15 +289,16 @@ impl Registry {
             }
             // Keep the storage lease until the aborted task has actually finished.
             let lock = worker.lock.clone();
+            let runtime = self.runtime.clone();
             *task = Some(tokio::spawn(async move {
                 let _lock = lock;
                 match &source.spec {
                     Spec::Files { .. } => watch_files(&source).await,
                     Spec::Acme(config) => {
                         tokio::select! {
-                            _ = acme::run(source.clone(), config) => {}
-                            result = challenge::serve(listeners, source.clone()) => {
-                                if result.is_err() {
+                            _ = acme::run(source.clone(), config, runtime) => {}
+                            _result = challenge::serve(listeners, source.clone()) => {
+                                if _result.is_err() {
                                     log::error!("Certificate source {} HTTP-01 listener failed", source.name);
                                 }
                             }
@@ -365,25 +403,13 @@ async fn watch_files(source: &Source) {
             };
         }
         let result = source.refresh_files();
-        if matches!(result, Ok(true)) {
-            log::info!("Certificate source {} rotated", source.name);
-        }
-        if (watch_error.is_some() || result.is_err()) && tokio::time::Instant::now() >= next_warning
-        {
-            if let Some(error) = &watch_error {
-                log::error!(
-                    "Certificate source {} watch failed: {error}; using reconciliation",
-                    source.name
-                );
-            }
-            if let Err(error) = &result {
-                log::error!(
-                    "Certificate source {} update failed: {error}; retrying and retaining last good pair (expired certificates are not served)",
-                    source.name
-                );
-            }
-            next_warning = tokio::time::Instant::now() + RECONCILE;
-        }
+        report_file_refresh(
+            source,
+            watch_error.as_ref(),
+            &result,
+            &mut next_warning,
+            RECONCILE,
+        );
         // Retry separate writes promptly; reconcile missed events and watch failures periodically.
         let delay = if result.is_err() { RETRY } else { RECONCILE };
         tokio::select! {
@@ -395,6 +421,33 @@ async fn watch_files(source: &Source) {
                 refresh_watch = watch_error.is_some() || matches!(result, Ok(true));
             },
         }
+    }
+}
+
+fn report_file_refresh(
+    source: &Source,
+    watch_error: Option<&io::Error>,
+    result: &io::Result<bool>,
+    next_warning: &mut tokio::time::Instant,
+    reconcile: Duration,
+) {
+    if matches!(result, Ok(true)) {
+        log::info!("Certificate source {} rotated", source.name);
+    }
+    if (watch_error.is_some() || result.is_err()) && tokio::time::Instant::now() >= *next_warning {
+        if let Some(error) = watch_error {
+            log::error!(
+                "Certificate source {} watch failed: {error}; using reconciliation",
+                source.name
+            );
+        }
+        if let Err(error) = result {
+            log::error!(
+                "Certificate source {} update failed: {error}; retrying and retaining last good pair (expired certificates are not served)",
+                source.name
+            );
+        }
+        *next_warning = tokio::time::Instant::now() + reconcile;
     }
 }
 

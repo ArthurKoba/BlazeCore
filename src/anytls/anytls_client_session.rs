@@ -60,6 +60,38 @@ pub struct AnyTlsClientSession {
     tasks: Vec<tokio::task::AbortHandle>,
 }
 
+struct WriteBatch {
+    frame: BytesMut,
+    padding: BytesMut,
+    unflushed_bytes: usize,
+}
+
+impl WriteBatch {
+    async fn flush<W: tokio::io::AsyncWrite + Unpin>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.flush().await?;
+        self.unflushed_bytes = 0;
+        Ok(())
+    }
+
+    async fn finish_data<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        padding_active: bool,
+        outgoing_rx: &mpsc::Receiver<OutgoingMessage>,
+    ) -> io::Result<()> {
+        const FLUSH_BATCH_BYTES: usize = 256 * 1024;
+        self.unflushed_bytes += self.frame.len();
+        let quota_reached = self.unflushed_bytes >= FLUSH_BATCH_BYTES;
+        if padding_active || outgoing_rx.is_empty() || quota_reached {
+            self.flush(writer).await?;
+        }
+        if quota_reached {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+}
+
 struct StreamEntry {
     sender: mpsc::Sender<Bytes>,
     lifecycle: Arc<StreamLifecycle>,
@@ -329,11 +361,11 @@ impl ClientSessionState {
         let writer_state = Arc::clone(&session);
         let writer_task = tokio::spawn(async move {
             tokio::select! {
-                result = Self::writer_loop(
+                _result = Self::writer_loop(
                     Arc::downgrade(&writer_state), writer, outgoing_rx,
                     writer_state.close_notify.clone(),
                 ) => {
-                    if let Err(e) = result {
+                    if let Err(e) = _result {
                         log::debug!("AnyTLS client writer ended: {e}");
                     }
                 }
@@ -344,10 +376,10 @@ impl ClientSessionState {
         let watchdog_task = tokio::spawn(Self::watchdog_loop(Arc::clone(&session)));
         let reader_task = tokio::spawn(async move {
             tokio::select! {
-                result = Self::reader_loop(
+                _result = Self::reader_loop(
                     Arc::downgrade(&session), reader, session.close_notify.clone(),
                 ) => {
-                    if let Err(e) = result {
+                    if let Err(e) = _result {
                         log::debug!("AnyTLS client reader ended: {e}");
                     }
                 }
@@ -413,119 +445,104 @@ impl ClientSessionState {
     {
         log::debug!("AnyTLS client writer loop started");
 
-        // Pre-allocate write buffer for max frame size (64KB payload + header + margin)
-        // This buffer is reused for all frames to avoid per-frame allocations
-        let mut write_buf = BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64);
-
-        // Pre-allocate padding buffer for combining payload + WASTE frames
-        // Used to ensure single write() call per padding segment
-        let mut padding_buf = BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE * 2 + 64);
-        let mut unflushed_bytes = 0;
-        const FLUSH_BATCH_BYTES: usize = 256 * 1024;
+        let mut batch = WriteBatch {
+            frame: BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64),
+            padding: BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE * 2 + 64),
+            unflushed_bytes: 0,
+        };
 
         loop {
             let msg = tokio::select! {
-                m = outgoing_rx.recv() => m,
+                _message = outgoing_rx.recv() => _message,
                 _ = close_notify.cancelled() => {
                     log::debug!("AnyTLS client writer loop: close_notify triggered");
                     break;
                 }
             };
-
-            let msg = match msg {
-                Some(m) => m,
-                None => break,
+            let Some(msg) = msg else {
+                break;
             };
-
-            let session = match session_weak.upgrade() {
-                Some(s) => s,
-                None => {
-                    log::debug!("AnyTLS client writer loop: session dropped, exiting");
-                    break;
-                }
+            let Some(session) = session_weak.upgrade() else {
+                log::debug!("AnyTLS client writer loop: session dropped, exiting");
+                break;
             };
-
             if session.is_closed.load(Ordering::Relaxed) {
                 break;
             }
 
-            // Clear and reuse buffer for each frame
-            write_buf.clear();
-
-            match msg {
-                OutgoingMessage::Flush { done } => {
-                    writer.flush().await?;
-                    unflushed_bytes = 0;
-                    let _ = done.send(());
-                }
-                OutgoingMessage::Buffered { data } => {
-                    // Send buffered frames as single TLS record to avoid fingerprinting
-                    log::debug!("AnyTLS client writer: buffered frames {} bytes", data.len());
-                    Self::write_with_padding(&session, &mut writer, &data, &mut padding_buf)
-                        .await?;
-                    writer.flush().await?;
-                    unflushed_bytes = 0;
-                }
-                OutgoingMessage::Control {
-                    cmd,
-                    stream_id,
-                    data,
-                } => {
-                    // Do not charge the previous lease's queued writes against
-                    // the new stream's peer-response watchdog.
-                    if cmd == Command::Syn
-                        && stream_id >= 2
-                        && session.peer_version.load(Ordering::Relaxed) >= 2
-                    {
-                        *session.open_deadline.lock() =
-                            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
-                        session.deadline_changed.notify_one();
-                    }
-                    Frame::with_data(cmd, stream_id, data).encode_into(&mut write_buf)?;
-                    log::debug!(
-                        "AnyTLS client writer: control frame {} bytes",
-                        write_buf.len()
-                    );
-                    Self::write_with_padding(&session, &mut writer, &write_buf, &mut padding_buf)
-                        .await?;
-                    writer.flush().await?;
-                    unflushed_bytes = 0;
-                }
-                OutgoingMessage::Data { stream_id, data } => {
-                    let padding_active = session.send_padding.load(Ordering::Relaxed);
-                    Frame::data(stream_id, data).encode_into(&mut write_buf)?;
-                    log::debug!(
-                        "AnyTLS client writer: stream {} data {} bytes",
-                        stream_id,
-                        write_buf.len()
-                    );
-                    Self::write_with_padding(&session, &mut writer, &write_buf, &mut padding_buf)
-                        .await?;
-                    unflushed_bytes += write_buf.len();
-                    let quota_reached = unflushed_bytes >= FLUSH_BATCH_BYTES;
-                    if padding_active || outgoing_rx.is_empty() || quota_reached {
-                        writer.flush().await?;
-                        unflushed_bytes = 0;
-                    }
-                    if quota_reached {
-                        tokio::task::yield_now().await;
-                    }
-                }
-                OutgoingMessage::Fin { stream_id } => {
-                    Frame::control(Command::Fin, stream_id).encode_into(&mut write_buf)?;
-                    log::debug!("AnyTLS client writer: stream {} FIN", stream_id);
-                    Self::write_with_padding(&session, &mut writer, &write_buf, &mut padding_buf)
-                        .await?;
-                    writer.flush().await?;
-                    unflushed_bytes = 0;
-
-                    let mut streams = session.streams.lock();
-                    streams.remove(&stream_id);
-                }
-            }
+            Self::write_queued(&session, &mut writer, &mut outgoing_rx, &mut batch, msg).await?;
         }
         log::debug!("AnyTLS client writer loop: channel closed, exiting");
         Ok(())
+    }
+
+    async fn write_queued<W>(
+        session: &Arc<Self>,
+        writer: &mut W,
+        outgoing_rx: &mut mpsc::Receiver<OutgoingMessage>,
+        batch: &mut WriteBatch,
+        msg: OutgoingMessage,
+    ) -> io::Result<()>
+    where
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        batch.frame.clear();
+        match msg {
+            OutgoingMessage::Flush { done } => {
+                batch.flush(writer).await?;
+                let _ = done.send(());
+            }
+            OutgoingMessage::Buffered { data } => {
+                // Send buffered frames as a single TLS record.
+                log::debug!("AnyTLS client writer: buffered frames {} bytes", data.len());
+                Self::write_with_padding(session, writer, &data, &mut batch.padding).await?;
+                batch.flush(writer).await?;
+            }
+            OutgoingMessage::Control {
+                cmd,
+                stream_id,
+                data,
+            } => {
+                session.arm_warm_open_watchdog(cmd, stream_id);
+                Frame::with_data(cmd, stream_id, data).encode_into(&mut batch.frame)?;
+                log::debug!(
+                    "AnyTLS client writer: control frame {} bytes",
+                    batch.frame.len()
+                );
+                Self::write_with_padding(session, writer, &batch.frame, &mut batch.padding).await?;
+                batch.flush(writer).await?;
+            }
+            OutgoingMessage::Data { stream_id, data } => {
+                let padding_active = session.send_padding.load(Ordering::Relaxed);
+                Frame::data(stream_id, data).encode_into(&mut batch.frame)?;
+                log::debug!(
+                    "AnyTLS client writer: stream {} data {} bytes",
+                    stream_id,
+                    batch.frame.len()
+                );
+                Self::write_with_padding(session, writer, &batch.frame, &mut batch.padding).await?;
+                batch
+                    .finish_data(writer, padding_active, outgoing_rx)
+                    .await?;
+            }
+            OutgoingMessage::Fin { stream_id } => {
+                Frame::control(Command::Fin, stream_id).encode_into(&mut batch.frame)?;
+                log::debug!("AnyTLS client writer: stream {} FIN", stream_id);
+                Self::write_with_padding(session, writer, &batch.frame, &mut batch.padding).await?;
+                batch.flush(writer).await?;
+                session.streams.lock().remove(&stream_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn arm_warm_open_watchdog(&self, cmd: Command, stream_id: u32) {
+        // Do not charge the previous lease's queued writes against the new stream.
+        if cmd == Command::Syn && stream_id >= 2 && self.peer_version.load(Ordering::Relaxed) >= 2 {
+            *self.open_deadline.lock() =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+            self.deadline_changed.notify_one();
+        }
     }
 
     /// Write data with padding applied (client-side padding)
@@ -619,57 +636,25 @@ impl ClientSessionState {
         let mut header_received = false;
 
         loop {
-            // Scope for the strong reference to session
-            let has_closed = {
-                let session = match session_weak.upgrade() {
-                    Some(s) => s,
-                    None => {
-                        log::debug!("AnyTLS client reader loop: session dropped, exiting");
-                        return Ok(());
-                    }
+            {
+                let Some(session) = session_weak.upgrade() else {
+                    log::debug!("AnyTLS client reader loop: session dropped, exiting");
+                    return Ok(());
                 };
-
                 if session.is_closed.load(Ordering::Relaxed) {
                     log::debug!("AnyTLS client reader loop: session closed, exiting");
                     return Ok(());
                 }
-
-                // Decode any frames already in buffer
-                while buffer.len() >= FRAME_HEADER_SIZE {
-                    if !header_received {
-                        // A header proves liveness even if its payload arrives slowly.
-                        // Count it only once: a later lease may re-arm during the payload.
-                        *session.open_deadline.lock() = None;
-                        header_received = true;
-                    }
-                    let Some(frame) = FrameCodec::decode(&mut buffer)? else {
-                        break;
-                    };
-                    header_received = false;
-                    log::debug!(
-                        "AnyTLS client received frame: {:?} stream={} len={}",
-                        frame.cmd,
-                        frame.stream_id,
-                        frame.data.len()
-                    );
-                    if let Err(e) = session.handle_frame(frame).await {
-                        log::warn!("AnyTLS client error handling frame: {}", e);
-                        return Err(e);
-                    }
-                }
-
-                false
-            };
-
-            if has_closed {
-                return Ok(());
+                session
+                    .dispatch_buffered_frames(&mut buffer, &mut header_received)
+                    .await?;
             }
 
             // DO NOT hold `session` (strong Arc) across `reader.read_buf().await`.
             // Because if we hold the Arc, the Drop impl will never be called when the stream disconnects!
             // Wait for new data or close_notify
             let read_result = tokio::select! {
-                res = reader.read_buf(&mut buffer) => res,
+                _read = reader.read_buf(&mut buffer) => _read,
                 _ = close_notify.cancelled() => {
                     log::debug!("AnyTLS client reader loop: close_notify triggered");
                     return Ok(());
@@ -691,30 +676,40 @@ impl ClientSessionState {
         }
     }
 
+    async fn dispatch_buffered_frames(
+        &self,
+        buffer: &mut BytesMut,
+        header_received: &mut bool,
+    ) -> io::Result<()> {
+        while buffer.len() >= FRAME_HEADER_SIZE {
+            if !*header_received {
+                // A header proves liveness, even if its payload arrives slowly.
+                // A later lease can re-arm the watchdog while the payload arrives.
+                *self.open_deadline.lock() = None;
+                *header_received = true;
+            }
+            let Some(frame) = FrameCodec::decode(buffer)? else {
+                break;
+            };
+            *header_received = false;
+            log::debug!(
+                "AnyTLS client received frame: {:?} stream={} len={}",
+                frame.cmd,
+                frame.stream_id,
+                frame.data.len()
+            );
+            if let Err(error) = self.handle_frame(frame).await {
+                log::warn!("AnyTLS client error handling frame: {error}");
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Handle a received frame
     async fn handle_frame(&self, frame: Frame) -> io::Result<()> {
         match frame.cmd {
-            Command::Psh => {
-                // Data for a stream
-                if frame.data.is_empty() {
-                    return Ok(());
-                }
-
-                let tx = {
-                    let streams = self.streams.lock();
-                    streams
-                        .get(&frame.stream_id)
-                        .map(|entry| entry.sender.clone())
-                };
-
-                if let Some(tx) = tx {
-                    if tx.send(frame.data).await.is_err() {
-                        log::trace!("Stream {} channel closed", frame.stream_id);
-                    }
-                } else {
-                    log::trace!("Data for unknown stream {}", frame.stream_id);
-                }
-            }
+            Command::Psh => self.deliver_data(frame).await,
 
             Command::Fin => {
                 // Stream closed by server
@@ -730,25 +725,7 @@ impl ClientSessionState {
                 }
             }
 
-            Command::SynAck => {
-                if !frame.data.is_empty() {
-                    let entry = self.streams.lock().remove(&frame.stream_id);
-                    if let Some(entry) = entry {
-                        if self
-                            .outgoing_tx
-                            .try_send(OutgoingMessage::Fin {
-                                stream_id: frame.stream_id,
-                            })
-                            .is_err()
-                        {
-                            self.close();
-                        }
-                        entry
-                            .lifecycle
-                            .finish(Some(String::from_utf8_lossy(&frame.data).into_owned()));
-                    }
-                }
-            }
+            Command::SynAck => self.handle_syn_ack(frame),
 
             Command::ServerSettings => {
                 // Server settings response (v2)
@@ -797,6 +774,46 @@ impl ClientSessionState {
         }
 
         Ok(())
+    }
+
+    async fn deliver_data(&self, frame: Frame) {
+        if frame.data.is_empty() {
+            return;
+        }
+        let tx = self
+            .streams
+            .lock()
+            .get(&frame.stream_id)
+            .map(|entry| entry.sender.clone());
+        if let Some(tx) = tx {
+            if tx.send(frame.data).await.is_err() {
+                log::trace!("Stream {} channel closed", frame.stream_id);
+            }
+        } else {
+            log::trace!("Data for unknown stream {}", frame.stream_id);
+        }
+    }
+
+    fn handle_syn_ack(&self, frame: Frame) {
+        if frame.data.is_empty() {
+            return;
+        }
+        let entry = self.streams.lock().remove(&frame.stream_id);
+        let Some(entry) = entry else {
+            return;
+        };
+        if self
+            .outgoing_tx
+            .try_send(OutgoingMessage::Fin {
+                stream_id: frame.stream_id,
+            })
+            .is_err()
+        {
+            self.close();
+        }
+        entry
+            .lifecycle
+            .finish(Some(String::from_utf8_lossy(&frame.data).into_owned()));
     }
 
     /// Open a new stream to the given destination
@@ -854,47 +871,15 @@ impl ClientSessionState {
         // Encode destination address
         let dest_data = write_location_to_vec(&destination)?;
 
-        // Try to take the initial buffer (only first stream gets it)
-        // If present, we send Settings + SYN + destination as single message
-        let buffered_data = {
-            let mut buf_guard = self.initial_buffer.lock().unwrap();
-            if let Some(ref mut buf) = *buf_guard {
-                // First stream - add SYN and destination to buffer
-                // This creates: [Settings frame][SYN frame][PSH frame with destination]
-                Frame::control(Command::Syn, stream_id).encode_into(buf)?;
-                Frame::data(stream_id, Bytes::from(dest_data.clone())).encode_into(buf)?;
-
-                // Take the buffer (subsequent streams won't have it)
-                buf_guard.take().map(|b| b.freeze())
-            } else {
-                None
-            }
-        };
-
-        if let Some(data) = buffered_data {
-            // First stream: send buffered Settings + SYN + destination as one message
-            // This ensures they go out as a single TLS record
+        if let Some(data) = self.buffer_cold_open(stream_id, &dest_data)? {
             log::debug!(
                 "AnyTLS client: sending buffered frames ({} bytes) for first stream {}",
                 data.len(),
                 stream_id
             );
             self.send_buffered(data).await?;
-        } else {
-            let Ok(permit) = self.outgoing_tx.reserve().await else {
-                return Ok(None);
-            };
-            // Reservation is not admission; closure may occur while waiting for capacity.
-            if self.is_closed.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            permit.send(OutgoingMessage::Control {
-                cmd: Command::Syn,
-                stream_id,
-                data: Bytes::new(),
-            });
-            self.send_control_frame(Command::Psh, stream_id, Bytes::from(dest_data))
-                .await?;
+        } else if !self.queue_warm_open(stream_id, dest_data).await? {
+            return Ok(None);
         }
 
         let stream = AnyTlsStream::with_keepalive(
@@ -907,6 +892,35 @@ impl ClientSessionState {
         registration.armed = false;
 
         Ok(Some(stream))
+    }
+
+    fn buffer_cold_open(&self, stream_id: u32, destination: &[u8]) -> io::Result<Option<Bytes>> {
+        let mut initial = self.initial_buffer.lock().unwrap();
+        let Some(buffer) = initial.as_mut() else {
+            return Ok(None);
+        };
+        // The first stream sends Settings, SYN and destination in the same TLS record.
+        Frame::control(Command::Syn, stream_id).encode_into(buffer)?;
+        Frame::data(stream_id, Bytes::copy_from_slice(destination)).encode_into(buffer)?;
+        Ok(initial.take().map(BytesMut::freeze))
+    }
+
+    async fn queue_warm_open(&self, stream_id: u32, destination: Vec<u8>) -> io::Result<bool> {
+        let Ok(permit) = self.outgoing_tx.reserve().await else {
+            return Ok(false);
+        };
+        // Reservation is not admission; closure may occur while waiting for capacity.
+        if self.is_closed.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        permit.send(OutgoingMessage::Control {
+            cmd: Command::Syn,
+            stream_id,
+            data: Bytes::new(),
+        });
+        self.send_control_frame(Command::Psh, stream_id, Bytes::from(destination))
+            .await?;
+        Ok(true)
     }
 }
 

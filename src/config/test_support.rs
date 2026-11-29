@@ -431,32 +431,35 @@ impl Inline for ResolvedXhttpClientConfig {
     type Source = super::xhttp::XhttpClientConfig;
     fn inline(source: Self::Source) -> Self {
         Self {
-            path: source.path,
-            host: source.host,
-            mode: source.mode,
-            http_version: source.http_version,
-            session_id_placement: source.session_id_placement,
-            session_id_key: source.session_id_key,
-            seq_placement: source.seq_placement,
-            seq_key: source.seq_key,
-            uplink: source.uplink,
-            padding: source.padding,
-            session_ids: source.session_ids,
-            x_padding_bytes: source.x_padding_bytes,
-            sc_max_each_post_bytes: source.sc_max_each_post_bytes,
-            sc_min_posts_interval_ms: source.sc_min_posts_interval_ms,
-            no_grpc_header: source.no_grpc_header,
-            download_idle_timeout_secs: source.download_idle_timeout_secs,
-            download_settings: source
-                .download_settings
-                .map(|download| download.map_security(ResolvedClientProxyConfig::inline)),
-            packet_pipeline_depth: source.packet_pipeline_depth,
-            headers: source.headers,
-            limits: source.limits,
-            pool: source.pool,
-            xmux: source.xmux,
-            quic_params: source.quic_params,
-            protocol: Box::new(ResolvedClientProxyConfig::inline(*source.protocol)),
+            browser: Default::default(),
+            settings: super::xhttp::XhttpClientRecord {
+                path: source.path,
+                host: source.host,
+                mode: source.mode,
+                http_version: source.http_version,
+                session_id_placement: source.session_id_placement,
+                session_id_key: source.session_id_key,
+                seq_placement: source.seq_placement,
+                seq_key: source.seq_key,
+                uplink: source.uplink,
+                padding: source.padding,
+                session_ids: source.session_ids,
+                x_padding_bytes: source.x_padding_bytes,
+                sc_max_each_post_bytes: source.sc_max_each_post_bytes,
+                sc_min_posts_interval_ms: source.sc_min_posts_interval_ms,
+                no_grpc_header: source.no_grpc_header,
+                download_idle_timeout_secs: source.download_idle_timeout_secs,
+                download_settings: source
+                    .download_settings
+                    .map(|download| download.map_security(ResolvedClientProxyConfig::inline)),
+                packet_pipeline_depth: source.packet_pipeline_depth,
+                headers: source.headers,
+                limits: source.limits,
+                pool: source.pool,
+                xmux: source.xmux,
+                quic_params: source.quic_params,
+                protocol: Box::new(ResolvedClientProxyConfig::inline(*source.protocol)),
+            },
         }
     }
 }

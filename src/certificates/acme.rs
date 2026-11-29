@@ -11,6 +11,10 @@ use instant_acme::{
 };
 use parking_lot::Mutex;
 use rustls::pki_types::pem::PemObject;
+use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
+
+use crate::dns::RuntimeDns;
+use crate::resolver::Resolver;
 use serde::{Deserialize, Serialize};
 
 use super::{AcmeConfig, ChallengeConfig, Material, Source, challenge, invalid, now, read_text};
@@ -53,7 +57,14 @@ pub(super) fn validate_url(value: &str) -> io::Result<url::Url> {
 }
 
 pub(super) fn client_tls(ca: Option<&Path>) -> io::Result<Arc<rustls::ClientConfig>> {
-    let mut config = crate::rustls_config_util::create_dns_client_config();
+    client_tls_at(ca, Arc::new(DefaultTimeProvider))
+}
+
+fn client_tls_at(
+    ca: Option<&Path>,
+    time: Arc<dyn TimeProvider>,
+) -> io::Result<Arc<rustls::ClientConfig>> {
+    let mut config = crate::rustls_config_util::create_dns_client_config_at(time.clone());
     if let Some(path) = ca {
         let roots = (|| {
             let pem = read_text(path)?;
@@ -76,7 +87,7 @@ pub(super) fn client_tls(ca: Option<&Path>) -> io::Result<Arc<rustls::ClientConf
         })?;
         config = rustls::ClientConfig::builder_with_details(
             Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            crate::clock::time_provider(),
+            time,
         )
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -88,6 +99,7 @@ pub(super) fn client_tls(ca: Option<&Path>) -> io::Result<Arc<rustls::ClientConf
 
 #[derive(Clone)]
 struct HttpClient {
+    runtime: Arc<RuntimeDns>,
     tls: Arc<rustls::ClientConfig>,
     directory: String,
     terms: Option<String>,
@@ -184,8 +196,18 @@ impl From<io::Error> for Failure {
 }
 
 impl HttpClient {
+    #[cfg(test)]
     fn new(tls: Arc<rustls::ClientConfig>, config: &AcmeConfig) -> Self {
+        Self::with_runtime(tls, config, test_runtime())
+    }
+
+    fn with_runtime(
+        tls: Arc<rustls::ClientConfig>,
+        config: &AcmeConfig,
+        runtime: Arc<RuntimeDns>,
+    ) -> Self {
         Self {
+            runtime,
             tls,
             directory: config.directory_url.clone(),
             terms: config.terms_of_service.clone(),
@@ -243,17 +265,13 @@ impl instant_acme::HttpClient for HttpClient {
                     .ok_or_else(|| invalid("ACME URL has no host"))?
                     .trim_matches(['[', ']']);
                 let location = crate::address::NetLocation::new(
-                    crate::address::Address::from(host)?,
+                    crate::address::parse_address(host)?,
                     url.port_or_known_default().unwrap(),
                 );
-                let addresses = crate::resolver::Resolver::resolve_location(
-                    &crate::resolver::NativeResolver::new(),
-                    &location,
-                )
-                .await?;
+                let addresses = client.runtime.resolve_location(&location).await?;
                 let mut stream = None;
                 for address in addresses.into_iter().take(8) {
-                    let socket = crate::socket_util::new_tcp_socket_for(None, address)?;
+                    let socket = client.runtime.egress().tcp_for(None, address)?;
                     if let Ok(Ok(connected)) =
                         tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await
                     {
@@ -346,9 +364,9 @@ impl instant_acme::HttpClient for HttpClient {
                 };
                 tokio::pin!(response, connection);
                 tokio::select! {
-                    result = &mut response => result,
-                    result = &mut connection => {
-                        result.map_err(io::Error::other)?;
+                    _result = &mut response => _result,
+                    _result = &mut connection => {
+                        _result.map_err(io::Error::other)?;
                         response.await
                     }
                 }
@@ -439,8 +457,7 @@ fn load(config: &AcmeConfig) -> io::Result<Option<State>> {
     load_state(config, true)
 }
 
-#[cfg_attr(not(unix), allow(unused_variables))]
-fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State>> {
+fn load_state(config: &AcmeConfig, _check_owner: bool) -> io::Result<Option<State>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -457,7 +474,7 @@ fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State
     {
         use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0 || (check_owner && meta.uid() != unsafe { libc::geteuid() }) {
+        if meta.mode() & 0o077 != 0 || (_check_owner && meta.uid() != unsafe { libc::geteuid() }) {
             return Err(invalid(
                 "ACME state must be owner-only and owned by the current user",
             ));
@@ -675,6 +692,7 @@ struct Turn {
 }
 
 struct Scheduler {
+    runtime: Arc<RuntimeDns>,
     client: Option<HttpClient>,
     account: Option<(Account, Instant)>,
     backoff: u64,
@@ -695,8 +713,14 @@ fn response_deadline(response: &Option<ResponseMetadata>) -> i64 {
 }
 
 impl Scheduler {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_runtime(test_runtime())
+    }
+
+    fn with_runtime(runtime: Arc<RuntimeDns>) -> Self {
         Self {
+            runtime,
             client: None,
             account: None,
             backoff: 60,
@@ -851,9 +875,13 @@ impl Scheduler {
 
     fn client(&mut self, config: &AcmeConfig) -> io::Result<HttpClient> {
         if self.client.is_none() {
-            self.client = Some(HttpClient::new(
-                client_tls(config.ca_cert.as_deref())?,
+            self.client = Some(HttpClient::with_runtime(
+                client_tls_at(
+                    config.ca_cert.as_deref(),
+                    self.runtime.clock().time_provider(),
+                )?,
                 config,
+                self.runtime.clone(),
             ));
         }
         Ok(self.client.as_ref().unwrap().clone())
@@ -1140,8 +1168,12 @@ impl Scheduler {
             let authorization = challenge.key_authorization();
             let tls = if kind == ChallengeType::TlsAlpn01 {
                 Some(
-                    challenge::tls_config(&domain, authorization.digest().as_ref())
-                        .map_err(|error| instant_acme::Error::Other(Box::new(error)))?,
+                    challenge::tls_config(
+                        &domain,
+                        authorization.digest().as_ref(),
+                        self.runtime.clock().time_provider(),
+                    )
+                    .map_err(|error| instant_acme::Error::Other(Box::new(error)))?,
                 )
             } else {
                 None
@@ -1166,9 +1198,16 @@ impl Scheduler {
     }
 }
 
-pub(super) async fn run(source: Arc<Source>, config: &AcmeConfig) {
+#[cfg(test)]
+pub(super) fn test_runtime() -> Arc<RuntimeDns> {
+    RuntimeDns::standalone(&crate::resources::test_support::new_scope(
+        Default::default(),
+    ))
+}
+
+pub(super) async fn run(source: Arc<Source>, config: &AcmeConfig, runtime: Arc<RuntimeDns>) {
     let _cleanup = challenge::Cleanup(source.clone());
-    let mut scheduler = Scheduler::new();
+    let mut scheduler = Scheduler::with_runtime(runtime);
     let mut first_turn = true;
     loop {
         let turn = scheduler.turn(&source, config).await;

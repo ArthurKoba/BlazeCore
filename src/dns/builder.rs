@@ -10,6 +10,7 @@ use super::context::{DnsContext, FakeDnsResolver};
 use super::fake_ip::{FakeIpOptions, FakeIpPool};
 use super::hosts::HostsResolver;
 use super::real_only;
+use super::runtime::RuntimeDns;
 use super::system::SystemResolver;
 use crate::config::{ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig};
 use crate::dns::composite_resolver::CompositeResolver;
@@ -17,14 +18,17 @@ use crate::dns::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
 use crate::dns::parsed::{ParsedDnsServer, ParsedDnsServerEntry, ParsedDnsUrl};
 use crate::option_util::NoneOrSome;
 use crate::resolver::{
-    CachingNativeResolver, NativeResolver, RefreshPolicy, RefreshingResolver, Resolver,
-    ResolverFactory, TimeoutResolver,
+    CachingNativeResolver, RefreshPolicy, RefreshingResolver, Resolver, ResolverFactory,
+    TimeoutResolver,
 };
-use crate::tcp::chain_builder::{build_client_chain_group_with_limits, build_direct_chain_group};
+use crate::socket_util::EgressSockets;
+use crate::tcp::chain_builder::ClientTransportFactory;
+use crate::thread_util::WorkerCount;
 
 pub(crate) async fn check_interception(
     configs: &[crate::config::ResolvedConfig],
     groups: &[ExpandedDnsGroup],
+    egress: &EgressSockets,
 ) -> std::io::Result<()> {
     let mut forbidden: Vec<IpNetwork> = groups
         .iter()
@@ -54,7 +58,7 @@ pub(crate) async fn check_interception(
                 }),
         };
         if uses_system {
-            SystemResolver::check_configuration(forbidden.clone()).await?;
+            SystemResolver::check_configuration(forbidden.clone(), egress).await?;
         }
     }
     Ok(())
@@ -87,6 +91,8 @@ impl PoolState {
 
 /// Registry of resolved DNS groups with lazy default resolver.
 pub struct DnsRegistry {
+    runtime: Arc<RuntimeDns>,
+    workers: WorkerCount,
     limits: GlobalLimits,
     groups: FxHashMap<String, Arc<dyn Resolver>>,
     system_groups: std::collections::HashMap<String, bool>,
@@ -97,11 +103,53 @@ pub struct DnsRegistry {
 }
 
 impl DnsRegistry {
+    pub(crate) async fn prepare_validated(
+        config: &mut crate::config::ValidatedConfigs,
+        previous: Option<&Self>,
+        tun: TunProtection<'_>,
+        factory: &ClientTransportFactory<'_>,
+    ) -> std::io::Result<Self> {
+        build_dns_registry_for_workers(
+            std::mem::take(&mut config.dns_groups),
+            config.global_limits,
+            previous,
+            tun,
+            factory,
+        )
+        .await
+    }
+
     #[cfg(unix)]
+    pub(crate) fn runtime_clock(&self) -> &Arc<crate::clock::RuntimeClock> {
+        &self.runtime.clock
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn client_transports(&self) -> ClientTransportFactory<'_> {
+        self.runtime.factory(self.workers)
+    }
+
+    #[cfg(all(test, unix))]
     pub(crate) fn for_rule_bootstrap(
         configs: &[crate::config::Config],
         retained_ranges: &[IpNetwork],
         limits: GlobalLimits,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> std::io::Result<Self> {
+        Self::for_rule_bootstrap_with_workers(
+            configs,
+            retained_ranges,
+            limits,
+            &RuntimeDns::standalone(resources).factory(WorkerCount::STANDALONE),
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn for_rule_bootstrap_with_workers(
+        configs: &[crate::config::Config],
+        retained_ranges: &[IpNetwork],
+        limits: GlobalLimits,
+        factory: &ClientTransportFactory<'_>,
     ) -> std::io::Result<Self> {
         let mut forbidden = retained_ranges.to_vec();
         for config in configs {
@@ -137,15 +185,21 @@ impl DnsRegistry {
         }
         Ok(Self {
             limits,
+            workers: factory.workers(),
             forbidden: forbidden.into(),
-            ..Self::new()
+            ..Self::with_runtime(RuntimeDns::new(factory))
         })
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn rule_bootstrap(&self, url: &str) -> std::io::Result<Arc<dyn Resolver>> {
         if let Some(resolver) = self.get_by_name(url) {
             if self.system_groups.get(url) == Some(&true) {
-                SystemResolver::check_native_configuration(self.forbidden.clone()).await?;
+                SystemResolver::check_native_configuration(
+                    self.forbidden.clone(),
+                    &self.runtime.egress,
+                )
+                .await?;
             }
             return Ok(real_only(resolver, self.forbidden.clone()));
         }
@@ -161,7 +215,11 @@ impl DnsRegistry {
             .map_err(std::io::Error::other)?;
         let endpoint = match &server {
             ParsedDnsServer::System => {
-                SystemResolver::check_native_configuration(self.forbidden.clone()).await?;
+                SystemResolver::check_native_configuration(
+                    self.forbidden.clone(),
+                    &self.runtime.egress,
+                )
+                .await?;
                 None
             }
             ParsedDnsServer::Udp { addr }
@@ -179,13 +237,19 @@ impl DnsRegistry {
                 "rule bootstrap endpoint overlaps a synthetic endpoint",
             ));
         }
-        build_native_bootstrap(server, self.limits, &self.forbidden)
+        build_native_bootstrap(server, self.limits, &self.forbidden, &self.runtime)
     }
 
     /// Creates a new empty registry.
-    pub fn new() -> Self {
+    pub fn new(resources: &Arc<crate::resources::ResourceScope>) -> Self {
+        Self::with_runtime(RuntimeDns::standalone(resources))
+    }
+
+    fn with_runtime(runtime: Arc<RuntimeDns>) -> Self {
         Self {
-            limits: crate::resources::limits(),
+            limits: runtime.resources.limits(),
+            runtime,
+            workers: WorkerCount::STANDALONE,
             groups: FxHashMap::default(),
             system_groups: Default::default(),
             default_resolver: None,
@@ -211,14 +275,19 @@ impl DnsRegistry {
     /// Gets or creates the guarded underlying system resolver with cached native lookups.
     /// Used when the effective DNS binding has no group after inheritance.
     pub fn get_or_create_default(&mut self) -> Arc<dyn Resolver> {
+        let runtime = &self.runtime;
         let forbidden = self.forbidden.clone();
         self.default_resolver
             .get_or_insert_with(|| {
                 real_only(
                     Arc::new(SystemResolver::new(
-                        Arc::new(CachingNativeResolver::new()),
+                        Arc::new(CachingNativeResolver::with_lookup(
+                            runtime.clone(),
+                            CachingNativeResolver::DEFAULT_RESULT_TIMEOUT_SECS,
+                        )),
                         forbidden.clone(),
                         Duration::from_secs(5),
+                        runtime,
                     )),
                     forbidden,
                 )
@@ -294,11 +363,13 @@ fn build_native_bootstrap(
     server: ParsedDnsServer,
     limits: GlobalLimits,
     forbidden: &Arc<[IpNetwork]>,
+    runtime: &Arc<RuntimeDns>,
 ) -> std::io::Result<Arc<dyn Resolver>> {
-    let native = real_only(Arc::new(NativeResolver::new()), forbidden.clone());
+    let native = real_only(runtime.clone(), forbidden.clone());
+    let factory = runtime.factory(WorkerCount::STANDALONE);
     let entry = ParsedDnsServerEntry::new(
         server,
-        Arc::new(build_direct_chain_group(native.clone())),
+        Arc::new(factory.build_direct_group(native.clone())),
         native,
         super::IpStrategy::default(),
         10, // Default timeout for bootstrap
@@ -306,7 +377,7 @@ fn build_native_bootstrap(
         2,  // Default attempts for bootstrap
     );
     Ok(real_only(
-        build_resolver_with_limits(vec![entry], limits, forbidden.clone())?,
+        build_resolver_with_limits(vec![entry], limits, forbidden.clone(), runtime)?,
         forbidden.clone(),
     ))
 }
@@ -366,12 +437,6 @@ impl Drop for DnsSnapshotTask {
     }
 }
 
-impl Default for DnsRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Wrap a resolver with optional timeout and return as Arc<dyn Resolver>.
 /// Wraps in TimeoutResolver before Arc to avoid double indirection.
 fn wrap_resolver<T: Resolver + 'static>(resolver: T, timeout_secs: u32) -> Arc<dyn Resolver> {
@@ -390,6 +455,7 @@ fn wrap_resolver<T: Resolver + 'static>(resolver: T, timeout_secs: u32) -> Arc<d
 /// the old hickory connection pool entirely.
 #[derive(Clone)]
 struct HickoryResolverPlan {
+    runtime: Arc<RuntimeDns>,
     parsed_url: ParsedDnsUrl,
     chain_group: Arc<crate::client_proxy_chain::ClientChainGroup>,
     bootstrap_resolver: Arc<dyn Resolver>,
@@ -401,7 +467,8 @@ struct HickoryResolverPlan {
 
 impl HickoryResolverPlan {
     fn is_pool_compatible_with(&self, other: &Self) -> bool {
-        self.chain_key == other.chain_key
+        Arc::ptr_eq(&self.runtime, &other.runtime)
+            && self.chain_key == other.chain_key
             && self.bootstrap_key == other.bootstrap_key
             && self.options == other.options
     }
@@ -490,12 +557,13 @@ impl HickoryResolverPlan {
         let ns_pairs = self.resolved_name_server_pairs().await?;
 
         if ns_pairs.len() > 1 {
-            let resolver = HickoryResolver::build_pooled(
+            let resolver = HickoryResolver::build_pooled_at(
                 ns_pairs,
                 self.chain_group.clone(),
                 self.bootstrap_resolver.clone(),
                 self.options,
                 self.description.clone(),
+                &self.runtime,
             )?;
             return Ok(Arc::new(resolver));
         }
@@ -512,6 +580,7 @@ impl HickoryResolverPlan {
             self.chain_group.clone(),
             self.bootstrap_resolver.clone(),
             self.options,
+            &self.runtime,
         )
     }
 }
@@ -543,12 +612,13 @@ async fn try_build_hickory_pool_from_plans(
 
     let descriptions: Vec<String> = plans.iter().map(|plan| plan.description.clone()).collect();
     let description = format!("pool[{}]", descriptions.join(", "));
-    let resolver = HickoryResolver::build_pooled(
+    let resolver = HickoryResolver::build_pooled_at(
         ns_pairs,
         first.chain_group.clone(),
         first.bootstrap_resolver.clone(),
         first.options,
         description,
+        &first.runtime,
     )?;
     Ok(Some(Arc::new(resolver)))
 }
@@ -584,49 +654,27 @@ fn build_hickory_from_server(
     chain: Arc<crate::client_proxy_chain::ClientChainGroup>,
     bootstrap: Arc<dyn Resolver>,
     options: HickoryResolverOptions,
+    runtime: &RuntimeDns,
 ) -> std::io::Result<Arc<dyn Resolver>> {
-    Ok(match server {
+    let description = match &server {
         ParsedDnsServer::System => {
             unreachable!("system resolver should not use hickory build path")
         }
-        ParsedDnsServer::Udp { addr } => {
-            Arc::new(HickoryResolver::udp(addr, chain, bootstrap, options)?)
-        }
-        ParsedDnsServer::Tcp { addr } => {
-            Arc::new(HickoryResolver::tcp(addr, chain, bootstrap, options)?)
-        }
-        ParsedDnsServer::Tls { addr, server_name } => Arc::new(HickoryResolver::tls(
-            addr,
-            server_name,
-            chain,
-            bootstrap,
-            options,
-        )?),
-        ParsedDnsServer::Https {
-            addr,
-            server_name,
-            path,
-        } => Arc::new(HickoryResolver::https(
-            addr,
-            server_name,
-            path,
-            chain,
-            bootstrap,
-            options,
-        )?),
-        ParsedDnsServer::H3 {
-            addr,
-            server_name,
-            path,
-        } => Arc::new(HickoryResolver::h3(
-            addr,
-            server_name,
-            path,
-            chain,
-            bootstrap,
-            options,
-        )?),
-    })
+        ParsedDnsServer::Udp { addr } => format!("udp://{addr}"),
+        ParsedDnsServer::Tcp { addr } => format!("tcp://{addr}"),
+        ParsedDnsServer::Tls { addr, server_name } => format!("tls://{addr}#{server_name}"),
+        ParsedDnsServer::Https { server_name, .. } => format!("https://{server_name}"),
+        ParsedDnsServer::H3 { server_name, .. } => format!("h3://{server_name}"),
+    };
+    let server = server_to_ns_config(&server).expect("non-system nameserver config");
+    Ok(Arc::new(HickoryResolver::build_single_at(
+        server,
+        chain,
+        bootstrap,
+        options,
+        description,
+        runtime,
+    )?))
 }
 
 /// Convert a ParsedDnsServer to (IpAddr, ConnectionConfig) for pooling.
@@ -683,21 +731,30 @@ fn server_to_ns_config(
 /// When all entries are hickory-backed with compatible settings, pools them
 /// into a single hickory resolver instead of using CompositeResolver.
 #[cfg(test)]
-pub fn build_resolver(entries: Vec<ParsedDnsServerEntry>) -> std::io::Result<Arc<dyn Resolver>> {
-    build_resolver_with_limits(entries, crate::resources::limits(), Arc::from([]))
+pub fn build_resolver(
+    entries: Vec<ParsedDnsServerEntry>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> std::io::Result<Arc<dyn Resolver>> {
+    build_resolver_with_limits(
+        entries,
+        resources.limits(),
+        Arc::from([]),
+        &RuntimeDns::standalone(resources),
+    )
 }
 
 fn build_resolver_with_limits(
     entries: Vec<ParsedDnsServerEntry>,
     limits: GlobalLimits,
     forbidden: Arc<[IpNetwork]>,
+    runtime: &Arc<RuntimeDns>,
 ) -> std::io::Result<Arc<dyn Resolver>> {
     if entries.is_empty() {
         return Err(std::io::Error::other("no DNS servers configured"));
     }
 
     // Try to pool all hickory-backed entries into one resolver.
-    if let Some(pooled) = try_build_hickory_pool(&entries, limits)? {
+    if let Some(pooled) = try_build_hickory_pool(&entries, limits, runtime)? {
         return Ok(pooled);
     }
 
@@ -720,14 +777,16 @@ fn build_resolver_with_limits(
             ParsedDnsServer::System => wrap_resolver(
                 SystemResolver::new(
                     if entry.native_cache_secs == 0 {
-                        Arc::new(NativeResolver::new())
+                        runtime.clone()
                     } else {
-                        Arc::new(CachingNativeResolver::with_timeout(
+                        Arc::new(CachingNativeResolver::with_lookup(
+                            runtime.clone(),
                             entry.native_cache_secs.into(),
                         ))
                     },
                     forbidden.clone(),
                     options.request_timeout.unwrap_or(Duration::from_secs(5)),
+                    runtime,
                 ),
                 timeout_secs,
             ),
@@ -736,6 +795,7 @@ fn build_resolver_with_limits(
                 entry.client_chain,
                 entry.bootstrap_resolver,
                 options,
+                runtime,
             )?,
         };
 
@@ -758,6 +818,7 @@ fn build_resolver_with_limits(
 fn try_build_hickory_pool(
     entries: &[ParsedDnsServerEntry],
     limits: GlobalLimits,
+    runtime: &RuntimeDns,
 ) -> std::io::Result<Option<Arc<dyn Resolver>>> {
     if entries.is_empty() || entries.len() < 2 {
         return Ok(None);
@@ -802,12 +863,13 @@ fn try_build_hickory_pool(
     let descriptions: Vec<String> = entries.iter().map(|e| format!("{:?}", e.server)).collect();
     let description = format!("pool[{}]", descriptions.join(", "));
 
-    let resolver = HickoryResolver::build_pooled(
+    let resolver = HickoryResolver::build_pooled_at(
         ns_pairs,
         first.client_chain.clone(),
         first.bootstrap_resolver.clone(),
         options,
         description,
+        runtime,
     )?;
 
     Ok(Some(Arc::new(resolver)))
@@ -821,32 +883,36 @@ fn try_build_hickory_pool(
 /// - Resolves hostnames in DNS URLs using bootstrap resolvers
 /// - Creates HickoryResolver instances
 #[allow(dead_code)] // Public library entry point; the binary prepares with explicit limits.
-pub async fn build_dns_registry(groups: Vec<ExpandedDnsGroup>) -> std::io::Result<DnsRegistry> {
-    build_dns_registry_with_limits(groups, crate::resources::limits()).await
+pub async fn build_dns_registry(
+    groups: Vec<ExpandedDnsGroup>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> std::io::Result<DnsRegistry> {
+    build_dns_registry_with_limits(groups, resources.limits(), resources).await
 }
 
 pub async fn build_dns_registry_with_limits(
     groups: Vec<ExpandedDnsGroup>,
     limits: GlobalLimits,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<DnsRegistry> {
-    build_dns_registry_reusing(groups, limits, None).await
+    build_dns_registry_reusing(groups, limits, None, resources).await
 }
 
 pub async fn build_dns_registry_reusing(
     groups: Vec<ExpandedDnsGroup>,
     limits: GlobalLimits,
     previous: Option<&DnsRegistry>,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<DnsRegistry> {
-    build_dns_registry_for_runtime(groups, limits, previous, &[], false).await
+    build_dns_registry_for_runtime(groups, limits, previous, &[], false, resources).await
 }
 
-pub async fn build_dns_registry_for_runtime(
-    groups: Vec<ExpandedDnsGroup>,
-    limits: GlobalLimits,
+fn registry_forbidden_ranges(
+    groups: &[ExpandedDnsGroup],
     previous: Option<&DnsRegistry>,
     synthetic_endpoints: &[std::net::IpAddr],
     protect_tun_endpoints: bool,
-) -> std::io::Result<DnsRegistry> {
+) -> std::io::Result<Vec<IpNetwork>> {
     let active_options = groups.iter().filter_map(|group| group.fake_ip.as_ref());
     let retained_options = previous
         .into_iter()
@@ -875,13 +941,58 @@ pub async fn build_dns_registry_for_runtime(
             }
         }
     }
+    Ok(forbidden)
+}
+
+pub async fn build_dns_registry_for_runtime(
+    groups: Vec<ExpandedDnsGroup>,
+    limits: GlobalLimits,
+    previous: Option<&DnsRegistry>,
+    synthetic_endpoints: &[std::net::IpAddr],
+    protect_tun_endpoints: bool,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> std::io::Result<DnsRegistry> {
+    let clock = previous.map_or_else(Arc::default, |registry| registry.runtime.clock.clone());
+    let egress = previous.map_or_else(EgressSockets::default, |registry| {
+        registry.runtime.egress.clone()
+    });
+    let factory = ClientTransportFactory::new(resources, WorkerCount::STANDALONE, &clock, &egress);
+    build_dns_registry_for_workers(
+        groups,
+        limits,
+        previous,
+        TunProtection {
+            endpoints: synthetic_endpoints,
+            protect_endpoints: protect_tun_endpoints,
+        },
+        &factory,
+    )
+    .await
+}
+
+pub(crate) struct TunProtection<'a> {
+    pub(crate) endpoints: &'a [std::net::IpAddr],
+    pub(crate) protect_endpoints: bool,
+}
+
+pub(crate) async fn build_dns_registry_for_workers(
+    groups: Vec<ExpandedDnsGroup>,
+    limits: GlobalLimits,
+    previous: Option<&DnsRegistry>,
+    tun: TunProtection<'_>,
+    factory: &ClientTransportFactory<'_>,
+) -> std::io::Result<DnsRegistry> {
+    let runtime = reusable_dns_runtime(previous, factory)?;
+    let forbidden =
+        registry_forbidden_ranges(&groups, previous, tun.endpoints, tun.protect_endpoints)?;
     let mut registry = DnsRegistry {
         limits,
+        workers: factory.workers(),
         forbidden: forbidden.into(),
         pools: previous
             .map(|registry| registry.pools.clone())
             .unwrap_or_default(),
-        ..DnsRegistry::new()
+        ..DnsRegistry::with_runtime(runtime)
     };
 
     let mut bootstraps = FxHashMap::default();
@@ -902,32 +1013,13 @@ pub async fn build_dns_registry_for_runtime(
         }
         let system = group_uses_system(&mut group, &registry.system_groups)?;
         registry.system_groups.insert(group.name.clone(), system);
-        for spec in &group.specs {
-            for endpoint in std::iter::once(spec.url.as_str()).chain(spec.bootstrap_url.as_deref())
-            {
-                if let Ok(url) = url::Url::parse(endpoint) {
-                    let ip = match url.host() {
-                        Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
-                        Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
-                        Some(url::Host::Domain(host)) => host.parse().ok(),
-                        None => None,
-                    };
-                    if ip.is_some_and(|ip| {
-                        registry
-                            .forbidden
-                            .iter()
-                            .any(|range| range.contains(ip.to_canonical()))
-                    }) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "DNS/bootstrap endpoint overlaps a synthetic endpoint",
-                        ));
-                    }
-                }
-            }
-        }
+        check_group_endpoints(&group.specs, &registry.forbidden)?;
         if group.fake_ip.is_some() && group.specs.iter().any(|spec| spec.url == "system") {
-            SystemResolver::check_configuration(registry.forbidden.clone()).await?;
+            SystemResolver::check_configuration(
+                registry.forbidden.clone(),
+                &registry.runtime.egress,
+            )
+            .await?;
         }
         let resolver = if group.use_default_resolver {
             registry.get_or_create_default()
@@ -987,6 +1079,62 @@ pub async fn build_dns_registry_for_runtime(
     Ok(registry)
 }
 
+fn reusable_dns_runtime(
+    previous: Option<&DnsRegistry>,
+    factory: &ClientTransportFactory<'_>,
+) -> std::io::Result<Arc<RuntimeDns>> {
+    let Some(previous) = previous else {
+        return Ok(RuntimeDns::new(factory));
+    };
+    let runtime = &previous.runtime;
+    if !Arc::ptr_eq(&runtime.resources, factory.resources()) {
+        return Err(crate::rules::invalid(
+            "DNS registry belongs to a different runtime resource scope",
+        ));
+    }
+    if !Arc::ptr_eq(&runtime.clock, factory.clock()) {
+        return Err(crate::rules::invalid(
+            "DNS registry belongs to a different runtime clock",
+        ));
+    }
+    if !runtime.same_egress(factory.egress()) {
+        return Err(crate::rules::invalid(
+            "DNS registry belongs to a different socket egress owner",
+        ));
+    }
+    Ok(runtime.clone())
+}
+
+fn check_group_endpoints(
+    specs: &[ExpandedDnsSpec],
+    forbidden: &[IpNetwork],
+) -> std::io::Result<()> {
+    for spec in specs {
+        for endpoint in std::iter::once(spec.url.as_str()).chain(spec.bootstrap_url.as_deref()) {
+            let Ok(url) = url::Url::parse(endpoint) else {
+                continue;
+            };
+            let ip = match url.host() {
+                Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+                Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+                Some(url::Host::Domain(host)) => host.parse().ok(),
+                None => None,
+            };
+            if ip.is_some_and(|ip| {
+                forbidden
+                    .iter()
+                    .any(|range| range.contains(ip.to_canonical()))
+            }) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "DNS/bootstrap endpoint overlaps a synthetic endpoint",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build a resolver from expanded DNS specs, wrapping hickory-backed groups
 /// in RefreshingResolver for stale connection mitigation.
 async fn build_resolver_from_specs(
@@ -1032,7 +1180,12 @@ async fn build_resolver_from_specs(
         let refreshing = RefreshingResolver::new(factory, policy, description).await?;
         Arc::new(refreshing)
     } else {
-        build_resolver_with_limits(entries, registry.limits, registry.forbidden.clone())?
+        build_resolver_with_limits(
+            entries,
+            registry.limits,
+            registry.forbidden.clone(),
+            &registry.runtime,
+        )?
     };
     Ok(resolver)
 }
@@ -1072,27 +1225,29 @@ async fn build_entry_and_plan(
                     .to_parsed_server(None)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-                build_native_bootstrap(bootstrap_server, registry.limits, &registry.forbidden)?
+                build_native_bootstrap(
+                    bootstrap_server,
+                    registry.limits,
+                    &registry.forbidden,
+                    &registry.runtime,
+                )?
             }
-            None => real_only(Arc::new(NativeResolver::new()), registry.forbidden.clone()),
+            None => real_only(registry.runtime.clone(), registry.forbidden.clone()),
         };
         bootstraps.insert(spec.bootstrap_url.clone(), resolver.clone());
         resolver
     };
 
+    let factory = registry.runtime.factory(registry.workers);
     let chain_group = if spec.client_chains.is_empty() {
-        Arc::new(build_direct_chain_group(bootstrap_resolver.clone()))
+        Arc::new(factory.build_direct_group(bootstrap_resolver.clone()))
     } else {
         let chains = if spec.client_chains.len() == 1 {
             NoneOrSome::One(spec.client_chains[0].clone())
         } else {
             NoneOrSome::Some(spec.client_chains.clone())
         };
-        Arc::new(build_client_chain_group_with_limits(
-            chains,
-            bootstrap_resolver.clone(),
-            registry.limits,
-        )?)
+        Arc::new(factory.build_group(chains, bootstrap_resolver.clone(), registry.limits)?)
     };
 
     let timeout_secs = spec.timeout_secs;
@@ -1108,6 +1263,7 @@ async fn build_entry_and_plan(
     // Build plan for hickory-backed resolvers (not system)
     let plan = if !matches!(parsed_url, ParsedDnsUrl::System) {
         Some(HickoryResolverPlan {
+            runtime: registry.runtime.clone(),
             parsed_url: parsed_url.clone(),
             chain_group: chain_group.clone(),
             bootstrap_resolver: bootstrap_resolver.clone(),
@@ -1168,5 +1324,7 @@ async fn build_entry_and_plan(
     Ok((entry, plan))
 }
 
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod tests;

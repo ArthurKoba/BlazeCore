@@ -1,27 +1,24 @@
 # XHTTP Interoperability Tests
 
-The `xhttp_interop` integration target runs real BlazeCore processes against BlazeCore,
-Xray-core, and Mihomo Alpha. CI builds and caches these peers from pinned source:
-
-- Xray-core: `a4a3dff5b20c2faae567b742c172c7b95e75c083` (26.10.31).
-- Mihomo Alpha: `94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f`.
-
-Use Go 1.27.3, `GOMAXPROCS=1`, and `go build -p 1`. Build Xray's `./main` package.
-Build Mihomo's root package with `CGO_ENABLED=0` and
-`-ldflags '-X github.com/metacubex/mihomo/constant.Version=alpha-94b13aed'`.
-The full peer setup is in `.github/workflows/test.yml`; the stable Mihomo peer
-used by `optional_peer` is deliberately unchanged.
+The `xhttp_interop` target covers local BlazeCore and direct-wire cases with
+`integration-tests`. The Linux amd64 rootless CI step selects the default
+HTTP version test.
 
 ```sh
-export BLAZECORE_TEST_XRAY_BIN=/absolute/path/to/xray
-export BLAZECORE_TEST_MIHOMO_BIN=/absolute/path/to/mihomo
-CARGO_BUILD_JOBS=1 cargo test --locked --features integration-tests \
-  --test xhttp_interop -- --test-threads=1
+cargo test --locked --features integration-tests --test xhttp_interop -- --test-threads=1
 ```
 
-Missing or incorrectly versioned peers fail the tests rather than skipping them.
-Use the `blazecore_to_blazecore`, `blazecore_backpressure`, or `wire::` test filters to run
-local-only coverage without external peers.
+Use `optional-peer-tests` to add Xray-only tests and Xray branches in mixed
+tests. The inherited [XHTTP integration job](../.github/workflows/test.yml)
+pins the Xray v26.11.9 release and checks its SHA-256. For a local run against
+that version, set both the executable path and expected version.
+
+```sh
+BLAZECORE_TEST_XRAY_BIN=/absolute/path/to/xray BLAZECORE_TEST_XRAY_VERSION=26.11.9 \
+  cargo test --locked --features optional-peer-tests --test xhttp_interop -- --test-threads=1
+```
+
+A requested peer that is missing or the wrong version fails the test.
 
 ## Coverage
 
@@ -51,33 +48,23 @@ local-only coverage without external peers.
   session. The per-connection request limit remains 250 in these cases.
   A separate H2 case uses a two-second packet inactivity
   timeout to check permanent-stall containment and subsequent session availability.
-- Mihomo server recovery is also checked with the default BlazeCore client byte limits.
+- Xray server recovery is also checked with the default BlazeCore client byte limits.
   The client sequence window prevents ACKs for later packets from advancing past
   a stalled earlier packet and overflowing the peer's reorder queue.
-  H1's single-POST client path undergoes the same stall/resume checks against both peers.
+  H1's single-POST client path undergoes the same stall/resume check.
 - Raw H1 requests exercise reordering, matching/conflicting duplicates, exclusive
   download ownership, wrong host/path, missing padding, oversized packets,
   reorder-window rejection, and recovery after rejected requests.
 - A single POST trickles at about 5 KiB/s for four seconds with a two-second
   inactivity timeout. Stalled bodies must time out and release admission.
 - Wrong UUIDs must fail without dialing the destination; matching controls pass.
-  Xray and Mihomo client `headers` satisfy BlazeCore `matching_headers` in all three modes
+  Xray client `headers` satisfy BlazeCore `matching_headers` in all three modes
   on H2 and in H1/H3 packet-up; missing or wrong values fail the same way.
   Existing TLS/QUIC allowlist and REALITY ML-DSA verification cases remain enabled.
 - SOCKS -> XHTTP and QUIC XHTTP -> VLESS chains carry TCP/UDP and fail closed when
   a hop disappears.
 
 ## Boundaries
-
-Mihomo has no XHTTP H3 listener or Trojan/XHTTP adapter. Its client supports H3;
-its REALITY fixture permits classical X25519 as well as hybrid key exchange.
-Mihomo uses a simple path because its normalization treats query syntax as path
-text. BlazeCore/Xray retain the escaped-path/query interoperability fixture.
-The XHTTP fixture disables Mihomo's loopback detector only in its peer subprocess.
-The detector compares inbound source IP/port against outbound local IP/port without
-considering the destination; independent connections in this all-loopback topology
-can share that pair and trigger a false routing-loop rejection during churn.
-Other Mihomo fixtures retain their existing environment and loop detection.
 
 Xray client H2C is not included. Packet-up does not signal upload FIN. With
 `pool.h2_receive_admission: true`, BlazeCore H2 clients reserve a stream-window share
@@ -111,7 +98,7 @@ XHTTP_BENCH_PAUSE_SECS=0,5,10,30,60 \
 XHTTP_BENCH_POST_BYTES=32768,1000000 \
 XHTTP_BENCH_REQUEST_CAP=128,1024 \
 XHTTP_BENCH_SESSIONS=1,4 \
-CARGO_BUILD_JOBS=1 cargo test --locked --features integration-tests \
+CARGO_BUILD_JOBS=1 cargo test --locked --features optional-peer-tests \
   --test xhttp_interop packet_up_throughput_and_stall_qualification \
   -- --ignored --nocapture --test-threads=1
 ```
@@ -125,7 +112,7 @@ windows with the new defaults without changing the binary.
 `XHTTP_BENCH_DIRECTIONS` selects comma-separated `xray-xray`, `xray-blazecore`, or
 `blazecore-xray` cases. Set `BLAZECORE_TEST_BLAZECORE_BIN` to a release binary for throughput
 comparisons; debug builds are useful for correctness, not production rate claims.
-This extended sweep is opt-in; normal CI runs the focused recovery/containment cases.
+This extended sweep is opt-in. The inherited interop job runs the focused recovery and containment cases.
 
 ### Local Stall Qualification
 

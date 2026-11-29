@@ -1,118 +1,133 @@
 use super::*;
-use crate::config::{GlobalLimits, GroupType, ResolvedClientHop};
-use crate::control::selection::{Choices, SelectionView};
+use crate::config::{GlobalLimits, GroupType, ResolvedClientConfig, ResolvedClientHop};
+use crate::control::selection::SelectionView;
 use crate::option_util::OneOrSome;
 use crate::tcp::proxy_connector_impl::ProxyConnectorImpl;
+use blazecore_application::graph::{ChoiceEffects, LeafSink};
+#[cfg(test)]
+use blazecore_domain::graph::LeafRestrictions;
+use blazecore_domain::graph::{
+    Choice, ChoiceKey, ChoiceKind, GraphError, Layout, LeafCapabilities, LeafKey, Node,
+    PathCapabilities, RuntimeGraph,
+};
 use std::io;
 
 struct Leaf {
     origin: Option<MemberOrigin>,
-    direct: bool,
     initial: Option<Arc<InitialHopEntry>>,
     proxy: Option<Arc<dyn ProxyConnector>>,
-    udp: bool,
 }
-
 struct SelectedLeaf<'a> {
     leaf: &'a Leaf,
+    capabilities: LeafCapabilities,
     shared_groups: usize,
 }
-
-enum Node {
-    Client(Leaf),
-    Sequence(Vec<Node>),
-    Choice {
-        name: String,
-        kind: GroupType,
-        labels: Vec<String>,
-        members: Vec<Node>,
-        next: [AtomicU32; 2],
-        static_eligible_indices: Option<[Vec<usize>; 2]>,
-    },
-}
-
 pub(crate) struct Composition {
-    root: Node,
+    graph: RuntimeGraph,
+    leaves: Vec<Leaf>,
+    next: Vec<[AtomicU32; 2]>,
     selection: Option<Arc<SelectionView>>,
 }
-
-struct Selection<'a> {
-    choices: &'a Choices,
-    view: Option<&'a SelectionView>,
-    udp_flow: bool,
-}
-
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         "selected branch cannot carry this flow",
     )
 }
+fn graph_error(error: GraphError) -> io::Error {
+    let message = match error {
+        GraphError::EmptySequence => "chain cannot be empty",
+        GraphError::InvalidChoice => "choice requires nonempty, labeled members",
+        GraphError::DepthLimit => "client composition exceeds 64 levels",
+        GraphError::InitialOnly { .. } => "connector is only supported at hop 0",
+        GraphError::SizeLimit => "client composition exceeds 16384 nodes or 64 hops",
+        _ => "invalid route graph bindings",
+    };
+    crate::config::composition::invalid(message)
+}
+fn counters(count: usize) -> Vec<[AtomicU32; 2]> {
+    (0..count)
+        .map(|_| [AtomicU32::new(0), AtomicU32::new(0)])
+        .collect()
+}
 
+struct Effects<'a> {
+    next: &'a [[AtomicU32; 2]],
+    view: Option<&'a SelectionView>,
+}
+impl ChoiceEffects for Effects<'_> {
+    fn next(&mut self, key: ChoiceKey, udp_flow: bool) -> u32 {
+        self.next[key.0][usize::from(udp_flow)].fetch_add(1, Ordering::Relaxed)
+    }
+    fn automatic(&mut self, choice: &Choice, eligible: &[usize], udp_flow: bool) -> Option<usize> {
+        let names = eligible
+            .iter()
+            .map(|index| choice.labels[*index].as_str())
+            .collect();
+        let selected = self
+            .view?
+            .automatic
+            .0
+            .get(&choice.name)?
+            .choose(&names, udp_flow)?;
+        eligible
+            .iter()
+            .copied()
+            .find(|index| choice.labels[*index] == selected)
+    }
+}
+struct Sink<'a> {
+    bindings: &'a [Leaf],
+    selected: Vec<SelectedLeaf<'a>>,
+}
+impl LeafSink for Sink<'_> {
+    fn checkpoint(&self) -> usize {
+        self.selected.len()
+    }
+    fn push(&mut self, key: LeafKey, capabilities: LeafCapabilities) {
+        self.selected.push(SelectedLeaf {
+            leaf: &self.bindings[key.0],
+            capabilities,
+            shared_groups: 0,
+        });
+    }
+    fn report_choice(&mut self, start: usize, name: &str) {
+        let mut reported = false;
+        for selected in &mut self.selected[start..] {
+            if let Some(depth) = selected
+                .leaf
+                .origin
+                .as_ref()
+                .and_then(|origin| origin.path.iter().position(|(group, _)| group == name))
+            {
+                if reported {
+                    selected.shared_groups = selected.shared_groups.max(depth + 1);
+                }
+                reported = true;
+            }
+        }
+    }
+}
 impl Composition {
     #[cfg(unix)]
     pub(super) fn tcp_selection_indices(&self) -> Vec<u32> {
-        let mut indices = Vec::new();
-        self.root.visit_tcp_counters(&mut |counter| {
-            indices.push(counter.load(Ordering::Relaxed));
-        });
-        indices
+        self.next
+            .iter()
+            .map(|next| next[0].load(Ordering::Relaxed))
+            .collect()
     }
-
     #[cfg(unix)]
     pub(super) fn restore_tcp_selection_indices(&self, indices: &[u32]) {
-        let mut count = 0;
-        self.root.visit_tcp_counters(&mut |_| count += 1);
-        assert_eq!(indices.len(), count);
-        let mut indices = indices.iter();
-        self.root.visit_tcp_counters(&mut |counter| {
-            counter.store(*indices.next().unwrap(), Ordering::Relaxed);
-        });
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_connectors(
-        initial: Vec<InitialHopEntry>,
-        subsequent: Vec<Vec<Box<dyn ProxyConnector>>>,
-    ) -> Arc<Self> {
-        let mut nodes = vec![Node::pool(
-            initial
-                .into_iter()
-                .map(|entry| {
-                    Node::Client(Leaf {
-                        origin: None,
-                        direct: matches!(entry, InitialHopEntry::Direct(_)),
-                        udp: entry.supports_udp(),
-                        initial: Some(Arc::new(entry)),
-                        proxy: None,
-                    })
-                })
-                .collect(),
-        )];
-        nodes.extend(subsequent.into_iter().map(|pool| {
-            Node::pool(
-                pool.into_iter()
-                    .map(|proxy| {
-                        Node::Client(Leaf {
-                            origin: None,
-                            direct: false,
-                            udp: proxy.supports_udp(),
-                            initial: None,
-                            proxy: Some(Arc::from(proxy)),
-                        })
-                    })
-                    .collect(),
-            )
-        }));
-        Arc::new(Self {
-            root: Node::sequence(nodes),
-            selection: None,
-        })
+        assert_eq!(indices.len(), self.next.len());
+        for (next, &index) in self.next.iter().zip(indices) {
+            next[0].store(index, Ordering::Relaxed);
+        }
     }
     pub(super) fn build(
         hops: OneOrSome<ResolvedClientHop>,
         resolver: Arc<dyn Resolver>,
         limits: GlobalLimits,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
     ) -> io::Result<Arc<Self>> {
         crate::config::composition::validate(&hops)?;
         let selection = hops
@@ -124,71 +139,297 @@ impl Composition {
                     .as_ref()
                     .map(|origin| origin.selection.clone())
             });
-        let root = sequence(hops, true, &resolver, limits)?;
-        Ok(Arc::new(Self { root, selection }))
+        let mut draft = Draft::default();
+        let root = draft.sequence(hops, true)?;
+        let layout = Layout::new(root).map_err(|error| match error {
+            GraphError::InitialOnly { leaf, offset } => {
+                crate::tcp::chain_builder::position_error(&draft.clients[leaf.0].0, offset)
+            }
+            error => graph_error(error),
+        })?;
+        for (config, first) in &draft.clients {
+            crate::tcp::chain_builder::validate_client(config, *first)?;
+        }
+        let next = counters(layout.choice_count());
+        let mut leaves = Vec::with_capacity(layout.leaf_count());
+        let mut udp = Vec::with_capacity(layout.leaf_count());
+        for (config, first) in draft.clients {
+            let (leaf, supported) = bind(config, first, &resolver, limits, factory)?;
+            leaves.push(leaf);
+            udp.push(supported);
+        }
+        let graph = layout.finalize(&udp).map_err(graph_error)?;
+        Ok(Arc::new(Self {
+            graph,
+            leaves,
+            next,
+            selection,
+        }))
     }
-
     pub(super) fn select(&self, udp: bool) -> io::Result<SelectedPath> {
         let choices = self
             .selection
             .as_ref()
             .map(|view| view.snapshot())
             .unwrap_or_default();
-        let selection = Selection {
-            choices: &choices,
+        let mut effects = Effects {
+            next: &self.next,
             view: self.selection.as_deref(),
-            udp_flow: udp,
         };
-        let mut leaves = Vec::new();
-        self.root.select(udp, &selection, &mut leaves)?;
-        Ok(pinned(&leaves))
+        let mut sink = Sink {
+            bindings: &self.leaves,
+            selected: Vec::new(),
+        };
+        blazecore_application::graph::select(&self.graph, &choices, &mut effects, &mut sink, udp)
+            .map_err(|_| unsupported())?;
+        Ok(pinned(&sink.selected))
     }
-
     pub(super) fn supports_udp(&self) -> bool {
-        self.root.supports_udp()
+        self.graph.root().supports_udp()
     }
     pub(super) fn num_hops(&self) -> usize {
-        self.root.num_hops()
+        self.graph.root().num_hops()
     }
     pub(super) fn direct_only(&self) -> bool {
-        self.root.direct_only()
+        self.graph.root().direct_only()
     }
     pub(super) fn may_connect_directly(&self) -> bool {
-        self.root.may_connect_directly()
+        self.graph.root().may_connect_directly()
     }
+    #[cfg(any(
+        test,
+        all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg"))
+    ))]
     pub(super) fn record_demand(&self) {
-        if crate::control::url_test::is_background() {
-            return;
+        if !crate::control::url_test::is_background() {
+            self.record_node_demand(self.graph.root());
         }
-        self.root.record_demand(self.selection.as_deref());
+    }
+    #[cfg(any(
+        test,
+        all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg"))
+    ))]
+    fn record_node_demand(&self, node: &Node) {
+        match node {
+            Node::Leaf(leaf) => {
+                if let Some(entry) = &self.leaves[leaf.key.0].initial {
+                    entry.socket().record_demand();
+                }
+            }
+            Node::Sequence(nodes) => {
+                for node in nodes {
+                    self.record_node_demand(node);
+                }
+            }
+            Node::Choice(choice) => {
+                if let Some(selection) = &self.selection {
+                    selection.automatic.touch(&choice.name, false);
+                }
+                for node in &choice.members {
+                    self.record_node_demand(node);
+                }
+            }
+        }
     }
 }
-
+#[derive(Default)]
+struct Draft {
+    clients: Vec<(ResolvedClientConfig, bool)>,
+    choices: usize,
+}
+impl Draft {
+    fn sequence(&mut self, hops: OneOrSome<ResolvedClientHop>, first: bool) -> io::Result<Node> {
+        let mut nodes = Vec::new();
+        for (index, hop) in hops.into_vec().into_iter().enumerate() {
+            nodes.push(self.node(hop, first && index == 0)?);
+        }
+        Ok(Node::sequence(nodes))
+    }
+    fn node(&mut self, hop: ResolvedClientHop, first: bool) -> io::Result<Node> {
+        match hop {
+            ResolvedClientHop::Single(config) => {
+                let key = LeafKey(self.clients.len());
+                let restrictions =
+                    crate::config::composition::position_restrictions(&config, false);
+                self.clients.push((config, first));
+                Ok(Node::leaf(key, restrictions))
+            }
+            ResolvedClientHop::Choice(choice) => {
+                let key = ChoiceKey(self.choices);
+                self.choices += 1;
+                let mut members = Vec::new();
+                for member in choice.members {
+                    members.push(self.sequence(member.hops, first)?);
+                }
+                let kind = match choice.group_type {
+                    GroupType::RoundRobin => ChoiceKind::RoundRobin,
+                    GroupType::Selector => ChoiceKind::Manual,
+                    GroupType::UrlTest(_) => ChoiceKind::Automatic,
+                };
+                Ok(Node::Choice(Choice {
+                    key,
+                    name: choice.name,
+                    kind,
+                    labels: choice.labels,
+                    members,
+                    static_eligible: None,
+                }))
+            }
+        }
+    }
+}
+fn bind(
+    mut config: ResolvedClientConfig,
+    first: bool,
+    resolver: &Arc<dyn Resolver>,
+    limits: GlobalLimits,
+    factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+) -> io::Result<(Leaf, bool)> {
+    let origin = config.control.clone();
+    let udp = config.protocol.supports_udp();
+    if first {
+        config.control = None;
+        let address = (!config.protocol.is_direct()).then_some(&config.address);
+        let entry = Arc::new(crate::tcp::chain_builder::build_initial_hop(
+            &config,
+            address,
+            resolver.clone(),
+            limits,
+            factory,
+        )?);
+        Ok((
+            Leaf {
+                origin,
+                initial: Some(entry),
+                proxy: None,
+            },
+            udp,
+        ))
+    } else {
+        let proxy: Arc<dyn ProxyConnector> = Arc::new(
+            ProxyConnectorImpl::from_config_for_workers(config, resolver.clone(), factory)?
+                .ok_or_else(unsupported)?,
+        );
+        Ok((
+            Leaf {
+                origin,
+                initial: None,
+                proxy: Some(proxy),
+            },
+            udp,
+        ))
+    }
+}
+fn pinned(leaves: &[SelectedLeaf<'_>]) -> SelectedPath {
+    let (origins, shared_groups) = leaves
+        .iter()
+        .map(|selected| (selected.leaf.origin.clone(), selected.shared_groups))
+        .unzip();
+    let subsequent = leaves
+        .iter()
+        .skip(1)
+        .map(|selected| selected.leaf.proxy.as_ref().unwrap().clone())
+        .collect();
+    SelectedPath {
+        origins,
+        shared_groups,
+        subsequent,
+        initial: leaves[0].leaf.initial.as_ref().unwrap().clone(),
+        capabilities: PathCapabilities::from_leaves(leaves.iter().map(|leaf| leaf.capabilities)),
+    }
+}
 #[cfg(test)]
 impl Composition {
+    pub(super) fn from_connectors(
+        initial: Vec<InitialHopEntry>,
+        subsequent: Vec<Vec<Box<dyn ProxyConnector>>>,
+    ) -> Arc<Self> {
+        let mut leaves = Vec::new();
+        let mut udp = Vec::new();
+        let mut choices = 0;
+        let mut pools = Vec::new();
+        let initial = initial
+            .into_iter()
+            .map(|entry| {
+                let direct = matches!(entry, InitialHopEntry::Direct(_));
+                let key = LeafKey(leaves.len());
+                udp.push(entry.supports_udp());
+                leaves.push(Leaf {
+                    origin: None,
+                    initial: Some(Arc::new(entry)),
+                    proxy: None,
+                });
+                Node::leaf(
+                    key,
+                    LeafRestrictions {
+                        direct,
+                        initial_only: direct,
+                    },
+                )
+            })
+            .collect();
+        pools.push(test_pool(initial, &mut choices));
+        for pool in subsequent {
+            let members = pool
+                .into_iter()
+                .map(|proxy| {
+                    let key = LeafKey(leaves.len());
+                    udp.push(proxy.supports_udp());
+                    leaves.push(Leaf {
+                        origin: None,
+                        initial: None,
+                        proxy: Some(Arc::from(proxy)),
+                    });
+                    Node::leaf(
+                        key,
+                        LeafRestrictions {
+                            direct: false,
+                            initial_only: false,
+                        },
+                    )
+                })
+                .collect();
+            pools.push(test_pool(members, &mut choices));
+        }
+        // Pools have no nested choices; keys are assigned in traversal order.
+        let layout = Layout::new(Node::sequence(pools)).unwrap();
+        let next = counters(layout.choice_count());
+        let graph = layout.finalize(&udp).unwrap();
+        Arc::new(Self {
+            graph,
+            leaves,
+            next,
+            selection: None,
+        })
+    }
     fn test_pools(&self) -> Vec<Vec<&Leaf>> {
-        fn collect<'a>(node: &'a Node, start: usize, pools: &mut Vec<Vec<&'a Leaf>>) -> usize {
+        fn collect<'a>(
+            node: &Node,
+            bindings: &'a [Leaf],
+            start: usize,
+            pools: &mut Vec<Vec<&'a Leaf>>,
+        ) -> usize {
             match node {
-                Node::Client(leaf) => {
+                Node::Leaf(leaf) => {
                     pools.resize_with(pools.len().max(start + 1), Vec::new);
-                    pools[start].push(leaf);
+                    pools[start].push(&bindings[leaf.key.0]);
                     start + 1
                 }
                 Node::Sequence(nodes) => nodes
                     .iter()
-                    .fold(start, |offset, node| collect(node, offset, pools)),
-                Node::Choice { members, .. } => members
+                    .fold(start, |offset, node| collect(node, bindings, offset, pools)),
+                Node::Choice(choice) => choice
+                    .members
                     .iter()
-                    .map(|member| collect(member, start, pools))
+                    .map(|node| collect(node, bindings, start, pools))
                     .max()
                     .unwrap(),
             }
         }
         let mut pools = Vec::new();
-        collect(&self.root, 0, &mut pools);
+        collect(self.graph.root(), &self.leaves, 0, &mut pools);
         pools
     }
-
     pub(super) fn test_select_indices(&self, udp: bool) -> io::Result<Vec<usize>> {
         let selected = self.select(udp)?;
         let pools = self.test_pools();
@@ -213,338 +454,21 @@ impl Composition {
         Ok(indices)
     }
 }
-
-fn sequence(
-    hops: OneOrSome<ResolvedClientHop>,
-    first: bool,
-    resolver: &Arc<dyn Resolver>,
-    limits: GlobalLimits,
-) -> io::Result<Node> {
-    let mut nodes = Vec::new();
-    for (index, hop) in hops.into_vec().into_iter().enumerate() {
-        nodes.push(node(hop, first && index == 0, resolver, limits)?);
+#[cfg(test)]
+fn test_pool(mut members: Vec<Node>, choices: &mut usize) -> Node {
+    if members.len() == 1 {
+        return members.pop().unwrap();
     }
-    if nodes.is_empty() {
-        return Err(crate::config::composition::invalid("chain cannot be empty"));
-    }
-    Ok(Node::sequence(nodes))
-}
-
-fn node(
-    hop: ResolvedClientHop,
-    first: bool,
-    resolver: &Arc<dyn Resolver>,
-    limits: GlobalLimits,
-) -> io::Result<Node> {
-    match hop {
-        ResolvedClientHop::Single(mut config) => {
-            let origin = config.control.clone();
-            let direct = config.protocol.is_direct();
-            let (initial, proxy, udp) = if first {
-                config.control = None;
-                let chain = crate::tcp::chain_builder::build_client_proxy_chain_with_limits(
-                    OneOrSome::One(ResolvedClientHop::Single(config)),
-                    resolver.clone(),
-                    limits,
-                )?;
-                let ChainPlan::Fixed(path) = chain.plan else {
-                    unreachable!("single leaf builds a fixed path")
-                };
-                let entry = path.initial;
-                let udp = entry.supports_udp();
-                (Some(entry), None, udp)
-            } else {
-                let proxy: Arc<dyn ProxyConnector> = Arc::new(
-                    ProxyConnectorImpl::from_config(config, resolver.clone())?
-                        .ok_or_else(unsupported)?,
-                );
-                let udp = proxy.supports_udp();
-                (None, Some(proxy), udp)
-            };
-            Ok(Node::Client(Leaf {
-                origin,
-                direct,
-                initial,
-                proxy,
-                udp,
-            }))
-        }
-        ResolvedClientHop::Choice(choice) => {
-            let mut members = Vec::new();
-            for member in choice.members {
-                members.push(sequence(member.hops, first, resolver, limits)?);
-            }
-            let static_eligible_indices = (choice.group_type == GroupType::RoundRobin
-                && !members.iter().any(Node::contains_selector))
-            .then(|| {
-                [
-                    (0..members.len()).collect(),
-                    members
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, member)| member.supports_udp().then_some(index))
-                        .collect(),
-                ]
-            });
-            Ok(Node::Choice {
-                name: choice.name,
-                kind: choice.group_type,
-                labels: choice.labels,
-                members,
-                next: [AtomicU32::new(0), AtomicU32::new(0)],
-                static_eligible_indices,
-            })
-        }
-    }
-}
-
-fn pinned(leaves: &[SelectedLeaf<'_>]) -> SelectedPath {
-    let (origins, shared_groups) = leaves
-        .iter()
-        .map(|selected| (selected.leaf.origin.clone(), selected.shared_groups))
-        .unzip();
-    let subsequent_hops: Vec<_> = leaves
-        .iter()
-        .skip(1)
-        .map(|selected| selected.leaf.proxy.as_ref().unwrap().clone())
-        .collect();
-    SelectedPath {
-        origins,
-        shared_groups,
-        initial: leaves[0].leaf.initial.as_ref().unwrap().clone(),
-        subsequent: subsequent_hops,
-    }
-}
-
-impl Node {
-    fn sequence(mut nodes: Vec<Self>) -> Self {
-        if nodes.len() == 1 {
-            nodes.pop().unwrap()
-        } else {
-            Self::Sequence(nodes)
-        }
-    }
-
-    #[cfg(test)]
-    fn pool(mut members: Vec<Self>) -> Self {
-        if members.len() == 1 {
-            return members.pop().unwrap();
-        }
-        let eligible = [
-            (0..members.len()).collect(),
-            members
-                .iter()
-                .enumerate()
-                .filter_map(|(index, member)| member.supports_udp().then_some(index))
-                .collect(),
-        ];
-        Self::Choice {
-            name: String::new(),
-            kind: GroupType::RoundRobin,
-            labels: Vec::new(),
-            members,
-            next: [AtomicU32::new(0), AtomicU32::new(0)],
-            static_eligible_indices: Some(eligible),
-        }
-    }
-    #[cfg(unix)]
-    fn visit_tcp_counters(&self, visitor: &mut impl FnMut(&AtomicU32)) {
-        match self {
-            Self::Client(_) => {}
-            Self::Sequence(nodes) => {
-                for node in nodes {
-                    node.visit_tcp_counters(visitor);
-                }
-            }
-            Self::Choice { next, members, .. } => {
-                visitor(&next[0]);
-                for member in members {
-                    member.visit_tcp_counters(visitor);
-                }
-            }
-        }
-    }
-
-    fn num_hops(&self) -> usize {
-        match self {
-            Self::Client(_) => 1,
-            Self::Sequence(nodes) => nodes.iter().map(Self::num_hops).sum(),
-            Self::Choice { members, .. } => members.iter().map(Self::num_hops).max().unwrap_or(0),
-        }
-    }
-    fn contains_selector(&self) -> bool {
-        match self {
-            Self::Client(_) => false,
-            Self::Sequence(nodes) => nodes.iter().any(Self::contains_selector),
-            Self::Choice { kind, members, .. } => {
-                matches!(kind, GroupType::Selector) || members.iter().any(Self::contains_selector)
-            }
-        }
-    }
-    fn supports_udp(&self) -> bool {
-        match self {
-            Self::Client(leaf) => leaf.udp,
-            Self::Sequence(nodes) => nodes.last().unwrap().supports_udp(),
-            Self::Choice { members, .. } => members.iter().any(Self::supports_udp),
-        }
-    }
-    fn direct_only(&self) -> bool {
-        match self {
-            Self::Client(leaf) => leaf.direct,
-            Self::Sequence(_) => false,
-            Self::Choice { members, .. } => members.iter().all(Self::direct_only),
-        }
-    }
-    fn may_connect_directly(&self) -> bool {
-        match self {
-            Self::Client(leaf) => leaf.direct,
-            Self::Sequence(_) => false,
-            Self::Choice { members, .. } => members.iter().any(Self::may_connect_directly),
-        }
-    }
-    fn eligible(&self, udp: bool, choices: &Choices) -> bool {
-        match self {
-            Self::Client(leaf) => !udp || leaf.udp,
-            Self::Sequence(nodes) => nodes
-                .iter()
-                .enumerate()
-                .all(|(index, node)| node.eligible(udp && index + 1 == nodes.len(), choices)),
-            Self::Choice {
-                name,
-                kind,
-                labels,
-                members,
-                ..
-            } => members.iter().enumerate().any(|(index, member)| {
-                (*kind != GroupType::Selector || choices.get(name) == Some(&labels[index]))
-                    && member.eligible(udp, choices)
-            }),
-        }
-    }
-    fn record_demand(&self, selection: Option<&SelectionView>) {
-        match self {
-            Self::Client(leaf) => {
-                if let Some(entry) = &leaf.initial {
-                    entry.socket().record_demand();
-                }
-            }
-            Self::Sequence(nodes) => {
-                for node in nodes {
-                    node.record_demand(selection);
-                }
-            }
-            Self::Choice { name, members, .. } => {
-                if let Some(selection) = selection {
-                    selection.automatic.touch(name, false);
-                }
-                for member in members {
-                    member.record_demand(selection);
-                }
-            }
-        }
-    }
-    fn select<'a>(
-        &'a self,
-        require_udp: bool,
-        selection: &Selection<'_>,
-        leaves: &mut Vec<SelectedLeaf<'a>>,
-    ) -> io::Result<()> {
-        match self {
-            Self::Client(leaf) => {
-                if require_udp && !leaf.udp {
-                    return Err(unsupported());
-                }
-                leaves.push(SelectedLeaf {
-                    leaf,
-                    shared_groups: 0,
-                });
-            }
-            Self::Sequence(nodes) => {
-                if !self.eligible(require_udp, selection.choices) {
-                    return Err(unsupported());
-                }
-                for (index, node) in nodes.iter().enumerate() {
-                    node.select(require_udp && index + 1 == nodes.len(), selection, leaves)?;
-                }
-            }
-            Self::Choice {
-                name,
-                kind,
-                labels,
-                members,
-                next,
-                static_eligible_indices,
-            } => {
-                let selected = if let Some(eligible) = static_eligible_indices {
-                    let eligible = &eligible[usize::from(require_udp)];
-                    if eligible.is_empty() {
-                        return Err(unsupported());
-                    }
-                    eligible[next[usize::from(selection.udp_flow)].fetch_add(1, Ordering::Relaxed)
-                        as usize
-                        % eligible.len()]
-                } else {
-                    let eligible: Vec<_> = members
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, member)| {
-                            ((*kind != GroupType::Selector
-                                || selection.choices.get(name) == Some(&labels[index]))
-                                && member.eligible(require_udp, selection.choices))
-                            .then_some(index)
-                        })
-                        .collect();
-                    if eligible.is_empty() {
-                        return Err(unsupported());
-                    }
-                    match kind {
-                        GroupType::UrlTest(_) => {
-                            let view = selection.view.ok_or_else(unsupported)?;
-                            let names = eligible
-                                .iter()
-                                .map(|index| labels[*index].as_str())
-                                .collect();
-                            let selected = view
-                                .automatic
-                                .0
-                                .get(name)
-                                .ok_or_else(unsupported)?
-                                .choose(&names, selection.udp_flow)
-                                .ok_or_else(unsupported)?;
-                            eligible
-                                .into_iter()
-                                .find(|index| labels[*index] == selected)
-                                .unwrap()
-                        }
-                        _ => {
-                            eligible[next[usize::from(selection.udp_flow)]
-                                .fetch_add(1, Ordering::Relaxed)
-                                as usize
-                                % eligible.len()]
-                        }
-                    }
-                };
-                let start = leaves.len();
-                members[selected].select(require_udp, selection, leaves)?;
-                if !name.is_empty() {
-                    // A choice occurrence reports its ancestry on its first tracked hop only.
-                    // Separate occurrences retain their names, even with identical paths.
-                    let mut reported = false;
-                    for selected in &mut leaves[start..] {
-                        if let Some(depth) = selected.leaf.origin.as_ref().and_then(|origin| {
-                            origin.path.iter().position(|(group, _)| group == name)
-                        }) {
-                            if reported {
-                                selected.shared_groups = selected.shared_groups.max(depth + 1);
-                            }
-                            reported = true;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
+    let key = ChoiceKey(*choices);
+    *choices += 1;
+    Node::Choice(Choice {
+        key,
+        name: String::new(),
+        kind: ChoiceKind::RoundRobin,
+        labels: (0..members.len()).map(|index| index.to_string()).collect(),
+        members,
+        static_eligible: None,
+    })
 }
 
 #[cfg(test)]
@@ -556,6 +480,7 @@ mod tests {
         mut config: serde_json::Value,
         chain: serde_json::Value,
     ) -> (ClientProxyChain, crate::control::catalog::Catalog) {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use crate::config::{ResolvedConfig, ResolvedRuleActionConfig};
         config.as_array_mut().unwrap().push(json!({
             "address":"127.0.0.1:0", "protocol":{"type":"socks"},
@@ -574,6 +499,7 @@ mod tests {
         let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
             client_chains.iter().next().unwrap().hops.clone(),
             Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
         )
         .unwrap();
         (chain, validated.catalog.take().unwrap())
@@ -592,6 +518,7 @@ mod tests {
 
     #[test]
     fn forwarding_and_probe_routes_select_the_same_paths() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let (forwarding, catalog) = build(
             json!([
                 {"client_group":"left","client_chain":{"name":"a","address":"192.0.2.1:80","protocol":{"type":"http"}}},
@@ -611,6 +538,7 @@ mod tests {
         let probe = crate::tcp::chain_builder::try_build_client_proxy_chain(
             OneOrSome::Some(hops.iter().chain(&hops).cloned().collect()),
             Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
         )
         .unwrap();
         let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
@@ -660,6 +588,22 @@ mod tests {
         }
     }
 
+    fn assert_two_hop_origin(path: &SelectedPath, catalog: &crate::control::catalog::Catalog) {
+        assert_eq!(path.num_hops(), 2);
+        assert!(path.supports_udp());
+        assert_eq!(path.origin(0).unwrap().name.as_ref(), "entrance");
+        assert_eq!(path.origin(1).unwrap().name.as_ref(), "exit-leaf");
+        assert_eq!(
+            path.route_names(),
+            ["exit-leaf", "exit", "entrance", "entry", "out"]
+        );
+        for hop in 0..2 {
+            let origin = path.origin(hop).unwrap();
+            assert_eq!(origin.path[0], ("out".into(), "via-exit".into()));
+            assert!(Arc::ptr_eq(&origin.selection, &catalog.selection));
+        }
+    }
+
     #[test]
     fn mixed_length_selection_pins_the_whole_path_and_fails_udp_closed() {
         let (chain, catalog) = fixture();
@@ -676,19 +620,7 @@ mod tests {
         );
         owner.select("out", "via-exit").unwrap();
         let two = tree.select(true).unwrap();
-        assert_eq!(two.num_hops(), 2);
-        assert!(two.supports_udp());
-        assert_eq!(two.origin(0).unwrap().name.as_ref(), "entrance");
-        assert_eq!(two.origin(1).unwrap().name.as_ref(), "exit-leaf");
-        assert_eq!(
-            two.route_names(),
-            ["exit-leaf", "exit", "entrance", "entry", "out"]
-        );
-        for hop in 0..2 {
-            let origin = two.origin(hop).unwrap();
-            assert_eq!(origin.path[0], ("out".into(), "via-exit".into()));
-            assert!(Arc::ptr_eq(&origin.selection, &catalog.selection));
-        }
+        assert_two_hop_origin(&two, &catalog);
         owner.select("out", "DIRECT").unwrap();
         let direct = tree.select(true).unwrap();
         assert!(direct.is_direct_only());
@@ -817,21 +749,14 @@ mod tests {
 
     #[test]
     fn route_names_ignore_untracked_leaves_without_losing_shared_ancestry() {
-        fn clear_origins(node: &mut Node, names: &[&str]) {
-            match node {
-                Node::Client(leaf) => {
-                    if leaf
-                        .origin
-                        .as_ref()
-                        .is_some_and(|origin| names.contains(&origin.name.as_ref()))
-                    {
-                        leaf.origin = None;
-                    }
-                }
-                Node::Sequence(nodes) | Node::Choice { members: nodes, .. } => {
-                    for node in nodes {
-                        clear_origins(node, names);
-                    }
+        fn clear_origins(leaves: &mut [Leaf], names: &[&str]) {
+            for leaf in leaves {
+                if leaf
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| names.contains(&origin.name.as_ref()))
+                {
+                    leaf.origin = None;
                 }
             }
         }
@@ -847,7 +772,7 @@ mod tests {
             let ChainPlan::Composed(tree) = &mut chain.plan else {
                 panic!()
             };
-            clear_origins(&mut Arc::get_mut(tree).unwrap().root, &untracked);
+            clear_origins(&mut Arc::get_mut(tree).unwrap().leaves, &untracked);
             for udp in [false, true] {
                 let path = chain.select(udp).unwrap();
                 assert_eq!(path.num_hops(), 2);
@@ -1088,13 +1013,13 @@ mod tests {
             json!("out"),
         );
         let tree = chain.composition().unwrap();
-        let Node::Choice {
-            static_eligible_indices: Some(indices),
-            ..
-        } = &tree.root
-        else {
-            panic!("policy-free round-robin must use precomputed indices")
+        let Node::Choice(choice) = tree.graph.root() else {
+            panic!()
         };
+        let indices = choice
+            .static_eligible
+            .as_ref()
+            .expect("policy-free round-robin must use precomputed indices");
         assert_eq!(indices[0], (0..MEMBERS).collect::<Vec<_>>());
         assert_eq!(indices[1], (1..MEMBERS).step_by(2).collect::<Vec<_>>());
         for index in 0..MEMBERS + 2 {
@@ -1116,13 +1041,10 @@ mod tests {
                 json!([dynamic, {"client_group":"out","client_chains":[{"chain":["dynamic"]},{"chain":["direct"]}]}]),
                 json!("out"),
             );
-            let Node::Choice {
-                static_eligible_indices,
-                ..
-            } = &chain.composition().unwrap().root
-            else {
+            let Node::Choice(choice) = chain.composition().unwrap().graph.root() else {
                 panic!()
             };
+            let static_eligible_indices = &choice.static_eligible;
             assert_eq!(
                 static_eligible_indices.is_some(),
                 kind == "url-test",
@@ -1297,6 +1219,7 @@ mod tests {
 
     #[test]
     fn url_test_uses_group_samples_across_callers_without_overriding_round_robin() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let (chain, catalog) = build(
             json!([{"client_group":"out","type":"url-test","url":"http://192.0.2.1/","client_chains":[
                 {"chain":[{"name":"primary","address":"192.0.2.10:80","protocol":{"type":"http"}}]},
@@ -1310,6 +1233,7 @@ mod tests {
         let other = crate::tcp::chain_builder::try_build_client_proxy_chain(
             catalog.route("out").unwrap().hops,
             Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
         )
         .unwrap();
         catalog
@@ -1365,6 +1289,7 @@ mod tests {
 
     #[test]
     fn probe_connectors_do_not_advance_forwarding_counters_or_reselect_pinned_flows() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let (chain, catalog) = build(
             json!([
                 {"client_group":"pool","client_chains":[
@@ -1380,6 +1305,7 @@ mod tests {
         let probe = crate::tcp::chain_builder::try_build_client_proxy_chain(
             catalog.route("pool").unwrap().hops,
             resolver,
+            &resources,
         )
         .unwrap();
         for _ in 0..3 {

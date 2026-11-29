@@ -13,10 +13,14 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
+use crate::{clock::RuntimeClock, thread_util::WorkerCount};
 use crate::{
     config::{Config, ResolvedConfig, ResolvedTunConfig},
     resolver::Resolver,
-    socket_policy::SocketPolicy,
+    socket_policy::WindowsSocketPolicy,
+    socket_util::EgressSockets,
+    tcp::chain_builder::ClientTransportFactory,
     tun::{WindowsPacketIo, start_windows_tun},
 };
 
@@ -31,14 +35,35 @@ pub(crate) enum WindowsTunDevice {
 }
 
 impl WindowsTunDevice {
+    #[cfg(test)]
     pub(crate) async fn start(
         self,
         config: ResolvedTunConfig,
         resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
+        self.start_for_workers(
+            config,
+            resolver,
+            &ClientTransportFactory::new(
+                resources,
+                WorkerCount::STANDALONE,
+                &Arc::new(RuntimeClock::default()),
+                &crate::socket_util::EgressSockets::Standalone,
+            ),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_for_workers(
+        self,
+        config: ResolvedTunConfig,
+        resolver: Arc<dyn Resolver>,
+        transport: &ClientTransportFactory<'_>,
     ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
         match self {
-            Self::Local(device) => start_windows_tun(config, resolver, device).await,
-            Self::Service(device) => start_windows_tun(config, resolver, device).await,
+            Self::Local(device) => start_windows_tun(config, resolver, device, transport).await,
+            Self::Service(device) => start_windows_tun(config, resolver, device, transport).await,
         }
     }
 }
@@ -90,20 +115,32 @@ pub(super) struct Session {
     events: Events,
     capture: Option<NetworkCapture>,
     active: bool,
-    policy: SocketPolicy,
+    policy: Arc<WindowsSocketPolicy>,
+    _bootstrap: Arc<dyn Resolver>,
 }
 
 impl Session {
-    pub(super) async fn prepare(configs: &[Config]) -> io::Result<Option<Self>> {
+    pub(super) async fn prepare(
+        configs: &[Config],
+        factory: &ClientTransportFactory<'_>,
+    ) -> io::Result<Option<Self>> {
         let Some(spec) = Spec::from_configs(configs)? else {
             return Ok(None);
         };
-        tokio::task::spawn_blocking(move || Self::with_spec(spec))
+        let resources = factory.resources().clone();
+        let clock = factory.clock().clone();
+        let workers = factory.workers();
+        tokio::task::spawn_blocking(move || Self::with_spec(spec, &resources, workers, &clock))
             .await?
             .map(Some)
     }
 
-    fn with_spec(spec: Spec) -> io::Result<Self> {
+    fn with_spec(
+        spec: Spec,
+        resources: &Arc<crate::resources::ResourceScope>,
+        workers: crate::thread_util::WorkerCount,
+        clock: &Arc<crate::clock::RuntimeClock>,
+    ) -> io::Result<Self> {
         let events = Events::new()?;
         let defaults = routes::default_interfaces(None)?;
         let loopback = [
@@ -123,35 +160,37 @@ impl Session {
                 ));
             }
         }
-        let bootstrap = crate::dns::controlled_bootstrap(&spec.bootstrap)?;
-        let policy = SocketPolicy::install(
+        let policy = Arc::new(WindowsSocketPolicy::new(
             defaults,
             loopback,
             spec.device.networks.clone(),
-            bootstrap,
             spec.bootstrap.clone(),
-        )?;
+        )?);
+        let egress = EgressSockets::ManagedWindows(policy.clone());
+        let factory = ClientTransportFactory::new(resources, workers, clock, &egress);
+        let bootstrap = crate::dns::controlled_bootstrap_for(&spec.bootstrap, &factory)?;
+        policy.set_bootstrap(&bootstrap)?;
         Ok(Self {
             spec,
             events,
             capture: None,
             active: false,
             policy,
+            _bootstrap: bootstrap,
         })
     }
 
-    pub(super) fn validate_config(configs: &[ResolvedConfig]) -> io::Result<bool> {
-        Ok(Spec::from_resolved(configs)?.is_some())
+    pub(super) fn egress(&self) -> EgressSockets {
+        EgressSockets::ManagedWindows(self.policy.clone())
     }
 
-    pub(super) fn validate(&self, configs: &[ResolvedConfig]) -> io::Result<()> {
-        if Spec::from_resolved(configs)?.as_ref() != Some(&self.spec) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "managed TUN topology changes require a restart",
-            ));
-        }
-        Ok(())
+    pub(super) fn validate_config(configs: &[ResolvedConfig]) -> io::Result<()> {
+        Spec::from_resolved(configs).map(|_| ())
+    }
+
+    pub(super) fn validate(session: Option<&Self>, configs: &[ResolvedConfig]) -> io::Result<()> {
+        let proposed = Spec::from_resolved(configs)?;
+        super::validate_topology(session.map(|session| &session.spec), proposed.as_ref())
     }
 
     pub(super) async fn prepare_network(&mut self) -> io::Result<()> {
@@ -222,7 +261,14 @@ impl Session {
     pub(super) async fn close(&mut self) -> io::Result<()> {
         let result = self.deactivate().await;
         self.capture.take();
+        self.policy.retire();
         result
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.policy.retire();
     }
 }
 

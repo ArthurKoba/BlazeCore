@@ -2,15 +2,11 @@ use std::io;
 
 #[cfg(test)]
 use super::resolved::ResolvedClientChain as ClientChain;
-use super::resolved::{
-    ResolvedClientConfig as ClientConfig, ResolvedClientHop as ClientChainHop,
-    ResolvedClientProxyConfig as ClientProxyConfig,
-};
+use super::resolved::{ResolvedClientConfig as ClientConfig, ResolvedClientHop as ClientChainHop};
 use crate::option_util::OneOrSome;
 
-pub(crate) const MAX_NODES: usize = 16_384;
-pub(crate) const MAX_DEPTH: usize = 64;
-pub(crate) const MAX_HOPS: usize = 64;
+pub(crate) const MAX_NODES: usize = blazecore_domain::source_plan::MAX_NODES;
+pub(crate) const MAX_DEPTH: usize = blazecore_domain::source_plan::MAX_DEPTH;
 
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -25,27 +21,18 @@ pub(crate) fn pool_choice(members: Vec<ClientChain>) -> ClientChainHop {
     super::plan_ops::pool_choice(members)
 }
 
+#[cfg(test)]
 pub(crate) fn measure(hop: &ClientChainHop, depth: usize) -> io::Result<(usize, usize)> {
-    super::plan_ops::measure(hop, depth, client_nodes)
+    blazecore_domain::source_plan::measure_node(hop, depth).map_err(super::compiler::plan_error)
 }
-
 pub(crate) fn client_nodes(client: &ClientConfig, depth: usize) -> io::Result<usize> {
-    let mut nodes = 1usize;
-    if let ClientProxyConfig::Wireguard(config) = &client.protocol
-        && let Some(chain) = &config.peer_client_chain
-    {
-        for hop in chain.hops.iter() {
-            nodes = nodes.saturating_add(measure(hop, depth + 1)?.0);
-        }
-    }
-    if nodes > MAX_NODES {
-        return Err(invalid("client composition exceeds 16384 nodes"));
-    }
-    Ok(nodes)
+    blazecore_domain::source_plan::measure_leaf(client, depth).map_err(super::compiler::plan_error)
 }
-
 pub(crate) fn validate(hops: &OneOrSome<ClientChainHop>) -> io::Result<()> {
-    super::plan_ops::validate(hops, client_nodes, validate_position)
+    blazecore_domain::source_plan::measure_nodes(hops.iter(), 0)
+        .map_err(super::compiler::plan_error)?;
+    blazecore_domain::source_plan::visit_node_positions(hops.iter(), 0, &mut validate_position)
+        .map(|_| ())
 }
 
 pub(super) fn validate_position(client: &ClientConfig, offset: usize) -> io::Result<()> {
@@ -60,55 +47,74 @@ pub(super) fn validate_position(client: &ClientConfig, offset: usize) -> io::Res
     )
 }
 
+pub(super) fn validate_browser_chain(chain: &super::ResolvedClientChain) -> io::Result<()> {
+    blazecore_domain::source_plan::visit_positions(chain, 0, &mut validate_browser_client)
+        .map(|_| ())
+}
+
+pub(super) fn validate_browser_client(client: &ClientConfig, offset: usize) -> io::Result<()> {
+    use blazecore_domain::source_plan::PlanLeaf;
+    crate::xhttp::connector::validate_browser_route(client, offset == 0)?;
+    if let Some(carrier) = client.carrier() {
+        validate_browser_chain(carrier)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn position_restrictions(
+    client: &ClientConfig,
+    flat: bool,
+) -> blazecore_domain::graph::LeafRestrictions {
+    blazecore_domain::graph::LeafRestrictions {
+        direct: client.protocol.is_direct(),
+        initial_only: client.protocol.is_direct()
+            || client.protocol.is_wireguard()
+            || (client.transport == super::Transport::Quic
+                && crate::xhttp::connector::contains(&client.protocol))
+            || (flat && crate::xhttp::connector::download_needs_native_socket(client)),
+    }
+}
+
+enum PositionReason {
+    Direct,
+    Wireguard,
+    XhttpH3,
+}
 pub(super) fn validate_position_flags(
     direct: bool,
     wireguard: bool,
     xhttp_h3: bool,
     offset: usize,
 ) -> io::Result<()> {
-    if offset != 0 {
-        if direct {
-            return Err(invalid(format!(
-                "Direct connectors can only be used at hop 0, not hop {offset}"
-            )));
-        }
-        if wireguard {
-            return Err(invalid(
-                "WireGuard is only supported at hop 0; configure peer_client_chain in the protocol for preceding proxies",
-            ));
-        }
-        if xhttp_h3 {
-            return Err(invalid("XHTTP H3 is only supported at hop 0"));
-        }
-    }
-    Ok(())
+    let reason = blazecore_domain::source_plan::first_hop_violation(
+        offset,
+        [
+            (direct, PositionReason::Direct),
+            (wireguard, PositionReason::Wireguard),
+            (xhttp_h3, PositionReason::XhttpH3),
+        ],
+    );
+    let message=match reason {
+        None=>return Ok(()),
+        Some(PositionReason::Direct)=>format!("Direct connectors can only be used at hop 0, not hop {offset}"),
+        Some(PositionReason::Wireguard)=>"WireGuard is only supported at hop 0; configure peer_client_chain in the protocol for preceding proxies".into(),
+        Some(PositionReason::XhttpH3)=>"XHTTP H3 is only supported at hop 0".into(),
+    };
+    Err(invalid(message))
 }
 
 pub(crate) fn direct_only(hops: &OneOrSome<ClientChainHop>) -> bool {
-    if hops.iter().count() != 1 {
-        return false;
-    }
-    match hops.iter().next().unwrap() {
-        ClientChainHop::Choice(choice) => {
-            choice.members.iter().all(|chain| direct_only(&chain.hops))
-        }
-        hop => clients(hop).all(|client| client.protocol.is_direct()),
-    }
+    blazecore_domain::source_plan::direct_only(hops.iter(), &|client| client.protocol.is_direct())
 }
-
-pub(crate) fn final_clients(
-    hops: &OneOrSome<ClientChainHop>,
-) -> Box<dyn Iterator<Item = &ClientConfig> + '_> {
-    match hops.iter().last() {
-        Some(ClientChainHop::Choice(choice)) => Box::new(
-            choice
-                .members
-                .iter()
-                .flat_map(|chain| final_clients(&chain.hops)),
-        ),
-        Some(hop) => clients(hop),
-        None => Box::new(std::iter::empty()),
-    }
+/// A compiled route can carry UDP if any terminal alternative supports it.
+pub(crate) fn supports_udp(hops: &OneOrSome<ClientChainHop>) -> io::Result<bool> {
+    validate(hops)?;
+    let mut supported = false;
+    blazecore_domain::source_plan::visit_terminal(hops.iter(), &mut |client: &ClientConfig| {
+        supported |= client.protocol.supports_udp();
+        Ok::<_, io::Error>(())
+    })?;
+    Ok(supported)
 }
 
 #[cfg(test)]
@@ -245,7 +251,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), feature = "wireguard"))]
     #[test]
     fn group_origins_do_not_enter_wireguard_carriers_or_include_builtin_direct() {
         let mut wireguard = crate::wireguard::test_support::client(51820);
@@ -426,7 +432,7 @@ mod tests {
         assert!(error.to_string().contains("16384 nodes"), "{error}");
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), feature = "wireguard"))]
     #[test]
     fn expansion_budget_includes_nested_wireguard_carriers() {
         let mut groups = vec![json!({"client_group":"g0","client_chains":["direct"]})];

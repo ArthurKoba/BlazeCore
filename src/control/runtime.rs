@@ -149,11 +149,11 @@ impl ControlRuntime {
     async fn request(&self, make: impl FnOnce(Reply) -> Command) -> io::Result<()> {
         let (reply, received) = oneshot::channel();
         tokio::select! {
-            result = self.commands.send(make(reply)) => result.map_err(|_| unavailable())?,
+            _result = self.commands.send(make(reply)) => _result.map_err(|_| unavailable())?,
             _ = self.shutdown.cancelled() => return Err(unavailable()),
         }
         tokio::select! {
-            result = received => result.map_err(|_| unavailable())?,
+            _result = received => _result.map_err(|_| unavailable())?,
             _ = self.shutdown.cancelled() => Err(unavailable()),
         }
     }
@@ -225,6 +225,110 @@ async fn stop_automatic(task: Option<AbortOnDropHandle<()>>) {
     }
 }
 
+async fn begin_owner_activation(
+    owner: &mut SelectionOwner,
+    runtime: &Weak<ControlRuntime>,
+    view: &SelectionView,
+    paused: &mut bool,
+    automatic: &mut Option<AbortOnDropHandle<()>>,
+) -> io::Result<()> {
+    owner.reconcile(view)?;
+    *paused = true;
+    if let Some(runtime) = runtime.upgrade() {
+        let _active = runtime.active.write();
+        runtime.activating.store(true, Ordering::Release);
+        runtime.cancel_probes();
+    }
+    stop_automatic(automatic.take()).await;
+    Ok(())
+}
+
+fn restart_automatic(runtime: &Weak<ControlRuntime>) -> Option<AbortOnDropHandle<()>> {
+    let runtime = runtime.upgrade()?;
+    let generation = runtime.generation();
+    runtime.activating.store(false, Ordering::Release);
+    let generation = generation.ok()?;
+    if generation.catalog.selection.automatic.0.is_empty() {
+        return None;
+    }
+    Some(AbortOnDropHandle::new(tokio::spawn(
+        super::probes::run_automatic(Arc::downgrade(&runtime), generation, runtime.probe_epoch()),
+    )))
+}
+
+fn publish_generation(
+    owner: &mut SelectionOwner,
+    runtime: &Weak<ControlRuntime>,
+    generation: Arc<Generation>,
+    reply: Reply,
+) {
+    let result = owner.activate(generation.catalog.selection.clone());
+    if result.is_ok()
+        && let Some(runtime) = runtime.upgrade()
+    {
+        let mut active = runtime.active.write();
+        runtime.cancel_probes();
+        *active = Some(generation);
+    }
+    let _ = reply.send(result);
+}
+
+async fn select_member(
+    mut owner: SelectionOwner,
+    runtime: &Weak<ControlRuntime>,
+    selection: SelectionCommand,
+) -> Option<SelectionOwner> {
+    let SelectionCommand {
+        generation,
+        group,
+        member,
+        reply,
+        _permit,
+    } = selection;
+    if !runtime.upgrade().is_some_and(|runtime| {
+        runtime
+            .generation()
+            .is_ok_and(|active| active.id == generation)
+    }) {
+        let _ = reply.send(Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "generation changed; refetch before selecting",
+        )));
+        return Some(owner);
+    }
+    // File sync must not block a Tokio worker or the forwarding tasks on it.
+    let (owner, result) = tokio::task::spawn_blocking(move || {
+        let result = owner.select(&group, &member);
+        (owner, result)
+    })
+    .await
+    .ok()?;
+    let _ = reply.send(result);
+    Some(owner)
+}
+
+async fn await_owner_command(
+    receiver: &mut mpsc::Receiver<Command>,
+    automatic: &mut Option<AbortOnDropHandle<()>>,
+    shutdown: &CancellationToken,
+) -> Option<Command> {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return None,
+            _command = receiver.recv() => return _command,
+            _result = async { automatic.as_mut().unwrap().await }, if automatic.is_some() => {
+                *automatic = None;
+                if let Err(error) = _result {
+                    log::error!("Automatic group probe supervisor stopped: {error}");
+                }
+            }
+        }
+        if shutdown.is_cancelled() {
+            return None;
+        }
+    }
+}
+
 async fn run_owner(
     mut owner: SelectionOwner,
     mut receiver: mpsc::Receiver<Command>,
@@ -234,114 +338,50 @@ async fn run_owner(
     let mut paused = false;
     let mut pending: VecDeque<SelectionCommand> = VecDeque::new();
     let mut automatic: Option<AbortOnDropHandle<()>> = None;
-    loop {
-        if shutdown.is_cancelled() {
-            break;
-        }
+    while !shutdown.is_cancelled() {
         let command = if !paused && let Some(mut selection) = pending.pop_front() {
             selection.generation = runtime
                 .upgrade()
                 .and_then(|runtime| runtime.generation().ok())
                 .map(|generation| generation.id)
                 .unwrap_or(0);
-            Command::Select(selection)
+            Some(Command::Select(selection))
         } else {
-            let command = tokio::select! {
-                _ = shutdown.cancelled() => break,
-                command = receiver.recv() => command,
-                result = async { automatic.as_mut().unwrap().await }, if automatic.is_some() => {
-                    automatic = None;
-                    if let Err(error) = result {
-                        log::error!("Automatic group probe supervisor stopped: {error}");
-                    }
-                    continue;
-                }
-            };
-            let Some(command) = command else {
-                break;
-            };
-            command
+            await_owner_command(&mut receiver, &mut automatic, &shutdown).await
         };
+        let Some(command) = command else { break };
         match command {
             Command::Prepare(view, reply) => {
                 let _ = reply.send(owner.reconcile(&view));
             }
             Command::Begin(view, reply) => {
-                let result = owner.reconcile(&view);
-                if result.is_ok() {
-                    paused = true;
-                    if let Some(runtime) = runtime.upgrade() {
-                        let _active = runtime.active.write();
-                        runtime.activating.store(true, Ordering::Release);
-                        runtime.cancel_probes();
-                    }
-                    stop_automatic(automatic.take()).await;
-                }
+                let result = begin_owner_activation(
+                    &mut owner,
+                    &runtime,
+                    &view,
+                    &mut paused,
+                    &mut automatic,
+                )
+                .await;
                 let _ = reply.send(result);
             }
             Command::Publish(generation, reply) => {
-                let result = owner.activate(generation.catalog.selection.clone());
-                if result.is_ok()
-                    && let Some(runtime) = runtime.upgrade()
-                {
-                    let mut active = runtime.active.write();
-                    runtime.cancel_probes();
-                    *active = Some(generation);
-                }
-                let _ = reply.send(result);
+                publish_generation(&mut owner, &runtime, generation, reply);
             }
             Command::Resume(reply) => {
                 paused = false;
                 stop_automatic(automatic.take()).await;
-                if let Some(runtime) = runtime.upgrade() {
-                    let generation = runtime.generation();
-                    runtime.activating.store(false, Ordering::Release);
-                    if let Ok(generation) = generation
-                        && !generation.catalog.selection.automatic.0.is_empty()
-                    {
-                        automatic = Some(AbortOnDropHandle::new(tokio::spawn(
-                            super::probes::run_automatic(
-                                Arc::downgrade(&runtime),
-                                generation,
-                                runtime.probe_epoch(),
-                            ),
-                        )));
-                    }
-                }
+                automatic = restart_automatic(&runtime);
                 let _ = reply.send(Ok(()));
             }
             Command::Select(selection) if paused => {
                 pending.push_back(selection);
             }
-            Command::Select(SelectionCommand {
-                generation,
-                group,
-                member,
-                reply,
-                _permit,
-            }) => {
-                if !runtime.upgrade().is_some_and(|runtime| {
-                    runtime
-                        .generation()
-                        .is_ok_and(|active| active.id == generation)
-                }) {
-                    let _ = reply.send(Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "generation changed; refetch before selecting",
-                    )));
-                    continue;
-                }
-                // File sync must not block a Tokio worker or the forwarding tasks on it.
-                let result = tokio::task::spawn_blocking(move || {
-                    let result = owner.select(&group, &member);
-                    (owner, result)
-                })
-                .await;
-                let Ok((next_owner, result)) = result else {
+            Command::Select(selection) => {
+                let Some(next_owner) = select_member(owner, &runtime, selection).await else {
                     break;
                 };
                 owner = next_owner;
-                let _ = reply.send(result);
             }
         }
     }
@@ -367,13 +407,18 @@ mod tests {
         };
         let mut service = ControlService::new(config).unwrap();
         let registry = service.runtime.flows.clone();
-        let old = generation(1);
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let old = generation(1, &resources);
         let weak = Arc::downgrade(&old);
         service.runtime.publish(old).await.unwrap();
         let buffers: Vec<_> = (0..MAX_FLOWS)
             .map(|_| registry.start_notes().unwrap())
             .collect();
-        service.runtime.publish(generation(2)).await.unwrap();
+        service
+            .runtime
+            .publish(generation(2, &resources))
+            .await
+            .unwrap();
         assert!(weak.upgrade().is_none());
         assert!(Arc::ptr_eq(&registry, &service.runtime.flows));
         assert!(registry.start_notes().is_none());
@@ -390,7 +435,7 @@ mod tests {
         service.shutdown().await;
     }
 
-    fn generation(id: u64) -> Arc<Generation> {
+    fn generation(id: u64, resources: &Arc<crate::resources::ResourceScope>) -> Arc<Generation> {
         let selection = SelectionOwner::new(None)
             .unwrap()
             .prepare(std::collections::BTreeMap::from([(
@@ -411,6 +456,7 @@ mod tests {
             probes: crate::clash_api::probes::ProbeState::new(
                 Arc::new(crate::resolver::NativeResolver::new()),
                 Vec::new(),
+                resources,
             ),
             leaf_udp_support: Default::default(),
         })
@@ -473,10 +519,11 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             let mut service = ControlService::new(ControlConfig::default()).unwrap();
             let runtime = service.runtime.clone();
-            let first = generation(1);
+            let resources = crate::resources::test_support::new_scope(Default::default());
+            let first = generation(1, &resources);
             runtime.publish(first).await.unwrap();
             runtime.resume().await.unwrap();
-            let candidate = generation(2);
+            let candidate = generation(2, &resources);
             runtime
                 .request(|reply| Command::Prepare(candidate.catalog.selection.clone(), reply))
                 .await
@@ -527,7 +574,12 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        service.runtime.publish(generation(1)).await.unwrap();
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        service
+            .runtime
+            .publish(generation(1, &resources))
+            .await
+            .unwrap();
         service.runtime.resume().await.unwrap();
         service
             .runtime

@@ -112,6 +112,9 @@ fn main() {
             "cargo:rustc-link-arg-bin=blazecore=/IMPLIB:{}",
             import_library.display()
         );
+        // Debug reload can exceed the 1 MiB MSVC default stack reserve.
+        // Windows commits pages on demand, so this does not preallocate physical memory.
+        println!("cargo:rustc-link-arg-bin=blazecore=/STACK:8388608");
     }
     println!("cargo:rustc-env=BLAZECORE_VERSION={version}");
     println!(

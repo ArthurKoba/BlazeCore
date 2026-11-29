@@ -15,11 +15,11 @@ use awgtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gotatun::device::Peer;
+use ipnetwork::IpNetwork;
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::{
-    MAX_DATAGRAM,
+    MAX_DATAGRAM, PeerSettings,
     io::{IpSink, IpSource, UdpReceiver, UdpSender},
 };
 use crate::atomic::AtomicU64;
@@ -27,21 +27,22 @@ use crate::atomic::AtomicU64;
 const HANDSHAKE_RATE_LIMIT: u64 = 100;
 
 struct Session {
-    peer: Peer,
+    public_key: [u8; 32],
+    allowed_ips: Vec<IpNetwork>,
+    endpoint: Option<SocketAddr>,
     tunnel: Tunn,
 }
 
 impl Session {
     fn allows(&self, address: IpAddr) -> bool {
-        self.peer
-            .allowed_ips
+        self.allowed_ips
             .iter()
             .any(|network| network.contains(address))
     }
 
     fn update_endpoint(&mut self, source: SocketAddr) {
-        if self.peer.endpoint != Some(source) {
-            self.peer.endpoint = Some(source);
+        if self.endpoint != Some(source) {
+            self.endpoint = Some(source);
             self.tunnel.reset_udp_window();
         }
     }
@@ -58,7 +59,11 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub fn new(config: Amnezia3Config, secret: [u8; 32], peers: Vec<Peer>) -> io::Result<Self> {
+    pub fn new(
+        config: Amnezia3Config,
+        secret: [u8; 32],
+        peers: Vec<PeerSettings>,
+    ) -> io::Result<Self> {
         // The provider reserves the low eight bits for per-peer session indices.
         if peers.len() >= 1 << 24 {
             return Err(io::Error::other("too many AmneziaWG peers"));
@@ -70,7 +75,7 @@ impl Device {
         let mut by_index = HashMap::with_capacity(peers.len());
         let mut sessions = Vec::with_capacity(peers.len());
         for peer in peers {
-            let key = *peer.public_key.as_bytes();
+            let key = peer.public_key.0;
             let position = sessions.len();
             let index = loop {
                 let index = rand::random::<u32>() >> 8;
@@ -82,7 +87,7 @@ impl Device {
             let tunnel = Tunn::new_with_amnezia3(
                 secret.clone(),
                 PublicKey::from(key),
-                peer.preshared_key,
+                peer.preshared_key.map(|key| key.0),
                 peer.keepalive,
                 index,
                 Some(limiter.clone()),
@@ -90,7 +95,12 @@ impl Device {
             )
             .map_err(|_| io::Error::other("invalid AmneziaWG provider configuration"))?;
             by_key.insert(key, position);
-            sessions.push(Session { peer, tunnel });
+            sessions.push(Session {
+                public_key: key,
+                allowed_ips: peer.allowed_ips,
+                endpoint: peer.endpoint,
+                tunnel,
+            });
         }
         Ok(Self {
             config,
@@ -178,7 +188,7 @@ impl Device {
             return Ok(());
         };
         let session = &mut self.sessions[index];
-        if !sender.supports_roaming() && session.peer.endpoint != Some(address) {
+        if !sender.supports_roaming() && session.endpoint != Some(address) {
             return Ok(());
         }
         session.receive(packet, address, output, sender, sink).await
@@ -204,7 +214,7 @@ impl Device {
             .sessions
             .iter_mut()
             .find(|session| session.allows(destination))?;
-        let address = session.peer.endpoint?;
+        let address = session.endpoint?;
         Some((session, address))
     }
 
@@ -212,7 +222,7 @@ impl Device {
         self.limiter.reset_count();
         for session in &mut self.sessions {
             tokio::task::consume_budget().await;
-            if let Some(address) = session.peer.endpoint {
+            if let Some(address) = session.endpoint {
                 let result = session.tunnel.update_timers(output);
                 if let TunnResult::WriteToNetwork(packet) = result {
                     session
@@ -228,7 +238,7 @@ impl Device {
             let (age, tx_bytes, rx_bytes, _, _) = session.tunnel.stats();
             log::info!(
                 "WireGuard endpoint {name} peer={} handshake_age={age:?} rx_bytes={rx_bytes} tx_bytes={tx_bytes}",
-                STANDARD.encode(session.peer.public_key.as_bytes()),
+                STANDARD.encode(session.public_key),
             );
         }
     }
@@ -322,7 +332,7 @@ async fn send_datagram(sender: &UdpSender, packet: &[u8], address: SocketAddr, d
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ip_stack::wake::Wake;
+    use crate::{config::wireguard::WireguardKey, ip_stack::wake::Wake};
     use awgtun::amnezia::PaddingConfig;
     use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
@@ -388,13 +398,20 @@ mod tests {
         let server_secret = [1; 32];
         let client_secret = StaticSecret::from([2; 32]);
         let client_public = PublicKey::from(&client_secret);
-        let mut peer = Peer::new(gotatun::x25519::PublicKey::from(*client_public.as_bytes()));
-        peer.allowed_ips = vec!["10.0.0.2/32".parse().unwrap()];
+        let preshared_key = [4; 32];
+        let peer = PeerSettings {
+            public_key: WireguardKey(*client_public.as_bytes()),
+            preshared_key: Some(WireguardKey(preshared_key)),
+            allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
+            endpoint: None,
+            keepalive: Some(25),
+        };
         let mut server = Device::new(profile.clone(), server_secret, vec![peer]).unwrap();
+        assert_eq!(server.sessions[0].tunnel.persistent_keepalive(), Some(25));
         let mut client = Tunn::new_with_amnezia3(
             client_secret,
             PublicKey::from(&StaticSecret::from(server_secret)),
-            None,
+            Some(preshared_key),
             None,
             123,
             None,
@@ -406,6 +423,7 @@ mod tests {
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Arc::clone(&drops),
+            &crate::socket_util::EgressSockets::Standalone,
         )
         .unwrap();
         let (sender, _receiver) = factory.into_pair();
@@ -430,7 +448,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(server.sessions[0].peer.endpoint, Some(original_addr));
+        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
         let mut response = [0; MAX_DATAGRAM];
         let (len, source) = timeout(Duration::from_secs(2), original.recv_from(&mut response))
             .await
@@ -442,7 +460,7 @@ mod tests {
             .receive(&mut init.clone(), new_addr, &mut scratch, &sender, &sink)
             .await
             .unwrap();
-        assert_eq!(server.sessions[0].peer.endpoint, Some(original_addr));
+        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
 
         let mut forged_keepalive = keepalive.clone();
         *forged_keepalive.last_mut().unwrap() ^= 1;
@@ -456,7 +474,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(server.sessions[0].peer.endpoint, Some(original_addr));
+        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
 
         let mut inner = [0; 20];
         inner[0] = 0x45;
@@ -468,7 +486,7 @@ mod tests {
             .receive(&mut data, new_addr, &mut scratch, &sender, &sink)
             .await
             .unwrap();
-        assert_eq!(server.sessions[0].peer.endpoint, Some(original_addr));
+        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
         assert!(delivered.try_recv().is_err());
 
         server
@@ -481,7 +499,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(server.sessions[0].peer.endpoint, Some(new_addr));
+        assert_eq!(server.sessions[0].endpoint, Some(new_addr));
         server
             .receive(
                 &mut keepalive.clone(),
@@ -492,7 +510,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(server.sessions[0].peer.endpoint, Some(new_addr));
+        assert_eq!(server.sessions[0].endpoint, Some(new_addr));
 
         inner[15] = 2;
         let mut data = network_packet(client.encapsulate(&inner, &mut scratch));

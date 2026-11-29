@@ -1,0 +1,17 @@
+[package]
+name = "blazecore-matching"
+version = "0.3.7"
+publish = false
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+blazecore-domain = { path = "../domain" }
+aho-corasick = "1"
+ipnetwork = { version = "0.21", default-features = false }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "perf"] }

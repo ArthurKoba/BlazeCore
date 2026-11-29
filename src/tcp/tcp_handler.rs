@@ -7,7 +7,9 @@ use async_trait::async_trait;
 
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream, AsyncTargetedMessageStream};
-use crate::client_proxy_selector::ClientProxySelector;
+pub use crate::routing::ingress::fixed::FixedUdpIngress;
+pub use crate::routing::ingress::session::SessionUdpIngress;
+pub use crate::routing::ingress::targeted::TargetedUdpIngress;
 
 pub enum TcpServerSetupResult {
     TcpForward {
@@ -19,27 +21,24 @@ pub enum TcpServerSetupResult {
         connection_failure_response: Option<fn(std::io::ErrorKind) -> Vec<u8>>,
         /// Initial data to send to the remote location
         initial_remote_data: Option<Box<[u8]>>,
-        /// The proxy selector to use for routing this connection
-        proxy_selector: Arc<ClientProxySelector>,
+        /// Scoped application ingress capability for this connection.
+        ingress: super::ingress::IngressCapability,
     },
-    BidirectionalUdp {
+    FixedUdp {
         need_initial_flush: bool,
         remote_location: NetLocation,
         stream: Box<dyn AsyncMessageStream>,
-        /// The proxy selector to use for routing this connection
-        proxy_selector: Arc<ClientProxySelector>,
+        ingress: FixedUdpIngress,
     },
     MultiDirectionalUdp {
         need_initial_flush: bool,
         stream: Box<dyn AsyncTargetedMessageStream>,
-        /// The proxy selector to use for routing this connection
-        proxy_selector: Arc<ClientProxySelector>,
+        ingress: TargetedUdpIngress,
     },
     SessionBasedUdp {
         need_initial_flush: bool,
         stream: Box<dyn crate::async_stream::AsyncSessionMessageStream>,
-        /// The proxy selector to use for routing this connection
-        proxy_selector: Arc<ClientProxySelector>,
+        ingress: SessionUdpIngress,
     },
     /// Long-lived work, polled outside the setup deadline and cancelled with its owner.
     /// The producer/session owns output flushing; `need_initial_flush` does not apply.
@@ -53,7 +52,7 @@ impl TcpServerSetupResult {
                 need_initial_flush: flush,
                 ..
             }
-            | TcpServerSetupResult::BidirectionalUdp {
+            | TcpServerSetupResult::FixedUdp {
                 need_initial_flush: flush,
                 ..
             }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct AmneziaConfig(AmneziaFields);
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
 const MAX_JUNK_BATCH_BYTES: usize = 256 * 1024;
 
 impl fmt::Debug for AmneziaConfig {
@@ -131,13 +131,13 @@ impl ProfileRange {
         Ok((lo, hi))
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
     fn header(&self) -> io::Result<awgtun::amnezia::HeaderRange> {
         let (lo, hi) = self.bounds()?;
         awgtun::amnezia::HeaderRange::new(lo, hi).map_err(|_| invalid_range())
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
     fn timing(&self) -> io::Result<awgtun::amnezia::U32Range> {
         let (lo, hi) = self.bounds()?;
         awgtun::amnezia::U32Range::new(lo, hi).map_err(|_| invalid_range())
@@ -227,9 +227,14 @@ impl AmneziaConfig {
     }
 
     pub fn validate(&self, mtu: u16) -> io::Result<()> {
-        #[cfg(any(unix, windows))]
+        #[cfg(all(any(unix, windows), feature = "amneziawg"))]
         {
             self.provider_config(mtu).map(|_| ())
+        }
+        #[cfg(all(any(unix, windows), not(feature = "amneziawg")))]
+        {
+            let _ = mtu;
+            Err(super::wireguard::backend_unavailable(true))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -241,7 +246,7 @@ impl AmneziaConfig {
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
     pub(crate) fn provider_config(&self, mtu: u16) -> io::Result<awgtun::amnezia::Amnezia3Config> {
         use awgtun::amnezia::{Amnezia3Config, HeaderConfig, JunkConfig, PaddingConfig};
         self.validate_shape()?;
@@ -277,7 +282,42 @@ impl AmneziaConfig {
         Ok(config)
     }
 
-    #[cfg(any(unix, windows))]
+    /// Largest fixed-size or explicitly configured UDP payload.
+    ///
+    /// Provider content padding is bounded by the configured MTU; random trailers
+    /// use a dynamic session window and do not define a static carrier requirement.
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
+    pub(crate) fn required_datagram_size(&self, mtu: u16) -> io::Result<usize> {
+        let config = self.provider_config(mtu)?;
+        let junk_size = if config.junk.count == 0 {
+            0
+        } else if config.junk.min_size == config.junk.max_size {
+            usize::from(config.junk.max_size)
+        } else {
+            // The provider generates sizes in [min, max) when the bounds differ.
+            usize::from(config.junk.max_size - 1)
+        };
+        let [init, response, cookie, transport] = required_protocol_datagram_sizes(&config, mtu);
+        Ok([init, response, transport]
+            .into_iter()
+            .chain((!config.disable_cookies).then_some(cookie))
+            .chain(
+                config
+                    .init_packets
+                    .active_chains()
+                    .map(|chain| chain.encoded_len_for_init()),
+            )
+            .chain(std::iter::once(junk_size))
+            .max()
+            .unwrap_or_default())
+    }
+
+    #[cfg(all(any(unix, windows), not(feature = "amneziawg")))]
+    pub(crate) fn required_datagram_size(&self, _mtu: u16) -> io::Result<usize> {
+        Err(super::wireguard::backend_unavailable(true))
+    }
+
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
     fn init_packets(&self) -> io::Result<awgtun::amnezia::InitPacketConfig> {
         Ok(awgtun::amnezia::InitPacketConfig {
             i1: parse_cps(self.0.i1.as_deref(), "invalid Amnezia i1")?,
@@ -288,7 +328,7 @@ impl AmneziaConfig {
         })
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
     fn timing_ranges(&self) -> io::Result<awgtun::amnezia::TimingRanges> {
         Ok(awgtun::amnezia::TimingRanges {
             rekey_after_time: self.0.rekey_after_time.timing()?,
@@ -301,7 +341,7 @@ impl AmneziaConfig {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
 fn validate_datagram_sizes(config: &awgtun::amnezia::Amnezia3Config, mtu: u16) -> io::Result<()> {
     use crate::wireguard::MAX_DATAGRAM;
 
@@ -314,15 +354,9 @@ fn validate_datagram_sizes(config: &awgtun::amnezia::Amnezia3Config, mtu: u16) -
     if usize::from(config.junk.count) > MAX_JUNK_BATCH_BYTES / junk_packet_bytes {
         return Err(invalid("Amnezia junk exceeds the handshake batch limit"));
     }
-    let padding = config.paddings;
-    // Fixed WireGuard message sizes include their authentication overhead.
-    let required_sizes = [
-        148 + usize::from(padding.s1),
-        92 + usize::from(padding.s2),
-        64 + usize::from(padding.s3),
-        32 + usize::from(padding.s4) + usize::from(mtu),
-    ];
-    if required_sizes.into_iter().any(|size| size > MAX_DATAGRAM)
+    if required_protocol_datagram_sizes(config, mtu)
+        .into_iter()
+        .any(|size| size > MAX_DATAGRAM)
         || config
             .init_packets
             .active_chains()
@@ -335,7 +369,23 @@ fn validate_datagram_sizes(config: &awgtun::amnezia::Amnezia3Config, mtu: u16) -
     Ok(())
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
+fn required_protocol_datagram_sizes(
+    config: &awgtun::amnezia::Amnezia3Config,
+    mtu: u16,
+) -> [usize; 4] {
+    let padding = config.paddings;
+    // The fixed messages include authentication overhead. AWG transport does
+    // not apply the plain WireGuard 16-byte alignment.
+    [
+        148 + usize::from(padding.s1),
+        92 + usize::from(padding.s2),
+        64 + usize::from(padding.s3),
+        32 + usize::from(padding.s4) + usize::from(mtu),
+    ]
+}
+
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
 fn parse_cps(
     value: Option<&str>,
     message: &'static str,

@@ -1,4 +1,15 @@
 use super::*;
+
+fn router_fixture(
+    server: &mut ServerStream,
+    selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    need_initial_flush: bool,
+) -> UdpRouter<'_> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    UdpRouter::new(server, selector, resolver, need_initial_flush, &resources)
+}
+
 use bytes::{BufMut, BytesMut};
 use futures::task::noop_waker;
 use std::future::Future;
@@ -16,6 +27,7 @@ use crate::xudp::message_stream::MAX_XUDP_ROUTES;
 
 #[tokio::test]
 async fn protocol_blocks_are_not_destination_cached_and_active_flows_stay_pinned() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use crate::rules::{Compiler, Expression};
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -34,7 +46,10 @@ async fn protocol_blocks_are_not_destination_cached_and_active_flows_stay_pinned
                             "127.0.0.1".parse().unwrap(),
                             socket.local_addr().unwrap().port(),
                         )),
-                        crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                        crate::tcp::chain_builder::build_direct_chain_group(
+                            resolver.clone(),
+                            &resources,
+                        ),
                     ),
                 )],
                 true,
@@ -45,7 +60,7 @@ async fn protocol_blocks_are_not_destination_cached_and_active_flows_stay_pinned
             } else {
                 ServerStream::Targeted(Box::new(source.clone()))
             };
-            let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+            let mut router = router_fixture(&mut server, selector, resolver, false);
             let destination = NetLocation::from_str("192.0.2.1:443", None).unwrap();
             let stun = crate::sniff::udp::tests::stun_packet();
             let ordinary = b"ordinary".to_vec();
@@ -148,7 +163,14 @@ async fn oversized_xudp_packets_do_not_disable_the_router_destination() {
                 &mut Context::from_waker(futures::task::noop_waker_ref()),
                 false,
             );
-            assert!(!router.sessions.get(&0).unwrap().remote_write_eof);
+            assert!(
+                !router
+                    .sessions
+                    .get(&0)
+                    .unwrap()
+                    .remote_directions
+                    .write_closed()
+            );
             let metadata_len = peer.read_u16().await.unwrap();
             let mut wire = BytesMut::new();
             wire.put_u16(metadata_len);
@@ -168,6 +190,7 @@ async fn oversized_xudp_packets_do_not_disable_the_router_destination() {
 
 #[tokio::test]
 async fn fake_unknown_and_blocked_routes_recover_without_poisoning_wire_cache() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use crate::dns::DnsContext;
     use crate::dns::fake_ip::FakeIpOptions;
@@ -192,7 +215,7 @@ async fn fake_unknown_and_blocked_routes_recover_without_poisoning_wire_cache() 
                     "127.0.0.1".parse().unwrap(),
                     socket.local_addr().unwrap().port(),
                 )),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources),
             ),
         )])
         .with_fake_dns_context(Some(context.clone()))
@@ -200,7 +223,7 @@ async fn fake_unknown_and_blocked_routes_recover_without_poisoning_wire_cache() 
     );
     let source = PacketSource::default();
     let mut server = ServerStream::Targeted(Box::new(source.clone()));
-    let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+    let mut router = router_fixture(&mut server, selector, resolver, false);
     let wire = NetLocation::from_ip_addr(context.allocate("old.example", false).unwrap(), 443);
     context.allocate("eviction.example", false).unwrap();
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -306,7 +329,7 @@ async fn empty_router_finishes_on_peer_eof() {
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     tokio::time::timeout(
         Duration::from_secs(1),
-        UdpRouter::new(&mut server, selector, resolver, false),
+        router_fixture(&mut server, selector, resolver, false),
     )
     .await
     .unwrap()
@@ -320,7 +343,7 @@ async fn eof_drains_accepted_setup_but_not_forever() {
         ServerStream::Targeted(Box::new(crate::uot::UotV1ServerStream::new_uot(stream)));
     let selector = Arc::new(ClientProxySelector::new(Vec::new()));
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+    let mut router = router_fixture(&mut server, selector, resolver, false);
     let destination = NetLocation::from_str("127.0.0.1:12345", None).unwrap();
     let state = Arc::new(RemoteState::default());
     let remote = RecordingRemote {
@@ -331,15 +354,16 @@ async fn eof_drains_accepted_setup_but_not_forever() {
     };
     lookup.insert(destination.clone(), KeyState::Pending);
     let packet = router.retain_startup_packet(b"accepted").unwrap();
+    let permit = router.resources.try_stream().unwrap();
     router.pending_creates.push(PendingSessionCreate {
-        cache_policy_failure: true,
+        route: PendingRoute::new(BlockCache::Destination),
         lookup_key: LookupKey::Destination(destination.clone()),
         destination,
         session_id: 0,
         packets: vec![packet],
         future: Box::pin(async move {
             Ok(SessionCreateResult {
-                permit: crate::resources::try_stream().unwrap(),
+                permit,
                 remote: Box::new(remote),
                 reply_identity: NetLocation::from_str("127.0.0.1:12345", None).unwrap(),
             })
@@ -380,7 +404,7 @@ async fn cancelled_expired_session_drops_blocked_shutdown() {
     let (stream, _peer) = tokio::io::duplex(1024);
     let mut server =
         ServerStream::Targeted(Box::new(crate::uot::UotV1ServerStream::new_uot(stream)));
-    let mut router = UdpRouter::new(
+    let mut router = router_fixture(
         &mut server,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(NativeResolver::new()),
@@ -499,7 +523,7 @@ async fn new_session_cancellation_wakes_behind_a_blocked_sibling_response() {
         assert!(
             ready
                 .send(Ok(SessionCreateResult {
-                    permit: crate::resources::try_stream().unwrap(),
+                    permit: router.resources.try_stream().unwrap(),
                     remote: Box::new(remote),
                     reply_identity: destination.clone(),
                 }))
@@ -547,7 +571,7 @@ async fn pending_shutdowns_are_bounded_and_expire() {
         ServerStream::Targeted(Box::new(crate::uot::UotV1ServerStream::new_uot(stream)));
     let selector = Arc::new(ClientProxySelector::new(Vec::new()));
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+    let mut router = router_fixture(&mut server, selector, resolver, false);
     let state = Arc::new(RemoteState::default());
     for _ in 0..MAX_PENDING_SHUTDOWNS + 3 {
         router.queue_shutdown(
@@ -806,7 +830,7 @@ impl AsyncTargetedMessageStream for PacketSource {}
 impl AsyncSessionMessageStream for PacketSource {}
 
 fn test_router(server: &mut ServerStream) -> UdpRouter<'_> {
-    UdpRouter::new(
+    router_fixture(
         server,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(NativeResolver::new()),
@@ -827,7 +851,7 @@ fn seed_pending(router: &mut UdpRouter<'_>, key: LookupKey, data: &[u8]) {
         _ => unreachable!(),
     }
     router.pending_creates.push(PendingSessionCreate {
-        cache_policy_failure: true,
+        route: PendingRoute::new(BlockCache::Destination),
         lookup_key: key,
         destination,
         session_id: 1,
@@ -837,9 +861,10 @@ fn seed_pending(router: &mut UdpRouter<'_>, key: LookupKey, data: &[u8]) {
 }
 
 fn finish_setup(router: &mut UdpRouter<'_>, state: Arc<RemoteState>) {
+    let permit = router.resources.try_stream().unwrap();
     router.pending_creates[0].future = Box::pin(async move {
         Ok(SessionCreateResult {
-            permit: crate::resources::try_stream().unwrap(),
+            permit,
             remote: Box::new(RecordingRemote { state }),
             reply_identity: NetLocation::from_str("127.0.0.1:53", None).unwrap(),
         })
@@ -982,7 +1007,7 @@ async fn startup_setup_failure_write_error_and_session_close_release_owners() {
                 state.fail_write.store(true, Ordering::SeqCst);
                 finish_setup(&mut router, state);
                 router.drain_remote_writes(&mut cx);
-                router.cancel_session(0);
+                router.retire_session(0, SessionEnd::Cancelled);
             }
             "close" => {
                 source.closed.lock().unwrap().push_back(1);
@@ -1009,6 +1034,7 @@ async fn startup_setup_failure_write_error_and_session_close_release_owners() {
 
 #[tokio::test(start_paused = true)]
 async fn startup_admission_precedes_setup_and_timeout_releases_the_burst() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     #[derive(Debug)]
     struct StalledResolver;
@@ -1027,10 +1053,10 @@ async fn startup_admission_precedes_setup_and_timeout_releases_the_burst() {
         vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
         ConnectAction::new_allow(
             None,
-            crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+            crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources),
         ),
     )]));
-    let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+    let mut router = router_fixture(&mut server, selector, resolver, false);
     let destination = NetLocation::from_str("delayed.invalid:53", None).unwrap();
     for i in 0..5 {
         source
@@ -1108,7 +1134,7 @@ async fn pending_packets_keep_order_and_a_single_flow_burst_uses_bounded_backpre
         offset: 0,
     }));
     let mut server = ServerStream::Session(Box::new(xudp));
-    let mut router = UdpRouter::new(
+    let mut router = router_fixture(
         &mut server,
         Arc::new(ClientProxySelector::new(Vec::new())),
         resolver,
@@ -1226,7 +1252,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
     let resolver: Arc<dyn Resolver> = Arc::new(CountingFailingResolver {
         calls: Arc::clone(&resolver_calls),
     });
-    let mut router = UdpRouter::new(&mut server, selector, resolver, false);
+    let mut router = router_fixture(&mut server, selector, resolver, false);
 
     let state = Arc::new(RemoteState::default());
     let resolved_destination = default_destination.clone();
@@ -1252,7 +1278,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
 
     for index in 0..MAX_PENDING_CREATES {
         router.pending_creates.push(PendingSessionCreate {
-            cache_policy_failure: true,
+            route: PendingRoute::new(BlockCache::Destination),
             lookup_key: LookupKey::SessionId(10_000 + index as u64),
             destination: NetLocation::new(
                 Address::Ipv4("192.0.2.1".parse().unwrap()),
@@ -1267,7 +1293,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert_eq!(router.poll_read_server(&mut cx), (true, true));
-    assert!(!router.server_read_eof);
+    assert!(!router.server_directions.read_closed());
     assert!(router.sessions.is_empty());
     assert!(router.pending_shutdowns.is_empty());
     assert_eq!(

@@ -149,7 +149,11 @@ pub(crate) struct UdpFixture {
 }
 
 impl UdpFixture {
-    pub(crate) async fn new(case: UdpCase, tasks: &mut tokio::task::JoinSet<()>) -> Self {
+    pub(crate) async fn new(
+        case: UdpCase,
+        tasks: &mut tokio::task::JoinSet<()>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> Self {
         let dns = case == UdpCase::Dns;
         let resolver: Arc<dyn Resolver> = Arc::new(RealDns);
         let context = Arc::new(DnsContext::new(Default::default(), resolver.clone()).unwrap());
@@ -197,7 +201,10 @@ impl UdpFixture {
                 false,
                 ConnectAction::new_allow(
                     Some(destination),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp::chain_builder::build_direct_chain_group(
+                        resolver.clone(),
+                        resources,
+                    ),
                 ),
             ));
             if case == UdpCase::StunHostname {
@@ -403,18 +410,19 @@ async fn local_dns_with_protocol_rules_does_not_wait_for_a_datagram() {
     .unwrap();
     assert!(selector.has_protocol_rules());
     let target = NetLocation::from_str("198.18.0.1:53", None).unwrap();
-    let prepared = PreparedUdp::new(&selector, target.clone()).unwrap();
-    assert!(!prepared.needs_sniff(&selector));
     let (_peer, inbound) = tokio::io::duplex(1024);
     let mut inbound = PeekMessageStream::new(crate::vless::VlessMessageStream::new(inbound));
     let started = tokio::time::Instant::now();
-    let mut setup = prepared
-        .route(&mut inbound, &selector, &resolver)
-        .await
-        .unwrap()
-        .connect(&resolver)
-        .await
-        .unwrap();
+    let setup = setup_fixed_fixture(
+        &mut inbound,
+        &selector,
+        &resolver,
+        target.clone(),
+        super::fixed::EarlyAction::Flush,
+    )
+    .await;
+    assert!(!setup.initial_flush_done);
+    let mut setup = setup.outbound;
     assert_eq!(tokio::time::Instant::now(), started);
     assert_eq!(setup.reply_identity, target);
     let response = exchange(&mut setup.stream, &query(RecordType::A)).await;
@@ -424,6 +432,7 @@ async fn local_dns_with_protocol_rules_does_not_wait_for_a_datagram() {
 
 #[tokio::test]
 async fn classified_udp_reaches_flow_metadata_and_notes() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::control::catalog::RuleDescription;
     use crate::control::flows::{FlowContext, FlowRegistry};
     use tokio::io::AsyncWriteExt;
@@ -452,18 +461,19 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
             (false, crate::sniff::udp::tests::stun_packet(), "", vec![]),
         ] {
             let registry = Arc::new(FlowRegistry::new(true));
-            let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
-                .with_description(Some(Arc::new(RuleDescription {
-                    payload: "traffic".into(),
-                    proxy: "DIRECT".into(),
-                    context: Some(Arc::new(FlowContext {
-                        registry: registry.clone(),
-                        generation: 1,
-                        inbound: "test".into(),
-                        scope: "root".into(),
-                        protocol: "Socks5".into(),
-                    })),
-                })));
+            let group =
+                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources)
+                    .with_description(Some(Arc::new(RuleDescription {
+                        payload: "traffic".into(),
+                        proxy: "DIRECT".into(),
+                        context: Some(Arc::new(FlowContext {
+                            registry: registry.clone(),
+                            generation: 1,
+                            inbound: "test".into(),
+                            scope: "root".into(),
+                            protocol: "Socks5".into(),
+                        })),
+                    })));
             let condition = if enabled {
                 Expression::Any(vec![
                     Expression::Protocol(vec![Protocol::Stun, Protocol::Dtls]),
@@ -484,15 +494,16 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
                     .unwrap();
                 let mut inbound =
                     PeekMessageStream::new(crate::vless::VlessMessageStream::new(inbound));
-                PreparedUdp::new(&selector, original.clone())
-                    .unwrap()
-                    .route(&mut inbound, &selector, &resolver)
-                    .await
-                    .unwrap()
-                    .connect(&resolver)
-                    .await
-                    .unwrap()
-                    .stream
+                setup_fixed_fixture(
+                    &mut inbound,
+                    &selector,
+                    &resolver,
+                    original.clone(),
+                    super::fixed::EarlyAction::None,
+                )
+                .await
+                .outbound
+                .stream
             } else {
                 connect_udp_packet(&selector, original.clone(), &resolver, None, &packet)
                     .await
@@ -525,6 +536,7 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
 
 #[tokio::test]
 async fn snell_dns_hostname_replies_are_resolved_before_ip_only_framing() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::async_stream::{
         AsyncFlushMessage, AsyncReadSourcedMessage, AsyncWriteTargetedMessage,
     };
@@ -553,14 +565,16 @@ async fn snell_dns_hostname_replies_are_resolved_before_ip_only_framing() {
             Box::new(crate::vless::VlessMessageStream::new(Box::new(server))),
             4096,
         );
-        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             crate::routing::run_udp_routing(
                 crate::routing::ServerStream::Targeted(Box::new(server)),
                 selector,
                 resolver,
                 false,
-            ),
-        ));
+                &resources,
+            )
+            .await
+        }));
         let mut client = SnellUdpClientStream::new(
             Box::new(crate::vless::VlessMessageStream::new(Box::new(client))),
             4096,
@@ -590,13 +604,14 @@ async fn snell_dns_hostname_replies_are_resolved_before_ip_only_framing() {
 
 #[tokio::test]
 async fn legacy_replies_preserve_domain_encoded_fake_ips_without_resolution() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let real: Arc<dyn Resolver> = Arc::new(RealDns);
     let context = Arc::new(DnsContext::new(Default::default(), real.clone()).unwrap());
     let selector = ClientProxySelector::new(vec![ConnectRule::new(
         vec![NetLocationMask::from("encoded.example").unwrap()],
         ConnectAction::new_allow(
             None,
-            crate::tcp::chain_builder::build_direct_chain_group(real.clone()),
+            crate::tcp::chain_builder::build_direct_chain_group(real.clone(), &resources),
         ),
     )])
     .with_fake_dns_context(Some(context.clone()))
@@ -636,6 +651,7 @@ async fn legacy_replies_preserve_domain_encoded_fake_ips_without_resolution() {
 
 #[tokio::test]
 async fn restored_target_is_frozen_and_override_to_53_does_not_reintercept() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let real: Arc<dyn Resolver> = Arc::new(RealDns);
     let context = Arc::new(
         DnsContext::new(
@@ -652,7 +668,7 @@ async fn restored_target_is_frozen_and_override_to_53_does_not_reintercept() {
         vec![NetLocationMask::from("first.example").unwrap()],
         ConnectAction::new_allow(
             Some(override_address.clone()),
-            crate::tcp::chain_builder::build_direct_chain_group(real.clone()),
+            crate::tcp::chain_builder::build_direct_chain_group(real.clone(), &resources),
         ),
     )])
     .with_fake_dns_context(Some(context.clone()))
@@ -678,4 +694,28 @@ async fn restored_target_is_frozen_and_override_to_53_does_not_reintercept() {
         selector.prepare(wire.into()).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
+}
+
+async fn setup_fixed_fixture<S: AsyncMessageStream>(
+    inbound: &mut PeekMessageStream<S>,
+    selector: &ClientProxySelector,
+    resolver: &Arc<dyn Resolver>,
+    destination: NetLocation,
+    early_action: super::fixed::EarlyAction,
+) -> super::fixed::FixedSetup {
+    use super::fixed::{DeadlineProfile, FixedRequest, SetupTimeout, setup_fixed};
+    setup_fixed(
+        inbound,
+        selector,
+        resolver,
+        SetupTimeout::STANDARD,
+        FixedRequest {
+            destination,
+            source: None,
+            early_action,
+            deadlines: DeadlineProfile::RouteAndAcquire,
+        },
+    )
+    .await
+    .unwrap()
 }

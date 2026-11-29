@@ -277,7 +277,6 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
             let (index, target, stream) = connections.recv().await.unwrap();
             peers.insert(target, (index, VlessMessageStream::new(stream)));
         }
-        let mut pool = PacketBufPool::new(4);
         for target in targets {
             let (_, peer) = peers.get_mut(&target).unwrap();
             for length in [1, 148, 1408] {
@@ -285,9 +284,9 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
                 sender.send_to(&payload, target).unwrap();
                 assert_eq!(read(peer).await, payload);
                 write(peer, &payload).await;
-                let (packet, source) = receiver.recv_from(&mut pool).await.unwrap();
+                let (datagram, source) = receiver.recv_datagram().await.unwrap();
                 assert_eq!(source, target);
-                assert_eq!(&*packet, payload);
+                assert_eq!(datagram, payload);
             }
         }
         assert!(
@@ -297,8 +296,8 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
         let (_, peer) = peers.get_mut(&targets[0]).unwrap();
         write(peer, &[0; MAX_DATAGRAM + 1]).await;
         write(peer, b"after oversize").await;
-        let (packet, _) = receiver.recv_from(&mut pool).await.unwrap();
-        assert_eq!(&*packet, b"after oversize");
+        let (datagram, _) = receiver.recv_datagram().await.unwrap();
+        assert_eq!(datagram.as_slice(), b"after oversize");
         assert_eq!(drops.load(Ordering::Relaxed), 1);
 
         for _ in 0..QUEUE_CAPACITY + 4 {
@@ -326,7 +325,7 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
         assert!(drops.load(Ordering::Relaxed) > 1);
         drop(receiver);
         released.await.unwrap();
-        // Sender clones cannot keep carriers alive after the GotaTun receiver is dropped.
+        // Sender clones cannot keep carriers alive after the receiver is dropped.
         assert!(sender.destinations.values().all(|destination| {
             destination
                 .lock()

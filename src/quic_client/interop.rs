@@ -56,6 +56,7 @@ async fn peer(protocol: serde_json::Value) -> Peer {
 }
 
 async fn peer_with_options(mut protocol: serde_json::Value, options: PeerOptions) -> Peer {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let kind = protocol["type"].as_str().unwrap();
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let listen = if options.ipv6 { "::" } else { "0.0.0.0" };
@@ -119,21 +120,7 @@ async fn peer_with_options(mut protocol: serde_json::Value, options: PeerOptions
         ));
     }
     let port = relay.as_ref().map_or(port, |relay| relay.ports[0]);
-    let mut tls = json!({"verify": false, "sni_hostname": "localhost"});
-    if !matches!(options.tls, TlsPolicy::Insecure) {
-        let digest =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate.cert.der().as_ref());
-        let mut fingerprint = digest.as_ref().to_vec();
-        if matches!(options.tls, TlsPolicy::WrongPin) {
-            fingerprint[0] ^= 1;
-        }
-        tls["server_fingerprints"] = json!([fingerprint
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .join(":")]);
-        tls["verify"] = json!(matches!(options.tls, TlsPolicy::WebPkiAndPin));
-    }
+    let tls = peer_tls(certificate.cert.der().as_ref(), options.tls);
     let endpoint_host = if protocol.get("hopping").is_some() && !options.ipv6 {
         "localhost"
     } else {
@@ -146,7 +133,7 @@ async fn peer_with_options(mut protocol: serde_json::Value, options: PeerOptions
     }))
     .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let chain = try_build_client_proxy_chain(chain.hops, resolver.clone()).unwrap();
+    let chain = try_build_client_proxy_chain(chain.hops, resolver.clone(), &resources).unwrap();
     Peer {
         chain,
         resolver,
@@ -154,6 +141,24 @@ async fn peer_with_options(mut protocol: serde_json::Value, options: PeerOptions
         _process: process,
         _config: file,
     }
+}
+
+fn peer_tls(certificate_der: &[u8], policy: TlsPolicy) -> serde_json::Value {
+    let mut tls = json!({"verify": false, "sni_hostname": "localhost"});
+    if !matches!(policy, TlsPolicy::Insecure) {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate_der);
+        let mut fingerprint = digest.as_ref().to_vec();
+        if matches!(policy, TlsPolicy::WrongPin) {
+            fingerprint[0] ^= 1;
+        }
+        tls["server_fingerprints"] = json!([fingerprint
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(":")]);
+        tls["verify"] = json!(matches!(policy, TlsPolicy::WebPkiAndPin));
+    }
+    tls
 }
 
 fn loopback_target(port: u16) -> NetLocation {
@@ -557,8 +562,8 @@ async fn tuic_quic_downlink_burst_preserves_the_server_association() {
             let mut data = ReadBuf::new(&mut buffer);
             tokio::select! {
                 _ = &mut deadline => break,
-                result = read_message(&mut *association, &mut data) => {
-                    result.unwrap();
+                _result = read_message(&mut *association, &mut data) => {
+                    _result.unwrap();
                     received += 1;
                 }
             }

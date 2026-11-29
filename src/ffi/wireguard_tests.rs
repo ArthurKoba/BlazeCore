@@ -1,4 +1,7 @@
-use super::{is_service_running, stop_service, tests::start_test_service};
+use super::{
+    is_service_running, stop_service,
+    tests::{protect_test_socket, start_test_service},
+};
 use crate::{
     async_stream::{AsyncReadMessage, AsyncWriteMessage},
     ip_stack::{driver::PacketStack, packet::PacketBuffer},
@@ -143,7 +146,7 @@ fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
             let _ = protected_tx.send(info);
             Ok(())
         }));
-        let (running, service) =
+        let (running, service, egress) =
             start_test_service(serde_yaml::to_string(&configs).unwrap(), protector);
         // Only WireGuard opens sockets before the first forwarded packet.
         let protected_sockets: Vec<_> = (0..2)
@@ -242,7 +245,7 @@ fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
         assert!(!running.load(Ordering::SeqCst));
         assert!(!is_service_running());
         assert_eq!(
-            crate::tun::protect_socket(-1).unwrap_err().kind(),
+            protect_test_socket(&egress).unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
         assert!(

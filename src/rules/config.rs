@@ -1,68 +1,13 @@
 use std::io;
 
+use blazecore_application::rule_source::{GroupShape, GroupStructure};
+use serde::{Deserialize, Serializer};
 use serde_json::Value;
 
-use super::{Expression, MAX_DEPTH, invalid};
+use super::{Expression, MAX_DEPTH, Network, Protocol, invalid};
 use crate::rule_set::RuleSource;
 
 impl Expression {
-    pub(crate) fn check_source_group_depths(
-        groups: &std::collections::HashMap<String, Self>,
-    ) -> io::Result<std::collections::HashMap<String, usize>> {
-        fn height(
-            expression: &Expression,
-            groups: &std::collections::HashMap<String, Expression>,
-            memo: &mut std::collections::HashMap<String, usize>,
-            visiting: &mut std::collections::HashSet<String>,
-            depth: usize,
-        ) -> io::Result<usize> {
-            if depth > MAX_DEPTH {
-                return Err(invalid("rule nesting exceeds 100 levels"));
-            }
-            let height = match expression {
-                Expression::RuleSourceGroup(name) => {
-                    if let Some(height) = memo.get(name) {
-                        *height
-                    } else if let Some(expression) = groups.get(name) {
-                        if !visiting.insert(name.clone()) {
-                            return Err(invalid(format!("cyclic rule source group: {name}")));
-                        }
-                        let result = 1 + height(expression, groups, memo, visiting, depth + 1)?;
-                        visiting.remove(name);
-                        memo.insert(name.clone(), result);
-                        result
-                    } else {
-                        0
-                    }
-                }
-                Expression::All(children) | Expression::Any(children) => {
-                    let mut max = 0;
-                    for child in children {
-                        max = max.max(1 + height(child, groups, memo, visiting, depth + 1)?);
-                    }
-                    max
-                }
-                Expression::Not(child) => 1 + height(child, groups, memo, visiting, depth + 1)?,
-                _ => 0,
-            };
-            if depth + height > MAX_DEPTH {
-                return Err(invalid("rule nesting exceeds 100 levels"));
-            }
-            Ok(height)
-        }
-        let mut memo = std::collections::HashMap::new();
-        for name in groups.keys() {
-            height(
-                &Self::RuleSourceGroup(name.clone()),
-                groups,
-                &mut memo,
-                &mut std::collections::HashSet::new(),
-                0,
-            )?;
-        }
-        Ok(memo)
-    }
-
     pub(crate) fn from_config(value: Value) -> io::Result<Self> {
         Self::parse_config(value, 0)
     }
@@ -115,8 +60,10 @@ impl Expression {
                     "ip_cidr" => decode(value).map(Self::IpCidr),
                     "destination_port" => decode(value).map(Self::DestinationPort),
                     "destination_port_range" => decode(value).map(Self::DestinationPortRange),
-                    "network" => decode_alternatives(value).map(Self::Network),
-                    "protocol" => decode_alternatives(value).map(Self::Protocol),
+                    "network" => decode_alternatives::<NetworkValue>(value)
+                        .map(|items| Self::Network(items.into_iter().map(Into::into).collect())),
+                    "protocol" => decode_alternatives::<ProtocolValue>(value)
+                        .map(|items| Self::Protocol(items.into_iter().map(Into::into).collect())),
                     "rule_source_group" => decode(value).map(Self::RuleSourceGroup),
                     "rule_group" => Err(invalid(
                         "rule_group predicate was renamed; use {rule_source_group: name} and declare the group with rule_source_group",
@@ -159,6 +106,66 @@ impl Expression {
         }
         Ok(())
     }
+}
+
+impl GroupStructure for Expression {
+    fn group_shape(&self) -> GroupShape<'_, Self> {
+        match self {
+            Self::RuleSourceGroup(name) => GroupShape::Reference(name),
+            Self::All(children) | Self::Any(children) => GroupShape::Children(children),
+            Self::Not(child) => GroupShape::Negated(child),
+            _ => GroupShape::Leaf,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NetworkValue {
+    Tcp,
+    Udp,
+}
+
+impl From<NetworkValue> for Network {
+    fn from(value: NetworkValue) -> Self {
+        match value {
+            NetworkValue::Tcp => Self::Tcp,
+            NetworkValue::Udp => Self::Udp,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProtocolValue {
+    Stun,
+    Dtls,
+}
+
+impl From<ProtocolValue> for Protocol {
+    fn from(value: ProtocolValue) -> Self {
+        match value {
+            ProtocolValue::Stun => Self::Stun,
+            ProtocolValue::Dtls => Self::Dtls,
+        }
+    }
+}
+
+pub(super) fn serialize_networks<S: Serializer>(
+    values: &[Network],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(values.iter().map(|value| match value {
+        Network::Tcp => "tcp",
+        Network::Udp => "udp",
+    }))
+}
+
+pub(super) fn serialize_protocols<S: Serializer>(
+    values: &[Protocol],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(values.iter().map(|value| value.as_str()))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> io::Result<T> {

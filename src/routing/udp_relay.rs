@@ -1,8 +1,10 @@
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
+use blazecore_application::datagram_association::open_relay;
 use bytes::Bytes;
 use tokio::io::ReadBuf;
 use tokio::sync::{Mutex, mpsc};
@@ -18,11 +20,28 @@ use crate::resolver::Resolver;
 
 use super::{ServerStream, run_udp_routing};
 
-const QUEUE_SIZE: usize = 4;
+#[cfg(test)]
+const QUEUE_SIZE: usize = blazecore_domain::datagram_association::RELAY_CHANNEL_CAPACITY;
 type Reply = (Vec<u8>, NetLocation);
 
-/// Channel transport for QUIC associations using the shared routing and proxy-chain machinery.
-pub struct UdpRelay {
+/// Opens one addressed UDP association for the connection's current peer.
+pub(crate) type OpenUdpAssociation =
+    Arc<dyn Fn(SocketAddr) -> io::Result<Arc<UdpAssociation>> + Send + Sync>;
+
+pub(crate) fn routed_association_opener(
+    selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> OpenUdpAssociation {
+    let resources = Arc::clone(resources);
+    Arc::new(move |peer| {
+        UdpAssociation::open(selector.clone(), resolver.clone(), Some(peer), &resources)
+            .map(Arc::new)
+    })
+}
+
+/// Datagram handle shared by the protocol's receive and reply paths.
+pub(crate) struct UdpAssociation {
     _permit: crate::resources::BudgetPermit,
     tx: mpsc::Sender<(Bytes, NetLocation)>,
     rx: Mutex<mpsc::Receiver<Reply>>,
@@ -30,26 +49,31 @@ pub struct UdpRelay {
     last_activity: parking_lot::Mutex<Instant>,
 }
 
-impl UdpRelay {
-    pub fn new(
+impl UdpAssociation {
+    fn open(
         selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
         peer: Option<std::net::SocketAddr>,
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> io::Result<Self> {
-        let permit = crate::resources::try_stream().ok_or_else(crate::resources::exhausted)?;
-        let (tx, input) = mpsc::channel(QUEUE_SIZE);
-        let (output, rx) = mpsc::channel(QUEUE_SIZE);
+        let (permit, ((tx, input), (output, rx))) = open_relay(
+            || resources.try_stream(),
+            |capacity| (mpsc::channel(capacity), mpsc::channel(capacity)),
+        )
+        .ok_or_else(crate::resources::exhausted)?;
         let stream = ChannelStream {
             input,
             output,
             peer,
         };
+        let resources = Arc::clone(resources);
         let task = tokio::spawn(async move {
             let _ = run_udp_routing(
                 ServerStream::Targeted(Box::new(stream)),
                 selector,
                 resolver,
                 false,
+                &resources,
             )
             .await;
         })
@@ -97,7 +121,7 @@ impl UdpRelay {
     }
 }
 
-impl Drop for UdpRelay {
+impl Drop for UdpAssociation {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -184,9 +208,37 @@ impl AsyncTargetedMessageStream for ChannelStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn runtime_scopes_isolate_association_admission_and_release() {
+        let limits = crate::config::GlobalLimits {
+            max_streams: Some(1),
+            ..Default::default()
+        };
+        let first = crate::resources::test_support::new_scope(limits);
+        let second = crate::resources::test_support::new_scope(limits);
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let open_first = routed_association_opener(selector.clone(), resolver.clone(), &first);
+        let open_second = routed_association_opener(selector, resolver, &second);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 12345));
+        let a = open_first(peer).unwrap();
+        assert!(open_first(peer).is_err());
+        let b = open_second(peer).unwrap();
+        assert_eq!(first.snapshot().streams.active, 1);
+        assert_eq!(second.snapshot().streams.active, 1);
+        drop(a);
+        assert_eq!(first.snapshot().streams.active, 0);
+        assert_eq!(second.snapshot().streams.active, 1);
+        let retry = open_first(peer).unwrap();
+        drop(retry);
+        drop(b);
+        assert_eq!(first.snapshot().streams.active, 0);
+        assert_eq!(second.snapshot().streams.active, 0);
+    }
+
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use std::future::Future;
-    use std::net::SocketAddr;
 
     #[derive(Debug)]
     struct NoHostnameResolver;
@@ -204,8 +256,10 @@ mod tests {
     async fn owned_input_preserves_allocation_and_queue_drop_policy() {
         let (tx, mut input) = mpsc::channel(QUEUE_SIZE);
         let (_output, rx) = mpsc::channel(QUEUE_SIZE);
-        let relay = UdpRelay {
-            _permit: crate::resources::try_stream().unwrap(),
+        let relay = UdpAssociation {
+            _permit: crate::resources::test_support::new_scope(Default::default())
+                .try_stream()
+                .unwrap(),
             tx,
             rx: Mutex::new(rx),
             task: tokio::spawn(std::future::pending::<()>()).abort_handle(),
@@ -264,6 +318,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_honors_route_override_and_empty_datagrams() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let target = NetLocation::from_str(
             &format!("127.0.0.1:{}", socket.local_addr().unwrap().port()),
@@ -275,10 +330,16 @@ mod tests {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 Some(target),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources),
             ),
         )]));
-        let relay = UdpRelay::new(selector, resolver, None).unwrap();
+        let relay = UdpAssociation::open(
+            selector,
+            resolver,
+            None,
+            &crate::resources::test_support::new_scope(Default::default()),
+        )
+        .unwrap();
         let original = NetLocation::from_str("192.0.2.1:53", None).unwrap();
         for payload in [b"".as_slice(), b"query".as_slice()] {
             relay
@@ -310,6 +371,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_applies_override_before_resolving_original_hostname() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let address = SocketAddr::from(([127, 0, 0, 1], socket.local_addr().unwrap().port()));
         let target = NetLocation::from_ip_addr(address.ip(), address.port());
@@ -319,10 +381,19 @@ mod tests {
                 vec![crate::address::NetLocationMask::from(mask).unwrap()],
                 ConnectAction::new_allow(
                     Some(target.clone()),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp::chain_builder::build_direct_chain_group(
+                        resolver.clone(),
+                        &resources,
+                    ),
                 ),
             )]));
-            let relay = UdpRelay::new(selector, resolver.clone(), None).unwrap();
+            let relay = UdpAssociation::open(
+                selector,
+                resolver.clone(),
+                None,
+                &crate::resources::test_support::new_scope(Default::default()),
+            )
+            .unwrap();
             relay
                 .send_to(
                     Bytes::from_static(b"query"),

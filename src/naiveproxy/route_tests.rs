@@ -51,8 +51,8 @@ async fn prefix(tag: u8, tls: bool) -> Prefix {
         let mut peers = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (mut stream, _) = accepted.unwrap();
+                _accepted = listener.accept() => {
+                    let (mut stream, _) = _accepted.unwrap();
                     let connection = count.fetch_add(1, Ordering::SeqCst);
                     let requests = recorded.clone();
                     let tls = tls.clone();
@@ -78,8 +78,8 @@ async fn prefix(tag: u8, tls: bool) -> Prefix {
                         }
                     });
                 }
-                completed = peers.join_next(), if !peers.is_empty() => {
-                    completed.unwrap().unwrap();
+                _completed = peers.join_next(), if !peers.is_empty() => {
+                    _completed.unwrap().unwrap();
                 }
             }
         }
@@ -152,6 +152,7 @@ fn resolver() -> Arc<dyn Resolver> {
 }
 
 fn flat_chain(prefixes: &[&Prefix], tls: bool) -> ClientProxyChain {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let initial = prefixes
         .iter()
         .map(|prefix| {
@@ -159,15 +160,19 @@ fn flat_chain(prefixes: &[&Prefix], tls: bool) -> ClientProxyChain {
                 crate::config::test_support::from_json(prefix.config.clone()).unwrap();
             InitialHopEntry::Proxy {
                 socket: Arc::new(
-                    SocketConnectorImpl::from_config(&config, Some(&config.address)).unwrap(),
+                    SocketConnectorImpl::from_config(&config, Some(&config.address), &resources)
+                        .unwrap(),
                 ),
-                proxy: create_proxy_connector(config, resolver()).unwrap().unwrap(),
+                proxy: create_proxy_connector(config, resolver(), &resources)
+                    .unwrap()
+                    .unwrap(),
             }
         })
         .collect();
     let naive = create_proxy_connector(
         crate::config::test_support::from_json(naive(tls)).unwrap(),
         resolver(),
+        &resources,
     )
     .unwrap()
     .unwrap();
@@ -257,8 +262,9 @@ async fn composed_naive_prefix_selection_preserves_live_tunnels() {
             let ResolvedConfig::Server(server) = validated.configs.remove(0) else { panic!() };
             let ResolvedRuleActionConfig::Allow { client_chains, .. } =
                 server.rules.into_vec().remove(0).action else { panic!() };
+            let resources = crate::resources::test_support::new_scope(Default::default());
             let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
-                client_chains.into_vec().remove(0).hops, resolver(),
+                client_chains.into_vec().remove(0).hops, resolver(), &resources,
             ).unwrap();
             let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
             owner.activate(validated.catalog.take().unwrap().selection).unwrap();

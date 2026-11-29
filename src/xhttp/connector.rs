@@ -1,15 +1,24 @@
 use std::{io, sync::Arc};
 
-use super::client::Client;
+use super::browser::{Dialer, Route};
+use super::client::{Client, PreparedClient};
+use crate::rustls_config_util::{ClientTls, PreparedClientTls};
+use crate::socket_util::EgressSockets;
+use crate::tcp::chain_builder::ClientTransportFactory;
+use crate::thread_util::WorkerCount;
 use crate::{
     address::NetLocation,
     async_stream::AsyncStream,
     config::xhttp::{
         ResolvedXhttpClientConfig, XhttpDownloadSettings, XhttpMode, XhttpVersion, invalid,
     },
-    config::{GlobalLimits, ResolvedClientConfig, ResolvedClientProxyConfig, Transport},
+    config::{
+        GlobalLimits, ResolvedClientConfig, ResolvedClientProxyConfig, ResolvedTlsClientConfig,
+        TlsFingerprint, Transport,
+    },
     crypto::{CryptoTlsStream, TlsConnection, TlsReadMode},
     resolver::Resolver,
+    resources::ResourceScope,
     tcp::{socket_connector_impl::SocketConnectorImpl, tcp_handler::TcpClientHandler},
 };
 
@@ -118,6 +127,27 @@ fn xhttp_config(config: &ResolvedClientProxyConfig) -> Option<&ResolvedXhttpClie
     }
 }
 
+fn xhttp_config_mut(
+    config: &mut ResolvedClientProxyConfig,
+) -> Option<&mut ResolvedXhttpClientConfig> {
+    match config {
+        ResolvedClientProxyConfig::SudokuMask(config) => xhttp_config_mut(&mut config.protocol),
+        ResolvedClientProxyConfig::Xhttp(config) => Some(config),
+        ResolvedClientProxyConfig::Tls(tls) => xhttp_config_mut(&mut tls.protocol),
+        ResolvedClientProxyConfig::Reality { protocol, .. }
+        | ResolvedClientProxyConfig::ShadowTls { protocol, .. } => xhttp_config_mut(protocol),
+        ResolvedClientProxyConfig::Websocket(ws) => xhttp_config_mut(&mut ws.protocol),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_browser_route(config: &ResolvedClientConfig, first: bool) -> io::Result<()> {
+    if let Some(xhttp) = xhttp_config(&config.protocol) {
+        xhttp.browser.validate(first)?;
+    }
+    Ok(())
+}
+
 type ClientTransport = (Arc<Client>, Box<dyn TcpClientHandler>);
 
 struct CarrierSettings {
@@ -126,6 +156,7 @@ struct CarrierSettings {
     version: XhttpVersion,
     security: Security,
     reality: bool,
+    suppresses_h2_alpn: bool,
     masks: Vec<Arc<crate::sudoku_mask::Prepared>>,
 }
 
@@ -137,9 +168,58 @@ pub(super) struct DownloadCarrier {
     pub socket: Option<DownloadSocket>,
 }
 
+struct PreparedTransport {
+    client: PreparedClient,
+    inner: Box<dyn TcpClientHandler>,
+    masks: Vec<Arc<crate::sudoku_mask::Prepared>>,
+    download: Option<PreparedDownloadCarrier>,
+    browser_route: Option<Route>,
+}
+
+impl PreparedTransport {
+    fn bind(self, limits: GlobalLimits, factory: &ClientTransportFactory<'_>) -> ClientTransport {
+        let download = self.download.map(|download| download.bind(limits, factory));
+        let client = self.client.bind(factory.resources(), self.masks, download);
+        (Arc::new(client), self.inner)
+    }
+}
+
+struct PreparedDownloadCarrier {
+    authority: String,
+    version: XhttpVersion,
+    security: Security,
+    suppresses_h2_alpn: bool,
+    masks: Vec<Arc<crate::sudoku_mask::Prepared>>,
+    socket_config: Option<ResolvedClientConfig>,
+}
+
+impl PreparedDownloadCarrier {
+    fn bind(self, limits: GlobalLimits, factory: &ClientTransportFactory<'_>) -> DownloadCarrier {
+        DownloadCarrier {
+            authority: self.authority,
+            version: self.version,
+            security: self.security,
+            masks: self.masks,
+            socket: self.socket_config.map(|config| DownloadSocket {
+                config,
+                limits,
+                resources: factory.resources().clone(),
+                workers: factory.workers(),
+                clock: factory.clock().clone(),
+                egress: factory.egress().clone(),
+                socket: tokio::sync::OnceCell::new(),
+            }),
+        }
+    }
+}
+
 pub(super) struct DownloadSocket {
     config: ResolvedClientConfig,
     limits: GlobalLimits,
+    resources: Arc<ResourceScope>,
+    workers: WorkerCount,
+    clock: Arc<crate::clock::RuntimeClock>,
+    egress: EgressSockets,
     socket: tokio::sync::OnceCell<SocketConnectorImpl>,
 }
 
@@ -151,42 +231,108 @@ impl DownloadSocket {
                     &self.config,
                     Some(&self.config.address),
                     self.limits,
+                    &ClientTransportFactory::new(
+                        &self.resources,
+                        self.workers,
+                        &self.clock,
+                        &self.egress,
+                    ),
                 )
             })
             .await
     }
 }
 
+#[cfg(test)]
 pub fn build(
     config: &ResolvedClientConfig,
     resolver: Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
+) -> io::Result<Option<ClientTransport>> {
+    build_for_workers(
+        config,
+        resolver,
+        &ClientTransportFactory::new(
+            resources,
+            WorkerCount::STANDALONE,
+            &Arc::default(),
+            &EgressSockets::Standalone,
+        ),
+    )
+}
+
+pub(crate) fn build_for_workers(
+    config: &ResolvedClientConfig,
+    resolver: Arc<dyn Resolver>,
+    factory: &ClientTransportFactory<'_>,
 ) -> io::Result<Option<ClientTransport>> {
     // DNS preparation can build connectors before candidate limits replace the live policy.
     // Candidate capacity is checked separately during full-config validation.
-    build_with_limits(config, resolver, GlobalLimits::default())
+    build_with_limits(config, resolver, GlobalLimits::default(), factory)
 }
 
 pub(crate) fn build_with_limits(
     config: &ResolvedClientConfig,
     resolver: Arc<dyn Resolver>,
     global_limits: GlobalLimits,
+    factory: &ClientTransportFactory<'_>,
 ) -> io::Result<Option<ClientTransport>> {
-    if !contains(&config.protocol) {
-        return Ok(None);
+    validate_browser_route(config, true)?;
+    Ok(
+        prepare(config, resolver, global_limits, factory.client_tls(), None)?
+            .map(|prepared| prepared.bind(global_limits, factory)),
+    )
+}
+
+pub(crate) fn preflight(
+    config: &mut ResolvedClientConfig,
+    resolver: Arc<dyn Resolver>,
+    limits: GlobalLimits,
+    browser: &Dialer,
+) -> io::Result<()> {
+    let prepared = prepare(
+        config,
+        resolver,
+        limits,
+        ClientTls::new(&Arc::new(crate::clock::RuntimeClock::default()), None),
+        browser.enabled().then_some(browser),
+    )?;
+    if let Some(route) = prepared.and_then(|prepared| prepared.browser_route) {
+        xhttp_config_mut(&mut config.protocol).unwrap().browser = route;
     }
+    Ok(())
+}
+
+fn prepare(
+    config: &ResolvedClientConfig,
+    resolver: Arc<dyn Resolver>,
+    global_limits: GlobalLimits,
+    client_tls: ClientTls<'_>,
+    browser: Option<&Dialer>,
+) -> io::Result<Option<PreparedTransport>> {
+    let Some(profile) = xhttp_config(&config.protocol) else {
+        return Ok(None);
+    };
+    let carrier_tls = if matches!(&profile.browser, Route::PacketUp(_)) {
+        // These outer TLS settings are prepared for validation; the browser dials.
+        client_tls.with_default_roots()
+    } else {
+        client_tls
+    };
     let CarrierSettings {
         xhttp,
         authority,
         version,
         security,
         reality,
+        suppresses_h2_alpn,
         masks,
-    } = carrier_settings(config, resolver.clone())?;
+    } = carrier_settings(config, resolver.clone(), carrier_tls)?;
     xhttp.validate()?;
     if contains(&xhttp.protocol) {
         return Err(invalid("nested XHTTP is not supported"));
     }
-    let download = prepare_download(config, &xhttp, version, resolver.clone(), global_limits)?;
+    let download = prepare_download(config, &xhttp, version, resolver.clone(), carrier_tls)?;
     let mode = match xhttp.mode {
         XhttpMode::Auto if reality && xhttp.download_settings.is_some() => XhttpMode::StreamUp,
         XhttpMode::Auto if reality => XhttpMode::StreamOne,
@@ -203,23 +349,46 @@ pub(crate) fn build_with_limits(
         &config.address,
         None,
         resolver,
+        client_tls,
     )?;
-    let client = Client::new(
+    let client = PreparedClient::new(
         *xhttp,
         config.address.clone(),
         authority,
         version,
         mode,
         security,
-    )?
-    .with_masks(masks)
-    .with_download_carrier(download);
-    Ok(Some((Arc::new(client), inner)))
+    )?;
+    let browser_route = browser.map(|browser| {
+        client.browser_route(browser, download.as_ref().map(|carrier| &carrier.security))
+    });
+    // Packet-up delegates TLS legs to the browser. Unsupported browser routes
+    // keep their existing mode and position diagnostics.
+    if matches!(
+        browser_route.as_ref().unwrap_or(&profile.browser),
+        Route::Native
+    ) && (suppresses_h2_alpn
+        || download
+            .as_ref()
+            .is_some_and(|carrier| carrier.suppresses_h2_alpn))
+    {
+        return Err(invalid(
+            "XHTTP H2 over TLS requires ALPN, but the TLS fingerprint suppresses it",
+        ));
+    }
+    Ok(Some(PreparedTransport {
+        client,
+        inner,
+        masks,
+        download,
+        browser_route,
+    }))
 }
 
 fn carrier_settings(
     config: &ResolvedClientConfig,
     resolver: Arc<dyn Resolver>,
+    client_tls: ClientTls<'_>,
 ) -> io::Result<CarrierSettings> {
     crate::sudoku_mask::validate_resolved_client(&config.protocol, &config.transport)?;
     if config.transport == Transport::Udp {
@@ -233,7 +402,7 @@ fn carrier_settings(
     }
     let mut outer = protocol.clone();
     let default_sni = config.address.address().hostname().map(str::to_owned);
-    let (xhttp, effective_sni, security, tls_alpn, reality) = match &mut outer {
+    let (xhttp, effective_sni, security, tls_alpn, reality, suppresses_h2_alpn) = match &mut outer {
         ResolvedClientProxyConfig::Xhttp(xhttp) => (
             xhttp.clone(),
             match config.quic_settings.as_ref() {
@@ -242,6 +411,7 @@ fn carrier_settings(
             },
             Security::Plain,
             None,
+            false,
             false,
         ),
         ResolvedClientProxyConfig::Tls(tls) => {
@@ -257,51 +427,24 @@ fn carrier_settings(
             } else {
                 tls.sni_hostname.clone().into_option()
             };
-            let explicit_alpn = tls.alpn_protocols.clone().into_vec();
-            let version = match xhttp.http_version {
-                XhttpVersion::Auto if explicit_alpn == ["http/1.1"] => XhttpVersion::H1,
-                XhttpVersion::Auto => XhttpVersion::H2,
-                v => v,
-            };
-            let alpn = match version {
-                XhttpVersion::H1 => "http/1.1",
-                XhttpVersion::H2 => "h2",
-                _ => return Err(invalid("H3 cannot be wrapped in TLS")),
-            };
-            if !explicit_alpn.is_empty() && explicit_alpn != [alpn] {
-                return Err(invalid(
-                    "XHTTP TLS ALPN must select the configured HTTP version",
-                ));
-            }
-            let mut client = crate::rustls_config_util::try_create_client_config(
-                tls.verify,
-                tls.server_fingerprints.clone().into_vec(),
-                vec![alpn.into()],
-                sni.is_some(),
-                tls.key
-                    .clone()
-                    .zip(tls.cert.clone())
-                    .map(|(k, c)| (k.into_bytes(), c.into_bytes())),
-                false,
-                &tls.key_exchange_groups,
-            )?;
-            if let Some(fingerprint) = tls.fingerprint {
-                fingerprint.apply(&mut client);
-            }
-            let name = crate::tcp::tcp_client_handler_factory::tls_verification_name(
-                sni.clone(),
-                &config.address,
-            )?;
+            let (version, alpn) = tls_http_version(xhttp.http_version, tls)?;
+            let PreparedClientTls {
+                config,
+                name,
+                buffer_size,
+            } = client_tls.prepare(tls, &config.address, sni.clone(), vec![alpn.into()])?;
             (
                 xhttp,
                 sni,
                 Security::Tls {
-                    config: Arc::new(client),
+                    config,
                     name,
-                    buffer_size: tls.tls_buffer_size,
+                    buffer_size,
                 },
                 Some(version),
                 false,
+                version == XhttpVersion::H2
+                    && tls.fingerprint.is_some_and(TlsFingerprint::suppresses_alpn),
             )
         }
         ResolvedClientProxyConfig::Reality {
@@ -319,10 +462,11 @@ fn carrier_settings(
                 return Err(invalid("Vision cannot wrap XHTTP"));
             }
             let sni = sni_hostname.clone().or(default_sni.clone());
-            let handler = crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
+            let handler = crate::tcp::tcp_client_handler_factory::create_tcp_client_handler_at(
                 outer,
                 &config.address,
                 resolver.clone(),
+                client_tls,
             )?;
             if !matches!(xhttp.http_version, XhttpVersion::Auto | XhttpVersion::H2) {
                 return Err(invalid("REALITY XHTTP requires H2"));
@@ -333,6 +477,7 @@ fn carrier_settings(
                 Security::Reality(handler),
                 Some(XhttpVersion::H2),
                 true,
+                false,
             )
         }
         _ => return Err(invalid("unsupported wrapper outside XHTTP")),
@@ -374,8 +519,32 @@ fn carrier_settings(
         version,
         security,
         reality,
+        suppresses_h2_alpn,
         masks,
     })
+}
+
+fn tls_http_version(
+    version: XhttpVersion,
+    tls: &ResolvedTlsClientConfig,
+) -> io::Result<(XhttpVersion, &'static str)> {
+    let explicit_alpn = tls.alpn_protocols.clone().into_vec();
+    let version = match version {
+        XhttpVersion::Auto if explicit_alpn == ["http/1.1"] => XhttpVersion::H1,
+        XhttpVersion::Auto => XhttpVersion::H2,
+        version => version,
+    };
+    let alpn = match version {
+        XhttpVersion::H1 => "http/1.1",
+        XhttpVersion::H2 => "h2",
+        _ => return Err(invalid("H3 cannot be wrapped in TLS")),
+    };
+    if !explicit_alpn.is_empty() && explicit_alpn != [alpn] {
+        return Err(invalid(
+            "XHTTP TLS ALPN must select the configured HTTP version",
+        ));
+    }
+    Ok((version, alpn))
 }
 
 fn validate_split_capacity(
@@ -450,8 +619,8 @@ fn prepare_download(
     xhttp: &ResolvedXhttpClientConfig,
     upload_version: XhttpVersion,
     resolver: Arc<dyn Resolver>,
-    limits: GlobalLimits,
-) -> io::Result<Option<DownloadCarrier>> {
+    client_tls: ClientTls<'_>,
+) -> io::Result<Option<PreparedDownloadCarrier>> {
     let Some(settings) = xhttp.download_settings.as_ref() else {
         return Ok(None);
     };
@@ -499,20 +668,17 @@ fn prepare_download(
         version,
         security,
         masks,
+        suppresses_h2_alpn,
         ..
-    } = carrier_settings(&config, resolver)?;
+    } = carrier_settings(&config, resolver, client_tls)?;
     config.validate_quic_key_exchange(true)?;
-    let socket = native_socket.then(|| DownloadSocket {
-        config,
-        limits,
-        socket: tokio::sync::OnceCell::new(),
-    });
-    Ok(Some(DownloadCarrier {
+    Ok(Some(PreparedDownloadCarrier {
         authority,
         version,
         security,
+        suppresses_h2_alpn,
         masks,
-        socket,
+        socket_config: native_socket.then_some(config),
     }))
 }
 
@@ -558,7 +724,12 @@ mod tests {
                     "address":"localhost:443","protocol":protocol
                 }))
                 .unwrap();
-                let error = build(&config, resolver.clone()).unwrap_err();
+                let error = build(
+                    &config,
+                    resolver.clone(),
+                    &crate::resources::test_support::new_scope(Default::default()),
+                )
+                .unwrap_err();
                 assert!(
                     error.to_string().contains("outermost protocol layer"),
                     "{error}"
@@ -577,7 +748,15 @@ mod tests {
                 "protocol": {"type": "xhttp", "protocol": {"type": "socks"}}
             }))
             .unwrap();
-            assert!(build(&config, resolver.clone()).unwrap().is_some());
+            assert!(
+                build(
+                    &config,
+                    resolver.clone(),
+                    &crate::resources::test_support::new_scope(Default::default())
+                )
+                .unwrap()
+                .is_some()
+            );
         }
     }
 
@@ -619,7 +798,7 @@ mod tests {
                         }
                         _ => protocol,
                     };
-                    let config = crate::config::test_support::from_json(json!({
+                    let mut config = crate::config::test_support::from_json(json!({
                         "address": "localhost:443",
                         "transport": if carrier == "h3" { "quic" } else { "tcp" },
                         "protocol": protocol
@@ -636,11 +815,35 @@ mod tests {
                         } else {
                             connections * requests.min(stream_limit.unwrap_or(requests))
                         };
-                        let result = build_with_limits(&config, resolver.clone(), global_limits);
+                        let resources = crate::resources::test_support::new_scope(global_limits);
+                        let result = build_with_limits(
+                            &config,
+                            resolver.clone(),
+                            global_limits,
+                            &ClientTransportFactory::new(
+                                &resources,
+                                WorkerCount::STANDALONE,
+                                &Arc::default(),
+                                &EgressSockets::Standalone,
+                            ),
+                        );
                         assert_eq!(
                             result.is_ok(),
                             single || capacity >= 2,
                             "carrier={carrier}, mode={mode}, pool=({connections}, {h1_connections}, {requests}), stream_limit={stream_limit:?}: {result:?}"
+                        );
+                        let diagnostic = |error: &io::Error| (error.kind(), error.to_string());
+                        assert_eq!(
+                            preflight(
+                                &mut config,
+                                resolver.clone(),
+                                global_limits,
+                                &Dialer::Native
+                            )
+                            .as_ref()
+                            .err()
+                            .map(diagnostic),
+                            result.as_ref().err().map(diagnostic),
                         );
                         if let Err(error) = result {
                             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -669,11 +872,25 @@ mod tests {
                 json!({"address":"localhost:443","protocol":protocol}),
             )
             .unwrap();
-            assert!(build(&config, resolver.clone()).is_err());
+            assert!(
+                build(
+                    &config,
+                    resolver.clone(),
+                    &crate::resources::test_support::new_scope(Default::default())
+                )
+                .is_err()
+            );
         }
         for alpn in [json!([]), json!(["h2"]), json!(["h3", "h2"])] {
             let config = crate::config::test_support::from_json(json!({"address":"localhost:443","transport":"quic", "quic_settings":{"alpn_protocols":alpn},"protocol":inner})).unwrap();
-            assert!(build(&config, resolver.clone()).is_err());
+            assert!(
+                build(
+                    &config,
+                    resolver.clone(),
+                    &crate::resources::test_support::new_scope(Default::default())
+                )
+                .is_err()
+            );
         }
     }
 }

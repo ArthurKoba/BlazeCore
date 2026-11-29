@@ -160,6 +160,7 @@ pub(super) async fn proxy_delivery() -> io::Result<()> {
 }
 
 async fn ownership() -> io::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use rtnetlink::packet_route::rule::RuleAttribute;
 
     for ipv6 in [false, true] {
@@ -168,14 +169,17 @@ async fn ownership() -> io::Result<()> {
             "ip",
             &[family, "rule", "add", "priority", "32768", "table", "main"],
         )?;
-        let error = Session::prepare(spec(false)).await.err().unwrap();
+        let error = Session::prepare(spec(false), &resources)
+            .await
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("fallback priority 32768"));
         run(
             "ip",
             &[family, "rule", "del", "priority", "32768", "table", "main"],
         )?;
 
-        let mut session = Session::prepare(spec(false)).await?;
+        let mut session = Session::prepare(spec(false), &resources).await?;
         session.prepare_network().await?;
         session.activate().await?;
         run(
@@ -203,7 +207,7 @@ async fn ownership() -> io::Result<()> {
         drop(session);
 
         for change in ["missing", "additional", "changed"] {
-            let mut session = Session::prepare(spec(false)).await?;
+            let mut session = Session::prepare(spec(false), &resources).await?;
             session.prepare_network().await?;
             session.activate().await?;
             let expected = routes::fallback_rule(&session.record.spec, ipv6);
@@ -233,7 +237,7 @@ async fn ownership() -> io::Result<()> {
         }
     }
     // Older v1 journals and partial setup can have only the early rules.
-    let mut session = Session::prepare(spec(false)).await?;
+    let mut session = Session::prepare(spec(false), &resources).await?;
     session.prepare_network().await?;
     for family in ["-4", "-6"] {
         run("ip", &[family, "rule", "del", "priority", "32768"])?;
@@ -244,7 +248,7 @@ async fn ownership() -> io::Result<()> {
     assert!(Journal::lock()?.load()?.is_none());
     assert_no_owned_firewall()?;
 
-    let mut session = Session::prepare(spec(false)).await?;
+    let mut session = Session::prepare(spec(false), &resources).await?;
     session.prepare_network().await?;
     let retained = session.ingress().unwrap();
     run(
@@ -276,6 +280,7 @@ async fn ownership() -> io::Result<()> {
 }
 
 async fn noncapture() -> io::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     run("nft", &["add", "table", "inet", "fallback_probe"])?;
     run(
         "nft",
@@ -321,9 +326,11 @@ async fn noncapture() -> io::Result<()> {
         "198.51.100.3/32".parse().unwrap(),
         "fd00:2::3/128".parse().unwrap(),
     ];
-    let mut session =
-        Session::prepare(Spec::from_configs(&[crate::config::Config::TunServer(config)])?.unwrap())
-            .await?;
+    let mut session = Session::prepare(
+        Spec::from_configs(&[crate::config::Config::TunServer(config)])?.unwrap(),
+        &resources,
+    )
+    .await?;
     session.prepare_network().await?;
     session.activate().await?;
     for (family, _) in NATIVE {
@@ -465,6 +472,7 @@ async fn noncapture() -> io::Result<()> {
 }
 
 async fn virtual_dns() -> io::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for redirect in [false, true] {
         for routes in [
             vec!["198.51.100.0/24"],
@@ -488,7 +496,7 @@ async fn virtual_dns() -> io::Result<()> {
                     &["-6", "rule", "add", "priority", "32768", "table", "main"],
                 )?;
             }
-            let mut session = Session::prepare(spec).await?;
+            let mut session = Session::prepare(spec, &resources).await?;
             session.prepare_network().await?;
             let mut tasks = Vec::new();
             session
@@ -499,6 +507,7 @@ async fn virtual_dns() -> io::Result<()> {
                     Arc::new(crate::resolver::NativeResolver::new()),
                     None,
                     &mut tasks,
+                    &resources,
                 )
                 .await?;
             session.activate().await?;
@@ -563,13 +572,14 @@ async fn capture_without_defaults(
     missing: [bool; 2],
     redirect: bool,
 ) -> io::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let mut config = serde_json::to_value(configuration(redirect))?;
     config["rules"] = json!([{
         "masks": ["0.0.0.0/0", "::/0"], "action": "allow",
         "client_chain": {"address": proxy, "protocol": {"type": "vless", "user_id": PROXY_ID}}
     }]);
     let (config, spec) = validated_configuration(serde_json::from_value(config)?)?;
-    let mut session = Session::prepare(spec).await?;
+    let mut session = Session::prepare(spec, &resources).await?;
     session.prepare_network().await?;
     let ingress = session.ingress().unwrap();
     let mut tasks = Vec::new();
@@ -579,6 +589,7 @@ async fn capture_without_defaults(
             Arc::new(crate::resolver::NativeResolver::new()),
             None,
             &mut tasks,
+            &resources,
         )
         .await?;
     quiescent_capture_rejected(&session).await?;

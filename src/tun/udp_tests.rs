@@ -19,6 +19,7 @@ async fn raw_fd_udp_protocol_routes_and_media_stays_on_selected_outbound() {
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use crate::rules::{Compiler, Expression};
     timeout(TEST_TIMEOUT, async {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let (wire, tun) = UnixDatagram::pair().unwrap();
         wire.set_nonblocking(true).unwrap();
         let wire = AsyncDatagram::from_std(wire).unwrap();
@@ -47,18 +48,18 @@ async fn raw_fd_udp_protocol_routes_and_media_stays_on_selected_outbound() {
                         "127.0.0.1".parse().unwrap(),
                         socket.local_addr().unwrap().port(),
                     )),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp::chain_builder::build_direct_chain_group(
+                        resolver.clone(),
+                        &resources,
+                    ),
                 ),
             ));
         }
         let selector = Arc::new(ClientProxySelector::with_options(rules, true));
         let (shutdown, shutdown_rx) = oneshot::channel();
-        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_tun_server(
-            config,
-            selector,
-            resolver,
-            shutdown_rx,
-        )));
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
+        }));
         let target = "192.0.2.1:443".parse().unwrap();
         for (port, initial, socket) in [
             (12001, crate::sniff::udp::tests::stun_packet(), &calls),
@@ -158,6 +159,7 @@ fn check_reply(packet: &[u8], src: SocketAddr, dst: SocketAddr, payload: &[u8], 
 }
 
 async fn roundtrips(ipv6: bool, framed: bool) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (wire, tun) = UnixDatagram::pair().unwrap();
     wire.set_nonblocking(true).unwrap();
     let wire = AsyncDatagram::from_std(wire).unwrap();
@@ -170,12 +172,15 @@ async fn roundtrips(ipv6: bool, framed: bool) {
         create_test_selector(
             vec![crate::config::ResolvedRuleConfig::default()],
             resolver.clone(),
+            &resources,
         )
         .unwrap(),
     );
     let (shutdown, shutdown_rx) = oneshot::channel();
     let mut tasks = JoinSet::new();
-    tasks.spawn(run_tun_server(config, selector, resolver, shutdown_rx));
+    tasks.spawn(async move {
+        run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
+    });
 
     let outcome = AssertUnwindSafe(timeout(TEST_TIMEOUT, async {
         let bind = if ipv6 { "[::]:0" } else { "0.0.0.0:0" };
@@ -296,6 +301,7 @@ async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
     use crate::dns::{DnsContext, FakeDnsResolver};
     use hickory_resolver::proto::op::{Message, Query, ResponseCode};
     use hickory_resolver::proto::rr::{Name, RData, RecordType};
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (wire, tun) = UnixDatagram::pair().unwrap();
     wire.set_nonblocking(true).unwrap();
     let wire = AsyncDatagram::from_std(wire).unwrap();
@@ -309,12 +315,15 @@ async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
         create_test_selector(
             vec![crate::config::ResolvedRuleConfig::default()],
             resolver.clone(),
+            &resources,
         )
         .unwrap(),
     );
     let (shutdown, shutdown_rx) = oneshot::channel();
     let mut tasks = JoinSet::new();
-    tasks.spawn(run_tun_server(config, selector, resolver, shutdown_rx));
+    tasks.spawn(async move {
+        run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
+    });
     let outcome = AssertUnwindSafe(timeout(TEST_TIMEOUT, async {
         let source = "10.23.0.2:12001".parse().unwrap();
         let dns_target = "198.18.0.1:53".parse().unwrap();

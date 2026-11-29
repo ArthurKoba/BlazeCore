@@ -60,6 +60,7 @@ async fn packet_flow_relays_ipv4_and_ipv6_udp_and_closes_without_more_input() {
         time::timeout,
     };
 
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (output, mut responses) = mpsc::unbounded_channel();
     let (device, input) =
         PacketFlowDevice::new(move |packet| output.send(packet.to_vec()).is_ok()).unwrap();
@@ -93,12 +94,10 @@ async fn packet_flow_relays_ipv4_and_ipv6_udp_and_closes_without_more_input() {
         upstreams.push((echo, source, target));
     }
     let (shutdown, stopped) = oneshot::channel();
-    let worker = tokio::spawn(run_packet_flow(
-        config,
-        device,
-        stopped,
-        Arc::new(crate::resolver::NativeResolver::new()),
-    ));
+    let resolver = Arc::new(crate::resolver::NativeResolver::new());
+    let worker = tokio::spawn(async move {
+        run_packet_flow(config, device, stopped, resolver, &resources).await
+    });
     let roundtrips = timeout(Duration::from_secs(5), async {
         for (echo, source, target) in upstreams {
             let mut buffer = [0; 64];

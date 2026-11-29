@@ -6,6 +6,10 @@ use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
 
 use crate::address::NetLocation;
 use crate::resolver::{ResolveFuture, Resolver};
+use crate::tcp::chain_builder::ClientTransportFactory;
+use crate::thread_util::WorkerCount;
+
+use super::runtime::RuntimeDns;
 
 #[derive(Debug)]
 struct LiteralResolver;
@@ -24,7 +28,25 @@ impl Resolver for LiteralResolver {
     }
 }
 
-pub(crate) fn controlled(endpoints: &[SocketAddr]) -> io::Result<Arc<dyn Resolver>> {
+#[cfg(test)]
+fn controlled(
+    endpoints: &[SocketAddr],
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<Arc<dyn Resolver>> {
+    build_controlled(endpoints, &RuntimeDns::standalone(resources))
+}
+
+pub(crate) fn controlled_for(
+    endpoints: &[SocketAddr],
+    factory: &ClientTransportFactory<'_>,
+) -> io::Result<Arc<dyn Resolver>> {
+    build_controlled(endpoints, &RuntimeDns::new(factory))
+}
+
+fn build_controlled(
+    endpoints: &[SocketAddr],
+    runtime: &RuntimeDns,
+) -> io::Result<Arc<dyn Resolver>> {
     if endpoints.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -32,9 +54,11 @@ pub(crate) fn controlled(endpoints: &[SocketAddr]) -> io::Result<Arc<dyn Resolve
         ));
     }
     let literal: Arc<dyn Resolver> = Arc::new(LiteralResolver);
-    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
-        literal.clone(),
-    ));
+    let chain = Arc::new(
+        runtime
+            .factory(WorkerCount::STANDALONE)
+            .build_direct_group(literal.clone()),
+    );
     let servers = endpoints
         .iter()
         .map(|endpoint| {
@@ -51,8 +75,11 @@ pub(crate) fn controlled(endpoints: &[SocketAddr]) -> io::Result<Arc<dyn Resolve
             servers,
             chain,
             literal,
-            Default::default(),
+            super::hickory_resolver::HickoryResolverOptions::with_limits(
+                runtime.resources.limits(),
+            ),
             "managed bootstrap".to_owned(),
+            runtime,
         )?,
     ))
 }
@@ -80,6 +107,7 @@ mod tests {
 
     #[tokio::test]
     async fn controlled_bootstrap_pairs_tcp_fallback_and_tries_endpoints_concurrently() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use hickory_resolver::proto::{
             op::{Message, Query},
             rr::{Name, RecordType},
@@ -88,8 +116,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (tcp, udp) = crate::dns::bind_tcp_and_udp().await;
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let resolver =
-            controlled(&[silent.local_addr().unwrap(), udp.local_addr().unwrap()]).unwrap();
+        let resolver = controlled(
+            &[silent.local_addr().unwrap(), udp.local_addr().unwrap()],
+            &resources,
+        )
+        .unwrap();
         let server = tokio::spawn(async move {
             let mut bytes = [0; 4096];
             let (length, peer) = udp.recv_from(&mut bytes).await.unwrap();

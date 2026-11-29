@@ -142,8 +142,8 @@ async fn exchange(
     let (mut output, mut input) = pipe.split();
     let (control, mut requests) = mpsc::channel(1);
     tokio::select! {
-        result = receive(&mut input, incoming, &mut commands, control, mtu) => result,
-        result = transmit(&mut output, &mut requests, &mut outgoing) => result,
+        _result = receive(&mut input, incoming, &mut commands, control, mtu) => _result,
+        _result = transmit(&mut output, &mut requests, &mut outgoing) => _result,
     }
 }
 
@@ -158,12 +158,12 @@ async fn receive(
     loop {
         tokio::select! {
             biased;
-            command = commands.recv(), if pending.is_none() => {
-                let Some((kind, reply)) = command else { return Ok(()) };
+            _command = commands.recv(), if pending.is_none() => {
+                let Some((kind, reply)) = _command else { return Ok(()) };
                 pending = Some(reply);
                 control.send(kind).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
             }
-            frame = wire::read(input) => receive_frame(frame?, &incoming, &mut pending, mtu)?,
+            _frame = wire::read(input) => receive_frame(_frame?, &incoming, &mut pending, mtu)?,
         }
     }
 }
@@ -176,12 +176,12 @@ async fn transmit(
     loop {
         tokio::select! {
             biased;
-            request = requests.recv() => {
-                let Some(kind) = request else { return Ok(()) };
+            _request = requests.recv() => {
+                let Some(kind) = _request else { return Ok(()) };
                 wire::send(output, kind, &[]).await?;
             }
-            packet = packets.recv() => {
-                let Some(packet) = packet else { return Ok(()) };
+            _packet = packets.recv() => {
+                let Some(packet) = _packet else { return Ok(()) };
                 wire::send(output, wire::PACKET, &packet).await?;
             }
         }
@@ -355,6 +355,7 @@ mod tests {
         label: &str,
         echo: SocketAddr,
     ) -> anyhow::Result<(Client, NamedPipeServer, AbortOnDropHandle<io::Result<()>>)> {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let configs = service_configs(echo)?;
         let config = crate::config::compile_configs(configs)
             .await?
@@ -375,8 +376,11 @@ mod tests {
         let relay = AbortOnDropHandle::new(
             timeout(
                 TEST_LIMIT,
-                WindowsTunDevice::Service(client.device())
-                    .start(tun, Arc::new(NativeResolver::new())),
+                WindowsTunDevice::Service(client.device()).start(
+                    tun,
+                    Arc::new(NativeResolver::new()),
+                    &resources,
+                ),
             )
             .await??,
         );
@@ -420,8 +424,8 @@ mod tests {
             stream.shutdown().await
         };
         tokio::select! {
-            result = async { tokio::try_join!(exchange, upstream).map(|_| ()) } => result,
-            result = relay_tcp_packets(&mut stack, wire::framed(server)) => result,
+            _result = async { tokio::try_join!(exchange, upstream).map(|_| ()) } => _result,
+            _result = relay_tcp_packets(&mut stack, wire::framed(server)) => _result,
         }
     }
 
@@ -432,12 +436,12 @@ mod tests {
         let mut output = stack.output.take().expect("packet output");
         loop {
             tokio::select! {
-                packet = output.recv() => {
-                    let packet = packet.ok_or(io::ErrorKind::BrokenPipe)?;
+                _packet = output.recv() => {
+                    let packet = _packet.ok_or(io::ErrorKind::BrokenPipe)?;
                     wire::send(&mut pipe, wire::PACKET, &packet).await?;
                 }
-                frame = wire::read(&mut pipe) => {
-                    let (kind, packet) = wire::parse(frame?)?;
+                _frame = wire::read(&mut pipe) => {
+                    let (kind, packet) = wire::parse(_frame?)?;
                     if kind != wire::PACKET {
                         return Err(wire::invalid("expected TCP packet frame"));
                     }

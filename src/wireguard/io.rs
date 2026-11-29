@@ -1,10 +1,5 @@
 use crate::atomic::AtomicU64;
 use crate::ip_stack::{packet::PacketBuffer, wake::Wake};
-use gotatun::{
-    packet::{Ip, Packet, PacketBufPool},
-    tun::{IpRecv, IpSend, MtuWatcher},
-    udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams},
-};
 use std::{
     io,
     net::SocketAddr,
@@ -21,21 +16,7 @@ pub(super) struct IpSink {
     pub mtu: u16,
     pub drops: Arc<AtomicU64>,
 }
-impl IpSend for IpSink {
-    async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
-        let packet = packet.into_bytes();
-        if packet.len() > self.mtu as usize {
-            self.drops.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        self.sender
-            .send(PacketBuffer::copy_from_slice(&packet))
-            .await
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        self.wake.notify();
-        Ok(())
-    }
-}
+#[cfg(feature = "amneziawg")]
 impl IpSink {
     pub fn send_datagram(&self, packet: &[u8]) -> io::Result<()> {
         if packet.len() > self.mtu as usize {
@@ -56,28 +37,8 @@ impl IpSink {
 }
 pub(super) struct IpSource {
     pub receiver: mpsc::Receiver<PacketBuffer>,
+    #[cfg(feature = "wireguard")]
     pub mtu: u16,
-}
-impl IpRecv for IpSource {
-    async fn recv<'a>(
-        &'a mut self,
-        pool: &mut PacketBufPool,
-    ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
-        let packet = self
-            .receiver
-            .recv()
-            .await
-            .ok_or(io::ErrorKind::BrokenPipe)?;
-        let packet = pool
-            .get()
-            .overwrite_with(&*packet)
-            .try_into_ip()
-            .map_err(io::Error::other)?;
-        Ok(std::iter::once(packet))
-    }
-    fn mtu(&self) -> MtuWatcher {
-        MtuWatcher::new(self.mtu)
-    }
 }
 
 struct Socket {
@@ -115,16 +76,13 @@ impl Factory {
         listen: Option<SocketAddr>,
         interface: Option<String>,
         drops: Arc<AtomicU64>,
+        egress: &crate::socket_util::EgressSockets,
     ) -> io::Result<(Self, oneshot::Receiver<()>, SocketAddr)> {
         let socket = if let Some(listen) = listen {
-            let socket = crate::socket_util::new_outbound_socket2_udp_socket(
-                listen.is_ipv6(),
-                interface,
-                Some(listen),
-            )?;
+            let socket = egress.udp_bound(listen.is_ipv6(), interface, Some(listen), None)?;
             tokio::net::UdpSocket::from_std(socket.into())?
         } else {
-            crate::socket_util::new_hostname_udp_socket(interface)?
+            egress.hostname_udp(interface)?
         };
         let local = socket.local_addr()?;
         let (closed, released) = oneshot::channel();
@@ -151,38 +109,14 @@ impl Factory {
         )))
     }
 
+    #[cfg(feature = "amneziawg")]
     pub fn into_pair(mut self) -> (UdpSender, UdpReceiver) {
-        self.0
-            .take()
+        self.take_pair()
             .expect("unused UDP factory always contains transport")
     }
-}
-impl UdpTransportFactory for Factory {
-    type Send = UdpSender;
-    type Recv = UdpReceiver;
-    async fn bind(
-        &mut self,
-        _: &UdpTransportFactoryParams,
-    ) -> io::Result<(UdpSender, UdpReceiver)> {
-        self.0.take().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "WireGuard socket reconfiguration requires reload",
-            )
-        })
-    }
-}
 
-impl UdpSend for UdpSender {
-    type SendManyBuf = ();
-    async fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
-        self.send_datagram(&packet, target).await
-    }
-    fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
-        match self {
-            Self::Direct(socket) => socket.local_addr(),
-            Self::Detour(_) => Ok(None),
-        }
+    pub(super) fn take_pair(&mut self) -> Option<(UdpSender, UdpReceiver)> {
+        self.0.take()
     }
 }
 
@@ -194,11 +128,13 @@ impl UdpSender {
         }
     }
 
+    #[cfg(feature = "amneziawg")]
     pub fn supports_roaming(&self) -> bool {
         matches!(self, Self::Direct(_))
     }
 }
 
+#[cfg(feature = "amneziawg")]
 impl UdpReceiver {
     pub async fn recv_datagram(&mut self, dst: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
@@ -214,15 +150,6 @@ impl UdpReceiver {
     }
 }
 
-impl UdpRecv for UdpReceiver {
-    type RecvManyBuf = ();
-    async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        match self {
-            Self::Direct(socket) => socket.recv_from(pool).await,
-            Self::Detour(receiver) => receiver.recv_from(pool).await,
-        }
-    }
-}
 impl Udp {
     async fn send_datagram(&self, packet: &[u8], mut target: SocketAddr) -> io::Result<()> {
         if self.0.ipv6
@@ -242,11 +169,12 @@ impl Udp {
         }
         Ok(())
     }
-    fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+    #[cfg(feature = "wireguard")]
+    pub(super) fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         self.0.socket.as_ref().unwrap().local_addr().map(Some)
     }
 
-    async fn recv_datagram(&self, dst: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    pub(super) async fn recv_datagram(&self, dst: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let socket = self.0.socket.as_ref().unwrap();
         loop {
             match socket.recv_from(dst).await {
@@ -264,19 +192,11 @@ impl Udp {
         }
     }
 }
-impl UdpRecv for Udp {
-    type RecvManyBuf = ();
-    async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        let mut packet = pool.get();
-        let (len, source) = self.recv_datagram(packet.buf_mut()).await?;
-        packet.truncate(len);
-        Ok((packet, source))
-    }
-}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wireguard"))]
 mod tests {
     use super::*;
+    use gotatun::{packet::PacketBufPool, tun::IpSend};
 
     #[tokio::test]
     async fn decrypted_packets_wait_for_capacity_and_fail_only_when_closed() {

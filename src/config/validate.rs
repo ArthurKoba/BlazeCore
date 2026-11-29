@@ -1,5 +1,6 @@
 //! Configuration validation - validates configs and creates final ServerConfigs.
 
+use crate::address::NetLocation;
 use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
@@ -8,20 +9,21 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use crate::dns::ParsedDnsUrl;
 use crate::option_util::{NoneOrOne, NoneOrSome, OneOrSome};
 use crate::reality::{decode_private_key, decode_short_id};
-use crate::thread_util::get_num_threads;
+use crate::thread_util::WorkerCount;
 use crate::uuid_util::parse_uuid;
+use crate::xhttp::browser::Dialer;
 
-use super::compiler::{self, DraftClient};
+use super::compiler;
 use super::plan_ops;
 use super::resolved::*;
 
-use super::pem::{embed_optional_pem_from_map, embed_pem_from_map};
+use super::pem::{embed_optional_pem_from_map, embed_pem_from_map, unprepared_pem_path};
 use super::types::{
-    BindLocation, ClientChain, ClientChainHop, ClientConfig, ClientProxyConfig, Config,
-    ConfigSelection, DEFAULT_REALITY_SHORT_ID, DnsConfig, DnsConfigGroup, DnsServerSpec,
-    ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, PemSource, RuleActionConfig, RuleConfig,
-    ServerConfig, ServerProxyConfig, ServerQuicConfig, ShadowTlsServerHandshakeConfig,
-    ShadowsocksConfig, TlsServerConfig, Transport, TunConfig, direct_allow_rule,
+    BindLocation, ClientChain, ClientConfig, ClientProxyConfig, Config, ConfigSelection,
+    DEFAULT_REALITY_SHORT_ID, DnsConfig, DnsConfigGroup, DnsServerSpec, ExpandedDnsGroup,
+    ExpandedDnsSpec, GlobalLimits, PemSource, RuleActionConfig, RuleConfig, ServerConfig,
+    ServerProxyConfig, ServerQuicConfig, ShadowTlsServerHandshakeConfig, ShadowsocksConfig,
+    TlsServerConfig, Transport, TunConfig, direct_allow_rule,
 };
 
 const MIN_TLS_BUFFER_SIZE: usize = 16 * 1024;
@@ -76,7 +78,7 @@ impl ValidatedConfigs {
     }
 }
 
-/// Validates configs and returns startable server configs with expanded DNS groups.
+/// Prepares file-backed PEMs and returns validated server configs with expanded DNS groups.
 ///
 /// This function:
 /// - Builds client_groups and rule_groups from ClientConfigGroup and RuleConfigGroup entries
@@ -86,13 +88,15 @@ impl ValidatedConfigs {
 /// - Validates all ServerConfigs and TunConfigs against the groups and PEMs
 /// - Returns ValidatedConfigs containing configs and expanded DNS groups
 pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<ValidatedConfigs> {
-    create_server_configs_with_memory(all_configs, None, false)
+    super::compile_with_pem_paths(all_configs)
 }
 
 pub(super) fn create_server_configs_with_memory(
     mut all_configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,
     attached_tun: bool,
+    workers: WorkerCount,
+    browser: &Dialer,
 ) -> std::io::Result<ValidatedConfigs> {
     crate::rule_set::validate_remote_paths(&mut all_configs, &[])?;
     let rule_cache_dir = crate::rule_set::cache_directory(&all_configs)?;
@@ -214,9 +218,7 @@ pub(super) fn create_server_configs_with_memory(
             Config::NamedPem(pem) => {
                 let pem_data = match pem.source {
                     PemSource::Data(data) => data,
-                    PemSource::Path(_) => {
-                        panic!("named pem path should have been converted to data");
-                    }
+                    PemSource::Path(path) => return Err(unprepared_pem_path(&path)),
                 };
 
                 if named_pems.insert(pem.pem.clone(), pem_data).is_some() {
@@ -240,18 +242,9 @@ pub(super) fn create_server_configs_with_memory(
 
     let global_limits = global_limits.unwrap_or_default();
 
-    // Resolve client groups using topological sort
-    let mut client_groups = resolve_client_groups_topologically(raw_client_groups)?;
-
-    client_groups = client_groups
-        .into_iter()
-        .map(|(name, hop)| {
-            let hop = plan_ops::map_hop(hop, &mut |client| {
-                compiler::lower_client(client, &named_pems, global_limits).map(DraftClient::Ready)
-            })?;
-            Ok((name, hop))
-        })
-        .collect::<std::io::Result<_>>()?;
+    let mut client_groups =
+        compiler::compile_groups(raw_client_groups, &named_pems, global_limits, browser)?;
+    client_groups.validate_browser_probes(!control.listeners.is_empty())?;
 
     // Extract inline DNS configs from server/tun configs into dns_groups.
     // This replaces inline specs with group name references.
@@ -356,6 +349,7 @@ pub(super) fn create_server_configs_with_memory(
             &rule_groups,
             &named_pems,
             global_limits,
+            workers,
         )?;
         validate_dns_group_ref(&dns, &group_names, "server config")?;
         result.push(ResolvedConfig::Server(config));
@@ -404,7 +398,7 @@ pub(super) fn create_server_configs_with_memory(
             .compiled
             .as_ref()
             .ok_or_else(|| crate::rules::invalid("rule is missing its compiled predicate"))?;
-        evaluation_work = evaluation_work.saturating_add(predicate.evaluation_work);
+        evaluation_work = evaluation_work.saturating_add(predicate.evaluation_work());
         if evaluation_work > crate::rules::MAX_ENTRIES {
             return Err(crate::rules::invalid(
                 "expanded rule evaluation budget exceeded",
@@ -433,10 +427,16 @@ pub(super) fn create_server_configs_with_memory(
         catalog.as_ref().map(|catalog| catalog.selection.as_ref()),
     )?;
     refresh_catalog_clients(&mut validated, &client_groups, &mut catalog)?;
+    let api_enabled = !validated.control.listeners.is_empty();
     validated.catalog = catalog
         .map(|catalog| {
             catalog.finish(|client| {
-                compiler::compile_client(client, &client_groups, &named_pems, global_limits)
+                let client =
+                    compiler::compile_client(client, &client_groups, &named_pems, global_limits)?;
+                if browser.enabled() && api_enabled {
+                    super::composition::validate_browser_client(&client, 0)?;
+                }
+                Ok(client)
             })
         })
         .transpose()?;
@@ -475,10 +475,19 @@ fn resolve_rule_downloads(
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn validate_rule_bootstrap(
     configs: &[Config],
     sources: Vec<crate::rule_set::RuleSource>,
+) -> std::io::Result<(GlobalLimits, Vec<crate::rule_set::ResolvedRuleSource>)> {
+    validate_rule_bootstrap_with_browser(configs, sources, &Dialer::Native)
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_rule_bootstrap_with_browser(
+    configs: &[Config],
+    sources: Vec<crate::rule_set::RuleSource>,
+    browser: &Dialer,
 ) -> std::io::Result<(GlobalLimits, Vec<crate::rule_set::ResolvedRuleSource>)> {
     use crate::rules::invalid;
 
@@ -513,10 +522,7 @@ pub(crate) fn validate_rule_bootstrap(
         }
     }
     let limits = limits.unwrap_or_default();
-    let clients = HashMap::from([(
-        "direct".into(),
-        HopPlan::Single(compiler::DraftClient::Ready(ResolvedClientConfig::default())),
-    )]);
+    let clients = compiler::Groups::direct(browser);
     let mut resolved = Vec::with_capacity(sources.len());
     for source in sources {
         let path = source.path.clone();
@@ -580,11 +586,7 @@ pub(super) fn refresh_catalog_clients(
     catalog: &mut Option<crate::control::catalog::CatalogDraft>,
 ) -> std::io::Result<()> {
     if let Some(catalog) = catalog {
-        for group in groups.values() {
-            for client in plan_ops::clients(group) {
-                catalog.update_client(client.resolved());
-            }
-        }
+        groups.visit_clients(&mut |client| catalog.update_client(client));
         validated.visit_clients(&mut |client| {
             catalog.update_client(client);
             Ok(())
@@ -631,186 +633,21 @@ fn validate_wireguard_dns(validated: &ValidatedConfigs) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Resolves client group references using topological sort.
-///
-/// Groups can reference other groups, forming a dependency graph.
-/// This function:
-/// 1. Builds the dependency graph
-/// 2. Detects cycles
-/// 3. Resolves groups in topological order
-fn resolve_client_groups_topologically(
-    mut raw_groups: HashMap<String, (super::GroupType, OneOrSome<super::ClientGroupMember>)>,
-) -> std::io::Result<compiler::Groups> {
-    let mut dependencies = HashMap::new();
-    for (name, (_, members)) in &raw_groups {
-        let mut deps = Vec::new();
-        for member in members.iter() {
-            match member {
-                super::ClientGroupMember::Client(client) => {
-                    collect_client_dependencies(client, &mut deps);
-                }
-                super::ClientGroupMember::Chain { chain, .. } => {
-                    for hop in chain.hops.iter() {
-                        collect_hop_dependencies(hop, &mut deps);
-                    }
-                }
-            }
-        }
-        for dep in &deps {
-            if !raw_groups.contains_key(dep) {
-                return Err(super::composition::invalid(format!(
-                    "Client group '{name}' references unknown group '{dep}'"
-                )));
-            }
-        }
-        dependencies.insert(name.clone(), deps);
-    }
-    let mut resolved = compiler::Groups::new();
-    for name in topological_sort(&dependencies)? {
-        let (kind, raw_members) = raw_groups.remove(&name).expect("sorted group exists");
-        let mut labels = Vec::new();
-        let mut members = Vec::new();
-        let mut budget = compiler::NodeBudget::default();
-        for (index, member) in raw_members.into_vec().into_iter().enumerate() {
-            let label = crate::control::catalog::group_member_name(&member)
-                .unwrap_or_else(|| format!("{name}-chain-{}", index + 1));
-            let chain = member.into_chain();
-            let mut chain = compiler::expand(chain.hops, &resolved, &mut budget)?;
-            for hop in chain.hops.iter_mut() {
-                prepend_origin(hop, &name, &label)?;
-            }
-            labels.push(label);
-            members.push(chain);
-        }
-        let hop = if kind == super::GroupType::RoundRobin
-            && members.len() == 1
-            && members[0].hops.iter().count() == 1
-        {
-            members.remove(0).hops.into_vec().remove(0)
-        } else {
-            budget.charge(1)?;
-            HopPlan::Choice(Box::new(ChoicePlan {
-                name: name.clone(),
-                group_type: kind,
-                labels,
-                members,
-            }))
-        };
-        compiler::measure(&hop, 0)?;
-        resolved.insert(name, hop);
-    }
-    Ok(resolved)
-}
-
-fn prepend_origin(
-    hop: &mut HopPlan<DraftClient>,
-    group: &str,
-    member: &str,
-) -> std::io::Result<()> {
-    if group == "direct" {
-        return Ok(());
-    }
-    plan_ops::visit_leaves(hop, &mut |client| {
-        if let Some(origin) = client.origin_mut() {
-            origin.path.insert(0, (group.to_owned(), member.to_owned()));
-        }
-        Ok(())
-    })
-}
-
-fn collect_hop_dependencies(hop: &ClientChainHop, dependencies: &mut Vec<String>) {
-    for selection in hop.selections() {
-        collect_client_dependencies(selection, dependencies);
-    }
-}
-
-fn collect_client_dependencies(
-    selection: &ConfigSelection<ClientConfig>,
-    dependencies: &mut Vec<String>,
-) {
-    match selection {
-        ConfigSelection::GroupName(name) => dependencies.push(name.clone()),
-        ConfigSelection::Config(client) => {
-            if let ClientProxyConfig::Wireguard(config) = &client.protocol
-                && let Some(chain) = &config.peer_client_chain
-            {
-                for hop in chain.hops.iter() {
-                    collect_hop_dependencies(hop, dependencies);
-                }
-            }
-        }
-    }
-}
-
-/// Performs topological sort on a dependency graph using Kahn's algorithm.
-/// Returns groups in order such that dependencies come before dependents.
-/// Returns an error if a cycle is detected.
+/// Shared dependency ordering; DNS maps only the diagnostic vocabulary.
 fn topological_sort(dependencies: &HashMap<String, Vec<String>>) -> std::io::Result<Vec<String>> {
-    let mut in_degree: HashMap<String, usize> = HashMap::new();
-    let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
-
-    // Initialize in-degree for all nodes
-    for group_name in dependencies.keys() {
-        in_degree.entry(group_name.clone()).or_insert(0);
-        reverse_deps.entry(group_name.clone()).or_default();
-    }
-
-    // Build in-degree counts and reverse dependency map
-    for (group_name, deps) in dependencies {
-        for dep in deps {
-            *in_degree.entry(group_name.clone()).or_insert(0) += 1;
-            reverse_deps
-                .entry(dep.clone())
-                .or_default()
-                .push(group_name.clone());
-        }
-    }
-
-    // Find all nodes with in-degree 0 (no dependencies)
-    let mut queue: Vec<String> = in_degree
+    use blazecore_domain::source_plan::{GroupKey, topological_order};
+    let dependencies = dependencies
         .iter()
-        .filter(|&(_, deg)| *deg == 0)
-        .map(|(name, _)| name.clone())
+        .map(|(key, refs)| {
+            (
+                GroupKey(key.clone()),
+                refs.iter().cloned().map(GroupKey).collect(),
+            )
+        })
         .collect();
-
-    let mut result = vec![];
-
-    while let Some(node) = queue.pop() {
-        result.push(node.clone());
-
-        // Reduce in-degree for all nodes that depend on this one
-        if let Some(dependents) = reverse_deps.get(&node) {
-            for dependent in dependents {
-                if let Some(deg) = in_degree.get_mut(dependent) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push(dependent.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    // If we haven't processed all nodes, there's a cycle
-    if result.len() != dependencies.len() {
-        // Find the cycle for a better error message
-        let processed: HashSet<_> = result.iter().collect();
-        let in_cycle: Vec<_> = dependencies
-            .keys()
-            .filter(|k| !processed.contains(k))
-            .cloned()
-            .collect();
-
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "Circular dependency detected in client groups: {}",
-                in_cycle.join(", ")
-            ),
-        ));
-    }
-
-    Ok(result)
+    topological_order(&dependencies)
+        .map(|order| order.into_iter().map(|key| key.0).collect())
+        .map_err(compiler::plan_error)
 }
 
 struct ComposedDnsGroup {
@@ -1220,6 +1057,7 @@ fn resolve_server_config(
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
     named_pems: &HashMap<String, String>,
     global_limits: GlobalLimits,
+    workers: WorkerCount,
 ) -> std::io::Result<ResolvedServerConfig> {
     crate::sudoku_mask::validate_server(&server_config.protocol, &server_config.transport)?;
     if let ServerProxyConfig::Wireguard(config) = &server_config.protocol {
@@ -1242,7 +1080,7 @@ fn resolve_server_config(
             })
             .transpose()?;
         if let Some(chain) = &peer_client_chain
-            && !crate::tcp::chain_builder::supports_udp_offline(chain)?
+            && !super::composition::supports_udp(&chain.hops)?
         {
             return Err(super::types::wireguard::invalid(
                 "WireGuard peer_client_chain does not support UDP",
@@ -1286,10 +1124,8 @@ fn resolve_server_config(
             dns: resolve_dns_binding(server_config.dns),
         });
     }
-    if matches!(
-        server_config.bind_location,
-        super::BindLocation::Unspecified {}
-    ) {
+    let listener_target = server_config.bind_location.listener_target();
+    if listener_target.is_absent() {
         return Err(super::types::wireguard::invalid(
             "server requires an address or path",
         ));
@@ -1323,10 +1159,10 @@ fn resolve_server_config(
                 .key_exchange_groups
                 .validate_zero_rtt(*zero_rtt_handshake)?;
         }
-        embed_pem_from_map(&mut quic_settings.cert, named_pems);
-        embed_pem_from_map(&mut quic_settings.key, named_pems);
+        embed_pem_from_map(&mut quic_settings.cert, named_pems)?;
+        embed_pem_from_map(&mut quic_settings.key, named_pems)?;
         for cert in quic_settings.client_ca_certs.iter_mut() {
-            embed_pem_from_map(cert, named_pems);
+            embed_pem_from_map(cert, named_pems)?;
         }
         validate_server_certificates(
             &quic_settings.cert,
@@ -1352,7 +1188,7 @@ fn resolve_server_config(
                 normalize_fingerprints(client_fingerprints, "Client")?;
 
                 if *num_endpoints == 0 {
-                    *num_endpoints = get_num_threads();
+                    *num_endpoints = workers.get();
                 }
             }
             None => {
@@ -1369,9 +1205,7 @@ fn resolve_server_config(
         ));
     }
 
-    if let super::types::BindLocation::Path(_) = server_config.bind_location
-        && server_config.transport != Transport::Tcp
-    {
+    if listener_target.requires_tcp() && server_config.transport != Transport::Tcp {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Unix domain socket support only available for TCP transport",
@@ -1651,18 +1485,15 @@ fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std::io::Resul
     Ok(())
 }
 
-pub(super) fn resolve_client_config(
+pub(super) fn prepare_client_config(
     mut client_config: ClientConfig,
-    carrier: Option<ChainPlan<DraftClient>>,
-    named_pems: &HashMap<String, String>,
-    global_limits: GlobalLimits,
-) -> std::io::Result<ResolvedClientConfig> {
+    has_carrier: bool,
+) -> std::io::Result<ClientConfig> {
     #[cfg(test)]
     tests::CLIENT_VALIDATIONS.with(|count| count.set(count.get() + 1));
     crate::sudoku_mask::validate_client(&client_config.protocol, &client_config.transport)?;
     client_config.validate_quic_key_exchange(true)?;
     crate::quic_client::validate(&client_config, true)?;
-    let mut resolved_carrier = None;
     if let ClientProxyConfig::Wireguard(config) = &mut client_config.protocol {
         if client_config.transport != Transport::Udp
             || client_config.tcp_settings.is_some()
@@ -1672,23 +1503,31 @@ pub(super) fn resolve_client_config(
                 "WireGuard requires UDP transport without TCP/QUIC socket settings",
             ));
         }
-        config.validate_device(
+        config.validate_device_with_carrier(
             &client_config.address,
             client_config
                 .bind_interface
                 .clone()
                 .into_option()
                 .as_deref(),
+            has_carrier,
         )?;
-        if let Some(chain) = carrier {
-            let chain = compiler::lower_chain(chain, named_pems, global_limits)?;
-            if !crate::tcp::chain_builder::supports_udp_offline(&chain)? {
-                return Err(super::types::wireguard::invalid(
-                    "WireGuard peer_client_chain does not support UDP",
-                ));
-            }
-            resolved_carrier = Some(chain);
-        }
+    }
+    Ok(client_config)
+}
+pub(super) fn finish_client_config(
+    mut client_config: ClientConfig,
+    carrier: Option<ResolvedClientChain>,
+    named_pems: &HashMap<String, String>,
+    global_limits: GlobalLimits,
+    browser: &Dialer,
+) -> std::io::Result<ResolvedClientConfig> {
+    if let Some(chain) = &carrier
+        && !super::composition::supports_udp(&chain.hops)?
+    {
+        return Err(super::types::wireguard::invalid(
+            "WireGuard peer_client_chain does not support UDP",
+        ));
     }
     if client_config.transport != Transport::Tcp && client_config.tcp_settings.is_some() {
         return Err(std::io::Error::new(
@@ -1705,8 +1544,8 @@ pub(super) fn resolve_client_config(
             ));
         }
 
-        embed_optional_pem_from_map(&mut quic_config.cert, named_pems);
-        embed_optional_pem_from_map(&mut quic_config.key, named_pems);
+        embed_optional_pem_from_map(&mut quic_config.cert, named_pems)?;
+        embed_optional_pem_from_map(&mut quic_config.key, named_pems)?;
 
         let super::types::ClientQuicConfig {
             cert,
@@ -1741,30 +1580,55 @@ pub(super) fn resolve_client_config(
     validate_client_proxy_config(
         &mut client_config.protocol,
         named_pems,
+        &client_config.address,
         client_config.address.address().hostname(),
     )?;
 
-    let client_config = super::lower::client(client_config, resolved_carrier);
+    let mut client_config = super::lower::client(client_config, carrier);
     if crate::xhttp::connector::contains(&client_config.protocol) {
-        crate::xhttp::connector::build_with_limits(
-            &client_config,
+        crate::xhttp::connector::preflight(
+            &mut client_config,
             std::sync::Arc::new(crate::resolver::NativeResolver::new()),
             global_limits,
+            browser,
         )?;
     }
 
     Ok(client_config)
 }
 
+#[cfg(test)]
+fn resolve_client_config(
+    client: ClientConfig,
+    carrier: Option<ResolvedClientChain>,
+    pems: &HashMap<String, String>,
+    limits: GlobalLimits,
+) -> std::io::Result<ResolvedClientConfig> {
+    let has_carrier = matches!(&client.protocol,ClientProxyConfig::Wireguard(config) if config.peer_client_chain.is_some());
+    finish_client_config(
+        prepare_client_config(client, has_carrier)?,
+        carrier,
+        pems,
+        limits,
+        &Dialer::Native,
+    )
+}
+
 fn validate_client_proxy_config(
     client_proxy_config: &mut ClientProxyConfig,
     named_pems: &HashMap<String, String>,
+    hop_address: &NetLocation,
     default_sni: Option<&str>,
 ) -> std::io::Result<()> {
     match client_proxy_config {
         ClientProxyConfig::SudokuMask(config) => {
             config.prepare()?;
-            validate_client_proxy_config(&mut config.protocol, named_pems, default_sni)?;
+            validate_client_proxy_config(
+                &mut config.protocol,
+                named_pems,
+                hop_address,
+                default_sni,
+            )?;
         }
         ClientProxyConfig::Shadowsocks { config, .. } => config.validate_keys()?,
         ClientProxyConfig::Vmess {
@@ -1842,20 +1706,13 @@ fn validate_client_proxy_config(
                 );
             }
 
-            validate_client_proxy_config(protocol, named_pems, None)?;
+            validate_client_proxy_config(protocol, named_pems, hop_address, None)?;
         }
 
         ClientProxyConfig::Tls(tls_config) => {
-            let sni = match &tls_config.sni_hostname {
-                NoneOrOne::Unspecified => default_sni,
-                NoneOrOne::None => None,
-                NoneOrOne::One(sni) => Some(sni.as_str()),
-            };
-            if let Some(sni) = sni {
-                validate_sni(sni)?;
-            }
-            embed_optional_pem_from_map(&mut tls_config.cert, named_pems);
-            embed_optional_pem_from_map(&mut tls_config.key, named_pems);
+            validate_tls_client_name(&tls_config.sni_hostname, default_sni, hop_address)?;
+            embed_optional_pem_from_map(&mut tls_config.cert, named_pems)?;
+            embed_optional_pem_from_map(&mut tls_config.key, named_pems)?;
 
             if tls_config.cert.is_none() != tls_config.key.is_none() {
                 return Err(std::io::Error::new(
@@ -1866,7 +1723,7 @@ fn validate_client_proxy_config(
             normalize_fingerprints(&mut tls_config.server_fingerprints, "Server")?;
             validate_client_certificates(tls_config.cert.as_deref(), tls_config.key.as_deref())?;
 
-            validate_client_proxy_config(&mut tls_config.protocol, named_pems, None)?;
+            validate_client_proxy_config(&mut tls_config.protocol, named_pems, hop_address, None)?;
         }
 
         ClientProxyConfig::ShadowTls {
@@ -1877,7 +1734,7 @@ fn validate_client_proxy_config(
             if let Some(sni) = sni_hostname.as_deref().or(default_sni) {
                 validate_sni(sni)?;
             }
-            validate_client_proxy_config(protocol, named_pems, None)?;
+            validate_client_proxy_config(protocol, named_pems, hop_address, None)?;
         }
 
         ClientProxyConfig::Websocket(ws_config) => {
@@ -1888,7 +1745,7 @@ fn validate_client_proxy_config(
                 ws_config.early_data_header_name.as_deref(),
                 false,
             )?;
-            validate_client_proxy_config(&mut ws_config.protocol, named_pems, None)?;
+            validate_client_proxy_config(&mut ws_config.protocol, named_pems, hop_address, None)?;
         }
 
         ClientProxyConfig::Xhttp(config) => {
@@ -1896,7 +1753,7 @@ fn validate_client_proxy_config(
             if let Some(download) = &mut config.download_settings {
                 validate_xhttp_download_security(download, named_pems)?;
             }
-            validate_client_proxy_config(&mut config.protocol, named_pems, None)?;
+            validate_client_proxy_config(&mut config.protocol, named_pems, hop_address, None)?;
         }
 
         ClientProxyConfig::Anytls {
@@ -1917,11 +1774,16 @@ fn validate_xhttp_download_security(
     named_pems: &HashMap<String, String>,
 ) -> std::io::Result<()> {
     if let Some(security) = &mut download.security {
-        validate_client_proxy_config(security, named_pems, download.address.address().hostname())?;
+        validate_client_proxy_config(
+            security,
+            named_pems,
+            &download.address,
+            download.address.address().hostname(),
+        )?;
     }
     if let Some(quic) = &mut download.quic_settings {
-        embed_optional_pem_from_map(&mut quic.cert, named_pems);
-        embed_optional_pem_from_map(&mut quic.key, named_pems);
+        embed_optional_pem_from_map(&mut quic.cert, named_pems)?;
+        embed_optional_pem_from_map(&mut quic.key, named_pems)?;
         if quic.cert.is_none() != quic.key.is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1932,6 +1794,23 @@ fn validate_xhttp_download_security(
         validate_client_certificates(quic.cert.as_deref(), quic.key.as_deref())?;
     }
     Ok(())
+}
+
+fn validate_tls_client_name(
+    configured: &NoneOrOne<String>,
+    default_sni: Option<&str>,
+    hop_address: &NetLocation,
+) -> std::io::Result<()> {
+    let sni = match configured {
+        NoneOrOne::Unspecified => default_sni,
+        NoneOrOne::None => None,
+        NoneOrOne::One(sni) => Some(sni.as_str()),
+    };
+    if let Some(sni) = sni {
+        validate_sni(sni)
+    } else {
+        crate::tcp::tcp_client_handler_factory::tls_verification_name(None, hop_address).map(|_| ())
+    }
 }
 
 fn validate_sni(sni: &str) -> std::io::Result<()> {
@@ -2342,10 +2221,10 @@ fn resolve_server_proxy_config(
                 }
                 let handshake = match config.handshake {
                     ShadowTlsServerHandshakeConfig::Local(mut local) => {
-                        embed_pem_from_map(&mut local.cert, pems);
-                        embed_pem_from_map(&mut local.key, pems);
+                        embed_pem_from_map(&mut local.cert, pems)?;
+                        embed_pem_from_map(&mut local.key, pems)?;
                         for cert in local.client_ca_certs.iter_mut() {
-                            embed_pem_from_map(cert, pems);
+                            embed_pem_from_map(cert, pems)?;
                         }
                         validate_server_certificates(
                             &local.cert,
@@ -2598,10 +2477,10 @@ fn resolve_tls_server(
         ));
     }
     validate_server_vision(config.vision, &config.protocol)?;
-    embed_pem_from_map(&mut config.cert, pems);
-    embed_pem_from_map(&mut config.key, pems);
+    embed_pem_from_map(&mut config.cert, pems)?;
+    embed_pem_from_map(&mut config.key, pems)?;
     for cert in config.client_ca_certs.iter_mut() {
-        embed_pem_from_map(cert, pems);
+        embed_pem_from_map(cert, pems)?;
     }
     validate_server_certificates(
         &config.cert,

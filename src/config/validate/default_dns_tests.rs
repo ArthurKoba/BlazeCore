@@ -66,6 +66,7 @@ fn default_dns_is_order_independent_and_explicit_objects_override_it() {
 
 #[tokio::test]
 async fn default_dns_inline_fake_pool_is_shared_and_system_never_inherits_itself() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for servers in [None, Some("udp://127.0.0.1:9")] {
         let mut default = json!({"fake_ip": {"max_entries": 16}});
         if let Some(servers) = servers {
@@ -82,7 +83,7 @@ async fn default_dns_inline_fake_pool_is_shared_and_system_never_inherits_itself
         for config in &result.configs {
             assert_eq!(dns(config).unwrap().resolved_group(), Some(name.as_str()));
         }
-        let mut registry = crate::dns::build_dns_registry(result.dns_groups)
+        let mut registry = crate::dns::build_dns_registry(result.dns_groups, &resources)
             .await
             .unwrap();
         let first = registry.get_for_server(dns(&result.configs[0]));
@@ -142,6 +143,7 @@ fn default_dns_validates_even_when_no_listener_uses_it() {
 #[cfg(unix)]
 #[tokio::test]
 async fn default_dns_reserves_raw_bootstrap_ranges_and_state_paths() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state.json");
     let default =
@@ -150,9 +152,13 @@ async fn default_dns_reserves_raw_bootstrap_ranges_and_state_paths() {
         {"global_settings": {"default_dns": default}}
     ]))
     .unwrap();
-    let registry =
-        crate::dns::DnsRegistry::for_rule_bootstrap(&configs, &[], GlobalLimits::default())
-            .unwrap();
+    let registry = crate::dns::DnsRegistry::for_rule_bootstrap(
+        &configs,
+        &[],
+        GlobalLimits::default(),
+        &resources,
+    )
+    .unwrap();
     assert!(registry.rule_bootstrap("udp://198.18.0.5").await.is_err());
     assert!(registry.rule_bootstrap("udp://192.0.2.53").await.is_ok());
     assert!(!state.exists());

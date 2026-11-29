@@ -1,10 +1,62 @@
 use super::*;
+use crate::config::ClientChainHop;
 use crate::config::composition;
 use crate::config::pem::convert_cert_paths;
 use crate::dns::IpStrategy;
 
 #[test]
+fn quic_listener_defaults_use_each_runtime_worker_count() {
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let configs: Vec<Config> = serde_json::from_value(serde_json::json!([0, 3].map(|count| {
+        serde_json::json!({
+            "address": format!("127.0.0.1:{}", 8443 + count),
+            "transport": "quic",
+            "quic_settings": {
+                "cert": certificate.cert.pem(),
+                "key": certificate.signing_key.serialize_pem(),
+                "num_endpoints": count
+            },
+            "protocol": {
+                "type": "tuic",
+                "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                "password": "test"
+            }
+        })
+    })))
+    .unwrap();
+    let counts = |validated: ValidatedConfigs| {
+        validated
+            .configs
+            .into_iter()
+            .map(|config| {
+                let ResolvedConfig::Server(server) = config else {
+                    panic!("expected a QUIC server");
+                };
+                server.quic_settings.unwrap().num_endpoints
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        counts(create_server_configs(configs.clone()).unwrap()),
+        [1, 3]
+    );
+    for workers in [2, 5] {
+        let validated = create_server_configs_with_memory(
+            configs.clone(),
+            None,
+            false,
+            WorkerCount::new(workers),
+            &Dialer::Native,
+        )
+        .unwrap();
+        assert_eq!(counts(validated), [workers, 3]);
+    }
+}
+
+#[test]
 fn websocket_early_data_validation_reaches_clients_and_every_server_target() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::tcp::{
         tcp_client_handler_factory::create_tcp_client_handler,
         tcp_server_handler_factory::create_tcp_server_handler,
@@ -78,6 +130,7 @@ fn websocket_early_data_validation_reaches_clients_and_every_server_target() {
                     &selector,
                     &resolver,
                     None,
+                    &resources,
                 );
                 (
                     json!([{"address": "0.0.0.0:1080", "protocol": protocol}]),
@@ -264,10 +317,11 @@ fn sudoku_mask_rejects_non_tcp_transports_even_inside_xhttp() {
             .unwrap();
             let error = resolve_server_config(
                 config,
-                &HashMap::new(),
+                &compiler::Groups::default(),
                 &HashMap::new(),
                 &HashMap::new(),
                 GlobalLimits::default(),
+                WorkerCount::STANDALONE,
             )
             .unwrap_err();
             assert!(
@@ -285,11 +339,18 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
     let mut reality: ClientProxyConfig = serde_json::from_value(mask(json!({"type":"reality",
         "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","protocol":{"type":"socks"}})))
     .unwrap();
-    validate_client_proxy_config(&mut reality, &HashMap::new(), Some("origin.example")).unwrap();
+    let hop = NetLocation::from_str("origin.example:443", None).unwrap();
+    validate_client_proxy_config(
+        &mut reality,
+        &HashMap::new(),
+        &hop,
+        hop.address().hostname(),
+    )
+    .unwrap();
     let resolver = std::sync::Arc::new(crate::resolver::NativeResolver::new());
     crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
         crate::config::test_support::Inline::inline(reality),
-        &crate::address::NetLocation::from_str("origin.example:443", None).unwrap(),
+        &hop,
         resolver,
     )
     .unwrap();
@@ -312,7 +373,7 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
     let protocol = serde_json::from_value(mask(naive.clone())).unwrap();
     let error = resolve_server_proxy_config(
         protocol,
-        &HashMap::new(),
+        &compiler::Groups::default(),
         &HashMap::new(),
         &HashMap::new(),
         GlobalLimits::default(),
@@ -394,10 +455,11 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
             .unwrap();
             let error = resolve_server_config(
                 config,
-                &HashMap::new(),
+                &compiler::Groups::default(),
                 &HashMap::new(),
                 &HashMap::new(),
                 GlobalLimits::default(),
+                WorkerCount::STANDALONE,
             )
             .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -449,18 +511,92 @@ fn sudoku_mask_outer_prefix_preserves_tls_alpn_validation() {
     }
 }
 
+#[test]
+fn invalid_xhttp_capacity_in_a_udp_pool_is_rejected_during_compilation() {
+    let configs = serde_yaml::from_str(
+        "
+- client_group: pool
+  client_proxies:
+    - direct
+    - address: unresolvable.invalid:443
+      protocol:
+        type: xhttp
+        mode: packet-up
+        http_version: h1
+        pool: {max_h1_connections: 1}
+        protocol: {type: socks}
+",
+    )
+    .unwrap();
+    let error = create_server_configs(configs).err().unwrap();
+    assert!(error.to_string().contains("at least two request lanes"));
+}
+
+#[test]
+fn tls_verification_fallback_is_checked_when_wire_sni_is_disabled() {
+    use serde_json::json;
+
+    for protocol in [
+        json!({"type":"tls","sni_hostname":null,"protocol":{"type":"socks"}}),
+        json!({"type":"websocket","protocol":{"type":"tls","protocol":{"type":"socks"}}}),
+    ] {
+        let client = serde_json::from_value(json!({
+            "address":"invalid/name:443","protocol":protocol
+        }))
+        .unwrap();
+        let result = resolve_client_config(client, None, &HashMap::new(), GlobalLimits::default());
+        assert!(result.is_err(), "{protocol}");
+    }
+}
+
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+#[test]
+fn wireguard_carriers_require_udp_in_a_final_alternative() {
+    use serde_json::json;
+
+    let socks = json!({"address":"192.0.2.1:1080","protocol":{"type":"socks"}});
+    let vless = json!({"address":"192.0.2.2:443","protocol":blazecore_test_support::test_fixture::vless_protocol()});
+    for (carrier, expected) in [
+        (json!([socks, {"pool":[socks,vless]}]), true),
+        (json!([vless, socks]), false),
+    ] {
+        let mut client = crate::wireguard::test_support::client(51820);
+        client["client_chains"][0]["protocol"]["peer_client_chain"] = carrier.clone();
+        let mut server = crate::wireguard::test_support::server(51820);
+        server.as_object_mut().unwrap().remove("address");
+        server["protocol"]["peers"][0]["endpoint"] = json!("192.0.2.3:51820");
+        server["protocol"]["peers"][0]["persistent_keepalive"] = json!(25);
+        server["protocol"]["peer_client_chain"] = carrier;
+        for config in [client, server] {
+            let parsed = serde_json::from_value(json!([config])).unwrap();
+            let result = create_server_configs(parsed);
+            if expected {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("WireGuard peer_client_chain does not support UDP")
+                );
+            }
+        }
+    }
+}
+
 thread_local! {
     pub(super) static CLIENT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 fn review_nested_carrier_validation_visits_each_client_once() {
     use base64::Engine;
     use serde_json::json;
 
     let key = |byte| base64::engine::general_purpose::STANDARD.encode([byte; 32]);
-    let public = gotatun::x25519::PublicKey::from(&gotatun::x25519::StaticSecret::from([99; 32]));
+    let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([99; 32]));
     for depth in [4, 8] {
         let mut nested = None;
         for index in 0..depth {
@@ -487,7 +623,7 @@ fn review_nested_carrier_validation_visits_each_client_once() {
         CLIENT_VALIDATIONS.set(0);
         compiler::compile_chain(
             chain.hops,
-            &HashMap::new(),
+            &compiler::Groups::default(),
             &HashMap::new(),
             GlobalLimits::default(),
         )
@@ -546,6 +682,7 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
     use serde_json::json;
 
     const KEY: &str = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let hop = NetLocation::from_str("192.0.2.1:443", None).unwrap();
     let client = json!({
         "type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000",
         "encryption": format!("mlkem768x25519plus.native.0rtt.{KEY}"), "vision": true,
@@ -555,7 +692,7 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         "decryption": format!("mlkem768x25519plus.native.600s.{KEY}"), "vision": true,
     });
     let mut client_config = serde_json::from_value(client.clone()).unwrap();
-    validate_client_proxy_config(&mut client_config, &HashMap::new(), None).unwrap();
+    validate_client_proxy_config(&mut client_config, &HashMap::new(), &hop, None).unwrap();
     for outer in ["TLS", "REALITY"] {
         let error = validate_client_vision_protocol(true, &client_config, outer).unwrap_err();
         assert!(
@@ -570,7 +707,7 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         let config = serde_json::from_value(value).unwrap();
         let config = resolve_server_proxy_config(
             config,
-            &HashMap::new(),
+            &compiler::Groups::default(),
             &HashMap::new(),
             &HashMap::new(),
             GlobalLimits::default(),
@@ -594,7 +731,8 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         let mut value_config = client.clone();
         value_config[key] = value;
         let mut config = serde_json::from_value(value_config).unwrap();
-        let error = validate_client_proxy_config(&mut config, &HashMap::new(), None).unwrap_err();
+        let error =
+            validate_client_proxy_config(&mut config, &HashMap::new(), &hop, None).unwrap_err();
         assert!(!error.to_string().contains("do-not-log"));
         assert!(!format!("{config:?}").contains("do-not-log"));
     }
@@ -614,7 +752,7 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         config["encryption"] = json!(disabled);
         config["vision"] = json!(false);
         let mut config = serde_json::from_value(config).unwrap();
-        validate_client_proxy_config(&mut config, &HashMap::new(), None).unwrap();
+        validate_client_proxy_config(&mut config, &HashMap::new(), &hop, None).unwrap();
         validate_client_vision_protocol(true, &config, "TLS").unwrap();
         let mut config = server.clone();
         config["decryption"] = json!(disabled);
@@ -654,25 +792,12 @@ fn server_secrets_must_be_nonempty() {
             validate_server_auth(&protocol).is_ok(),
             !password.is_empty()
         );
-        for protocol_type in ["anytls", "naive"] {
-            let mut user = json!({"password": password});
-            if protocol_type == "naive" {
-                user["username"] = json!("user");
-            }
-            let mut valid_user = user.clone();
-            valid_user["password"] = json!("do-not-log-this-secret");
-            for users in [user.clone(), json!([valid_user, user])] {
-                let protocol = serde_json::from_value(json!({
-                    "type": protocol_type, "users": users
-                }))
-                .unwrap();
-                let result = validate_server_auth(&protocol);
-                assert_eq!(result.is_ok(), !password.is_empty());
-                if let Err(error) = result {
-                    assert!(!error.to_string().contains("do-not-log-this-secret"));
-                }
-            }
-        }
+        assert_multiuser_password("anytls", json!({"password": password}), password);
+        assert_multiuser_password(
+            "naive",
+            json!({"password": password, "username": "user"}),
+            password,
+        );
     }
     let protocol = ServerProxyConfig::Shadowsocks {
         config: ShadowsocksConfig::Aead2022 {
@@ -685,8 +810,26 @@ fn server_secrets_must_be_nonempty() {
     assert!(validate_server_auth(&protocol).is_err());
 }
 
+fn assert_multiuser_password(protocol_type: &str, user: serde_json::Value, password: &str) {
+    use serde_json::json;
+    let mut valid_user = user.clone();
+    valid_user["password"] = json!("do-not-log-this-secret");
+    for users in [user.clone(), json!([valid_user, user])] {
+        let protocol = serde_json::from_value(json!({
+            "type": protocol_type, "users": users
+        }))
+        .unwrap();
+        let result = validate_server_auth(&protocol);
+        assert_eq!(result.is_ok(), !password.is_empty());
+        if let Err(error) = result {
+            assert!(!error.to_string().contains("do-not-log-this-secret"));
+        }
+    }
+}
+
 #[test]
 fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() {
+    let hop = NetLocation::from_str("192.0.2.1:8388", None).unwrap();
     for cipher in ["aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"] {
         let cipher: crate::shadowsocks::ShadowsocksCipher = cipher.try_into().unwrap();
         let required = cipher.key_len();
@@ -707,7 +850,7 @@ fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() 
                 udp_enabled: true,
             };
             assert_eq!(
-                validate_client_proxy_config(&mut client, &HashMap::new(), None).is_ok(),
+                validate_client_proxy_config(&mut client, &HashMap::new(), &hop, None).is_ok(),
                 user_len == required
                     && identity_len == required
                     && matches!(cipher.name(), "aes-128-gcm" | "aes-256-gcm")
@@ -801,7 +944,7 @@ fn server_protocol_context_enforces_transport_and_termination() {
             let protocol = serde_json::from_value(value.clone()).unwrap();
             let result = resolve_server_proxy_config(
                 protocol,
-                &HashMap::new(),
+                &compiler::Groups::default(),
                 &HashMap::new(),
                 &HashMap::new(),
                 GlobalLimits::default(),
@@ -849,6 +992,7 @@ fn nested_structure_errors_precede_protocol_field_errors() {
 
 #[test]
 fn tls_sni_distinguishes_inheritance_disable_and_override() {
+    let hop = NetLocation::from_str("192.0.2.1:443", None).unwrap();
     for (sni, valid) in [
         (NoneOrOne::Unspecified, false),
         (NoneOrOne::None, true),
@@ -864,8 +1008,13 @@ fn tls_sni_distinguishes_inheritance_disable_and_override() {
         };
         tls.sni_hostname = sni;
         assert_eq!(
-            validate_client_proxy_config(&mut protocol, &HashMap::new(), Some("invalid name"))
-                .is_ok(),
+            validate_client_proxy_config(
+                &mut protocol,
+                &HashMap::new(),
+                &hop,
+                Some("invalid name")
+            )
+            .is_ok(),
             valid,
         );
     }
@@ -1025,7 +1174,7 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
         let server: ServerProxyConfig = serde_json::from_value(protocol).unwrap();
         let error = resolve_server_proxy_config(
             server,
-            &HashMap::new(),
+            &compiler::Groups::default(),
             &HashMap::new(),
             &HashMap::new(),
             GlobalLimits::default(),
@@ -1053,10 +1202,11 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
     assert!(
         resolve_server_config(
             server,
-            &HashMap::new(),
+            &compiler::Groups::default(),
             &HashMap::new(),
             &HashMap::new(),
             GlobalLimits::default(),
+            WorkerCount::STANDALONE,
         )
         .unwrap_err()
         .to_string()
@@ -1083,12 +1233,12 @@ fn quic_allowlists_cannot_be_ignored_by_direct_or_later_hops() {
         assert_eq!(result.is_err(), groups.is_some());
 
         let proxy = json!({"address": "127.0.0.1:443", "protocol": {"type": "socks"}, "transport": "quic", "quic_settings": settings});
-        let group_configs = HashMap::from([(
-            "proxy".into(),
-            HopPlan::Single(DraftClient::Ready(crate::config::test_support::client(
+        let group_configs = compiler::Groups::from_ready_client(
+            "proxy",
+            crate::config::test_support::client(
                 serde_json::from_value::<ClientConfig>(proxy.clone()).unwrap(),
-            ))),
-        )]);
+            ),
+        );
         for hop in [
             proxy.clone(),
             json!("proxy"),
@@ -1154,39 +1304,6 @@ async fn test_validate_config_success() {
     ];
 
     assert!(validate_configs_test(configs).await.is_ok());
-}
-
-#[test]
-fn hop_dependencies_preserve_pool_order_duplicates_and_nested_carriers() {
-    use serde_json::json;
-
-    let member = ConfigSelection::GroupName("member".to_owned());
-    for hop in [
-        ClientChainHop::Single(member.clone()),
-        ClientChainHop::Pool(OneOrSome::One(member)),
-    ] {
-        let mut dependencies = Vec::new();
-        collect_hop_dependencies(&hop, &mut dependencies);
-        assert_eq!(dependencies, ["member"]);
-    }
-
-    let wireguard = |chain| {
-        json!({"address":"192.0.2.1:51820", "protocol":{
-            "type":"wireguard",
-            "private_key":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
-            "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            "addresses":["10.77.0.2/32"], "peer_client_chain":chain
-        }})
-    };
-    let inner = wireguard(json!([{"pool":["inner", "inner"]}, "tail"]));
-    let outer = wireguard(json!([inner, "outer"]));
-    let hop = serde_json::from_value(json!({"pool":["head", outer, "head"]})).unwrap();
-    let mut dependencies = Vec::new();
-    collect_hop_dependencies(&hop, &mut dependencies);
-    assert_eq!(
-        dependencies,
-        ["head", "inner", "inner", "tail", "outer", "head"]
-    );
 }
 
 #[tokio::test]
@@ -1364,8 +1481,6 @@ async fn test_named_pem_duplicate_names() {
 
 #[tokio::test]
 async fn test_recursive_certificate_embedding() {
-    crate::thread_util::set_num_threads(1);
-
     let test_dir = tempfile::tempdir().unwrap();
     let cert_dir = test_dir.path().join("certs");
     tokio::fs::create_dir_all(&cert_dir).await.unwrap();

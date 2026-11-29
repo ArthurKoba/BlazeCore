@@ -1,8 +1,7 @@
-use blazecore::rules::{Compiler, Expression, Outcome};
+use blazecore::rules::{Compiler, Expression, Network, Outcome, Predicate, Protocol, Traffic};
 
 #[test]
 fn traffic_sets_and_composites_match_membership_with_and_without_traffic() {
-    use blazecore::rules::{Network, Protocol, Traffic};
     for networks in [
         vec![],
         vec![Network::Tcp],
@@ -36,7 +35,11 @@ fn traffic_sets_and_composites_match_membership_with_and_without_traffic() {
             ] {
                 let mut compiler = Compiler::default();
                 let group = compiler.compile(expression).unwrap();
-                compiler.groups.insert("traffic".into(), group);
+                assert!(
+                    compiler
+                        .register_compiled_group("traffic".into(), group)
+                        .is_none()
+                );
                 let predicate = compiler
                     .compile(Expression::RuleSourceGroup("traffic".into()))
                     .unwrap();
@@ -44,43 +47,53 @@ fn traffic_sets_and_composites_match_membership_with_and_without_traffic() {
                     assert!(predicate.dependencies.network);
                     assert!(predicate.dependencies.protocol);
                 }
-                for traffic in [
-                    None,
-                    Some(Traffic::TCP),
-                    Some(Traffic::UDP),
-                    Some(Traffic {
-                        network: Network::Udp,
-                        protocol: Some(Protocol::Stun),
-                    }),
-                    Some(Traffic {
-                        network: Network::Udp,
-                        protocol: Some(Protocol::Dtls),
-                    }),
-                ] {
-                    let network_matches = traffic.is_some_and(|t| networks.contains(&t.network));
-                    let protocol_matches = traffic
-                        .and_then(|t| t.protocol)
-                        .is_some_and(|p| protocols.contains(&p));
-                    let matches = if union {
-                        network_matches || protocol_matches
-                    } else {
-                        network_matches && protocol_matches
-                    };
-                    let expected = if matches != inverted {
-                        Outcome::Match
-                    } else {
-                        Outcome::Miss
-                    };
-                    assert_eq!(
-                        predicate.evaluate_with_traffic(None, None, 443, traffic),
-                        expected,
-                        "networks={networks:?}, protocols={protocols:?}, union={union}, inverted={inverted}, traffic={traffic:?}"
-                    );
-                    if traffic.is_none() {
-                        assert_eq!(predicate.evaluate(None, None, 443), expected);
-                    }
-                }
+                assert_traffic_cases(&predicate, &networks, &protocols, union, inverted);
             }
+        }
+    }
+}
+
+fn assert_traffic_cases(
+    predicate: &Predicate,
+    networks: &[Network],
+    protocols: &[Protocol],
+    union: bool,
+    inverted: bool,
+) {
+    for traffic in [
+        None,
+        Some(Traffic::TCP),
+        Some(Traffic::UDP),
+        Some(Traffic {
+            network: Network::Udp,
+            protocol: Some(Protocol::Stun),
+        }),
+        Some(Traffic {
+            network: Network::Udp,
+            protocol: Some(Protocol::Dtls),
+        }),
+    ] {
+        let network_matches = traffic.is_some_and(|value| networks.contains(&value.network));
+        let protocol_matches = traffic
+            .and_then(|value| value.protocol)
+            .is_some_and(|value| protocols.contains(&value));
+        let matches = if union {
+            network_matches || protocol_matches
+        } else {
+            network_matches && protocol_matches
+        };
+        let expected = if matches != inverted {
+            Outcome::Match
+        } else {
+            Outcome::Miss
+        };
+        assert_eq!(
+            predicate.evaluate_with_traffic(None, None, 443, traffic),
+            expected,
+            "networks={networks:?}, protocols={protocols:?}, union={union}, inverted={inverted}, traffic={traffic:?}"
+        );
+        if traffic.is_none() {
+            assert_eq!(predicate.evaluate(None, None, 443), expected);
         }
     }
 }

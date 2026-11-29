@@ -19,19 +19,29 @@ struct Snapshot {
 }
 
 #[derive(Debug)]
+struct ExchangeState {
+    cached: Mutex<Option<Snapshot>>,
+    runtime: Arc<super::runtime::RuntimeDns>,
+}
+
+#[derive(Debug)]
 pub(super) struct SystemResolver {
     lookup: Arc<dyn Resolver>,
-    snapshot: Arc<Mutex<Option<Snapshot>>>,
+    snapshot: Arc<ExchangeState>,
     forbidden: Arc<[IpNetwork]>,
     timeout: Duration,
 }
 
 impl SystemResolver {
-    pub(super) async fn check_native_configuration(forbidden: Arc<[IpNetwork]>) -> io::Result<()> {
+    #[cfg(any(unix, test))]
+    pub(super) async fn check_native_configuration(
+        forbidden: Arc<[IpNetwork]>,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> io::Result<()> {
         if forbidden.is_empty() {
             return Ok(());
         }
-        if let Some(endpoints) = crate::socket_policy::bootstrap_endpoints() {
+        if let Some(endpoints) = egress.bootstrap_endpoints() {
             return check_native_endpoints(
                 endpoints.iter().map(|endpoint| endpoint.ip()),
                 &forbidden,
@@ -50,8 +60,11 @@ impl SystemResolver {
         .map_err(io::Error::other)?
     }
 
-    pub(super) async fn check_configuration(forbidden: Arc<[IpNetwork]>) -> io::Result<()> {
-        if crate::socket_policy::bootstrap().is_some() {
+    pub(super) async fn check_configuration(
+        forbidden: Arc<[IpNetwork]>,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> io::Result<()> {
+        if egress.managed_bootstrap()?.is_some() {
             return Ok(());
         }
         tokio::task::spawn_blocking(move || {
@@ -62,10 +75,18 @@ impl SystemResolver {
         .map_err(io::Error::other)?
     }
 
-    pub fn new(lookup: Arc<dyn Resolver>, forbidden: Arc<[IpNetwork]>, timeout: Duration) -> Self {
+    pub fn new(
+        lookup: Arc<dyn Resolver>,
+        forbidden: Arc<[IpNetwork]>,
+        timeout: Duration,
+        runtime: &Arc<super::runtime::RuntimeDns>,
+    ) -> Self {
         Self {
             lookup,
-            snapshot: Arc::new(Mutex::new(None)),
+            snapshot: Arc::new(ExchangeState {
+                cached: Mutex::new(None),
+                runtime: runtime.clone(),
+            }),
             forbidden,
             timeout,
         }
@@ -75,11 +96,15 @@ impl SystemResolver {
         request: Vec<u8>,
         deadline: Option<tokio::time::Instant>,
     ) -> DnsExchangeFuture {
-        if let Some(bootstrap) = crate::socket_policy::bootstrap() {
-            return match deadline {
-                Some(deadline) => bootstrap.exchange_with_deadline(request, deadline),
-                None => bootstrap.exchange(request),
-            };
+        match self.snapshot.runtime.managed_bootstrap() {
+            Ok(Some(bootstrap)) => {
+                return match deadline {
+                    Some(deadline) => bootstrap.exchange_with_deadline(request, deadline),
+                    None => bootstrap.exchange(request),
+                };
+            }
+            Err(error) => return Box::pin(async move { Err(error) }),
+            Ok(None) => {}
         }
         let snapshot = self.snapshot.clone();
         let forbidden = self.forbidden.clone();
@@ -87,7 +112,7 @@ impl SystemResolver {
         let timeout = self.timeout;
         Box::pin(async move {
             let prepare = async {
-                let mut current = snapshot.lock().await;
+                let mut current = snapshot.cached.lock().await;
                 if current
                     .as_ref()
                     .is_none_or(|value| value.loaded.elapsed() >= Duration::from_secs(30))
@@ -97,16 +122,26 @@ impl SystemResolver {
                         .map_err(io::Error::other)??;
                     filter_endpoints(&mut config, &forbidden)?;
                     options.timeout = options.timeout.min(timeout);
-                    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
-                        lookup.clone(),
-                    ));
-                    let provider = ProxyRuntimeProvider::with_bootstrap(chain, lookup, timeout);
+                    let factory = snapshot
+                        .runtime
+                        .factory(crate::thread_util::WorkerCount::STANDALONE);
+                    let chain = Arc::new(factory.build_direct_group(lookup.clone()));
+                    let provider = ProxyRuntimeProvider::with_egress(
+                        chain,
+                        lookup,
+                        timeout,
+                        &snapshot.runtime.resources,
+                        &snapshot.runtime.egress,
+                    );
                     *current = Some(Snapshot {
                         loaded: Instant::now(),
-                        exchange: Arc::new(RawDnsExchange::new(
+                        exchange: Arc::new(RawDnsExchange::with_tls(
                             config.name_servers,
                             provider,
                             options,
+                            crate::rustls_config_util::create_dns_client_config_at(
+                                snapshot.runtime.clock.time_provider(),
+                            ),
                         )),
                     });
                 }
@@ -135,12 +170,12 @@ impl SystemResolver {
             {
                 let mut current = match deadline {
                     Some(deadline) => {
-                        match tokio::time::timeout_at(deadline, snapshot.lock()).await {
+                        match tokio::time::timeout_at(deadline, snapshot.cached.lock()).await {
                             Ok(current) => current,
                             Err(_) => return result,
                         }
                     }
-                    None => snapshot.lock().await,
+                    None => snapshot.cached.lock().await,
                 };
                 if current
                     .as_ref()
@@ -172,6 +207,7 @@ impl Resolver for SystemResolver {
     }
 }
 
+#[cfg(any(unix, test))]
 fn check_native_endpoints(
     endpoints: impl Iterator<Item = std::net::IpAddr>,
     forbidden: &[IpNetwork],
@@ -252,22 +288,34 @@ mod tests {
                     .any(|range| range.contains(endpoint.ip()))
             })
             .unwrap();
-        let _policy = crate::socket_policy::SocketPolicy::install(
+        let policy = crate::socket_policy::LinuxSocketPolicy::new(
             "tun-test".into(),
             1,
             1,
             vec!["10.233.0.1/30".parse().unwrap()],
-            crate::dns::controlled_bootstrap(&[endpoint]).unwrap(),
             vec![endpoint],
         )
         .unwrap();
-        SystemResolver::check_native_configuration(os_endpoints.into())
+        let egress = crate::socket_util::EgressSockets::ManagedLinux(policy.clone());
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let clock = Arc::default();
+        let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+            &resources,
+            crate::thread_util::WorkerCount::STANDALONE,
+            &clock,
+            &egress,
+        );
+        let bootstrap = crate::dns::controlled_bootstrap_for(&[endpoint], &factory).unwrap();
+        policy.set_bootstrap(&bootstrap).unwrap();
+        SystemResolver::check_native_configuration(os_endpoints.into(), &egress)
             .await
             .unwrap();
-        let error =
-            SystemResolver::check_native_configuration(Arc::from([IpNetwork::from(endpoint.ip())]))
-                .await
-                .unwrap_err();
+        let error = SystemResolver::check_native_configuration(
+            Arc::from([IpNetwork::from(endpoint.ip())]),
+            &egress,
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.to_string().contains("system DNS endpoint overlaps"),
             "{error}"
@@ -276,6 +324,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_system_exchange_retains_partial_at_caller_deadline() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use hickory_resolver::proto::{
             op::{Message, Query},
             rr::{Name, RecordType},
@@ -302,9 +351,11 @@ mod tests {
         let provider = ProxyRuntimeProvider::with_bootstrap(
             Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
                 lookup.clone(),
+                &resources,
             )),
             lookup.clone(),
             Duration::from_secs(1),
+            &resources,
         );
         let connections = [ConnectionConfig::udp(), ConnectionConfig::tcp()].map(|mut config| {
             config.port = addr.port();
@@ -315,8 +366,13 @@ mod tests {
             provider,
             ResolverOpts::default(),
         );
-        let system = SystemResolver::new(lookup, Arc::from([]), Duration::from_secs(1));
-        *system.snapshot.lock().await = Some(Snapshot {
+        let system = SystemResolver::new(
+            lookup,
+            Arc::from([]),
+            Duration::from_secs(1),
+            &super::super::runtime::RuntimeDns::standalone(&resources),
+        );
+        *system.snapshot.cached.lock().await = Some(Snapshot {
             loaded: Instant::now(),
             exchange: Arc::new(raw),
         });
@@ -346,12 +402,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn caller_deadline_bounds_system_snapshot_lock_wait() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let system = SystemResolver::new(
             Arc::new(crate::resolver::NativeResolver::new()),
             Arc::from([]),
             Duration::from_secs(1),
+            &super::super::runtime::RuntimeDns::standalone(&resources),
         );
-        let _guard = system.snapshot.lock().await;
+        let _guard = system.snapshot.cached.lock().await;
         let error = system
             .exchange_with_deadline(
                 Vec::new(),

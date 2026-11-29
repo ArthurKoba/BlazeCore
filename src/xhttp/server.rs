@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use crate::resources::ResourceScope;
+use crate::tcp::chain_builder::ClientTransportFactory;
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use http::{Request, Response, StatusCode};
@@ -42,6 +44,7 @@ pub struct XhttpServer {
 mod tests;
 
 struct State {
+    resources: Arc<ResourceScope>,
     config: ResolvedXhttpServerConfig,
     path: Path,
     inner: Arc<dyn TcpServerHandler>,
@@ -274,16 +277,21 @@ impl XhttpServer {
         selector: &Arc<ClientProxySelector>,
         resolver: &Arc<dyn Resolver>,
         bind_ip: Option<IpAddr>,
+        factory: &ClientTransportFactory<'_>,
+        security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
     ) -> io::Result<Self> {
         config.validate()?;
-        let inner = crate::tcp::tcp_server_handler_factory::create_tcp_server_handler(
+        let inner = crate::tcp::tcp_server_handler_factory::create_tcp_server_handler_for_workers(
             *config.protocol.clone(),
             selector,
             resolver,
             bind_ip,
+            factory,
+            security,
         )?
         .into();
         let state = Arc::new(State {
+            resources: factory.resources().clone(),
             path: Path::new(&config.path, config.metadata().uses_path())?,
             inner,
             resolver: resolver.clone(),
@@ -323,14 +331,20 @@ impl XhttpServer {
         let mut requests = tokio::task::JoinSet::new();
         loop {
             let resolver = tokio::select! {
-                result = driver.accept() => result.map_err(io::Error::other)?,
+                _result = driver.accept() => _result.map_err(io::Error::other)?,
                 _ = requests.join_next(), if !requests.is_empty() => continue,
             };
             let Some(resolver) = resolver else {
                 return Ok(());
             };
             while requests.try_join_next().is_some() {}
-            let request_permit = if requests.len() < self.state.config.limits.request_limit() {
+            let request_permit = if requests.len()
+                < self
+                    .state
+                    .config
+                    .limits
+                    .request_limit_with(self.state.resources.limits())
+            {
                 self.state.requests.acquire(1)
             } else {
                 None
@@ -567,7 +581,10 @@ impl State {
                 Entry::Closed { .. } => Err(StatusCode::CONFLICT),
             };
         }
-        let permit = crate::resources::try_stream().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let permit = self
+            .resources
+            .try_stream()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let admission = self
             .admission
             .acquire(1)
@@ -641,13 +658,14 @@ impl State {
         let inner = self.inner.clone();
         let resolver = self.resolver.clone();
         let timeout = Duration::from_secs(self.config.limits.setup_timeout_secs);
+        let resources = self.resources.clone();
         self.tasks.spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {},
-                result = crate::tcp::tcp_server::process_stream_with_permit(
-                    stream, inner, resolver, permit, timeout,
+                _result = crate::tcp::tcp_server::process_stream_with_permit(
+                    stream, inner, resolver, permit, timeout, &resources,
                 ) => {
-                    if let Err(error) = result {
+                    if let Err(error) = _result {
                         log::debug!("XHTTP inner session failed: {error}");
                     }
                 }
@@ -687,7 +705,10 @@ impl State {
             .admission
             .acquire(1)
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let permit = crate::resources::try_stream().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let permit = self
+            .resources
+            .try_stream()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let memory = self.new_memory();
         let (writer, reader) = pipe(memory);
         let tasks = Arc::new(Tasks::new());
@@ -794,8 +815,8 @@ impl State {
             };
             tokio::select! {
                 _ = cancel.cancelled() => {},
-                result = upload => {
-                    if result.is_err() {
+                _result = upload => {
+                    if _result.is_err() {
                         cancel.cancel();
                     }
                 },
@@ -964,8 +985,8 @@ impl State {
                 biased;
                 // A reset before body admission withdraws only this request, not the session.
                 _ = cancelled => return Err(StatusCode::CONFLICT),
-                result = session.activity.idle(arrived, timeout, admission) => {
-                    result.map_err(|_| StatusCode::REQUEST_TIMEOUT)??
+                _result = session.activity.idle(arrived, timeout, admission) => {
+                    _result.map_err(|_| StatusCode::REQUEST_TIMEOUT)??
                 }
             };
             let mut memory = match admitted {
@@ -1068,7 +1089,7 @@ impl State {
             }
         };
         tokio::select! {
-            result = work => result,
+            _result = work => _result,
             _ = session.cancel.cancelled() => Err(StatusCode::SERVICE_UNAVAILABLE),
         }
     }
@@ -1243,8 +1264,8 @@ impl State {
         let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
         tokio::pin!(connection);
         tokio::select! {
-            result = &mut connection => return result.map_err(io::Error::other),
-            result = tokio::time::timeout_at(deadline, first_header.notified()) => { result?; }
+            _result = &mut connection => return _result.map_err(io::Error::other),
+            _result = tokio::time::timeout_at(deadline, first_header.notified()) => { _result?; }
         }
         connection.await.map_err(io::Error::other)
     }
@@ -1262,8 +1283,8 @@ impl State {
         let mut requests = tokio::task::JoinSet::new();
         loop {
             let request = tokio::select! {
-                request = connection.accept() => request,
-                result = &mut health => return result,
+                _request = connection.accept() => _request,
+                _result = &mut health => return _result,
                 _ = requests.join_next(), if !requests.is_empty() => continue,
             };
             let Some(request) = request else {
@@ -1271,7 +1292,12 @@ impl State {
             };
             let (request, mut respond) = request.map_err(io::Error::other)?;
             while requests.try_join_next().is_some() {}
-            let request_permit = if requests.len() < self.config.limits.request_limit() {
+            let request_permit = if requests.len()
+                < self
+                    .config
+                    .limits
+                    .request_limit_with(self.resources.limits())
+            {
                 self.requests.acquire(1)
             } else {
                 None
@@ -1293,7 +1319,10 @@ impl State {
         deadline: tokio::time::Instant,
     ) -> io::Result<(h2::server::Connection<TimedIo, Bytes>, Option<IdlePing>)> {
         let (stream_window, connection_window) = self.config.limits.h2_windows();
-        let max_requests = self.config.limits.request_limit() as u32;
+        let max_requests = self
+            .config
+            .limits
+            .request_limit_with(self.resources.limits()) as u32;
         let mut builder = h2::server::Builder::new();
         builder
             .max_header_list_size(self.config.header_limit().min(u32::MAX as usize) as u32)
@@ -1375,7 +1404,7 @@ impl State {
                 let _ = handle.await;
                 return;
             },
-            response = &mut handle => response,
+            _response = &mut handle => _response,
         };
         if response.extensions().get::<Refused>().is_some() {
             respond.send_reset(h2::Reason::REFUSED_STREAM);

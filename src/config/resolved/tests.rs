@@ -1,9 +1,9 @@
 use super::*;
 use crate::config::{
     ClientChain, ClientChainHop, ClientConfigGroup, ValidatedConfigs, create_server_configs,
-    test_support::tun_config_for_platform,
 };
-use crate::control::catalog::CatalogNode;
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+use crate::{config::test_support::tun_config_for_platform, control::catalog::CatalogNode};
 use serde_json::{Value, json};
 
 fn compile(configs: Value) -> std::io::Result<ValidatedConfigs> {
@@ -176,7 +176,7 @@ fn lowering_preserves_defined_validation_precedence() {
 #[cfg(any(unix, windows))]
 fn wireguard() -> Value {
     use base64::Engine;
-    let public = gotatun::x25519::PublicKey::from(&gotatun::x25519::StaticSecret::from([41; 32]));
+    let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([41; 32]));
     json!({"name":"vpn","address":"192.0.2.99:51820","protocol":{
         "type":"wireguard",
         "private_key":base64::engine::general_purpose::STANDARD.encode([42; 32]),
@@ -185,7 +185,7 @@ fn wireguard() -> Value {
     }})
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn catalog_only_carriers_obey_complete_client_node_and_depth_limits() {
     for depth_limit in [false, true] {
@@ -241,7 +241,7 @@ fn catalog_only_carriers_obey_complete_client_node_and_depth_limits() {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leaves() {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -323,7 +323,7 @@ fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leave
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn invalid_wireguard_placement_and_settings_precede_hidden_references() {
     let client = wireguard();

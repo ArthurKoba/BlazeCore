@@ -1,6 +1,85 @@
 use super::start_from_config;
-use std::{os::fd::AsRawFd, os::unix::net::UnixDatagram, time::Duration};
+use std::{
+    net::{SocketAddr, TcpListener},
+    os::fd::{AsRawFd, RawFd},
+    os::unix::net::UnixDatagram,
+    path::Path,
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn managed_http01_config(
+    state_dir: &Path,
+    challenge: SocketAddr,
+    proxy: SocketAddr,
+    tunnel_fds: &[RawFd],
+) -> String {
+    use serde_json::json;
+
+    let mut configs = vec![json!({
+        "certificate_source": "managed", "type": "acme", "domains": ["proxy.test"],
+        "directory_url": "http://127.0.0.1:9/directory", "state_dir": state_dir,
+        "challenge": {"type": "http01", "listen": [challenge.to_string()]}
+    })];
+    configs.extend(
+        tunnel_fds.iter().map(
+            |fd| json!({"device_fd": fd, "packet_information": false, "rules": ["block-all"]}),
+        ),
+    );
+    configs.push(json!({
+        "address": proxy.to_string(),
+        "protocol": {"type": "tls", "tls_targets": {"proxy.test": {
+            "certificate_source": "managed", "protocol": {"type": "socks"}
+        }}}
+    }));
+    serde_json::to_string(&configs).unwrap()
+}
+
+#[tokio::test]
+async fn invalid_tun_count_rejects_before_preparing_acme_resources() {
+    let (_first_peer, first_tun) = UnixDatagram::pair().unwrap();
+    let (_second_peer, second_tun) = UnixDatagram::pair().unwrap();
+    let fds = [first_tun.as_raw_fd(), second_tun.as_raw_fd()];
+
+    for (tunnel_fds, expected) in [
+        (&fds[..0], "No TUN config found"),
+        (
+            &fds[..],
+            "Multiple TUN configs found - only one is allowed for mobile",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let state_dir = directory.path().join("state");
+        // An early attempt to bind either configured listener must fail with AddrInUse.
+        let challenge = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = managed_http01_config(
+            &state_dir,
+            challenge.local_addr().unwrap(),
+            proxy.local_addr().unwrap(),
+            tunnel_fds,
+        );
+        let (_shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let error = tokio::time::timeout(
+            Duration::from_secs(15),
+            start_from_config(&config, shutdown_rx),
+        )
+        .await
+        .expect("invalid mobile startup stalled")
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(error.to_string(), expected);
+        assert!(
+            !state_dir.join("lock").try_exists().unwrap(),
+            "ACME lock created"
+        );
+        assert!(
+            !state_dir.try_exists().unwrap(),
+            "ACME state directory created"
+        );
+    }
+}
 
 #[test]
 fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
@@ -27,15 +106,12 @@ fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
                 .unwrap()
                 .local_addr()
                 .unwrap();
-            let config = serde_json::to_string(&serde_json::json!([
-                {"certificate_source":"managed", "type":"acme", "domains":["proxy.test"],
-                    "directory_url":"http://127.0.0.1:9/directory", "state_dir":directory.path().join("state"),
-                    "challenge":{"type":"http01", "listen":[challenge.to_string()]}},
-                {"device_fd":tun.as_raw_fd(), "packet_information":false, "rules":["block-all"]},
-                {"address":proxy.to_string(), "protocol":{"type":"tls", "tls_targets":{"proxy.test":{
-                    "certificate_source":"managed", "protocol":{"type":"socks"}
-                }}}}
-            ])).unwrap();
+            let config = managed_http01_config(
+                &directory.path().join("state"),
+                challenge,
+                proxy,
+                &[tun.as_raw_fd()],
+            );
             let (_shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
             assert!(start_from_config(&config, shutdown_rx).await.is_err());
             assert!(std::net::TcpListener::bind(challenge).is_ok());

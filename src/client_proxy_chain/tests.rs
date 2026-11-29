@@ -1,4 +1,5 @@
 use super::*;
+mod group_selection;
 use async_trait::async_trait;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -390,7 +391,7 @@ fn test_group_mixed_udp_support() {
     let chain2 = ClientProxyChain::new(vec![proxy_entry(1081, false)], vec![]);
     let group = ClientChainGroup::new(vec![chain1, chain2]);
     assert!(group.supports_udp());
-    assert_eq!(group.udp_chain_indices, vec![0]);
+    assert_eq!(group.plan.udp_indices(), vec![0]);
 }
 
 #[test]
@@ -399,7 +400,7 @@ fn test_group_all_support_udp() {
     let chain2 = ClientProxyChain::new(vec![direct_entry()], vec![]);
     let group = ClientChainGroup::new(vec![chain1, chain2]);
     assert!(group.supports_udp());
-    assert_eq!(group.udp_chain_indices, vec![0, 1]);
+    assert_eq!(group.plan.udp_indices(), vec![0, 1]);
 }
 
 #[tokio::test]
@@ -483,7 +484,7 @@ fn test_group_none_support_udp() {
     let chain2 = ClientProxyChain::new(vec![proxy_entry(1081, false)], vec![]);
     let group = ClientChainGroup::new(vec![chain1, chain2]);
     assert!(!group.supports_udp());
-    assert!(group.udp_chain_indices.is_empty());
+    assert!(group.plan.udp_indices().is_empty());
 }
 
 #[test]
@@ -732,6 +733,7 @@ fn test_chain_complex_multi_hop_mixed_udp() {
 
 #[test]
 fn compiled_routes_keep_flat_fast_path_and_independent_choice_counters() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::config::{ResolvedConfig, ResolvedRuleActionConfig};
     use serde_json::json;
     let socks = |port| json!({"address":format!("127.0.0.1:{port}"),"protocol":{"type":"socks"}});
@@ -760,6 +762,7 @@ fn compiled_routes_keep_flat_fast_path_and_independent_choice_counters() {
             crate::tcp::chain_builder::try_build_client_proxy_chain(
                 plan.hops.clone(),
                 Arc::new(crate::resolver::NativeResolver::new()),
+                &resources,
             )
             .unwrap()
         };

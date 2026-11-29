@@ -975,11 +975,15 @@ async fn variable_length_udp_choices_pin_associations_and_fail_closed() {
 #[tokio::test]
 async fn auth_errors_rules_providers_and_outbound_probes() {
     let mut fixture = Fixture::new().await;
-    let mut unused = super::wireguard_support::client(51820);
-    unused["client_chains"][0]["name"] = json!("inactive-wireguard");
-    unused["client_chains"][0]["address"] = json!("unresolvable.invalid:51820");
-    fixture.config.as_array_mut().unwrap().push(unused);
+    #[cfg(feature = "wireguard")]
+    {
+        let mut unused = super::wireguard_support::client(51820);
+        unused["client_chains"][0]["name"] = json!("inactive-wireguard");
+        unused["client_chains"][0]["address"] = json!("unresolvable.invalid:51820");
+        fixture.config.as_array_mut().unwrap().push(unused);
+    }
     let mut process = fixture.start().await;
+    #[cfg(feature = "wireguard")]
     assert_eq!(
         api(
             fixture.api,

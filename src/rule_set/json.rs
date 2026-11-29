@@ -1,12 +1,15 @@
+#[cfg(test)]
+use crate::rules::Compiler;
+use blazecore_matching::budget::Charge;
 use std::fmt;
 use std::io;
 
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::rules::{Compiler, MAX_DEPTH, MAX_STRING_BYTES, invalid};
+use crate::rules::{MAX_DEPTH, MAX_STRING_BYTES, invalid};
 
-pub(super) fn decode(bytes: &[u8], budget: &mut Compiler) -> io::Result<Value> {
+pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Value> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let value = Seed { budget, depth: 0 }
         .deserialize(&mut decoder)
@@ -16,7 +19,7 @@ pub(super) fn decode(bytes: &[u8], budget: &mut Compiler) -> io::Result<Value> {
 }
 
 struct Seed<'a> {
-    budget: &'a mut Compiler,
+    budget: &'a mut dyn Charge,
     depth: usize,
 }
 

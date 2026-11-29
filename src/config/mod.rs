@@ -41,8 +41,10 @@ pub use pem::convert_cert_paths;
 pub(crate) use pem::{is_pem_file_path, pem_candidate_dependencies, pem_reload_dependencies};
 pub use resolved::*;
 pub use types::*;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) use validate::validate_rule_bootstrap;
+#[cfg(unix)]
+pub(crate) use validate::validate_rule_bootstrap_with_browser;
 pub use validate::{ValidatedConfigs, create_server_configs};
 pub(crate) use validate::{
     validate_resolved_client_vision_protocol, validate_resolved_server_vision,
@@ -79,6 +81,7 @@ fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, serde_yaml::Error>
 /// Loads configuration files from the provided paths.
 ///
 /// Reads each file, parses it as YAML, and returns the combined list of configs.
+/// File-backed PEMs are prepared by [`create_server_configs`] or [`compile_configs`].
 pub async fn load_configs(args: &[String]) -> std::io::Result<Vec<Config>> {
     let mut configs = load_config_files(args).await?;
     let files: Vec<_> = args.iter().map(std::path::PathBuf::from).collect();
@@ -128,28 +131,85 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
     Ok(all_configs)
 }
 
+/// Prepares file-backed PEMs asynchronously and validates configs on a blocking worker.
 pub async fn compile_configs(configs: Vec<Config>) -> std::io::Result<ValidatedConfigs> {
     compile_configs_with_memory(configs, None).await
 }
 
 pub(crate) async fn compile_configs_with_memory(
-    configs: Vec<Config>,
+    mut configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,
 ) -> std::io::Result<ValidatedConfigs> {
-    blocking_compile(move || validate::create_server_configs_with_memory(configs, memory, false))
-        .await
+    let pem_dependencies = pem_reload_dependencies(&mut configs)?;
+    let (configs, _) = convert_cert_paths(configs).await?;
+    let validated = compile_for_runtime(
+        configs,
+        memory,
+        false,
+        crate::thread_util::WorkerCount::STANDALONE,
+        crate::xhttp::browser::Dialer::Native,
+    )
+    .await?;
+    Ok(with_pem_reload_dependencies(validated, pem_dependencies))
 }
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    all(target_os = "macos", feature = "ffi"),
-    all(test, unix, feature = "ffi")
-))]
+fn compile_with_pem_paths(mut configs: Vec<Config>) -> std::io::Result<ValidatedConfigs> {
+    let pem_dependencies = pem_reload_dependencies(&mut configs)?;
+    let configs = pem::convert_cert_paths_blocking(configs)?;
+    let validated = validate::create_server_configs_with_memory(
+        configs,
+        None,
+        false,
+        crate::thread_util::WorkerCount::STANDALONE,
+        &crate::xhttp::browser::Dialer::Native,
+    )?;
+    Ok(with_pem_reload_dependencies(validated, pem_dependencies))
+}
+
+fn with_pem_reload_dependencies(
+    mut validated: ValidatedConfigs,
+    pem_dependencies: Vec<std::path::PathBuf>,
+) -> ValidatedConfigs {
+    if !pem_dependencies.is_empty() {
+        validated.reload_files.extend(pem_dependencies);
+        validated.reload_files.sort_unstable();
+        validated.reload_files.dedup();
+    }
+    validated
+}
+
+// Runtime callers prepare PEMs before rule bootstrapping or FFI validation.
+pub(crate) async fn compile_for_runtime(
+    configs: Vec<Config>,
+    memory: Option<crate::rule_set::MemorySources>,
+    attached_tun: bool,
+    workers: crate::thread_util::WorkerCount,
+    browser: crate::xhttp::browser::Dialer,
+) -> std::io::Result<ValidatedConfigs> {
+    blocking_compile(move || {
+        validate::create_server_configs_with_memory(
+            configs,
+            memory,
+            attached_tun,
+            workers,
+            &browser,
+        )
+    })
+    .await
+}
+
+#[cfg(all(test, unix, feature = "ffi"))]
 pub(crate) async fn compile_configs_with_attached_tun(
     configs: Vec<Config>,
 ) -> std::io::Result<ValidatedConfigs> {
-    blocking_compile(move || validate::create_server_configs_with_memory(configs, None, true)).await
+    compile_for_runtime(
+        configs,
+        None,
+        true,
+        crate::thread_util::WorkerCount::STANDALONE,
+        crate::xhttp::browser::Dialer::Native,
+    )
+    .await
 }
 
 pub(crate) async fn blocking_compile<T: Send + 'static>(

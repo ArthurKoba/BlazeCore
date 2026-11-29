@@ -35,17 +35,11 @@ mod h2mux_stream;
 
 // Re-exports for external use
 pub use h2mux_client_handler::H2MuxClientHandler;
-pub use h2mux_server_session::handle_h2mux_session;
-
-// Reserved for future use (e.g., session pooling, direct stream access)
-#[allow(unused_imports)]
+#[cfg(test)]
 pub use h2mux_client_session::H2MuxClientSession;
-#[allow(unused_imports)]
-pub use h2mux_padding::H2MuxPaddingStream;
-#[allow(unused_imports)]
-pub use h2mux_server_session::{H2MuxServerSession, InboundStream};
-#[allow(unused_imports)]
-pub use h2mux_stream::H2MuxStream;
+#[cfg(test)]
+pub use h2mux_server_session::H2MuxServerSession;
+pub use h2mux_server_session::handle_h2mux_session;
 
 /// Magic destination used to identify mux connections
 pub const MUX_DESTINATION_HOST: &str = "sp.mux.sing-box.arpa";

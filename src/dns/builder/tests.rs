@@ -5,12 +5,14 @@ use crate::resolver::NativeResolver;
 use crate::tcp::chain_builder::build_direct_chain_group;
 
 /// Helper to build a shared chain group and bootstrap resolver for tests.
-fn shared_test_deps() -> (
+fn shared_test_deps(
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> (
     Arc<crate::client_proxy_chain::ClientChainGroup>,
     Arc<dyn Resolver>,
 ) {
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let chain = Arc::new(build_direct_chain_group(resolver.clone()));
+    let chain = Arc::new(build_direct_chain_group(resolver.clone(), resources));
     (chain, resolver)
 }
 
@@ -30,7 +32,7 @@ fn make_entry(
     )
 }
 
-fn make_spec(url: &str) -> ExpandedDnsSpec {
+pub(super) fn make_spec(url: &str) -> ExpandedDnsSpec {
     ExpandedDnsSpec {
         url: url.to_string(),
         server_name: None,
@@ -46,6 +48,7 @@ fn make_spec(url: &str) -> ExpandedDnsSpec {
 
 #[tokio::test]
 async fn dns_client_chain_resolves_proxy_through_configured_bootstrap() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use hickory_resolver::net::runtime::RuntimeProvider;
 
     #[derive(Debug)]
@@ -79,7 +82,7 @@ async fn dns_client_chain_resolves_proxy_through_configured_bootstrap() {
     .unwrap();
     let validated = crate::config::create_server_configs(configs).unwrap();
     let (sent, mut calls) = tokio::sync::mpsc::unbounded_channel();
-    let mut registry = DnsRegistry::new();
+    let mut registry = DnsRegistry::new(&resources);
     registry.register("system".into(), Arc::new(Bootstrap(sent)));
     let spec = &validated
         .dns_groups
@@ -95,19 +98,21 @@ async fn dns_client_chain_resolves_proxy_through_configured_bootstrap() {
         plan.chain_group,
         plan.bootstrap_resolver,
         Duration::from_secs(2),
+        &resources,
     );
     tokio::select! {
-        result = provider.connect_tcp("192.0.2.53:53".parse().unwrap(), None, None) => {
-            panic!("connection finished before using configured bootstrap: {:?}", result.err());
+        _result = provider.connect_tcp("192.0.2.53:53".parse().unwrap(), None, None) => {
+            panic!("connection finished before using configured bootstrap: {:?}", _result.err());
         }
-        call = tokio::time::timeout(Duration::from_secs(5), calls.recv()) => {
-            assert_eq!(call.unwrap().unwrap(), "private-proxy.invalid:80");
+        _call = tokio::time::timeout(Duration::from_secs(5), calls.recv()) => {
+            assert_eq!(_call.unwrap().unwrap(), "private-proxy.invalid:80");
         }
     }
 }
 
 #[tokio::test]
 async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use hickory_resolver::proto::op::{Message, Query};
     use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata};
     use serde_json::json;
@@ -116,25 +121,29 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
     use tokio::net::TcpListener;
     use tokio_util::task::AbortOnDropHandle;
 
+    async fn socks_hop(stream: &mut tokio::net::TcpStream, hop: SocketAddr) {
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        stream.write_all(&[5, 0]).await.unwrap();
+        let mut connect = [0; 10];
+        stream.read_exact(&mut connect).await.unwrap();
+        let std::net::IpAddr::V4(ip) = hop.ip() else {
+            panic!()
+        };
+        assert_eq!(&connect[..4], &[5, 1, 0, 1]);
+        assert_eq!(&connect[4..8], &ip.octets());
+        assert_eq!(&connect[8..], &hop.port().to_be_bytes());
+        stream
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+    }
+
     async fn peer(listener: TcpListener, hops: Vec<SocketAddr>, names: &[&str], tag: u8) {
         let (mut stream, _) = listener.accept().await.unwrap();
         for hop in hops {
-            let mut greeting = [0; 3];
-            stream.read_exact(&mut greeting).await.unwrap();
-            assert_eq!(greeting, [5, 1, 0]);
-            stream.write_all(&[5, 0]).await.unwrap();
-            let mut connect = [0; 10];
-            stream.read_exact(&mut connect).await.unwrap();
-            let std::net::IpAddr::V4(ip) = hop.ip() else {
-                panic!()
-            };
-            assert_eq!(&connect[..4], &[5, 1, 0, 1]);
-            assert_eq!(&connect[4..8], &ip.octets());
-            assert_eq!(&connect[8..], &hop.port().to_be_bytes());
-            stream
-                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
-                .await
-                .unwrap();
+            socks_hop(&mut stream, hop).await;
         }
         for name in names {
             let size = stream.read_u16().await.unwrap();
@@ -187,7 +196,7 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
         ])).unwrap()).unwrap();
         let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
         owner.activate(validated.catalog.take().unwrap().selection).unwrap();
-        let registry = build_dns_registry(validated.dns_groups).await.unwrap();
+        let registry = build_dns_registry(validated.dns_groups, &resources).await.unwrap();
         let resolver = registry.get_by_name("dns").unwrap();
         let short_peer = AbortOnDropHandle::new(tokio::spawn(async move {
             peer(short, vec![target], &["before.test.", "pinned.test."], 1).await;
@@ -205,7 +214,7 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
     }).await.unwrap();
 }
 
-fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
+pub(super) fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
     vec![ExpandedDnsGroup {
         hosts: Default::default(),
         name: "fake".into(),
@@ -217,6 +226,7 @@ fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
 
 #[tokio::test]
 async fn native_cache_policy_distinguishes_implicit_and_explicit_system() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for (dns, window) in [
         ("", Some(60)),
         ("dns: {}", Some(60)),
@@ -232,7 +242,9 @@ async fn native_cache_policy_distinguishes_implicit_and_explicit_system() {
         let yaml = format!("- address: '127.0.0.1:1080'\n  protocol: {{type: socks}}\n  {dns}\n");
         let configs =
             crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
-        let mut registry = build_dns_registry(configs.dns_groups).await.unwrap();
+        let mut registry = build_dns_registry(configs.dns_groups, &resources)
+            .await
+            .unwrap();
         let crate::config::ResolvedConfig::Server(server) = &configs.configs[0] else {
             panic!("expected server")
         };
@@ -257,11 +269,12 @@ async fn native_cache_policy_distinguishes_implicit_and_explicit_system() {
 
 #[tokio::test]
 async fn rule_system_bootstrap_checks_current_and_retained_forbidden_upstreams() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let forbidden: Arc<[IpNetwork]> =
         Arc::from(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
     let guard = DnsRegistry {
         forbidden: forbidden.clone(),
-        ..DnsRegistry::new()
+        ..DnsRegistry::new(&resources)
     };
     assert!(
         guard
@@ -272,7 +285,9 @@ async fn rule_system_bootstrap_checks_current_and_retained_forbidden_upstreams()
             .to_string()
             .contains("system DNS")
     );
-    let mut cached = build_dns_registry(fake_groups(false)).await.unwrap();
+    let mut cached = build_dns_registry(fake_groups(false), &resources)
+        .await
+        .unwrap();
     cached.forbidden = forbidden;
     for bootstrap in ["system", "fake"] {
         let error = cached.rule_bootstrap(bootstrap).await.err().unwrap();
@@ -313,6 +328,7 @@ fn system_bootstrap_dependencies_preserve_named_group_precedence() {
 
 #[tokio::test]
 async fn explicit_proxy_bootstrap_does_not_require_native_dns_preflight() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let mut groups = fake_groups(false);
     let spec = &mut groups[0].specs[0];
     spec.url = "tcp://127.0.0.1:53".into();
@@ -323,7 +339,7 @@ async fn explicit_proxy_bootstrap_does_not_require_native_dns_preflight() {
         }))
         .unwrap(),
     ];
-    let mut registry = build_dns_registry(groups).await.unwrap();
+    let mut registry = build_dns_registry(groups, &resources).await.unwrap();
     registry.forbidden = Arc::from(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
     assert!(registry.rule_bootstrap("fake").await.is_ok());
     assert!(registry.rule_bootstrap("system").await.is_err());
@@ -331,6 +347,7 @@ async fn explicit_proxy_bootstrap_does_not_require_native_dns_preflight() {
 
 #[tokio::test]
 async fn omitted_servers_keeps_default_cache_and_retired_pools_freeze_on_shutdown() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let configs = crate::config::create_server_configs(
         serde_yaml::from_str(
             "- address: '0.0.0.0:1080'\n  protocol: {type: socks}\n  dns: {fake_ip: false}\n",
@@ -340,22 +357,27 @@ async fn omitted_servers_keeps_default_cache_and_retired_pools_freeze_on_shutdow
     .unwrap();
     assert!(configs.dns_groups[0].use_default_resolver);
     let name = configs.dns_groups[0].name.clone();
-    let mut registry = build_dns_registry(configs.dns_groups).await.unwrap();
+    let mut registry = build_dns_registry(configs.dns_groups, &resources)
+        .await
+        .unwrap();
     assert!(Arc::ptr_eq(
         &registry.get_by_name(&name).unwrap(),
         &registry.get_or_create_default()
     ));
 
-    let initial = build_dns_registry(fake_groups(true)).await.unwrap();
+    let initial = build_dns_registry(fake_groups(true), &resources)
+        .await
+        .unwrap();
     let old = initial
         .get_by_name("fake")
         .unwrap()
         .fake_dns_context()
         .unwrap();
     old.allocate("before.test", false).unwrap();
-    let removed = build_dns_registry_reusing(Vec::new(), initial.limits, Some(&initial))
-        .await
-        .unwrap();
+    let removed =
+        build_dns_registry_reusing(Vec::new(), initial.limits, Some(&initial), &resources)
+            .await
+            .unwrap();
     assert_eq!(removed.pools.len(), 1);
     removed.shutdown_checkpoint().await.unwrap();
     assert_eq!(
@@ -382,7 +404,8 @@ async fn failed_pool_checkpoint_does_not_skip_other_pools() {
 
 #[test]
 fn snapshot_task_needs_persistent_pools() {
-    let mut registry = DnsRegistry::new();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let mut registry = DnsRegistry::new(&resources);
     assert!(registry.snapshot_task().0.is_none());
     let options = FakeIpOptions::default();
     registry.pools.insert(
@@ -397,23 +420,31 @@ fn snapshot_task_needs_persistent_pools() {
 
 #[tokio::test]
 async fn disabling_and_removing_contexts_retains_real_only_guards() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let mut groups = fake_groups(true);
     groups[0].specs = vec![make_spec("udp://192.0.2.53")];
     let initial = build_dns_registry_for_runtime(
         groups,
-        crate::resources::limits(),
+        resources.limits(),
         None,
         &["10.99.0.1".parse().unwrap()],
         false,
+        &resources,
     )
     .await
     .unwrap();
-    let disabled = build_dns_registry_reusing(fake_groups(false), initial.limits, Some(&initial))
-        .await
-        .unwrap();
-    let mut removed = build_dns_registry_reusing(Vec::new(), initial.limits, Some(&disabled))
-        .await
-        .unwrap();
+    let disabled = build_dns_registry_reusing(
+        fake_groups(false),
+        initial.limits,
+        Some(&initial),
+        &resources,
+    )
+    .await
+    .unwrap();
+    let mut removed =
+        build_dns_registry_reusing(Vec::new(), initial.limits, Some(&disabled), &resources)
+            .await
+            .unwrap();
     assert_eq!(initial.forbidden_ranges(), removed.forbidden_ranges());
     let resolver = removed.get_or_create_default();
     for address in ["198.18.0.5:443", "10.99.0.1:443"] {
@@ -430,7 +461,7 @@ async fn disabling_and_removing_contexts_retains_real_only_guards() {
         let mut groups = fake_groups(false);
         groups[0].specs = vec![make_spec(endpoint)];
         assert_eq!(
-            build_dns_registry_reusing(groups, initial.limits, Some(&removed))
+            build_dns_registry_reusing(groups, initial.limits, Some(&removed), &resources)
                 .await
                 .err()
                 .unwrap()
@@ -442,15 +473,17 @@ async fn disabling_and_removing_contexts_retains_real_only_guards() {
 
 #[tokio::test]
 async fn literal_upstreams_cannot_target_tun_endpoints_outside_the_pool() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for endpoint in ["10.99.0.1", "::ffff:10.99.0.1"] {
         let mut groups = fake_groups(true);
         groups[0].specs = vec![make_spec("udp://10.99.0.1:53")];
         let failure = build_dns_registry_for_runtime(
             groups,
-            crate::resources::limits(),
+            resources.limits(),
             None,
             &[endpoint.parse().unwrap()],
             false,
+            &resources,
         )
         .await
         .err()
@@ -461,15 +494,17 @@ async fn literal_upstreams_cannot_target_tun_endpoints_outside_the_pool() {
 
 #[tokio::test]
 async fn real_only_tun_endpoints_are_guarded_only_when_intercepting() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for intercept in [false, true] {
         let mut groups = fake_groups(false);
         groups[0].specs = vec![make_spec("udp://10.99.0.1:53")];
         let result = build_dns_registry_for_runtime(
             groups,
-            crate::resources::limits(),
+            resources.limits(),
             None,
             &["10.99.0.1".parse().unwrap()],
             intercept,
+            &resources,
         )
         .await;
         if intercept {
@@ -485,7 +520,10 @@ async fn real_only_tun_endpoints_are_guarded_only_when_intercepting() {
 
 #[tokio::test]
 async fn fake_context_reload_sharing_disable_and_reenable_keep_pool_identity() {
-    let initial = build_dns_registry(fake_groups(true)).await.unwrap();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let initial = build_dns_registry(fake_groups(true), &resources)
+        .await
+        .unwrap();
     let context = initial
         .get_by_name("fake")
         .unwrap()
@@ -507,7 +545,7 @@ async fn fake_context_reload_sharing_disable_and_reenable_keep_pool_identity() {
         .unwrap()
         .bypass_domains
         .push("new.test".into());
-    let next = build_dns_registry_reusing(updated, initial.limits, Some(&initial))
+    let next = build_dns_registry_reusing(updated, initial.limits, Some(&initial), &resources)
         .await
         .unwrap();
     assert_eq!(
@@ -520,9 +558,10 @@ async fn fake_context_reload_sharing_disable_and_reenable_keep_pool_identity() {
             .as_deref(),
         Some("stable.test")
     );
-    let disabled = build_dns_registry_reusing(fake_groups(false), initial.limits, Some(&next))
-        .await
-        .unwrap();
+    let disabled =
+        build_dns_registry_reusing(fake_groups(false), initial.limits, Some(&next), &resources)
+            .await
+            .unwrap();
     assert!(
         disabled
             .get_by_name("fake")
@@ -530,9 +569,14 @@ async fn fake_context_reload_sharing_disable_and_reenable_keep_pool_identity() {
             .fake_dns_context()
             .is_none()
     );
-    let enabled = build_dns_registry_reusing(fake_groups(true), initial.limits, Some(&disabled))
-        .await
-        .unwrap();
+    let enabled = build_dns_registry_reusing(
+        fake_groups(true),
+        initial.limits,
+        Some(&disabled),
+        &resources,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         enabled
             .get_by_name("fake")
@@ -547,7 +591,7 @@ async fn fake_context_reload_sharing_disable_and_reenable_keep_pool_identity() {
     let mut incompatible = fake_groups(true);
     incompatible[0].fake_ip.as_mut().unwrap().max_entries -= 1;
     assert!(
-        build_dns_registry_reusing(incompatible, initial.limits, Some(&enabled))
+        build_dns_registry_reusing(incompatible, initial.limits, Some(&enabled), &resources)
             .await
             .is_err()
     );
@@ -556,10 +600,13 @@ async fn fake_context_reload_sharing_disable_and_reenable_keep_pool_identity() {
 
 #[tokio::test]
 async fn equivalent_pool_ranges_reuse_live_mappings_on_reload() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let mut groups = fake_groups(true);
     groups[0].specs = vec![make_spec("udp://127.0.0.1:9")];
     groups[0].fake_ip.as_mut().unwrap().ipv6_range = Some("fd00::/64".into());
-    let initial = build_dns_registry(groups.clone()).await.unwrap();
+    let initial = build_dns_registry(groups.clone(), &resources)
+        .await
+        .unwrap();
     let context = initial
         .get_by_name("fake")
         .unwrap()
@@ -568,9 +615,10 @@ async fn equivalent_pool_ranges_reuse_live_mappings_on_reload() {
     let v4 = context.allocate("stable.test", false).unwrap();
     let v6 = context.allocate("stable.test", true).unwrap();
     groups[0].fake_ip.as_mut().unwrap().ipv6_range = Some("FD00:0::/64".into());
-    let next = build_dns_registry_reusing(groups.clone(), initial.limits, Some(&initial))
-        .await
-        .unwrap();
+    let next =
+        build_dns_registry_reusing(groups.clone(), initial.limits, Some(&initial), &resources)
+            .await
+            .unwrap();
     assert!(Arc::ptr_eq(
         &initial.pools["fake"].pool,
         &next.pools["fake"].pool
@@ -607,7 +655,7 @@ async fn equivalent_pool_ranges_reuse_live_mappings_on_reload() {
     ] {
         let mut candidate = groups.clone();
         candidate[0].fake_ip = Some(incompatible);
-        let error = build_dns_registry_reusing(candidate, next.limits, Some(&next))
+        let error = build_dns_registry_reusing(candidate, next.limits, Some(&next), &resources)
             .await
             .err()
             .unwrap();
@@ -619,6 +667,7 @@ async fn equivalent_pool_ranges_reuse_live_mappings_on_reload() {
 #[cfg(unix)]
 #[tokio::test]
 async fn equivalent_snapshot_parent_paths_reuse_the_open_store_on_reload() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().join("parent");
     let alias = directory.path().join("alias");
@@ -628,7 +677,9 @@ async fn equivalent_snapshot_parent_paths_reuse_the_open_store_on_reload() {
     let mut groups = fake_groups(true);
     groups[0].specs = vec![make_spec("udp://127.0.0.1:9")];
     groups[0].fake_ip.as_mut().unwrap().state_file = Some(path.clone());
-    let initial = build_dns_registry(groups.clone()).await.unwrap();
+    let initial = build_dns_registry(groups.clone(), &resources)
+        .await
+        .unwrap();
     let context = initial
         .get_by_name("fake")
         .unwrap()
@@ -636,9 +687,10 @@ async fn equivalent_snapshot_parent_paths_reuse_the_open_store_on_reload() {
         .unwrap();
     let ip = context.allocate("stable.test", false).unwrap();
     groups[0].fake_ip.as_mut().unwrap().state_file = Some(alias.join("state.json"));
-    let next = build_dns_registry_reusing(groups.clone(), initial.limits, Some(&initial))
-        .await
-        .unwrap();
+    let next =
+        build_dns_registry_reusing(groups.clone(), initial.limits, Some(&initial), &resources)
+            .await
+            .unwrap();
     assert!(Arc::ptr_eq(
         &initial.pools["fake"].pool,
         &next.pools["fake"].pool
@@ -649,7 +701,7 @@ async fn equivalent_snapshot_parent_paths_reuse_the_open_store_on_reload() {
     for state_file in [None, Some(parent.join("different.json")), Some(file_alias)] {
         let mut candidate = groups.clone();
         candidate[0].fake_ip.as_mut().unwrap().state_file = state_file;
-        let error = build_dns_registry_reusing(candidate, next.limits, Some(&next))
+        let error = build_dns_registry_reusing(candidate, next.limits, Some(&next), &resources)
             .await
             .err()
             .unwrap();
@@ -662,7 +714,7 @@ async fn equivalent_snapshot_parent_paths_reuse_the_open_store_on_reload() {
     std::fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(&other, &alias).unwrap();
     assert!(
-        build_dns_registry_reusing(groups, next.limits, Some(&next))
+        build_dns_registry_reusing(groups, next.limits, Some(&next), &resources)
             .await
             .is_err()
     );
@@ -674,6 +726,7 @@ async fn equivalent_snapshot_parent_paths_reuse_the_open_store_on_reload() {
 
 #[tokio::test]
 async fn named_fake_dns_fallback_uses_configured_exchange_and_refresh_wrapper() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use hickory_resolver::proto::op::{Message, Query, ResponseCode};
     use hickory_resolver::proto::rr::{Name, RecordType};
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -682,7 +735,7 @@ async fn named_fake_dns_fallback_uses_configured_exchange_and_refresh_wrapper() 
         "udp://{}",
         socket.local_addr().unwrap()
     ))];
-    let registry = build_dns_registry(groups).await.unwrap();
+    let registry = build_dns_registry(groups, &resources).await.unwrap();
     let server = tokio::spawn(async move {
         let mut bytes = [0; 2048];
         let (len, peer) = socket.recv_from(&mut bytes).await.unwrap();
@@ -718,6 +771,7 @@ async fn named_fake_dns_fallback_uses_configured_exchange_and_refresh_wrapper() 
 
 #[tokio::test]
 async fn heterogeneous_group_retries_truncated_udp_over_configured_tcp() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use hickory_resolver::proto::op::{Message, Query, ResponseCode};
     use hickory_resolver::proto::rr::{Name, RecordType};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -728,7 +782,7 @@ async fn heterogeneous_group_retries_truncated_udp_over_configured_tcp() {
     let mut tcp_spec = make_spec(&format!("tcp://{address}"));
     tcp_spec.attempts = 2;
     groups[0].specs = vec![make_spec(&format!("udp://{address}")), tcp_spec];
-    let registry = build_dns_registry(groups).await.unwrap();
+    let registry = build_dns_registry(groups, &resources).await.unwrap();
     let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let mut bytes = [0; 2048];
         let (length, peer) = udp.recv_from(&mut bytes).await.unwrap();
@@ -787,7 +841,7 @@ async fn dns_bootstrap_uses_live_quic_admission_before_activation() {
         quic_memory_bytes: Some(64 << 20),
         ..live
     };
-    crate::resources::configure(live).unwrap();
+    let resources = crate::resources::test_support::new_scope(live);
     for server in [
         format!("url: h3://{address}/dns-query"),
         format!(
@@ -799,22 +853,19 @@ async fn dns_bootstrap_uses_live_quic_admission_before_activation() {
         );
         let validated =
             crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
-        let rejected = crate::resources::snapshot().quic_buffer_bytes.rejected;
+        let rejected = resources.snapshot().quic_buffer_bytes.rejected;
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(5),
-                build_dns_registry_with_limits(validated.dns_groups, candidate)
+                build_dns_registry_with_limits(validated.dns_groups, candidate, &resources)
             )
             .await
             .unwrap()
             .is_err()
         );
-        assert!(crate::resources::snapshot().quic_buffer_bytes.rejected > rejected);
-        assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
-        assert_eq!(
-            crate::resources::limits().quic_memory_bytes,
-            live.quic_memory_bytes
-        );
+        assert!(resources.snapshot().quic_buffer_bytes.rejected > rejected);
+        assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
+        assert_eq!(resources.limits().quic_memory_bytes, live.quic_memory_bytes);
         assert!(blackhole.try_recv(&mut [0; 1500]).is_err());
     }
 }
@@ -834,13 +885,12 @@ async fn prepared_dns_chains_use_candidate_quic_windows() {
         "- dns_group: candidate\n  dns_servers:\n    - url: tcp://127.0.0.1\n      client_chain:\n        address: '{}'\n        transport: quic\n        protocol: {{type: socks}}\n",
         blackhole.local_addr().unwrap()
     );
-    crate::resources::configure(GlobalLimits {
+    let resources = crate::resources::test_support::new_scope(GlobalLimits {
         quic_memory_bytes: Some(1 << 20),
         ..Default::default()
-    })
-    .unwrap();
+    });
     for window in [65536, 131072] {
-        let previous = crate::resources::limits();
+        let previous = resources.limits();
         let candidate = GlobalLimits {
             quic_receive_window: window,
             quic_send_window: window,
@@ -849,11 +899,11 @@ async fn prepared_dns_chains_use_candidate_quic_windows() {
         };
         let configs =
             crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
-        let registry = build_dns_registry_with_limits(configs.dns_groups, candidate)
+        let registry = build_dns_registry_with_limits(configs.dns_groups, candidate, &resources)
             .await
             .unwrap();
         assert_eq!(
-            crate::resources::limits().quic_receive_window,
+            resources.limits().quic_receive_window,
             previous.quic_receive_window
         );
         let resolver = registry.get_by_name("candidate").unwrap();
@@ -863,30 +913,31 @@ async fn prepared_dns_chains_use_candidate_quic_windows() {
             tokio::pin!(lookup);
             let mut packet = [0; 1500];
             tokio::select! {
-                result = &mut lookup => panic!("lookup completed before QUIC packet: {result:?}"),
-                result = tokio::time::timeout(std::time::Duration::from_secs(2), blackhole.recv(&mut packet)) => { result.unwrap().unwrap(); }
+                _result = &mut lookup => panic!("lookup completed before QUIC packet: {_result:?}"),
+                _result = tokio::time::timeout(std::time::Duration::from_secs(2), blackhole.recv(&mut packet)) => { _result.unwrap().unwrap(); }
             }
             assert_eq!(
-                crate::resources::snapshot().quic_buffer_bytes.active,
+                resources.snapshot().quic_buffer_bytes.active,
                 window * 2 + (512 << 10)
             );
         }
         drop((resolver, registry));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
+            while resources.snapshot().quic_buffer_bytes.active != 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-        crate::resources::configure(candidate).unwrap();
+        resources.configure(candidate).unwrap();
         while blackhole.try_recv(&mut [0; 1500]).is_ok() {}
     }
 }
 
 #[test]
 fn test_compatible_servers_are_pooled() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let entries = vec![
         make_entry(
             ParsedDnsServer::Udp {
@@ -904,7 +955,7 @@ fn test_compatible_servers_are_pooled() {
         ),
     ];
 
-    let resolver = build_resolver(entries).unwrap();
+    let resolver = build_resolver(entries, &resources).unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("pool["),
@@ -920,7 +971,8 @@ fn test_compatible_servers_are_pooled() {
 
 #[test]
 fn test_incompatible_timeout_prevents_pooling() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let mut entry_a = make_entry(
         ParsedDnsServer::Udp {
             addr: "8.8.8.8:53".parse().unwrap(),
@@ -939,7 +991,7 @@ fn test_incompatible_timeout_prevents_pooling() {
     );
     entry_b.timeout_secs = 10;
 
-    let resolver = build_resolver(vec![entry_a, entry_b]).unwrap();
+    let resolver = build_resolver(vec![entry_a, entry_b], &resources).unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("CompositeResolver"),
@@ -950,7 +1002,8 @@ fn test_incompatible_timeout_prevents_pooling() {
 
 #[test]
 fn test_incompatible_attempts_prevents_pooling() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let mut entry_a = make_entry(
         ParsedDnsServer::Udp {
             addr: "8.8.8.8:53".parse().unwrap(),
@@ -969,7 +1022,7 @@ fn test_incompatible_attempts_prevents_pooling() {
     );
     entry_b.attempts = 3;
 
-    let resolver = build_resolver(vec![entry_a, entry_b]).unwrap();
+    let resolver = build_resolver(vec![entry_a, entry_b], &resources).unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("CompositeResolver"),
@@ -980,7 +1033,8 @@ fn test_incompatible_attempts_prevents_pooling() {
 
 #[test]
 fn test_incompatible_ip_strategy_prevents_pooling() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let mut entry_a = make_entry(
         ParsedDnsServer::Udp {
             addr: "8.8.8.8:53".parse().unwrap(),
@@ -999,7 +1053,7 @@ fn test_incompatible_ip_strategy_prevents_pooling() {
     );
     entry_b.ip_strategy = IpStrategy::Ipv6Only;
 
-    let resolver = build_resolver(vec![entry_a, entry_b]).unwrap();
+    let resolver = build_resolver(vec![entry_a, entry_b], &resources).unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("CompositeResolver"),
@@ -1010,9 +1064,10 @@ fn test_incompatible_ip_strategy_prevents_pooling() {
 
 #[test]
 fn test_different_chain_groups_prevent_pooling() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let chain_a = Arc::new(build_direct_chain_group(resolver.clone()));
-    let chain_b = Arc::new(build_direct_chain_group(resolver.clone()));
+    let chain_a = Arc::new(build_direct_chain_group(resolver.clone(), &resources));
+    let chain_b = Arc::new(build_direct_chain_group(resolver.clone(), &resources));
 
     let entry_a = make_entry(
         ParsedDnsServer::Udp {
@@ -1029,7 +1084,7 @@ fn test_different_chain_groups_prevent_pooling() {
         &resolver,
     );
 
-    let result = build_resolver(vec![entry_a, entry_b]).unwrap();
+    let result = build_resolver(vec![entry_a, entry_b], &resources).unwrap();
     let debug = format!("{:?}", result);
     assert!(
         debug.contains("CompositeResolver"),
@@ -1040,7 +1095,8 @@ fn test_different_chain_groups_prevent_pooling() {
 
 #[test]
 fn test_different_bootstrap_resolvers_prevent_pooling() {
-    let (chain, _) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, _) = shared_test_deps(&resources);
     let bootstrap_a: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let bootstrap_b: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
 
@@ -1067,7 +1123,7 @@ fn test_different_bootstrap_resolvers_prevent_pooling() {
         1,
     );
 
-    let result = build_resolver(vec![entry_a, entry_b]).unwrap();
+    let result = build_resolver(vec![entry_a, entry_b], &resources).unwrap();
     let debug = format!("{:?}", result);
     assert!(
         debug.contains("CompositeResolver"),
@@ -1078,7 +1134,8 @@ fn test_different_bootstrap_resolvers_prevent_pooling() {
 
 #[test]
 fn test_system_resolver_prevents_pooling() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let entries = vec![
         make_entry(ParsedDnsServer::System, &chain, &bootstrap),
         make_entry(
@@ -1090,7 +1147,7 @@ fn test_system_resolver_prevents_pooling() {
         ),
     ];
 
-    let resolver = build_resolver(entries).unwrap();
+    let resolver = build_resolver(entries, &resources).unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         !debug.contains("pool["),
@@ -1101,7 +1158,8 @@ fn test_system_resolver_prevents_pooling() {
 
 #[test]
 fn test_single_entry_not_pooled() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let entries = vec![make_entry(
         ParsedDnsServer::Udp {
             addr: "8.8.8.8:53".parse().unwrap(),
@@ -1110,7 +1168,7 @@ fn test_single_entry_not_pooled() {
         &bootstrap,
     )];
 
-    let resolver = build_resolver(entries).unwrap();
+    let resolver = build_resolver(entries, &resources).unwrap();
     let debug = format!("{:?}", resolver);
     // Single entry should not go through pooling (no benefit).
     assert!(
@@ -1127,7 +1185,8 @@ fn test_single_entry_not_pooled() {
 
 #[test]
 fn test_three_compatible_servers_pooled() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let entries = vec![
         make_entry(
             ParsedDnsServer::Udp {
@@ -1152,7 +1211,7 @@ fn test_three_compatible_servers_pooled() {
         ),
     ];
 
-    let resolver = build_resolver(entries).unwrap();
+    let resolver = build_resolver(entries, &resources).unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("pool["),
@@ -1163,7 +1222,8 @@ fn test_three_compatible_servers_pooled() {
 
 #[test]
 fn test_incompatible_connect_timeout_prevents_pooling() {
-    let (chain, bootstrap) = shared_test_deps();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (chain, bootstrap) = shared_test_deps(&resources);
     let mut entry_a = make_entry(
         ParsedDnsServer::Udp {
             addr: "8.8.8.8:53".parse().unwrap(),
@@ -1182,7 +1242,7 @@ fn test_incompatible_connect_timeout_prevents_pooling() {
     );
     entry_b.connect_timeout_secs = 2;
 
-    let resolver = build_resolver(vec![entry_a, entry_b]).unwrap();
+    let resolver = build_resolver(vec![entry_a, entry_b], &resources).unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("CompositeResolver"),
@@ -1193,7 +1253,8 @@ fn test_incompatible_connect_timeout_prevents_pooling() {
 
 #[tokio::test]
 async fn test_plan_group_pools_equivalent_specs_with_distinct_runtime_objects() {
-    let registry = DnsRegistry::new();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let registry = DnsRegistry::new(&resources);
     let spec_a = make_spec("udp://8.8.8.8");
     let spec_b = make_spec("udp://8.8.4.4");
 
@@ -1223,6 +1284,7 @@ async fn test_plan_group_pools_equivalent_specs_with_distinct_runtime_objects() 
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
 #[tokio::test]
 async fn selector_identity_prevents_dns_pooling_of_identical_members() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let configs = serde_yaml::from_str(
         r#"
 - client_group: east
@@ -1250,7 +1312,7 @@ async fn selector_identity_prevents_dns_pooling_of_identical_members() {
         serde_yaml::to_string(&specs[0].client_chains).unwrap(),
         serde_yaml::to_string(&specs[1].client_chains).unwrap()
     );
-    let registry = DnsRegistry::new();
+    let registry = DnsRegistry::new(&resources);
     let mut bootstraps = FxHashMap::default();
     let (_, first) = build_entry_and_plan(&specs[0], &registry, &mut bootstraps)
         .await
@@ -1326,7 +1388,8 @@ async fn selector_identity_prevents_dns_pooling_of_identical_members() {
 
 #[tokio::test]
 async fn test_plan_group_falls_back_for_incompatible_specs() {
-    let registry = DnsRegistry::new();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let registry = DnsRegistry::new(&resources);
     let spec_a = make_spec("udp://8.8.8.8");
     let mut spec_b = make_spec("udp://8.8.4.4");
     spec_b.attempts = 3;

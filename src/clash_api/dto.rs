@@ -1,27 +1,23 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io;
 
-use crate::config::{ConfigSelection, GroupType, ResolvedClientChain, ResolvedClientHop};
+use crate::config::{ConfigSelection, GroupType};
 use crate::control::catalog::{Catalog, CatalogNode, api_group, protocol_type};
 use crate::control::runtime::Generation;
 use crate::control::selection::Choices;
 use crate::control::url_test::AutomaticGroup;
-use crate::option_util::OneOrSome;
 
-pub fn leaf_udp_support(catalog: &Catalog) -> io::Result<HashMap<String, bool>> {
-    let mut support = HashMap::new();
-    for (name, node) in &catalog.nodes {
-        let CatalogNode::Leaf(client) = node else {
-            continue;
-        };
-        let chain = ResolvedClientChain {
-            hops: OneOrSome::One(ResolvedClientHop::Single((**client).clone())),
-        };
-        let udp = crate::tcp::chain_builder::supports_udp_offline(&chain)?;
-        support.insert(name.clone(), udp);
-    }
-    Ok(support)
+pub fn leaf_udp_support(catalog: &Catalog) -> HashMap<String, bool> {
+    catalog
+        .nodes
+        .iter()
+        .filter_map(|(name, node)| {
+            let CatalogNode::Leaf(client) = node else {
+                return None;
+            };
+            Some((name.clone(), client.protocol.supports_udp()))
+        })
+        .collect()
 }
 
 pub fn proxy(generation: &Generation, choices: &Choices, name: &str) -> Option<Value> {
@@ -195,14 +191,16 @@ mod tests {
             .unwrap()
             .catalog
             .unwrap();
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let generation = Generation {
             id: 1,
-            leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            leaf_udp_support: leaf_udp_support(&catalog),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
                 Arc::new(crate::resolver::NativeResolver::new()),
                 Vec::new(),
+                &resources,
             ),
         };
         let mut owner = SelectionOwner::new(None).unwrap();
@@ -247,14 +245,16 @@ mod tests {
             .unwrap()
             .catalog
             .unwrap();
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let generation = Generation {
             id: 1,
-            leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            leaf_udp_support: leaf_udp_support(&catalog),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
                 Arc::new(crate::resolver::NativeResolver::new()),
                 Vec::new(),
+                &resources,
             ),
         };
         let mut owner = SelectionOwner::new(None).unwrap();
@@ -296,14 +296,16 @@ mod tests {
             .unwrap()
             .catalog
             .unwrap();
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let generation = Generation {
             id: 1,
-            leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            leaf_udp_support: leaf_udp_support(&catalog),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
                 Arc::new(crate::resolver::NativeResolver::new()),
                 Vec::new(),
+                &resources,
             ),
         };
         let mut owner = SelectionOwner::new(None).unwrap();

@@ -33,13 +33,16 @@ fn endpoint_pairing_requires_equal_ip_port_and_bind_address() {
 }
 
 fn exchange(addr: std::net::SocketAddr, tcp: bool) -> RawDnsExchange {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(crate::resolver::NativeResolver::new());
     let provider = ProxyRuntimeProvider::with_bootstrap(
         Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
             resolver.clone(),
+            &resources,
         )),
         resolver,
         Duration::from_secs(1),
+        &resources,
     );
     let mut config = if tcp {
         ConnectionConfig::tcp()
@@ -656,6 +659,7 @@ async fn udp_preserves_negative_sections_and_flags() {
 
 #[tokio::test]
 async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::dns::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
     use crate::resolver::Resolver;
 
@@ -705,6 +709,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                     vec![(addr.ip(), udp_config), (addr.ip(), tcp_config)],
                     Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
                         bootstrap.clone(),
+                        &resources,
                     )),
                     bootstrap,
                     HickoryResolverOptions {
@@ -713,6 +718,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                         ..Default::default()
                     },
                     "partial reply test".into(),
+                    &resources,
                 )
                 .unwrap();
                 let resolver = super::super::guard::real_only(

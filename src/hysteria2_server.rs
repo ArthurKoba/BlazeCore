@@ -25,23 +25,35 @@ const CLOSE_ERR_CODE_OK: u32 = 0x100; // HTTP3 ErrCodeNoError
 
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
+#[cfg(test)]
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::quic_stream::QuicStream;
+#[cfg(test)]
 use crate::resolver::Resolver;
-use crate::routing::udp_relay::UdpRelay;
+use crate::resources::ResourceScope;
+#[cfg(test)]
+use crate::routing::udp_relay::routed_association_opener;
+use crate::routing::udp_relay::{OpenUdpAssociation, UdpAssociation};
 use crate::stream_reader::StreamReader;
-use crate::tcp::ingress::PreparedTcp;
+#[cfg(test)]
+use crate::tcp::ingress::IngressCapability;
+use crate::tcp::ingress::{
+    IngressService,
+    native_quic::{self, Established, Reply},
+};
+#[cfg(test)]
 use crate::tcp::tcp_handler::TcpClientSetupResult;
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
 
 async fn process_connection(
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    tcp_ingress: IngressService,
+    open_udp: OpenUdpAssociation,
     password: Arc<str>,
     conn: quinn::Connecting,
     udp_enabled: bool,
+    resources: &Arc<ResourceScope>,
 ) -> std::io::Result<()> {
     let connection = conn.await?;
 
@@ -86,8 +98,6 @@ async fn process_connection(
     }
 
     let udp_connection = connection.clone();
-    let udp_client_proxy_selector = client_proxy_selector.clone();
-    let udp_resolver = resolver.clone();
     let udp_cancel_token = cancel_token.clone();
 
     let uni_connection = connection.clone();
@@ -96,13 +106,8 @@ async fn process_connection(
     // This reduces task count and avoids spawning separate tasks for the main loops.
     let udp_loop = async {
         if udp_enabled {
-            run_udp_local_to_remote_loop(
-                udp_connection,
-                udp_client_proxy_selector,
-                udp_resolver,
-                udp_cancel_token,
-            )
-            .await
+            run_udp_local_to_remote_loop(udp_connection, open_udp, udp_cancel_token, resources)
+                .await
         } else {
             Ok(())
         }
@@ -128,7 +133,7 @@ async fn process_connection(
     };
 
     let tcp_connection = connection.clone();
-    let tcp_loop = run_tcp_loop(tcp_connection, client_proxy_selector, resolver);
+    let tcp_loop = run_tcp_loop(tcp_connection, tcp_ingress, resources);
 
     let result = tokio::try_join!(udp_loop, uni_loop, tcp_loop);
 
@@ -248,7 +253,7 @@ async fn auth_connection(
 }
 
 struct UdpSession {
-    send_socket: Arc<UdpRelay>,
+    send_socket: Arc<UdpAssociation>,
     cancel_token: CancellationToken,
     task: tokio::task::AbortHandle,
 }
@@ -264,7 +269,7 @@ impl UdpSession {
     fn start(
         session_id: u32,
         connection: quinn::Connection,
-        client_socket: Arc<UdpRelay>,
+        client_socket: Arc<UdpAssociation>,
         parent_cancel_token: &CancellationToken,
     ) -> Self {
         // Create a child token so this session is cancelled when the parent (connection) is cancelled
@@ -297,7 +302,7 @@ impl UdpSession {
 async fn run_udp_remote_to_local_loop(
     session_id: u32,
     connection: quinn::Connection,
-    socket: Arc<UdpRelay>,
+    socket: Arc<UdpAssociation>,
     cancel_token: CancellationToken,
 ) -> std::io::Result<()> {
     let max_datagram_size = connection
@@ -310,7 +315,7 @@ async fn run_udp_remote_to_local_loop(
     loop {
         let (payload, src_addr) = tokio::select! {
             _ = cancel_token.cancelled() => return Ok(()),
-            result = socket.recv() => result?,
+            _result = socket.recv() => _result?,
         };
         let payload_len = payload.len();
 
@@ -422,9 +427,9 @@ fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
 
 async fn run_udp_local_to_remote_loop(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    open_udp: OpenUdpAssociation,
     cancel_token: CancellationToken,
+    resources: &Arc<ResourceScope>,
 ) -> std::io::Result<()> {
     let mut sessions: FxHashMap<u32, UdpSession> = FxHashMap::default();
     let mut fragments = UdpFragments::new();
@@ -439,7 +444,7 @@ async fn run_udp_local_to_remote_loop(
                 sessions.retain(|_, session| session.send_socket.idle_for() < IDLE_TIMEOUT);
                 continue;
             }
-            data = connection.read_datagram() => data.map_err(|err| std::io::Error::other(format!("failed to read datagram: {err}")))?,
+            _data = connection.read_datagram() => _data.map_err(|err| std::io::Error::other(format!("failed to read datagram: {err}")))?,
         };
         let packet = match parse_udp_packet(&data) {
             Ok(packet) => packet,
@@ -463,7 +468,8 @@ async fn run_udp_local_to_remote_loop(
                 continue;
             }
         };
-        if crate::resources::limits()
+        if resources
+            .limits()
             .max_udp_destinations
             .is_some_and(|limit| sessions.len() >= limit)
             && !sessions.contains_key(&session_id)
@@ -474,20 +480,12 @@ async fn run_udp_local_to_remote_loop(
         let mut session_entry = sessions.entry(session_id);
         let session = match session_entry {
             Entry::Vacant(entry) => {
-                let Ok(client_socket) = UdpRelay::new(
-                    client_proxy_selector.clone(),
-                    resolver.clone(),
-                    Some(connection.remote_address()),
-                ) else {
+                let Ok(association) = open_udp(connection.remote_address()) else {
                     continue;
                 };
 
-                let session = UdpSession::start(
-                    session_id,
-                    connection.clone(),
-                    Arc::new(client_socket),
-                    &cancel_token,
-                );
+                let session =
+                    UdpSession::start(session_id, connection.clone(), association, &cancel_token);
                 entry.insert(session)
             }
             Entry::Occupied(ref mut entry) => entry.get_mut(),
@@ -505,13 +503,13 @@ async fn run_udp_local_to_remote_loop(
 
 async fn run_tcp_loop(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    tcp_ingress: IngressService,
+    resources: &Arc<ResourceScope>,
 ) -> std::io::Result<()> {
     let mut tasks = JoinSet::new();
     loop {
         let accepted = tokio::select! {
-            result = connection.accept_bi() => result,
+            _result = connection.accept_bi() => _result,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let (send_stream, recv_stream) = match accepted {
@@ -529,29 +527,21 @@ async fn run_tcp_loop(
             }
         };
 
-        if crate::resources::limits()
+        if resources
+            .limits()
             .max_streams_per_connection
             .is_some_and(|limit| tasks.len() >= limit)
         {
             continue;
         }
-        let Some(permit) = crate::resources::try_stream() else {
+        let Some(permit) = resources.try_stream() else {
             continue;
         };
-        let client_proxy_selector = client_proxy_selector.clone();
-        let resolver = resolver.clone();
+        let tcp_ingress = tcp_ingress.clone();
         let peer = connection.remote_address();
         tasks.spawn(async move {
             let _permit = permit;
-            if let Err(e) = process_tcp_stream(
-                client_proxy_selector,
-                resolver,
-                send_stream,
-                recv_stream,
-                peer,
-            )
-            .await
-            {
+            if let Err(e) = process_tcp_stream(tcp_ingress, send_stream, recv_stream, peer).await {
                 error!("Failed to process streams: {e}");
             }
         });
@@ -625,49 +615,25 @@ async fn complete_tcp_setup(
     finish_tcp_setup(server, timeout_stream_setup(setup).await, false).await
 }
 
+#[cfg(test)]
 async fn finish_tcp_setup(
     server: &mut Box<dyn AsyncStream>,
     result: std::io::Result<Option<TcpClientSetupResult>>,
     success_sent: bool,
 ) -> std::io::Result<Option<Box<dyn AsyncStream>>> {
     match result {
-        Ok(Some(TcpClientSetupResult {
-            client_stream,
-            early_data,
-        })) => {
-            let flow = client_stream.flow().cloned();
-            crate::control::tracked_stream::during_flow(
-                flow.as_deref(),
-                timeout_stream_setup(async {
-                    if !success_sent {
-                        write_all(server, &tcp_response(true, "")).await?;
-                    }
-                    if let Some(data) = early_data {
-                        write_all(server, &data).await?;
-                    }
-                    server.flush().await
-                }),
-            )
-            .await?;
-            Ok(Some(client_stream))
+        Ok(Some(mut setup)) => {
+            let status = (!success_sent).then_some(tcp_response as native_quic::StatusFrame);
+            native_quic::hysteria_prelude(server, &mut setup, status).await?;
+            Ok(Some(setup.client_stream))
         }
         result => {
-            let message = match &result {
-                Ok(None) => "connection blocked",
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    "connection blocked"
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                    "connection timed out"
-                }
-                _ => "connection failed",
-            };
             if !success_sent {
-                let _ = timeout(crate::util::SHUTDOWN_TIMEOUT, async {
-                    write_all(server, &tcp_response(false, message)).await?;
-                    server.flush().await
-                })
-                .await;
+                let kind = result
+                    .as_ref()
+                    .err()
+                    .map_or(std::io::ErrorKind::PermissionDenied, std::io::Error::kind);
+                native_quic::hysteria_failure(server, tcp_response, kind).await;
             }
             crate::util::shutdown_stream(server).await;
             result.map(|_| None)
@@ -676,8 +642,7 @@ async fn finish_tcp_setup(
 }
 
 async fn process_tcp_stream(
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    tcp_ingress: IngressService,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     peer: std::net::SocketAddr,
@@ -695,55 +660,29 @@ async fn process_tcp_stream(
         Box::new(QuicStream::from(send, recv).with_peer(peer)),
         remote_location,
         stream_reader.into_unparsed_data(),
-        client_proxy_selector,
-        resolver,
+        tcp_ingress,
     )
     .await
 }
 
 async fn relay_tcp_stream(
-    mut server_stream: Box<dyn AsyncStream>,
+    server_stream: Box<dyn AsyncStream>,
     remote_location: NetLocation,
     initial_data: Vec<u8>,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    tcp_ingress: IngressService,
 ) -> std::io::Result<()> {
-    let mut success_sent = false;
-    let mut prefix = Vec::new();
-    let setup = async {
-        let route = timeout_stream_setup(async {
-            let prepared = PreparedTcp::new(
-                &client_proxy_selector,
-                remote_location.clone(),
-                initial_data,
-            )?
-            .with_source(server_stream.peer_addr());
-            if prepared.needs_sniff_read() {
-                // A partial success write must never be followed by a failure frame.
-                success_sent = true;
-                write_all(&mut server_stream, &tcp_response(true, "")).await?;
-                server_stream.flush().await?;
-            }
-            prepared
-                .route(&mut server_stream, &client_proxy_selector, &resolver)
-                .await
-        })
-        .await?;
-        let routed = timeout_stream_setup(route.connect(&resolver)).await?;
-        prefix = routed.prefix;
-        Ok(routed.setup)
-    }
-    .await;
-    drop(client_proxy_selector);
-    drop(resolver);
-    let Some(mut client_stream) = finish_tcp_setup(&mut server_stream, setup, success_sent)
-        .await
-        .map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("TCP setup for {remote_location} failed: {error}"),
-            )
-        })?
+    let Some(Established {
+        inbound: mut server_stream,
+        outbound: mut client_stream,
+        prefix,
+    }) = native_quic::setup(
+        tcp_ingress,
+        server_stream,
+        &remote_location,
+        initial_data,
+        Reply::Hysteria2(tcp_response),
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -827,19 +766,33 @@ async fn read_varint(
     Ok(value)
 }
 
+pub struct Hysteria2SessionConfig {
+    pub password: Arc<str>,
+    pub udp_enabled: bool,
+}
 pub async fn start_hysteria2_server(
     bind_address: SocketAddr,
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
-    hysteria2_password: Arc<str>,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    settings: Hysteria2SessionConfig,
+    tcp_ingress: IngressService,
+    open_udp: OpenUdpAssociation,
     num_endpoints: usize,
-    udp_enabled: bool,
+    factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
+    let resources = factory.resources();
+    let Hysteria2SessionConfig {
+        password: hysteria2_password,
+        udp_enabled,
+    } = settings;
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
-    let memory_bytes = crate::resources::configure_quic(&mut server_config, 4096, 1024);
+    let memory_bytes = crate::resources::configure_quic_with_limits(
+        &mut server_config,
+        4096,
+        1024,
+        resources.limits(),
+    );
     Arc::get_mut(&mut server_config.transport)
         .unwrap()
         // HTTP/3 control and QPACK streams are independent of application stream limits.
@@ -856,25 +809,27 @@ pub async fn start_hysteria2_server(
         // Lower initial RTT estimate for faster initial window growth
         .initial_rtt(Duration::from_millis(100));
 
-    for endpoint in crate::listener_tasks::QuicListener::bind_all(
+    for endpoint in crate::listener_tasks::QuicListener::bind_all_with_egress(
         bind_address,
         server_config,
         num_endpoints,
         memory_bytes,
+        resources,
+        factory.egress(),
     )? {
-        let resolver = resolver.clone();
-        let client_proxy_selector = client_proxy_selector.clone();
+        let tcp_ingress = tcp_ingress.clone();
+        let open_udp = open_udp.clone();
         let hysteria2_password = hysteria2_password.clone();
+        let resources = resources.clone();
         let join_handle = tokio::spawn(async move {
             let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
             loop {
                 let conn = tokio::select! {
-                    conn = endpoint.accept() => conn,
+                    _conn = endpoint.accept() => _conn,
                     _ = tasks.join_next(), if !tasks.is_empty() => continue,
                 };
                 let Some(conn) = conn else { break };
-                let Some(permit) =
-                    crate::resources::try_connection(Some(conn.remote_address().ip()))
+                let Some(permit) = resources.try_connection(Some(conn.remote_address().ip()))
                 else {
                     conn.refuse();
                     continue;
@@ -886,17 +841,19 @@ pub async fn start_hysteria2_server(
                         continue;
                     }
                 };
-                let cloned_selector = client_proxy_selector.clone();
-                let cloned_resolver = resolver.clone();
+                let tcp_ingress = tcp_ingress.clone();
+                let open_udp = open_udp.clone();
                 let hysteria2_password = hysteria2_password.clone();
+                let resources = resources.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     if let Err(e) = process_connection(
-                        cloned_selector,
-                        cloned_resolver,
+                        tcp_ingress,
+                        open_udp,
                         hysteria2_password,
                         conn,
                         udp_enabled,
+                        &resources,
                     )
                     .await
                     {
@@ -958,14 +915,15 @@ mod tcp_tests {
                 FakeTcpCase::Unknown,
             ] {
                 let mut tasks = tokio::task::JoinSet::new();
-                let (selector, resolver, target, payload) = case.fixture(&mut tasks).await;
+                let resources = crate::resources::test_support::new_scope(Default::default());
+                let (selector, resolver, target, payload) =
+                    case.fixture(&mut tasks, &resources).await;
                 let split = payload.len().min(5);
                 let prefix = payload[..split].to_vec();
                 let (server, mut peer) = tokio::io::duplex(8192);
                 tasks.spawn(async move {
-                    let result =
-                        relay_tcp_stream(Box::new(server), target, prefix, selector, resolver)
-                            .await;
+                    let ingress = IngressCapability::from(selector).bind(resolver);
+                    let result = relay_tcp_stream(Box::new(server), target, prefix, ingress).await;
                     assert_eq!(result.is_err(), case == FakeTcpCase::Unknown);
                 });
                 assert_eq!(
@@ -1001,13 +959,16 @@ mod tcp_tests {
         timeout(Duration::from_secs(5), async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
+            let resources = crate::resources::test_support::new_scope(Default::default());
             let (selector, resolver) =
-                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
+                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks, &resources)
+                    .await;
             let target = NetLocation::from_str(crate::tcp::ingress::tests::TARGET, None).unwrap();
             let (server, mut peer) = tokio::io::duplex(8192);
             let prefix = hello[..5].to_vec();
             tasks.spawn(async move {
-                relay_tcp_stream(Box::new(server), target, prefix, selector, resolver)
+                let ingress = IngressCapability::from(selector).bind(resolver);
+                relay_tcp_stream(Box::new(server), target, prefix, ingress)
                     .await
                     .unwrap();
             });
@@ -1026,6 +987,30 @@ mod tcp_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_optimistic_status_never_attempts_a_failure_frame() {
+        use crate::tcp::ingress::tests::{TARGET, failure_selector};
+
+        let target = NetLocation::from_str(TARGET, None).unwrap();
+        let (server, mut peer) = tokio::io::duplex(1);
+        let started = tokio::time::Instant::now();
+        let error = relay_tcp_stream(
+            Box::new(server),
+            target,
+            Vec::new(),
+            IngressCapability::from(failure_selector(true, false))
+                .bind(Arc::new(crate::resolver::NativeResolver::new())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(started.elapsed(), crate::util::STREAM_SETUP_TIMEOUT);
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, [0]);
     }
 
     #[tokio::test]
@@ -1148,7 +1133,49 @@ mod auth_tests {
     use super::*;
 
     #[tokio::test]
+    async fn refused_udp_association_can_be_retried() {
+        timeout(Duration::from_secs(10), async {
+            let (server, client) = crate::quic_endpoint::test_endpoints();
+            let (peer, connection) = tokio::join!(
+                client
+                    .connect(server.local_addr().unwrap(), "localhost")
+                    .unwrap(),
+                async { server.accept().await.unwrap().await },
+            );
+            let peer = peer.unwrap();
+            let connection = connection.unwrap();
+            let source = connection.remote_address();
+            let (attempts, mut observed) = tokio::sync::mpsc::channel(2);
+            let open_udp: OpenUdpAssociation = Arc::new(move |address| {
+                attempts.try_send(address).unwrap();
+                Err(crate::resources::exhausted())
+            });
+            let token = CancellationToken::new();
+            let session_cancel = token.clone();
+            let resources = crate::resources::test_support::new_scope(Default::default());
+            let task = tokio::spawn(async move {
+                run_udp_local_to_remote_loop(connection, open_udp, session_cancel, &resources).await
+            });
+
+            let target = b"127.0.0.1:53";
+            let mut packet = vec![0, 0, 0, 1, 0, 0, 0, 1, target.len() as u8];
+            packet.extend_from_slice(target);
+            packet.extend_from_slice(b"query");
+            let packet = bytes::Bytes::from(packet);
+            for _ in 0..2 {
+                peer.send_datagram(packet.clone()).unwrap();
+                assert_eq!(observed.recv().await, Some(source));
+            }
+            token.cancel();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn hostname_first_association_routes_each_datagram_and_preserves_reply_sources() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         #[derive(Debug)]
         struct LocalResolver;
         impl Resolver for LocalResolver {
@@ -1166,14 +1193,15 @@ mod auth_tests {
             let rules = crate::config::test_support::from_yaml(&format!(
                 "- mask: blocked.test\n  action: block\n- mask: rewrite.test\n  action: allow\n  override_address: '{}'\n- mask: 0.0.0.0/0\n  action: allow\n",
                 second.local_addr().unwrap())).unwrap();
-            let selector = Arc::new(crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone()).unwrap());
+            let selector = Arc::new(crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone(), &resources).unwrap());
             let (server, client) = crate::quic_endpoint::test_endpoints();
             let address = server.local_addr().unwrap();
             let token = CancellationToken::new();
             let cancel = token.clone();
             let task = tokio::spawn(async move {
                 let connection = server.accept().await.unwrap().await.unwrap();
-                run_udp_local_to_remote_loop(connection, selector, resolver, cancel).await.unwrap();
+                let open_udp = routed_association_opener(selector, resolver, &resources);
+                run_udp_local_to_remote_loop(connection, open_udp, cancel, &resources).await.unwrap();
             });
             let connection = client.connect(address, "localhost").unwrap().await.unwrap();
             let targets = [
@@ -1250,17 +1278,23 @@ mod auth_tests {
 
     #[tokio::test]
     async fn rejected_auth_gets_404_and_a_corrected_retry_is_accepted() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         tokio::time::timeout(Duration::from_secs(10), async {
             let (server, client) = crate::quic_endpoint::test_endpoints();
             let address = server.local_addr().unwrap();
             let serving = tokio::spawn(async move {
                 let incoming = server.accept().await.unwrap();
+                let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+                let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+                let open_udp =
+                    routed_association_opener(selector.clone(), resolver.clone(), &resources);
                 process_connection(
-                    Arc::new(ClientProxySelector::new(Vec::new())),
-                    Arc::new(crate::resolver::NativeResolver::new()),
+                    IngressCapability::from(selector).bind(resolver),
+                    open_udp,
                     "secret".into(),
                     incoming.accept().unwrap(),
                     true,
+                    &resources,
                 )
                 .await
             });

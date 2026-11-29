@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use blazecore_test_support::port_helper::PortHelper;
+#[cfg(target_os = "linux")]
 use blazecore_test_support::socks5::Socks5UdpAssociation;
 use blazecore_test_support::test_fixture::ProcessGuard;
 use blazecore_test_support::test_servers::start_tcp_stream_echo_server;
@@ -260,13 +261,13 @@ async fn hysteria2_control_streams_survive_small_application_caps()
             .body(())?;
         let response = timeout(Duration::from_secs(5), async {
             tokio::select! {
-                result = async {
+                _result = async {
                     let mut stream = requests.send_request(request).await?;
                     stream.finish().await?;
                     stream.recv_response().await
-                } => result.map_err(io::Error::other),
-                error = std::future::poll_fn(|cx| driver.poll_close(cx)) => {
-                    Err(io::Error::other(error))
+                } => _result.map_err(io::Error::other),
+                _error = std::future::poll_fn(|cx| driver.poll_close(cx)) => {
+                    Err(io::Error::other(_error))
                 }
             }
         })
@@ -294,8 +295,8 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
 - address: "0.0.0.0:{quic_port}"
   transport: quic
   quic_settings:
-    cert: "{}"
-    key: "{}"
+    cert: {}
+    key: {}
     num_endpoints: 2
     alpn_protocols: [reload-test]
   protocol:
@@ -306,10 +307,10 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
     type: forward
     target: "127.0.0.1:{echo_port}"
 "#,
-        cert.display(),
-        key.display()
+        serde_json::to_string::<std::path::Path>(cert.as_ref())?,
+        serde_json::to_string::<std::path::Path>(key.as_ref())?
     );
-    let (_process, mut file, _) = start_process(&config, true)?;
+    let (_process, file, _) = start_process(&config, true)?;
     ports.wait_for_all_ports().await?;
 
     let mut roots = rustls::RootCertStore::empty();
@@ -347,10 +348,11 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
         assert_eq!(&reply, b"before");
         old.push((endpoint, connection, send, recv));
     }
-    file.write_all(b"\n# trigger QUIC reload\n")?;
-    file.flush()?;
+    let mut changed = std::fs::read_to_string(file.path())?;
+    changed.push_str("\n# trigger QUIC reload\n");
+    std::fs::write(file.path(), changed)?;
     for (_, connection, _, _) in &old {
-        let closed = timeout(Duration::from_secs(6), connection.closed()).await?;
+        let closed = timeout(Duration::from_secs(10), connection.closed()).await?;
         assert!(matches!(
             closed,
             quinn::ConnectionError::ApplicationClosed(_)

@@ -16,6 +16,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use blazecore_domain::group_selection::{
+    ChainCapabilities, Cursor, GroupError, GroupPlan, Purpose,
+};
 use log::debug;
 
 use crate::address::{NetLocation, ResolvedLocation};
@@ -71,7 +74,8 @@ impl InitialHopEntry {
     }
 
     /// Returns true if this entry supports UDP.
-    pub fn supports_udp(&self) -> bool {
+    #[cfg(test)]
+    fn supports_udp(&self) -> bool {
         match self {
             InitialHopEntry::Direct(_) | InitialHopEntry::Wireguard(_) => true,
             InitialHopEntry::Proxy { proxy, .. } => proxy.supports_udp(),
@@ -97,6 +101,7 @@ struct SelectedPath {
     origins: Vec<Option<MemberOrigin>>,
     // Leading groups per origin omitted only from reporting; policy ancestry stays intact.
     shared_groups: Vec<usize>,
+    capabilities: blazecore_domain::graph::PathCapabilities,
 }
 
 impl std::fmt::Debug for ClientProxyChain {
@@ -129,9 +134,12 @@ impl ClientProxyChain {
         hops: crate::option_util::OneOrSome<crate::config::ResolvedClientHop>,
         resolver: Arc<dyn Resolver>,
         limits: crate::config::GlobalLimits,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
     ) -> std::io::Result<Self> {
         Ok(Self {
-            plan: ChainPlan::Composed(composition::Composition::build(hops, resolver, limits)?),
+            plan: ChainPlan::Composed(composition::Composition::build(
+                hops, resolver, limits, factory,
+            )?),
         })
     }
 
@@ -161,10 +169,31 @@ impl ClientProxyChain {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fixed(
         initial: InitialHopEntry,
         subsequent: Vec<Box<dyn ProxyConnector>>,
         origins: Vec<Option<MemberOrigin>>,
+    ) -> Self {
+        use blazecore_domain::graph::{LeafCapabilities, PathCapabilities};
+        let first = LeafCapabilities {
+            direct: matches!(initial, InitialHopEntry::Direct(_)),
+            udp: initial.supports_udp(),
+        };
+        let capabilities = PathCapabilities::from_leaves(std::iter::once(first).chain(
+            subsequent.iter().map(|proxy| LeafCapabilities {
+                direct: false,
+                udp: proxy.supports_udp(),
+            }),
+        ));
+        Self::fixed_with_capabilities(initial, subsequent, origins, capabilities)
+    }
+
+    pub(crate) fn fixed_with_capabilities(
+        initial: InitialHopEntry,
+        subsequent: Vec<Box<dyn ProxyConnector>>,
+        origins: Vec<Option<MemberOrigin>>,
+        capabilities: blazecore_domain::graph::PathCapabilities,
     ) -> Self {
         Self {
             plan: ChainPlan::Fixed(SelectedPath {
@@ -172,6 +201,7 @@ impl ClientProxyChain {
                 subsequent: subsequent.into_iter().map(Arc::from).collect(),
                 shared_groups: vec![0; origins.len()],
                 origins,
+                capabilities,
             }),
         }
     }
@@ -209,6 +239,10 @@ impl ClientProxyChain {
         }
     }
 
+    #[cfg(any(
+        test,
+        all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg"))
+    ))]
     pub(crate) fn record_carrier_demand(&self) {
         if crate::control::url_test::is_background() {
             return;
@@ -262,6 +296,7 @@ impl ClientProxyChain {
             .await
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn connect_tcp_pinned(
         &self,
         target: ResolvedLocation,
@@ -338,17 +373,15 @@ impl ClientProxyChain {
 
 impl SelectedPath {
     fn num_hops(&self) -> usize {
-        1 + self.subsequent.len()
+        self.capabilities.hops
     }
 
     fn supports_udp(&self) -> bool {
-        self.subsequent
-            .last()
-            .map_or_else(|| self.initial.supports_udp(), |proxy| proxy.supports_udp())
+        self.capabilities.udp
     }
 
     fn is_direct_only(&self) -> bool {
-        self.subsequent.is_empty() && matches!(self.initial.as_ref(), InitialHopEntry::Direct(_))
+        self.capabilities.direct_only
     }
 
     fn needs_carrier_dialer(&self) -> bool {
@@ -425,36 +458,7 @@ impl SelectedPath {
             .first()
             .map(|proxy| proxy.proxy_location().into())
             .unwrap_or_else(|| target.clone());
-        let mut result = match self.initial.as_ref() {
-            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
-                debug!(
-                    "Initial hop: {:?} -> {}",
-                    self.initial,
-                    first_target.location()
-                );
-                TcpClientSetupResult {
-                    client_stream: socket.connect(resolver, &first_target).await?,
-                    early_data: None,
-                }
-            }
-            InitialHopEntry::Proxy { socket, proxy } => {
-                let first_target = proxy.prepare_target(first_target, resolver).await?;
-                if self.subsequent.is_empty()
-                    && let Some(result) = proxy.try_reuse_tcp_stream(&first_target).await?
-                {
-                    return Ok(result);
-                }
-                debug!(
-                    "Initial hop: Proxy {} -> {}",
-                    proxy.proxy_location(),
-                    first_target.location()
-                );
-                let stream = socket
-                    .connect(resolver, &proxy.proxy_location().into())
-                    .await?;
-                proxy.setup_tcp_stream(stream, &first_target).await?
-            }
-        };
+        let mut result = self.connect_initial_tcp(first_target, resolver).await?;
         for (index, proxy) in self.subsequent.iter().enumerate() {
             let next = self
                 .subsequent
@@ -497,45 +501,10 @@ impl SelectedPath {
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         if self.needs_carrier_dialer() {
-            let route = self.selected_route(resolver);
-            return match route.last_proxy() {
-                Some(proxy) => {
-                    proxy
-                        .connect_udp_with_dialer(
-                            route.prefix(proxy.proxy_location().into()),
-                            target,
-                        )
-                        .await
-                }
-                None => {
-                    route
-                        .socket()
-                        .connect_udp_bidirectional(resolver, target)
-                        .await
-                }
-            };
+            return self.connect_carrier_udp(resolver, target).await;
         }
         let Some((final_proxy, intermediate)) = self.subsequent.split_last() else {
-            debug!(
-                "Chain UDP connect: 1 hop (initial IS final), target={}",
-                target.location()
-            );
-            return match self.initial.as_ref() {
-                InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
-                    debug!("Chain UDP: {:?}", self.initial);
-                    socket.connect_udp_bidirectional(resolver, target).await
-                }
-                InitialHopEntry::Proxy { socket, proxy } => {
-                    debug!(
-                        "Chain UDP: Proxy {} (UDP, no subsequent)",
-                        proxy.proxy_location()
-                    );
-                    let stream = socket
-                        .connect(resolver, &proxy.proxy_location().into())
-                        .await?;
-                    proxy.setup_udp_bidirectional(stream, target).await
-                }
-            };
+            return self.connect_single_udp(resolver, target).await;
         };
         debug!(
             "Chain UDP connect: 1 initial + {} intermediate + 1 final (UDP) hop(s), target={}",
@@ -547,27 +516,7 @@ impl SelectedPath {
             .unwrap_or(final_proxy)
             .proxy_location()
             .into();
-        let mut stream = match self.initial.as_ref() {
-            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
-                debug!("Chain UDP: Direct -> {} (TCP)", first_target.location());
-                socket.connect(resolver, &first_target).await?
-            }
-            InitialHopEntry::Proxy { socket, proxy } => {
-                debug!(
-                    "Chain UDP: Proxy {} -> {} (TCP)",
-                    proxy.proxy_location(),
-                    first_target.location()
-                );
-                let first_target = proxy.prepare_target(first_target, resolver).await?;
-                let stream = socket
-                    .connect(resolver, &proxy.proxy_location().into())
-                    .await?;
-                proxy
-                    .setup_tcp_stream(stream, &first_target)
-                    .await?
-                    .client_stream
-            }
-        };
+        let mut stream = self.connect_initial_stream(first_target, resolver).await?;
         for (index, proxy) in intermediate.iter().enumerate() {
             let next = intermediate
                 .get(index + 1)
@@ -589,6 +538,118 @@ impl SelectedPath {
             final_proxy.proxy_location()
         );
         final_proxy.setup_udp_bidirectional(stream, target).await
+    }
+    async fn connect_initial_tcp(
+        &self,
+        first_target: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        match self.initial.as_ref() {
+            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+                debug!(
+                    "Initial hop: {:?} -> {}",
+                    self.initial,
+                    first_target.location()
+                );
+                Ok(TcpClientSetupResult {
+                    client_stream: socket.connect(resolver, &first_target).await?,
+                    early_data: None,
+                })
+            }
+            InitialHopEntry::Proxy { socket, proxy } => {
+                let first_target = proxy.prepare_target(first_target, resolver).await?;
+                if self.subsequent.is_empty()
+                    && let Some(result) = proxy.try_reuse_tcp_stream(&first_target).await?
+                {
+                    return Ok(result);
+                }
+                debug!(
+                    "Initial hop: Proxy {} -> {}",
+                    proxy.proxy_location(),
+                    first_target.location()
+                );
+                let stream = socket
+                    .connect(resolver, &proxy.proxy_location().into())
+                    .await?;
+                proxy.setup_tcp_stream(stream, &first_target).await
+            }
+        }
+    }
+
+    async fn connect_carrier_udp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        let route = self.selected_route(resolver);
+        match route.last_proxy() {
+            Some(proxy) => {
+                proxy
+                    .connect_udp_with_dialer(route.prefix(proxy.proxy_location().into()), target)
+                    .await
+            }
+            None => {
+                route
+                    .socket()
+                    .connect_udp_bidirectional(resolver, target)
+                    .await
+            }
+        }
+    }
+
+    async fn connect_single_udp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        debug!(
+            "Chain UDP connect: 1 hop (initial IS final), target={}",
+            target.location()
+        );
+        match self.initial.as_ref() {
+            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+                debug!("Chain UDP: {:?}", self.initial);
+                socket.connect_udp_bidirectional(resolver, target).await
+            }
+            InitialHopEntry::Proxy { socket, proxy } => {
+                debug!(
+                    "Chain UDP: Proxy {} (UDP, no subsequent)",
+                    proxy.proxy_location()
+                );
+                let stream = socket
+                    .connect(resolver, &proxy.proxy_location().into())
+                    .await?;
+                proxy.setup_udp_bidirectional(stream, target).await
+            }
+        }
+    }
+
+    async fn connect_initial_stream(
+        &self,
+        first_target: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+    ) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+        match self.initial.as_ref() {
+            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+                debug!("Chain UDP: Direct -> {} (TCP)", first_target.location());
+                socket.connect(resolver, &first_target).await
+            }
+            InitialHopEntry::Proxy { socket, proxy } => {
+                debug!(
+                    "Chain UDP: Proxy {} -> {} (TCP)",
+                    proxy.proxy_location(),
+                    first_target.location()
+                );
+                let first_target = proxy.prepare_target(first_target, resolver).await?;
+                let stream = socket
+                    .connect(resolver, &proxy.proxy_location().into())
+                    .await?;
+                Ok(proxy
+                    .setup_tcp_stream(stream, &first_target)
+                    .await?
+                    .client_stream)
+            }
+        }
     }
 }
 
@@ -783,7 +844,7 @@ pub struct ClientChainGroup {
     description: Option<Arc<RuleDescription>>,
     chains: Vec<ClientProxyChain>,
     next_tcp_index: AtomicU32,
-    pub(crate) udp_chain_indices: Vec<usize>,
+    plan: GroupPlan,
     next_udp_index: AtomicU32,
 }
 
@@ -791,7 +852,7 @@ impl std::fmt::Debug for ClientChainGroup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientChainGroup")
             .field("chains_count", &self.chains.len())
-            .field("udp_chain_indices", &self.udp_chain_indices)
+            .field("udp_chain_indices", &self.plan.udp_indices())
             .finish()
     }
 }
@@ -811,23 +872,18 @@ impl ClientChainGroup {
     }
 
     pub fn new(chains: Vec<ClientProxyChain>) -> Self {
-        assert!(
-            !chains.is_empty(),
-            "ClientChainGroup must have at least one chain"
-        );
-
-        let udp_chain_indices: Vec<usize> = chains
-            .iter()
-            .enumerate()
-            .filter(|(_, chain)| chain.supports_udp())
-            .map(|(i, _)| i)
-            .collect();
+        let plan = GroupPlan::new(chains.iter().map(|chain| ChainCapabilities {
+            udp: chain.supports_udp(),
+            direct_only: chain.is_direct_only(),
+            may_direct: chain.may_connect_directly(),
+        }))
+        .expect("ClientChainGroup must have at least one chain");
 
         Self {
             description: None,
             chains,
             next_tcp_index: AtomicU32::new(0),
-            udp_chain_indices,
+            plan,
             next_udp_index: AtomicU32::new(0),
         }
     }
@@ -847,18 +903,17 @@ impl ClientChainGroup {
         resolver: &Arc<dyn Resolver>,
         info: FlowInfo,
     ) -> std::io::Result<TcpClientSetupResult> {
-        let idx = self.next_tcp_index.fetch_add(1, Ordering::Relaxed) as usize;
-        let chain = &self.chains[idx % self.chains.len()];
-        let Some((description, context)) = self.tracking() else {
-            return chain.connect_tcp(remote_location, resolver).await;
+        let tracking = self.tracking();
+        let path = self.select_group_path(Purpose::Tcp, tracking.map(|_| &info))?;
+        let Some((description, context)) = tracking else {
+            return path
+                .with_route_activity(path.connect_tcp(remote_location, resolver))
+                .await;
         };
-        if let Some(notes) = &info.notes {
-            notes.event(Phase::Dial, format_args!("begin outbound setup"));
-        }
         let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
-        let mut path = Vec::new();
-        let mut result = chain
-            .connect_tcp_observed(remote_location.clone(), &resolver, Some(&mut path))
+        let names = path.route_names();
+        let mut result = path
+            .with_route_activity(path.connect_tcp(remote_location.clone(), &resolver))
             .await?;
         if let Some(notes) = &info.notes {
             notes.event(
@@ -869,7 +924,7 @@ impl ClientChainGroup {
                 ),
             );
         }
-        let guard = register_flow(description, context, "tcp", &remote_location, path, info);
+        let guard = register_flow(description, context, "tcp", &remote_location, names, info);
         guard
             .entry
             .counters
@@ -887,31 +942,22 @@ impl ClientChainGroup {
         target: ResolvedLocation,
         info: FlowInfo,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        if self.udp_chain_indices.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "No chains in group support UDP",
-            ));
-        }
-
-        let idx = self.next_udp_index.fetch_add(1, Ordering::Relaxed) as usize;
-        let chain_idx = self.udp_chain_indices[idx % self.udp_chain_indices.len()];
-        let chain = &self.chains[chain_idx];
-        let Some((description, context)) = self.tracking() else {
-            return chain.connect_udp_bidirectional(resolver, target).await;
+        let tracking = self.tracking();
+        let path = self.select_group_path(Purpose::Udp, tracking.map(|_| &info))?;
+        let Some((description, context)) = tracking else {
+            return path
+                .with_route_activity(path.connect_udp(resolver, target))
+                .await;
         };
-        if let Some(notes) = &info.notes {
-            notes.event(Phase::Dial, format_args!("begin outbound setup"));
-        }
         let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
-        let mut path = Vec::new();
-        let stream = chain
-            .connect_udp_observed(&resolver, target.clone(), Some(&mut path))
+        let names = path.route_names();
+        let stream = path
+            .with_route_activity(path.connect_udp(&resolver, target.clone()))
             .await?;
         if let Some(notes) = &info.notes {
             notes.event(Phase::Setup, format_args!("outbound ready"));
         }
-        let guard = register_flow(description, context, "udp", &target, path, info);
+        let guard = register_flow(description, context, "udp", &target, names, info);
         Ok(Box::new(
             crate::control::tracked_stream::TrackedMessageStream::new(stream, guard),
         ))
@@ -919,37 +965,91 @@ impl ClientChainGroup {
 
     #[cfg(test)]
     pub fn supports_udp(&self) -> bool {
-        !self.udp_chain_indices.is_empty()
+        !self.plan.udp_indices().is_empty()
     }
 
     /// Returns true if all chains are direct-only.
     pub fn is_direct_only(&self) -> bool {
-        self.chains.iter().all(|chain| chain.is_direct_only())
+        self.plan.direct_only()
     }
 
     pub(crate) fn may_connect_directly(&self) -> bool {
-        self.chains
-            .iter()
-            .any(ClientProxyChain::may_connect_directly)
+        self.plan.may_direct()
+    }
+
+    fn select_group_path(
+        &self,
+        purpose: Purpose,
+        info: Option<&FlowInfo>,
+    ) -> std::io::Result<std::borrow::Cow<'_, SelectedPath>> {
+        let mut cursors = GroupCursors {
+            tcp: &self.next_tcp_index,
+            udp: &self.next_udp_index,
+        };
+        let mut paths = GroupPaths {
+            chains: &self.chains,
+            info,
+        };
+        blazecore_application::group_selection::select(
+            &self.plan,
+            purpose,
+            &mut cursors,
+            &mut paths,
+        )
+        .map_err(group_selection_error)
     }
 
     /// Selects the interface for a new direct UDP/QUIC DNS socket.
     pub fn select_bind_interface(&self) -> std::io::Result<Option<String>> {
-        if !self.is_direct_only() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "UDP DNS requires a direct chain",
-            ));
-        }
-        let index = self.next_udp_index.fetch_add(1, Ordering::Relaxed) as usize;
-        let chain = &self.chains[index % self.chains.len()];
-        let path = chain.select(true)?;
-        path.touch_automatic(false);
+        let path = self.select_group_path(Purpose::DnsDirectInterface, None)?;
         let InitialHopEntry::Direct(socket) = path.initial.as_ref() else {
             unreachable!("direct-only chain checked above")
         };
         Ok(socket.bind_interface().map(str::to_owned))
     }
+}
+
+struct GroupCursors<'a> {
+    tcp: &'a AtomicU32,
+    udp: &'a AtomicU32,
+}
+impl blazecore_application::group_selection::CursorEffects for GroupCursors<'_> {
+    fn next(&mut self, cursor: Cursor) -> u32 {
+        let counter = match cursor {
+            Cursor::Tcp => self.tcp,
+            Cursor::Udp => self.udp,
+        };
+        counter.fetch_add(1, Ordering::Relaxed)
+    }
+}
+struct GroupPaths<'chains, 'info> {
+    chains: &'chains [ClientProxyChain],
+    info: Option<&'info FlowInfo>,
+}
+impl<'chains> blazecore_application::group_selection::PathEffects for GroupPaths<'chains, '_> {
+    type Path = std::borrow::Cow<'chains, SelectedPath>;
+    type Error = std::io::Error;
+    fn select(&mut self, index: usize, require_udp: bool) -> std::io::Result<Self::Path> {
+        if let Some(notes) = self.info.and_then(|info| info.notes.as_ref()) {
+            notes.event(Phase::Dial, format_args!("begin outbound setup"));
+        }
+        self.chains[index].select(require_udp)
+    }
+    fn touch_automatic(&mut self, path: &Self::Path) {
+        path.touch_automatic(false);
+    }
+}
+fn group_selection_error(
+    error: blazecore_application::group_selection::SelectionError<std::io::Error>,
+) -> std::io::Error {
+    use blazecore_application::group_selection::SelectionError;
+    let message = match error {
+        SelectionError::Path(error) => return error,
+        SelectionError::Group(GroupError::UnsupportedUdp) => "No chains in group support UDP",
+        SelectionError::Group(GroupError::DnsRequiresDirect) => "UDP DNS requires a direct chain",
+        SelectionError::Group(GroupError::Empty) => unreachable!("group plans are nonempty"),
+    };
+    std::io::Error::new(std::io::ErrorKind::Unsupported, message)
 }
 
 fn register_flow(

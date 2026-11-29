@@ -145,8 +145,8 @@ async fn start_target(hybrid: bool, padded: bool) -> (u16, TaskGuard) {
         let mut children = JoinSet::new();
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let Ok((stream, _)) = result else { break };
+                _incoming = listener.accept() => {
+                    let Ok((stream, _)) = _incoming else { break };
                     let acceptor = acceptor.clone();
                     children.spawn(async move {
                         let _ = timeout(Duration::from_secs(5), acceptor.accept(stream)).await;
@@ -231,8 +231,8 @@ async fn start_tap(upstream: u16) -> (u16, Capture, TaskGuard) {
         let mut children = JoinSet::new();
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let Ok((mut client, _)) = result else { break };
+                _incoming = listener.accept() => {
+                    let Ok((mut client, _)) = _incoming else { break };
                     let captured = captured.clone();
                     children.spawn(async move {
                         let _ = timeout(Duration::from_secs(15), async {
@@ -460,6 +460,20 @@ async fn run_case(case: Case) {
     } else {
         case.blaze_client_fingerprint == Some("hellofirefox_120")
     };
+    let _client = start_peer(case.client_xray, client_port, client_config).await;
+    let start = std::time::Instant::now();
+    if assert_peer_transfers(&case, client_port, app.local_addr().port()).await {
+        assert_captured_tls_shape(&captured, &target_captured, classical_profile, case.hybrid);
+    }
+    eprintln!(
+        "REALITY peer case: hybrid={} mldsa={} elapsed={:?}",
+        case.hybrid,
+        case.verify,
+        start.elapsed()
+    );
+}
+
+async fn assert_peer_transfers(case: &Case, client_port: u16, app_port: u16) -> bool {
     let Case {
         server_xray,
         client_xray,
@@ -470,11 +484,9 @@ async fn run_case(case: Case) {
         padded,
         expect_rejection,
         ..
-    } = case;
-    let _client = start_peer(client_xray, client_port, client_config).await;
-    let start = std::time::Instant::now();
+    } = *case;
     let output = run_curl(
-        &format!("http://127.0.0.1:{}/bytes/204800", app.local_addr().port()),
+        &format!("http://127.0.0.1:{app_port}/bytes/204800"),
         CurlOptions::new()
             .proxy(format!("http://127.0.0.1:{client_port}"))
             .timeout(10)
@@ -494,7 +506,7 @@ async fn run_case(case: Case) {
         assert_eq!(output.stdout, vec![b'X'; 204800]);
         let payload: Vec<_> = (0..204800).map(|i| (i % 251) as u8).collect();
         let echoed = run_curl(
-            &format!("http://127.0.0.1:{}/echo", app.local_addr().port()),
+            &format!("http://127.0.0.1:{app_port}/echo"),
             CurlOptions::new()
                 .proxy(format!("http://127.0.0.1:{client_port}"))
                 .post_data(payload.clone())
@@ -509,46 +521,51 @@ async fn run_case(case: Case) {
             String::from_utf8_lossy(&echoed.stderr)
         );
         assert_eq!(echoed.stdout, payload);
-        let captured = captured.lock().unwrap();
-        let targets = target_captured.lock().unwrap();
-        assert!(!captured.is_empty());
-        for (hello, response) in captured.iter() {
-            let offered: Vec<_> = key_shares(hello, true)
-                .into_iter()
-                .filter(|(g, _)| *g == 0x11ec || *g == 0x001d)
-                .collect();
-            let expected: &[(u16, usize)] = if classical_profile {
-                &[(0x001d, 32)]
-            } else {
-                &[(0x11ec, 1216), (0x001d, 32)]
-            };
-            assert_eq!(offered, expected);
-            assert_eq!(
-                key_shares(&response[0], false),
-                if hybrid {
-                    vec![(0x11ec, 1120)]
-                } else {
-                    vec![(0x001d, 32)]
-                }
-            );
-            let (_, target) = targets
-                .iter()
-                .find(|(client, _)| client == hello)
-                .expect("forwarded ClientHello capture");
-            assert_eq!(
-                masked_server_hello(&response[0]),
-                masked_server_hello(&target[0])
-            );
-            assert_eq!(
-                response.iter().map(Vec::len).collect::<Vec<_>>(),
-                target.iter().map(Vec::len).collect::<Vec<_>>()
-            );
-        }
     }
-    eprintln!(
-        "REALITY peer case: hybrid={hybrid} mldsa={verify} elapsed={:?}",
-        start.elapsed()
-    );
+    expected_success
+}
+
+fn assert_captured_tls_shape(
+    captured: &Capture,
+    target_captured: &Capture,
+    classical_profile: bool,
+    hybrid: bool,
+) {
+    let captured = captured.lock().unwrap();
+    let targets = target_captured.lock().unwrap();
+    assert!(!captured.is_empty());
+    for (hello, response) in captured.iter() {
+        let offered: Vec<_> = key_shares(hello, true)
+            .into_iter()
+            .filter(|(g, _)| *g == 0x11ec || *g == 0x001d)
+            .collect();
+        let expected: &[(u16, usize)] = if classical_profile {
+            &[(0x001d, 32)]
+        } else {
+            &[(0x11ec, 1216), (0x001d, 32)]
+        };
+        assert_eq!(offered, expected);
+        assert_eq!(
+            key_shares(&response[0], false),
+            if hybrid {
+                vec![(0x11ec, 1120)]
+            } else {
+                vec![(0x001d, 32)]
+            }
+        );
+        let (_, target) = targets
+            .iter()
+            .find(|(client, _)| client == hello)
+            .expect("forwarded ClientHello capture");
+        assert_eq!(
+            masked_server_hello(&response[0]),
+            masked_server_hello(&target[0])
+        );
+        assert_eq!(
+            response.iter().map(Vec::len).collect::<Vec<_>>(),
+            target.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[tokio::test]

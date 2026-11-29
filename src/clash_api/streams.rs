@@ -13,6 +13,8 @@ use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use blazecore_application::connection_observations::{RssSampler, TrafficSampler};
+
 use super::{ApiState, json_bytes};
 
 pub struct Sample {
@@ -83,23 +85,18 @@ pub async fn sample(state: Arc<ApiState>, sender: watch::Sender<Sample>) {
         Duration::from_secs(1),
     );
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (mut previous_upload, mut previous_download, mut rss) = (0, 0, 0);
+    let mut traffic_sampler = TrafficSampler::default();
+    let mut rss_sampler = RssSampler::default();
     let mut previous = Instant::now();
     let mut oversized = false;
-    let mut rss_failed = false;
     loop {
         tokio::select! { _ = state.cancel.cancelled() => return, _ = interval.tick() => {} }
-        match memory_stats::memory_stats() {
-            Some(memory) => {
-                rss = memory.physical_mem as u64;
-                rss_failed = false;
-            }
-            None if !rss_failed => {
-                log::warn!("Clash API could not sample process RSS; keeping last sample");
-                rss_failed = true;
-            }
-            None => {}
+        let memory = rss_sampler
+            .sample(memory_stats::memory_stats().map(|memory| memory.physical_mem as u64));
+        if memory.entered_failure {
+            log::warn!("Clash API could not sample process RSS; keeping last sample");
         }
+        let rss = memory.bytes;
         let Ok(SerializedConnections {
             sequence,
             bytes: connections,
@@ -109,19 +106,16 @@ pub async fn sample(state: Arc<ApiState>, sender: watch::Sender<Sample>) {
         else {
             return;
         };
-        let elapsed = previous.elapsed().as_secs_f64();
+        let elapsed = previous.elapsed();
         previous = Instant::now();
-        let upload_rate = (upload_total.saturating_sub(previous_upload) as f64 / elapsed) as u64;
-        let download_rate =
-            (download_total.saturating_sub(previous_download) as f64 / elapsed) as u64;
+        let counters = traffic_sampler.sample(upload_total, download_total, elapsed);
         let traffic = json_bytes(&json!({
-            "up": upload_rate,
-            "down": download_rate,
-            "upTotal": upload_total,
-            "downTotal": download_total,
+            "up": counters.upload_rate,
+            "down": counters.download_rate,
+            "upTotal": counters.upload_total,
+            "downTotal": counters.download_total,
         }))
         .expect("bounded traffic DTO");
-        (previous_upload, previous_download) = (upload_total, download_total);
         if connections.is_err() && !oversized {
             log::warn!(
                 "Clash API connection snapshot exceeds response limit; retaining complete tracking"
@@ -317,7 +311,7 @@ async fn serve_websocket<S>(
         loop {
             let (message, data_frame) = tokio::select! {
                 _ = state.cancel.cancelled() => break 'stream,
-                data = &mut next => match data {
+                _data = &mut next => match _data {
                     Ok(data) => (Message::Text(String::from_utf8(data.to_vec()).expect("JSON UTF8").into()), true),
                     Err(error) if error.kind() == io::ErrorKind::FileTooLarge => (Message::Close(Some(CloseFrame {
                         code: CloseCode::Size,
@@ -325,7 +319,7 @@ async fn serve_websocket<S>(
                     })), true),
                     Err(_) => break 'stream,
                 },
-                received = incoming.next() => match received {
+                _received = incoming.next() => match _received {
                     Some(Ok(Message::Ping(bytes))) => (Message::Pong(bytes), false),
                     Some(Ok(Message::Pong(_))) => continue,
                     _ => break 'stream,
@@ -361,7 +355,7 @@ pub async fn http(
         let data = tokio::select! {
             _ = state.cancel.cancelled() => break,
             _ = sender.closed() => return,
-            data = source.next() => match data { Ok(data) => data, Err(_) => break },
+            _data = source.next() => match _data { Ok(data) => data, Err(_) => break },
         };
         let mut line = Vec::with_capacity(data.len() + 1);
         line.extend_from_slice(&data);

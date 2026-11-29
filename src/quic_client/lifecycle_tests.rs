@@ -48,6 +48,7 @@ impl CarrierDialer for Dialer {
 }
 
 fn endpoints() -> (quinn::Endpoint, Arc<Dialer>) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate.cert.der().clone()).unwrap();
@@ -57,8 +58,13 @@ fn endpoints() -> (quinn::Endpoint, Arc<Dialer>) {
     )
     .unwrap();
     let server = quinn::Endpoint::server(server_config, "0.0.0.0:0".parse().unwrap()).unwrap();
-    let mut client =
-        QuicEndpoint::new(None, std::net::UdpSocket::bind("0.0.0.0:0").unwrap(), 1).unwrap();
+    let mut client = QuicEndpoint::new(
+        None,
+        std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
+        1,
+        resources.clone(),
+    )
+    .unwrap();
     client.set_default_client_config(
         quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
     );
@@ -271,6 +277,7 @@ async fn abandoned_h3_auth_is_closed_when_its_connector_retires() {
 
 #[tokio::test]
 async fn native_placement_is_checked_in_builder_and_mixed_pools() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::{
         config::ResolvedClientChain,
         resolver::{NativeResolver, Resolver},
@@ -290,7 +297,7 @@ async fn native_placement_is_checked_in_builder_and_mixed_pools() {
             json!([{"pool": [native.clone(), next.clone()]}]),
         ] {
             let chain: ResolvedClientChain = crate::config::test_support::from_json(valid).unwrap();
-            assert!(try_build_client_proxy_chain(chain.hops, resolver.clone()).is_ok());
+            assert!(try_build_client_proxy_chain(chain.hops, resolver.clone(), &resources).is_ok());
         }
         let mut wrong_transport = native.clone();
         wrong_transport["transport"] = json!("tcp");
@@ -298,7 +305,9 @@ async fn native_placement_is_checked_in_builder_and_mixed_pools() {
         for invalid in [wrong_transport, json!([next, native]), nested] {
             let chain: ResolvedClientChain =
                 crate::config::test_support::from_json(invalid).unwrap();
-            assert!(try_build_client_proxy_chain(chain.hops, resolver.clone()).is_err());
+            assert!(
+                try_build_client_proxy_chain(chain.hops, resolver.clone(), &resources).is_err()
+            );
         }
     }
 }

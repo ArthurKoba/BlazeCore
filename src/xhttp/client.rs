@@ -150,7 +150,13 @@ impl Lease {
             }
         };
         if self.slot_permit.slot.as_ref().is_some_and(|slot| {
-            slot.active() > self.carrier.capacity(client.config.limits.request_limit())
+            slot.active()
+                > self.carrier.capacity(
+                    client
+                        .config
+                        .limits
+                        .request_limit_with(client.resources.limits()),
+                )
         }) {
             return Err(crate::resources::exhausted());
         }
@@ -175,6 +181,7 @@ impl Lease {
 
 pub struct Client {
     config: ResolvedXhttpClientConfig,
+    resources: Arc<crate::resources::ResourceScope>,
     endpoint: NetLocation,
     authority: String,
     path: Path,
@@ -206,7 +213,15 @@ struct Download {
     xmux: xmux::Pool<RouteKey>,
 }
 
-impl Download {
+struct PreparedDownload {
+    address: NetLocation,
+    authority: String,
+    path: Path,
+    headers: BTreeMap<String, String>,
+    xmux: xmux::Policy,
+}
+
+impl PreparedDownload {
     fn new(config: &ResolvedXhttpClientConfig, authority: &str) -> io::Result<Option<Self>> {
         let Some(settings) = &config.download_settings else {
             return Ok(None);
@@ -230,9 +245,23 @@ impl Download {
                 .to_owned(),
             path,
             headers,
-            carrier: None,
-            xmux: xmux::Pool::new(settings.xmux.as_ref(), config.pool.max_connections)?,
+            xmux: xmux::Policy::new(settings.xmux.as_ref(), config.pool.max_connections)?,
         }))
+    }
+
+    fn bind(self, carrier: Option<DownloadCarrier>) -> Download {
+        let mut authority = self.authority;
+        if let Some(carrier) = &carrier {
+            authority.clone_from(&carrier.authority);
+        }
+        Download {
+            address: self.address,
+            authority,
+            path: self.path,
+            headers: self.headers,
+            carrier,
+            xmux: xmux::Pool::from_policy(self.xmux),
+        }
     }
 }
 
@@ -245,8 +274,32 @@ impl std::fmt::Debug for Client {
     }
 }
 
-impl Client {
-    pub fn new(
+pub(super) struct PreparedClient {
+    config: ResolvedXhttpClientConfig,
+    endpoint: NetLocation,
+    authority: String,
+    path: Path,
+    download: Option<PreparedDownload>,
+    version: XhttpVersion,
+    mode: XhttpMode,
+    security: Security,
+    xmux: xmux::Policy,
+}
+
+impl PreparedClient {
+    pub(super) fn browser_route(
+        &self,
+        dialer: &super::browser::Dialer,
+        download: Option<&Security>,
+    ) -> super::browser::Route {
+        dialer.select(
+            self.mode,
+            &self.security,
+            download.unwrap_or(&self.security),
+        )
+    }
+
+    pub(super) fn new(
         config: ResolvedXhttpClientConfig,
         endpoint: NetLocation,
         authority: String,
@@ -255,14 +308,45 @@ impl Client {
         security: Security,
     ) -> io::Result<Self> {
         let path = Path::new(&config.path, config.metadata().uses_path())?;
-        let download = Download::new(&config, &authority)?;
-        let xmux = xmux::Pool::new(config.xmux.as_ref(), config.pool.max_connections)?;
+        let download = PreparedDownload::new(&config, &authority)?;
+        let xmux = xmux::Policy::new(config.xmux.as_ref(), config.pool.max_connections)?;
         Ok(Self {
+            config,
+            endpoint,
+            authority,
+            path,
+            download,
+            version,
+            mode,
+            security,
+            xmux,
+        })
+    }
+
+    pub(super) fn bind(
+        self,
+        resources: &Arc<crate::resources::ResourceScope>,
+        masks: Vec<Arc<crate::sudoku_mask::Prepared>>,
+        carrier: Option<DownloadCarrier>,
+    ) -> Client {
+        let Self {
+            config,
+            endpoint,
+            authority,
+            path,
+            download,
+            version,
+            mode,
+            security,
+            xmux,
+        } = self;
+        Client {
+            resources: resources.clone(),
             memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),
             admission: Arc::new(Budget::new(config.limits.max_sessions)),
             pending: Arc::new(Budget::new(config.limits.max_pending_sessions)),
             requests: Arc::new(Budget::new(config.limits.max_requests)),
-            xmux,
+            xmux: xmux::Pool::from_policy(xmux),
             allocation: parking_lot::Mutex::new(std::collections::HashMap::new()),
             tasks: Tasks::new(),
             reaper_started: std::sync::Once::new(),
@@ -274,13 +358,34 @@ impl Client {
             endpoint,
             authority,
             path,
-            download,
+            download: download.map(|download| download.bind(carrier)),
             version,
             mode,
             security,
-            masks: Vec::new(),
+            masks,
             slots: parking_lot::Mutex::new(Vec::new()),
-        })
+        }
+    }
+}
+
+impl Client {
+    #[cfg(test)]
+    pub fn new(
+        config: ResolvedXhttpClientConfig,
+        endpoint: NetLocation,
+        authority: String,
+        version: XhttpVersion,
+        mode: XhttpMode,
+        security: Security,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> io::Result<Self> {
+        Ok(
+            PreparedClient::new(config, endpoint, authority, version, mode, security)?.bind(
+                resources,
+                Vec::new(),
+                None,
+            ),
+        )
     }
 
     pub fn start_reaper(self: &Arc<Self>) {
@@ -307,19 +412,6 @@ impl Client {
         });
     }
 
-    pub(super) fn with_masks(mut self, masks: Vec<Arc<crate::sudoku_mask::Prepared>>) -> Self {
-        self.masks = masks;
-        self
-    }
-
-    pub(super) fn with_download_carrier(mut self, carrier: Option<DownloadCarrier>) -> Self {
-        if let (Some(download), Some(carrier)) = (&mut self.download, carrier) {
-            download.authority.clone_from(&carrier.authority);
-            download.carrier = Some(carrier);
-        }
-        self
-    }
-
     fn download_version(&self) -> XhttpVersion {
         self.download
             .as_ref()
@@ -337,17 +429,11 @@ impl Client {
         let version = alternate.map_or(self.version, |_| self.download_version());
         let alternate_security = alternate.and_then(|download| download.carrier.as_ref());
         let security = alternate_security.map_or(&self.security, |carrier| &carrier.security);
-        if let Some(browser) = super::browser::Bridge::current()
-            && !matches!(security, Security::Reality(_))
-        {
-            dialer.native_socket_resolver()?;
-            if self.mode != XhttpMode::PacketUp {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "XHTTP Browser Dialer supports packet-up",
-                ));
-            }
-            return Ok(Carrier::browser(browser));
+        if let Some(browser) = self.config.browser.bridge(security) {
+            dialer
+                .native_socket_resolver()
+                .map_err(|_| super::browser::Dialer::first_hop_error())?;
+            return Ok(Carrier::browser(browser.clone()));
         }
         tokio::time::timeout(
             Duration::from_secs(self.config.limits.setup_timeout_secs),
@@ -483,7 +569,12 @@ impl Client {
                 .iter()
                 .filter(|slot| Arc::ptr_eq(&slot.logical, &logical))
                 .find_map(|slot| {
-                    slot.try_lease(self.config.limits.request_limit(), receive_admission)
+                    slot.try_lease(
+                        self.config
+                            .limits
+                            .request_limit_with(self.resources.limits()),
+                        receive_admission,
+                    )
                 })
             {
                 return Ok(lease);
@@ -511,7 +602,12 @@ impl Client {
         };
         let initialized = async {
             let carrier = self.dial(&slot._dialer, separate_download).await?;
-            if carrier.capacity(self.config.limits.request_limit()) == 0 {
+            if carrier.capacity(
+                self.config
+                    .limits
+                    .request_limit_with(self.resources.limits()),
+            ) == 0
+            {
                 return Err(crate::resources::exhausted());
             }
             let reservation = carrier
@@ -778,10 +874,10 @@ impl Client {
         tokio::pin!(linger);
         let request = self.request(&session.id, None, self.mode == XhttpMode::StreamOne, body)?;
         let response = tokio::select! {
-            Some(error) = error_receiver.recv() => return Err(error),
+            Some(_error) = error_receiver.recv() => return Err(_error),
             _ = local.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
-            result = &mut linger => return result,
-            result = download.request(self, request, memory, &local, false) => result?,
+            _result = &mut linger => return _result,
+            _result = download.request(self, request, memory, &local, false) => _result?,
         };
         if response.status() != StatusCode::OK {
             return Err(io::Error::other(format!(
@@ -792,17 +888,17 @@ impl Client {
         let mut body = response.into_body();
         body.activity = Some(download_activity.clone());
         tokio::select! {
-            Some(error) = error_receiver.recv() => return Err(error),
+            Some(_error) = error_receiver.recv() => return Err(_error),
             _ = local.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
-            result = &mut linger => return result,
-            result = body.forward_to(download_writer) => {
-                result?;
+            _result = &mut linger => return _result,
+            _result = body.forward_to(download_writer) => {
+                _result?;
             }
         }
         download_writer.shutdown().await?;
         tokio::select! {
             biased;
-            Some(error) = error_receiver.recv() => Err(error),
+            Some(_error) = error_receiver.recv() => Err(_error),
             _ = local.cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
             _ = local.wait() => Ok(()),
         }
@@ -1150,6 +1246,7 @@ mod tests {
             XhttpVersion::H1,
             XhttpMode::PacketUp,
             Security::Plain,
+            &crate::resources::test_support::new_scope(Default::default()),
         )
         .unwrap();
         let receive = client.request("session", None, false, Body::Empty).unwrap();
@@ -1184,9 +1281,13 @@ mod tests {
                 json!({"address":"origin.example:443","protocol":protocol}),
             )
             .unwrap();
-            let (client, _) = super::super::connector::build(&config, resolver.clone())
-                .unwrap()
-                .unwrap();
+            let (client, _) = super::super::connector::build(
+                &config,
+                resolver.clone(),
+                &crate::resources::test_support::new_scope(Default::default()),
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(client.masks.len(), count);
             let request = client.request("session", None, false, Body::Empty).unwrap();
             assert_eq!(
@@ -1202,9 +1303,13 @@ mod tests {
             "type":"tls","sni_hostname":null,"protocol":xhttp}))}),
         )
         .unwrap();
-        let (client, _) = super::super::connector::build(&config, resolver)
-            .unwrap()
-            .unwrap();
+        let (client, _) = super::super::connector::build(
+            &config,
+            resolver,
+            &crate::resources::test_support::new_scope(Default::default()),
+        )
+        .unwrap()
+        .unwrap();
         let Security::Tls { config, .. } = &client.security else {
             panic!("expected TLS")
         };
@@ -1222,6 +1327,7 @@ mod tests {
             XhttpVersion::H2,
             XhttpMode::PacketUp,
             Security::Plain,
+            &crate::resources::test_support::new_scope(Default::default()),
         )
         .unwrap();
         for (budget, count) in [
@@ -1297,6 +1403,7 @@ mod tests {
             XhttpVersion::H3,
             XhttpMode::PacketUp,
             Security::Plain,
+            &crate::resources::test_support::new_scope(Default::default()),
         )
         .unwrap();
         let route: Arc<dyn CarrierDialer> = Arc::new(QuicDialer {
@@ -1361,6 +1468,7 @@ mod tests {
                 XhttpVersion::H3,
                 XhttpMode::StreamOne,
                 Security::Plain,
+                &crate::resources::test_support::new_scope(Default::default()),
             )
             .unwrap();
             let dialer: Arc<dyn CarrierDialer> = Arc::new(QuicDialer {
@@ -1446,6 +1554,7 @@ mod tests {
                     XhttpVersion::H3,
                     XhttpMode::PacketUp,
                     Security::Plain,
+                    &crate::resources::test_support::new_scope(Default::default()),
                 )
                 .unwrap(),
             );
@@ -1487,6 +1596,238 @@ mod tests {
         .unwrap();
     }
 
+    #[derive(Debug)]
+    enum OutboundTlsTestCarrier {
+        Ordinary(crate::tcp::proxy_connector_impl::ProxyConnectorImpl),
+        Xhttp(Arc<Client>),
+    }
+
+    impl OutboundTlsTestCarrier {
+        fn build(
+            xhttp: bool,
+            endpoint: &str,
+            verify: bool,
+            fingerprint: &str,
+            factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+        ) -> io::Result<Self> {
+            let mut protocol = json!({
+                "type": "tls",
+                "sni_hostname": null,
+                "verify": verify,
+                "server_fingerprints": [fingerprint],
+                "protocol": {"type": "noop"}
+            });
+            if xhttp {
+                protocol["protocol"] = json!({
+                    "type": "xhttp", "http_version": "h2", "mode": "stream-one",
+                    "protocol": {"type": "socks"}
+                });
+            } else {
+                protocol["alpn_protocols"] = json!(["http/1.1"]);
+            }
+            let config = crate::config::test_support::from_json(json!({
+                "address": endpoint,
+                "protocol": protocol
+            }))
+            .unwrap();
+            let resolver = Arc::new(crate::resolver::NativeResolver::new());
+            if xhttp {
+                super::super::connector::build_for_workers(&config, resolver, factory)
+                    .map(|carrier| Self::Xhttp(carrier.expect("XHTTP transport").0))
+            } else {
+                crate::tcp::proxy_connector_impl::ProxyConnectorImpl::from_config_for_workers(
+                    config, resolver, factory,
+                )
+                .map(|carrier| Self::Ordinary(carrier.expect("ordinary TLS transport")))
+            }
+        }
+
+        async fn open(
+            &self,
+            stream: tokio::io::DuplexStream,
+        ) -> io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+            use crate::tcp::proxy_connector::ProxyConnector;
+
+            match self {
+                Self::Ordinary(connector) => {
+                    let target = NetLocation::from_str("target.test:80", None)
+                        .unwrap()
+                        .into();
+                    connector
+                        .setup_tcp_stream(Box::new(stream), &target)
+                        .await
+                        .map(|setup| setup.client_stream)
+                }
+                Self::Xhttp(client) => {
+                    let dialer: Arc<dyn CarrierDialer> = Arc::new(OneShotTlsCarrier {
+                        route: RouteKey(vec![]),
+                        stream: parking_lot::Mutex::new(Some(stream)),
+                    });
+                    assert_eq!(client.version, XhttpVersion::H2);
+                    client.open_tcp(&dialer, None, client.version).await
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct OneShotTlsCarrier {
+        route: RouteKey,
+        stream: parking_lot::Mutex<Option<tokio::io::DuplexStream>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CarrierDialer for OneShotTlsCarrier {
+        fn route_key(&self) -> &RouteKey {
+            &self.route
+        }
+
+        async fn open_stream(&self) -> io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+            Ok(Box::new(
+                self.stream.lock().take().expect("single TLS dial"),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_tls_factory_preserves_scoped_roots_pins_name_and_carrier_alpn() {
+        use crate::{
+            clock::RuntimeClock, rustls_config_util::ClientTls, socket_util::EgressSockets,
+            tcp::chain_builder::ClientTransportFactory, thread_util::WorkerCount,
+        };
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["peer.test".into()]).unwrap();
+        let mut unrelated = rcgen::CertificateParams::new(vec!["unrelated.test".into()]).unwrap();
+        unrelated
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Unrelated runtime root");
+        let unrelated = unrelated
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        let roots = |cert: &rustls::pki_types::CertificateDer<'_>| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            Arc::new(roots)
+        };
+        let trusted = roots(certificate.cert.der());
+        let untrusted = roots(unrelated.der());
+        let digest =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate.cert.der().as_ref());
+        let pin: String = digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let wrong_pin = "00".repeat(32);
+        assert_ne!(pin, wrong_pin);
+
+        let mut server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(
+                    certificate.signing_key.serialize_der(),
+                )
+                .into(),
+            )
+            .unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let clock = Arc::new(RuntimeClock::default());
+        let cases = [
+            ("peer.test:443", &trusted, pin.as_str(), None),
+            (
+                "peer.test:443",
+                &untrusted,
+                pin.as_str(),
+                Some("UnknownIssuer"),
+            ),
+            (
+                "peer.test:443",
+                &trusted,
+                wrong_pin.as_str(),
+                Some("unknown server fingerprint"),
+            ),
+            (
+                "wrong.test:443",
+                &trusted,
+                pin.as_str(),
+                Some("NotValidForName"),
+            ),
+        ];
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (xhttp, expected_alpn) in [(false, b"http/1.1".as_slice()), (true, b"h2")] {
+                // Construct all trust contexts before opening a connection.
+                let carriers = cases.map(|(endpoint, roots, pin, cause)| {
+                    let factory = ClientTransportFactory::with_client_tls(
+                        &resources,
+                        WorkerCount::STANDALONE,
+                        ClientTls::new(&clock, Some(roots)),
+                        &EgressSockets::Standalone,
+                    );
+                    let carrier =
+                        OutboundTlsTestCarrier::build(xhttp, endpoint, true, pin, &factory)
+                            .unwrap();
+                    (carrier, cause)
+                });
+
+                for (carrier, cause) in carriers {
+                    let (client, peer) = tokio::io::duplex(16384);
+                    let (client, peer) = tokio::join!(carrier.open(client), acceptor.accept(peer));
+                    if let Some(cause) = cause {
+                        let error = client
+                            .err()
+                            .unwrap_or_else(|| panic!("xhttp={xhttp}: accepted despite {cause}"));
+                        assert_eq!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData,
+                            "xhttp={xhttp}: {error}"
+                        );
+                        assert!(error.to_string().contains(cause), "xhttp={xhttp}: {error}");
+                        assert!(peer.is_err());
+                    } else {
+                        let _client =
+                            client.unwrap_or_else(|error| panic!("xhttp={xhttp}: {error}"));
+                        let peer = peer.unwrap();
+                        let (_, tls) = peer.get_ref();
+                        assert_eq!(tls.server_name(), None, "xhttp={xhttp}");
+                        assert_eq!(tls.alpn_protocol(), Some(expected_alpn), "xhttp={xhttp}");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("local outbound TLS handshake did not finish");
+    }
+
+    #[test]
+    fn outbound_tls_factory_rejects_empty_webpki_roots_but_allows_pin_only() {
+        use crate::{
+            clock::RuntimeClock, rustls_config_util::ClientTls, socket_util::EgressSockets,
+            tcp::chain_builder::ClientTransportFactory, thread_util::WorkerCount,
+        };
+
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let clock = Arc::new(RuntimeClock::default());
+        let roots = Arc::new(rustls::RootCertStore::empty());
+        let factory = ClientTransportFactory::with_client_tls(
+            &resources,
+            WorkerCount::STANDALONE,
+            ClientTls::new(&clock, Some(&roots)),
+            &EgressSockets::Standalone,
+        );
+        let pin = "01".repeat(32);
+        for xhttp in [false, true] {
+            let error = OutboundTlsTestCarrier::build(xhttp, "peer.test:443", true, &pin, &factory)
+                .expect_err("WebPKI needs a trust anchor");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "xhttp={xhttp}");
+            OutboundTlsTestCarrier::build(xhttp, "peer.test:443", false, &pin, &factory)
+                .unwrap_or_else(|error| panic!("xhttp={xhttp}: pin-only setup failed: {error}"));
+        }
+    }
+
     #[test]
     fn tls_connector_preserves_key_exchange_policy() {
         let resolver = Arc::new(crate::resolver::NativeResolver::new());
@@ -1507,9 +1848,13 @@ mod tests {
                     }
                 }))
                 .unwrap();
-                let (client, _) = super::super::connector::build(&config, resolver.clone())
-                    .unwrap()
-                    .unwrap();
+                let (client, _) = super::super::connector::build(
+                    &config,
+                    resolver.clone(),
+                    &crate::resources::test_support::new_scope(Default::default()),
+                )
+                .unwrap()
+                .unwrap();
                 let Security::Tls { config, .. } = &client.security else {
                     panic!("expected TLS carrier");
                 };

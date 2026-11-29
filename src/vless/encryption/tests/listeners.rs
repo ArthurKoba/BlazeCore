@@ -33,6 +33,7 @@ async fn listen(config: serde_json::Value) -> Tasks {
         crate::tcp::tcp_server::start_servers(
             crate::config::ResolvedConfig::Server(config),
             Arc::new(NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
         )
         .await
         .unwrap(),
@@ -71,8 +72,8 @@ async fn simultaneous_resumed_replays_across_bind_addresses_reach_destination_on
             let mut tasks = JoinSet::new();
             loop {
                 tokio::select! {
-                    result = target.accept() => {
-                        let (mut stream, _) = result.unwrap();
+                    _result = target.accept() => {
+                        let (mut stream, _) = _result.unwrap();
                         count.fetch_add(1, Ordering::SeqCst);
                         tasks.spawn(async move {
                             let (mut r, mut w) = stream.split();

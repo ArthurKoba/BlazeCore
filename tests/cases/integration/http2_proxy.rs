@@ -246,8 +246,8 @@ async fn h2_tls_tunnels_share_one_socket_and_handshake() -> io::Result<()> {
             let mut requests = 0;
             loop {
                 tokio::select! {
-                    incoming = connection.accept() => {
-                        let (request, mut respond) = incoming.expect("carrier closed before tunnels finished")
+                    _incoming = connection.accept() => {
+                        let (request, mut respond) = _incoming.expect("carrier closed before tunnels finished")
                             .map_err(io::Error::other)?;
                         requests += 1;
                         assert_eq!(request.method(), http::Method::CONNECT);
@@ -266,12 +266,12 @@ async fn h2_tls_tunnels_share_one_socket_and_handshake() -> io::Result<()> {
                             send.send_data(payload.into(), true).map_err(io::Error::other)
                         });
                     }
-                    extra = listener.accept() => {
-                        extra?;
+                    _extra = listener.accept() => {
+                        _extra?;
                         panic!("warm HTTP/2 tunnel opened another TCP connection");
                     }
-                    task = tasks.join_next(), if !tasks.is_empty() => { task.unwrap().unwrap()?; }
-                    result = &mut done => { result.unwrap(); break; }
+                    _task = tasks.join_next(), if !tasks.is_empty() => { _task.unwrap().unwrap()?; }
+                    _result = &mut done => { _result.unwrap(); break; }
                 }
             }
             while let Some(task) = tasks.join_next().await { task.unwrap()?; }

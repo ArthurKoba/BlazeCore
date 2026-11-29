@@ -197,6 +197,7 @@ mod request_tests {
                 "0.0.0.0".parse().unwrap(),
                 Arc::new(ClientProxySelector::new(vec![])),
                 Arc::new(NativeResolver::new()),
+                &crate::resources::test_support::new_scope(Default::default()),
             )),
         }]);
         let (mut client, server) = tokio::io::duplex(1024);

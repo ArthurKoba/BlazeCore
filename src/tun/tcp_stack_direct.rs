@@ -157,6 +157,9 @@ impl TcpStackDirect {
             thread::Builder::new()
                 .name("blazecore-smoltcp-direct".to_owned())
                 .spawn(move || {
+                    // Publish completion before dropping the UDP return channel, so a
+                    // worker's channel error cannot hide the stack's exit result.
+                    let mut udp_response_rx = None;
                     let result = panic::catch_unwind(AssertUnwindSafe(|| {
                         let device = DirectDevice::with_io(device, usize::from(config.mtu));
                         run_direct_stack_thread(
@@ -169,9 +172,9 @@ impl TcpStackDirect {
                                 ready: ready_tx,
                             },
                             running.clone(),
-                            pending_udp_response_rx,
-                            stack_wake,
-                            wake_rx,
+                            &pending_udp_response_rx,
+                            &mut udp_response_rx,
+                            (stack_wake, wake_rx),
                         )
                     }));
 
@@ -245,7 +248,7 @@ impl TcpStackDirect {
     }
 
     /// Check if the stack thread is still running.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
     }
@@ -260,9 +263,9 @@ fn run_direct_stack_thread(
     config: StackConfig,
     channels: StackChannels,
     running: Arc<AtomicBool>,
-    pending_udp_response_rx: Arc<Mutex<Option<Receiver<PacketBuffer>>>>,
-    stack_wake: Wake,
-    mut wake_rx: WakeReceiver,
+    pending_udp_response_rx: &Mutex<Option<Receiver<PacketBuffer>>>,
+    udp_response_rx: &mut Option<Receiver<PacketBuffer>>,
+    (stack_wake, mut wake_rx): (Wake, WakeReceiver),
 ) -> io::Result<()> {
     let StackChannels {
         admission,
@@ -284,8 +287,6 @@ fn run_direct_stack_thread(
     let mut last_log_time = std::time::Instant::now();
 
     let mut wait_error_count: u32 = 0;
-    let mut udp_response_rx = None;
-
     info!("smoltcp direct stack thread started, entering main loop");
 
     while running.load(Ordering::Relaxed) {
@@ -293,7 +294,7 @@ fn run_direct_stack_thread(
         if let Ok(mut pending) = pending_udp_response_rx.lock()
             && let Some(rx) = pending.take()
         {
-            udp_response_rx = Some(rx);
+            *udp_response_rx = Some(rx);
         }
         let responses_written = flush_udp_responses(&device, udp_response_rx.as_mut())?;
         let (packets_read, stack_packets) = read_ingress_batch(&mut device, &config, &udp_tx)?;

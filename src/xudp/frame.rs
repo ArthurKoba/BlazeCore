@@ -357,7 +357,7 @@ fn decode_address(buf: &mut BytesMut) -> std::io::Result<Address> {
             let hostname_bytes = buf.copy_to_bytes(len);
             let hostname = std::str::from_utf8(&hostname_bytes)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            Ok(Address::from(hostname)?)
+            Ok(crate::address::parse_address(hostname)?)
         }
         0x03 => {
             // IPv6

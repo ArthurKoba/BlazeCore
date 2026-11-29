@@ -1,5 +1,7 @@
 use std::{io, num::NonZeroU32, os::windows::io::AsRawSocket};
 
+use crate::socket_policy::WindowsSocketPolicy;
+
 use windows_sys::Win32::{
     Foundation::ERROR_SUCCESS,
     NetworkManagement::{
@@ -17,12 +19,14 @@ pub(super) fn bind_tcp(
     ipv6: bool,
     interface: Option<&str>,
     local: bool,
+    policy: Option<&WindowsSocketPolicy>,
 ) -> io::Result<()> {
     bind_selected(
         socket,
         ipv6,
         interface.map(interface_index).transpose()?,
         local,
+        policy,
     )
 }
 
@@ -31,13 +35,14 @@ pub(super) fn bind_udp(
     ipv6: bool,
     interface: Option<&str>,
     local: bool,
+    policy: Option<&WindowsSocketPolicy>,
 ) -> io::Result<()> {
     let index = interface.map(interface_index).transpose()?;
     if ipv6 {
-        bind_selected(socket, true, index, local)?;
+        bind_selected(socket, true, index, local, policy)?;
     }
     // Every IPv6 UDP socket from socket_util is dual-stack.
-    bind_selected(socket, false, index, local)
+    bind_selected(socket, false, index, local, policy)
 }
 
 fn bind_selected(
@@ -45,8 +50,13 @@ fn bind_selected(
     ipv6: bool,
     explicit: Option<NonZeroU32>,
     local: bool,
+    policy: Option<&WindowsSocketPolicy>,
 ) -> io::Result<()> {
-    if let Some(index) = crate::socket_policy::socket_index(explicit, ipv6, local)? {
+    let index = match policy {
+        Some(policy) => Some(policy.socket_index(explicit, ipv6, local)?),
+        None => explicit,
+    };
+    if let Some(index) = index {
         bind_unicast(socket, ipv6, index)?;
     }
     Ok(())

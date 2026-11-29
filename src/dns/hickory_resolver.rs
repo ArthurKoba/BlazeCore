@@ -9,15 +9,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_resolver::Resolver;
-use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig,
-};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
 
+use super::runtime::RuntimeDns;
 use crate::address::NetLocation;
 use crate::client_proxy_chain::ClientChainGroup;
 use crate::dns::parsed::IpStrategy;
 use crate::dns::proxy_runtime::ProxyRuntimeProvider;
 use crate::resolver::Resolver as BlazeCoreResolver;
+#[cfg(test)]
+use crate::resources::ResourceScope;
 
 /// Tuning options for hickory-backed resolvers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +37,15 @@ pub struct HickoryResolverOptions {
 
 impl Default for HickoryResolverOptions {
     fn default() -> Self {
+        Self::with_limits(crate::config::GlobalLimits::default())
+    }
+}
+
+impl HickoryResolverOptions {
+    pub fn with_limits(limits: crate::config::GlobalLimits) -> Self {
         Self {
-            quic_memory_bytes: crate::resources::limits().quic_dns_memory_bytes,
-            quic_socket_buffer: crate::resources::limits().quic_socket_buffer,
+            quic_memory_bytes: limits.quic_dns_memory_bytes,
+            quic_socket_buffer: limits.quic_socket_buffer,
             ip_strategy: IpStrategy::default(),
             request_timeout: Some(Duration::from_secs(5)),
             connect_timeout: Duration::from_secs(5),
@@ -64,32 +71,14 @@ impl Debug for HickoryResolver {
 }
 
 impl HickoryResolver {
-    /// Create a UDP DNS resolver.
-    /// Note: UDP uses the chain_group but only works with direct chains.
-    pub fn udp(
-        addr: SocketAddr,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn BlazeCoreResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        let mut conn_config = ConnectionConfig::udp();
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("udp://{}", addr),
-        )
-    }
-
     /// Create a TCP DNS resolver.
+    #[cfg(test)]
     pub fn tcp(
         addr: SocketAddr,
         chain_group: Arc<ClientChainGroup>,
         bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
+        resources: &Arc<ResourceScope>,
     ) -> std::io::Result<Self> {
         let mut conn_config = ConnectionConfig::tcp();
         conn_config.port = addr.port();
@@ -100,16 +89,19 @@ impl HickoryResolver {
             bootstrap,
             options,
             format!("tcp://{}", addr),
+            resources,
         )
     }
 
     /// Create a DNS-over-TLS resolver.
+    #[cfg(test)]
     pub fn tls(
         addr: SocketAddr,
         server_name: Arc<str>,
         chain_group: Arc<ClientChainGroup>,
         bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
+        resources: &Arc<ResourceScope>,
     ) -> std::io::Result<Self> {
         let mut conn_config = ConnectionConfig::tls(server_name.clone());
         conn_config.port = addr.port();
@@ -120,76 +112,56 @@ impl HickoryResolver {
             bootstrap,
             options,
             format!("tls://{}#{}", addr, server_name),
-        )
-    }
-
-    /// Create a DNS-over-HTTPS resolver.
-    pub fn https(
-        addr: SocketAddr,
-        server_name: Arc<str>,
-        path: Arc<str>,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn BlazeCoreResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        let mut conn_config = ConnectionConfig::https(server_name.clone(), Some(path));
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("https://{}", server_name),
-        )
-    }
-
-    /// Create a DNS-over-HTTP/3 resolver.
-    pub fn h3(
-        addr: SocketAddr,
-        server_name: Arc<str>,
-        path: Arc<str>,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn BlazeCoreResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        // Cloudflare has a broken GREASE implementation.
-        // See: https://github.com/hyperium/h3/issues/206
-        let protocol = ProtocolConfig::H3 {
-            server_name: server_name.clone(),
-            path,
-            disable_grease: true,
-        };
-        let mut conn_config = ConnectionConfig::new(protocol);
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("h3://{}", server_name),
+            resources,
         )
     }
 
     /// Create a resolver with multiple nameservers in a single hickory pool.
     /// Hickory's NameServerPool handles ordering and parallelism internally,
     /// avoiding the sequential fallback behavior of CompositeResolver.
+    #[cfg(test)]
     pub fn build_pooled(
         servers: Vec<(std::net::IpAddr, ConnectionConfig)>,
         chain_group: Arc<ClientChainGroup>,
         bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
         description: String,
+        resources: &Arc<ResourceScope>,
+    ) -> std::io::Result<Self> {
+        Self::build_pooled_at(
+            servers,
+            chain_group,
+            bootstrap,
+            options,
+            description,
+            &RuntimeDns::standalone(resources),
+        )
+    }
+
+    pub(super) fn build_pooled_at(
+        servers: Vec<(std::net::IpAddr, ConnectionConfig)>,
+        chain_group: Arc<ClientChainGroup>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
+        options: HickoryResolverOptions,
+        description: String,
+        runtime: &RuntimeDns,
     ) -> std::io::Result<Self> {
         let ns_configs: Vec<NameServerConfig> = servers
             .into_iter()
             .map(|(ip, conn_config)| NameServerConfig::new(ip, true, vec![conn_config]))
             .collect();
 
-        Self::build_with_ns_configs(ns_configs, chain_group, bootstrap, options, description)
+        Self::build_with_ns_configs(
+            ns_configs,
+            chain_group,
+            bootstrap,
+            options,
+            description,
+            runtime,
+        )
     }
 
+    #[cfg(test)]
     fn build(
         ip: std::net::IpAddr,
         conn_config: ConnectionConfig,
@@ -197,6 +169,25 @@ impl HickoryResolver {
         bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
         description: String,
+        resources: &Arc<ResourceScope>,
+    ) -> std::io::Result<Self> {
+        Self::build_single_at(
+            (ip, conn_config),
+            chain_group,
+            bootstrap,
+            options,
+            description,
+            &RuntimeDns::standalone(resources),
+        )
+    }
+
+    pub(super) fn build_single_at(
+        (ip, conn_config): (std::net::IpAddr, ConnectionConfig),
+        chain_group: Arc<ClientChainGroup>,
+        bootstrap: Arc<dyn BlazeCoreResolver>,
+        options: HickoryResolverOptions,
+        description: String,
+        runtime: &RuntimeDns,
     ) -> std::io::Result<Self> {
         let ns_config = NameServerConfig::new(ip, true, vec![conn_config]);
         Self::build_with_ns_configs(
@@ -205,6 +196,7 @@ impl HickoryResolver {
             bootstrap,
             options,
             description,
+            runtime,
         )
     }
 
@@ -214,17 +206,23 @@ impl HickoryResolver {
         bootstrap: Arc<dyn BlazeCoreResolver>,
         options: HickoryResolverOptions,
         description: String,
+        runtime: &RuntimeDns,
     ) -> std::io::Result<Self> {
         if chain_group.may_connect_directly() {
             for server in &ns_configs {
-                crate::socket_policy::check_dns_endpoint(server.ip)?;
+                runtime.egress.check_dns_endpoint(server.ip)?;
             }
         }
         let config = ResolverConfig::from_parts(None, vec![], ns_configs.clone());
-        let provider =
-            ProxyRuntimeProvider::with_bootstrap(chain_group, bootstrap, options.connect_timeout)
-                .with_quic_memory(options.quic_memory_bytes)
-                .with_quic_socket_buffer(options.quic_socket_buffer);
+        let provider = ProxyRuntimeProvider::with_egress(
+            chain_group,
+            bootstrap,
+            options.connect_timeout,
+            &runtime.resources,
+            &runtime.egress,
+        )
+        .with_quic_memory(options.quic_memory_bytes)
+        .with_quic_socket_buffer(options.quic_socket_buffer);
 
         let mut builder = Resolver::builder_with_config(config, provider.clone());
         let resolver_opts = builder.options_mut();
@@ -233,13 +231,15 @@ impl HickoryResolver {
             resolver_opts.timeout = timeout;
         }
         resolver_opts.attempts = options.attempts;
-        let exchange = Arc::new(super::exchange::RawDnsExchange::new(
+        let tls =
+            crate::rustls_config_util::create_dns_client_config_at(runtime.clock.time_provider());
+        let exchange = Arc::new(super::exchange::RawDnsExchange::with_tls(
             ns_configs,
             provider,
             resolver_opts.clone(),
+            crate::rustls_config_util::create_dns_client_config_at(runtime.clock.time_provider()),
         ));
-        let builder =
-            builder.with_tls_config(crate::rustls_config_util::create_dns_client_config());
+        let builder = builder.with_tls_config(tls);
         let resolver = builder
             .build()
             .map_err(|e| std::io::Error::other(format!("failed to build resolver: {e}")))?;
@@ -340,6 +340,7 @@ mod tests {
     use super::*;
 
     async fn dot_response_after_unsolicited_burst(raw: bool) {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use hickory_resolver::proto::{
             op::{Message, Query},
             rr::{Name, RData, Record, RecordType, rdata::A},
@@ -366,6 +367,7 @@ mod tests {
                 Arc::new(crate::resolver::NativeResolver::new());
             let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
                 bootstrap.clone(),
+                &resources,
             ));
             let resolver = crate::rustls_config_util::with_test_roots(roots, || {
                 HickoryResolver::tls(
@@ -380,6 +382,7 @@ mod tests {
                         attempts: 0,
                         ..Default::default()
                     },
+                    &resources,
                 )
                 .unwrap()
             });
@@ -481,6 +484,7 @@ mod tests {
         let expected_addresses: [SocketAddr; 1] = ["198.51.100.7:443".parse().unwrap()];
 
         for failure in [Failure::Timeout, Failure::NoConnections, Failure::NxDomain] {
+            let resources = crate::resources::test_support::new_scope(Default::default());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -516,11 +520,13 @@ mod tests {
             let factory_builds = builds.clone();
             let factory: ResolverFactory = Arc::new(move || {
                 let generation = factory_builds.fetch_add(1, Ordering::Relaxed);
+                let resources = resources.clone();
                 Box::pin(async move {
                     let bootstrap: Arc<dyn BlazeCoreResolver> =
                         Arc::new(crate::resolver::NativeResolver::new());
                     let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
                         bootstrap.clone(),
+                        &resources,
                     ));
                     let options = HickoryResolverOptions {
                         ip_strategy: IpStrategy::Ipv4Only,
@@ -535,9 +541,10 @@ mod tests {
                             bootstrap,
                             options,
                             "empty test pool".into(),
+                            &resources,
                         )?
                     } else {
-                        HickoryResolver::tcp(address, chain, bootstrap, options)?
+                        HickoryResolver::tcp(address, chain, bootstrap, options, &resources)?
                     };
                     Ok(Arc::new(resolver) as Arc<dyn BlazeCoreResolver>)
                 })

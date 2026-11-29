@@ -1,4 +1,91 @@
 use super::*;
+use crate::vless::VlessMessageStream;
+
+fn syn_session_with_scope(
+    resources: &Arc<ResourceScope>,
+) -> (Arc<AnyTlsSession>, tokio::io::DuplexStream) {
+    let (transport, peer) = duplex(8192);
+    let session =
+        AnyTlsSession::new_server_test(transport, PaddingFactory::default_factory(), resources);
+    session
+        .received_client_settings
+        .store(true, Ordering::Relaxed);
+    (session, peer)
+}
+
+#[tokio::test]
+async fn runtime_scopes_isolate_syn_admission_and_live_reload() {
+    timeout(Duration::from_secs(5), async {
+        let limits = crate::config::GlobalLimits {
+            max_streams: Some(1),
+            ..Default::default()
+        };
+        let first = crate::resources::test_support::new_scope(limits);
+        let second = crate::resources::test_support::new_scope(limits);
+        let (a, _peer_a) = syn_session_with_scope(&first);
+        let (sibling, _peer_sibling) = syn_session_with_scope(&first);
+        let (b, _peer_b) = syn_session_with_scope(&second);
+        a.handle_frame(Frame::control(Command::Syn, 1))
+            .await
+            .unwrap();
+        sibling
+            .handle_frame(Frame::control(Command::Syn, 2))
+            .await
+            .unwrap();
+        assert!(!sibling.stream_tasks.lock().contains_key(&2));
+        b.handle_frame(Frame::control(Command::Syn, 3))
+            .await
+            .unwrap();
+        assert_eq!(first.snapshot().streams.active, 1);
+        assert_eq!(second.snapshot().streams.active, 1);
+        assert_eq!(first.snapshot().streams.rejected, 1);
+        assert_eq!(second.snapshot().streams.rejected, 0);
+        first
+            .configure(crate::config::GlobalLimits {
+                max_streams: Some(2),
+                ..limits
+            })
+            .unwrap();
+        sibling
+            .handle_frame(Frame::control(Command::Syn, 4))
+            .await
+            .unwrap();
+        assert!(sibling.stream_tasks.lock().contains_key(&4));
+        assert_eq!(first.snapshot().streams.active, 2);
+        assert_eq!(second.snapshot().streams.active, 1);
+        a.close().await;
+        sibling.close().await;
+        b.close().await;
+        while first.snapshot().streams.active != 0 || second.snapshot().streams.active != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn framing_session<IO: crate::async_stream::AsyncStream + 'static>(
+    conn: IO,
+    padding: Arc<PaddingFactory>,
+) -> Arc<AnyTlsSession> {
+    let resources =
+        crate::resources::test_support::new_scope(crate::config::GlobalLimits::default());
+    AnyTlsSession::new_server_test(conn, padding, &resources)
+}
+fn forwarding_session<IO: crate::async_stream::AsyncStream + 'static>(
+    conn: IO,
+    padding: Arc<PaddingFactory>,
+    resolver: Arc<dyn Resolver>,
+    selector: Arc<ClientProxySelector>,
+    options: ServerSessionOptions,
+    initial: Option<Box<[u8]>>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> Arc<AnyTlsSession> {
+    AnyTlsSession::new_server_with_initial_data(
+        conn, padding, resolver, selector, options, initial, resources,
+    )
+}
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::time::{Duration, timeout};
 
@@ -59,7 +146,7 @@ async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
             let padding =
                 Arc::new(PaddingFactory::new(format!("stop=8\n1={sizes}").as_bytes()).unwrap());
             let (transport, _peer) = duplex(1);
-            let session = AnyTlsSession::new_server_test(transport, padding);
+            let session = framing_session(transport, padding);
             let events = Arc::new(SyncMutex::new(Vec::new()));
             *session.writer.lock().await = Box::new(RecordingWriter(events.clone()));
             let mut expected_events: Vec<_> =
@@ -84,21 +171,25 @@ async fn fake_dns_udp_modes() {
         for fixed in [false, true] {
             for case in UdpCase::ALL {
                 let mut tasks = tokio::task::JoinSet::new();
-                let fixture = UdpFixture::new(case, &mut tasks).await;
+                let resources = crate::resources::test_support::new_scope(Default::default());
+                let fixture = UdpFixture::new(case, &mut tasks, &resources).await;
                 let mode = if fixed {
                     PacketMode::Fixed
                 } else {
                     PacketMode::Uot
                 };
                 let (server, mut peer) = duplex(8192);
-                let session = AnyTlsSession::new_server_with_initial_data(
+                let session = forwarding_session(
                     server,
                     PaddingFactory::default_factory(),
                     fixture.resolver.clone(),
                     fixture.selector.clone(),
-                    true,
-                    "test".into(),
+                    ServerSessionOptions {
+                        udp_enabled: true,
+                        user_name: "test".into(),
+                    },
                     None,
+                    &resources,
                 );
                 session
                     .received_client_settings
@@ -192,16 +283,21 @@ async fn fake_dns_adapter_contract() {
                 FakeTcpCase::Plain,
             ] {
                 let mut tasks = tokio::task::JoinSet::new();
-                let (selector, resolver, target, payload) = case.fixture(&mut tasks).await;
+                let resources = crate::resources::test_support::new_scope(Default::default());
+                let (selector, resolver, target, payload) =
+                    case.fixture(&mut tasks, &resources).await;
                 let (server, mut peer) = duplex(8192);
-                let session = AnyTlsSession::new_server_with_initial_data(
+                let session = forwarding_session(
                     server,
                     PaddingFactory::default_factory(),
                     resolver,
                     selector,
-                    true,
-                    "test".into(),
+                    ServerSessionOptions {
+                        udp_enabled: true,
+                        user_name: "test".into(),
+                    },
                     None,
+                    &resources,
                 );
                 session
                     .received_client_settings
@@ -283,14 +379,17 @@ async fn unknown_fake_destinations_send_error_synack_then_fin() {
                 .with_fake_dns_context(Some(context))
                 .unwrap();
             let (server, mut peer) = duplex(8192);
-            let session = AnyTlsSession::new_server_with_initial_data(
+            let session = forwarding_session(
                 server,
                 PaddingFactory::default_factory(),
                 resolver,
                 Arc::new(selector),
-                true,
-                "test".into(),
+                ServerSessionOptions {
+                    udp_enabled: true,
+                    user_name: "test".into(),
+                },
                 None,
+                &crate::resources::test_support::new_scope(Default::default()),
             );
             session
                 .received_client_settings
@@ -356,14 +455,17 @@ async fn sniff_failures_send_one_synack_then_fin() {
         for blocked in [false, true] {
             timeout(Duration::from_secs(5), async {
                 let (server, mut peer) = duplex(8192);
-                let session = AnyTlsSession::new_server_with_initial_data(
+                let session = forwarding_session(
                     server,
                     PaddingFactory::default_factory(),
                     Arc::new(crate::resolver::NativeResolver::new()),
                     crate::tcp::ingress::tests::failure_selector(sniff, blocked),
-                    false,
-                    "test".into(),
+                    ServerSessionOptions {
+                        udp_enabled: false,
+                        user_name: "test".into(),
+                    },
                     None,
+                    &crate::resources::test_support::new_scope(Default::default()),
                 );
                 session
                     .received_client_settings
@@ -437,7 +539,7 @@ async fn udp_failures_without_sniffing_distinguish_policy_blocks_from_dial_error
         ),
     ] {
         let (transport, mut peer) = duplex(8192);
-        let session = AnyTlsSession::new_server_with_initial_data(
+        let session = forwarding_session(
             transport,
             PaddingFactory::default_factory(),
             Arc::new(crate::resolver::NativeResolver),
@@ -445,9 +547,12 @@ async fn udp_failures_without_sniffing_distinguish_policy_blocks_from_dial_error
                 condition,
                 io::ErrorKind::PermissionDenied,
             ),
-            true,
-            "test".into(),
+            ServerSessionOptions {
+                udp_enabled: true,
+                user_name: "test".into(),
+            },
             None,
+            &crate::resources::test_support::new_scope(Default::default()),
         );
         session.peer_version.store(2, Ordering::Relaxed);
         let (_sender, receiver) = mpsc::channel(1);
@@ -493,14 +598,17 @@ async fn udp_optimistic_failures_wait_for_fin_or_close_the_session() {
     ] {
         for drain in [true, false] {
             let (transport, mut peer) = duplex(8192);
-            let session = AnyTlsSession::new_server_with_initial_data(
+            let session = forwarding_session(
                 transport,
                 PaddingFactory::default_factory(),
                 Arc::new(crate::resolver::NativeResolver),
                 crate::routing::ingress::tests::protocol_failure_selector(failure == "block"),
-                true,
-                "test".into(),
+                ServerSessionOptions {
+                    udp_enabled: true,
+                    user_name: "test".into(),
+                },
                 None,
+                &crate::resources::test_support::new_scope(Default::default()),
             );
             session.peer_version.store(2, Ordering::Relaxed);
             while session.outgoing_tx.capacity() > 0 {
@@ -592,17 +700,22 @@ async fn sniff_v2_synack_precedes_payload_and_preserves_early_data() {
         timeout(Duration::from_secs(5), async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
+            let resources = crate::resources::test_support::new_scope(Default::default());
             let (selector, resolver) =
-                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
+                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks, &resources)
+                    .await;
             let (server, mut peer) = duplex(8192);
-            let session = AnyTlsSession::new_server_with_initial_data(
+            let session = forwarding_session(
                 server,
                 PaddingFactory::default_factory(),
                 resolver,
                 selector,
-                false,
-                "test".into(),
+                ServerSessionOptions {
+                    udp_enabled: false,
+                    user_name: "test".into(),
+                },
                 None,
+                &resources,
             );
             session
                 .received_client_settings
@@ -744,6 +857,7 @@ impl crate::tcp::socket_connector::SocketConnector for TestConnector {
 
 #[tokio::test]
 async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     #[derive(Clone, Copy, Debug)]
     enum Phase {
         Synack,
@@ -813,6 +927,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
                         crate::config::test_support::client(client),
                     )),
                     resolver.clone(),
+                    &resources,
                 )
                 .unwrap()
             };
@@ -845,14 +960,17 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
             } else {
                 1
             });
-            let session = AnyTlsSession::new_server_with_initial_data(
+            let session = forwarding_session(
                 transport,
                 PaddingFactory::default_factory(),
                 resolver,
                 selector,
-                false,
-                "test".into(),
+                ServerSessionOptions {
+                    udp_enabled: false,
+                    user_name: "test".into(),
+                },
                 None,
+                &resources,
             );
             session.peer_version.store(2, Ordering::Relaxed);
             while session.outgoing_tx.capacity() > 0 {
@@ -1000,7 +1118,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
 #[tokio::test(start_paused = true)]
 async fn setup_timeout_does_not_limit_established_stream_lifetime() {
     let (conn, _peer) = duplex(8192);
-    let mut session = AnyTlsSession::new_server_test(conn, PaddingFactory::default_factory());
+    let mut session = framing_session(conn, PaddingFactory::default_factory());
     Arc::get_mut(&mut session).unwrap().udp_enabled = true;
     session
         .received_client_settings
@@ -1031,7 +1149,7 @@ async fn setup_timeout_does_not_limit_established_stream_lifetime() {
 #[tokio::test]
 async fn cancelling_run_closes_and_releases_child_tasks() {
     let (conn, mut peer) = duplex(8192);
-    let session = AnyTlsSession::new_server_test(conn, PaddingFactory::default_factory());
+    let session = framing_session(conn, PaddingFactory::default_factory());
     session
         .received_client_settings
         .store(true, Ordering::Relaxed);
@@ -1067,7 +1185,7 @@ async fn cancelling_run_closes_and_releases_child_tasks() {
 async fn test_session_creation() {
     let (client, _server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     assert!(!session.is_closed());
     assert!(!session.is_client);
@@ -1091,7 +1209,7 @@ async fn test_frame_encoding() {
 async fn test_session_close() {
     let (client, _server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     assert!(!session.is_closed());
     session.close().await;
@@ -1260,7 +1378,7 @@ async fn test_waste_frame_padding() {
 async fn test_session_rejects_syn_without_settings() {
     let (client, mut server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     let session_clone = Arc::clone(&session);
     let run_task =
@@ -1289,7 +1407,7 @@ async fn test_session_rejects_syn_without_settings() {
 async fn test_heartbeat_response() {
     let (client, mut server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     let session_clone = Arc::clone(&session);
     let run_task =
@@ -1436,7 +1554,7 @@ fn test_frame_max_data_length() {
 async fn test_session_psh_for_nonexistent_stream() {
     let (client, mut server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     let session_clone = Arc::clone(&session);
     let run_task = tokio::spawn(async move {
@@ -1471,7 +1589,7 @@ async fn test_session_psh_for_nonexistent_stream() {
 async fn test_session_fin_for_nonexistent_stream() {
     let (client, mut server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     let session_clone = Arc::clone(&session);
     let run_task = tokio::spawn(async move {
@@ -1504,7 +1622,7 @@ async fn test_session_fin_for_nonexistent_stream() {
 async fn test_session_waste_frame_ignored() {
     let (client, mut server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     let session_clone = Arc::clone(&session);
     let run_task = tokio::spawn(async move {
@@ -1539,7 +1657,7 @@ async fn test_session_waste_frame_ignored() {
 async fn test_session_update_padding_scheme() {
     let (client, mut server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     let session_clone = Arc::clone(&session);
     let run_task =
@@ -1572,7 +1690,7 @@ async fn test_session_update_padding_scheme() {
 async fn test_session_alert_closes_session() {
     let (client, mut server) = duplex(8192);
     let padding = PaddingFactory::default_factory();
-    let session = AnyTlsSession::new_server_test(client, padding);
+    let session = framing_session(client, padding);
 
     let session_clone = Arc::clone(&session);
     let run_task = tokio::spawn(async move {

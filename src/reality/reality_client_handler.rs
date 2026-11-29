@@ -1,16 +1,20 @@
 //! REALITY client setup using the shared rustls transport.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use super::{CipherSuite, Mldsa65VerifyKey, RealityClientConfig};
 use crate::address::ResolvedLocation;
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
+use crate::clock::RuntimeClock;
 use crate::config::TlsFingerprint;
 use crate::crypto::{CryptoTlsStream, TlsReadMode};
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
 
 #[derive(Debug)]
 pub struct RealityClientHandler {
+    clock: Arc<RuntimeClock>,
     fingerprint: Option<TlsFingerprint>,
     mldsa65_verify: Option<Mldsa65VerifyKey>,
     public_key: [u8; 32],
@@ -27,6 +31,7 @@ pub enum RealityInnerClientHandler {
 }
 
 impl RealityClientHandler {
+    #[cfg(test)]
     pub fn new(
         public_key: [u8; 32],
         short_id: [u8; 8],
@@ -34,7 +39,26 @@ impl RealityClientHandler {
         cipher_suites: Vec<CipherSuite>,
         handler: Box<dyn TcpClientHandler>,
     ) -> Self {
+        Self::with_clock(
+            public_key,
+            short_id,
+            server_name,
+            cipher_suites,
+            handler,
+            Arc::new(RuntimeClock::default()),
+        )
+    }
+
+    pub(crate) fn with_clock(
+        public_key: [u8; 32],
+        short_id: [u8; 8],
+        server_name: rustls::pki_types::ServerName<'static>,
+        cipher_suites: Vec<CipherSuite>,
+        handler: Box<dyn TcpClientHandler>,
+        clock: Arc<RuntimeClock>,
+    ) -> Self {
         Self {
+            clock,
             fingerprint: None,
             mldsa65_verify: None,
             public_key,
@@ -44,6 +68,7 @@ impl RealityClientHandler {
             handler: RealityInnerClientHandler::Default(handler),
         }
     }
+    #[cfg(test)]
     pub fn new_vision_vless(
         public_key: [u8; 32],
         short_id: [u8; 8],
@@ -52,7 +77,28 @@ impl RealityClientHandler {
         user_id: Box<[u8]>,
         udp_enabled: bool,
     ) -> Self {
+        Self::vision_with_clock(
+            public_key,
+            short_id,
+            server_name,
+            cipher_suites,
+            user_id,
+            udp_enabled,
+            Arc::new(RuntimeClock::default()),
+        )
+    }
+
+    pub(crate) fn vision_with_clock(
+        public_key: [u8; 32],
+        short_id: [u8; 8],
+        server_name: rustls::pki_types::ServerName<'static>,
+        cipher_suites: Vec<CipherSuite>,
+        user_id: Box<[u8]>,
+        udp_enabled: bool,
+        clock: Arc<RuntimeClock>,
+    ) -> Self {
         Self {
+            clock,
             fingerprint: None,
             mldsa65_verify: None,
             public_key,
@@ -106,7 +152,7 @@ impl RealityClientHandler {
             cipher_suites: self.cipher_suites.clone(),
         };
 
-        let connection = reality_config.create_connection()?;
+        let connection = reality_config.create_connection_at(&self.clock)?;
         let mode = match self.handler {
             RealityInnerClientHandler::VisionVless { .. } => TlsReadMode::PreserveRecords,
             RealityInnerClientHandler::Default(_) => TlsReadMode::Stream,

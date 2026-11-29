@@ -20,14 +20,121 @@ use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
 };
 
-use super::stream::Tasks;
+use super::{connector::Security, stream::Tasks};
+use crate::config::xhttp::XhttpMode;
 
 const MAX_WORKERS: usize = 256;
 const MAX_FRAME: usize = 1024 * 1024;
 type WebSocket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 type BrowserResponse = Response<Full<Bytes>>;
 
-static CURRENT: parking_lot::Mutex<Option<Weak<Bridge>>> = parking_lot::Mutex::new(None);
+#[derive(Clone, Default)]
+pub(crate) enum Dialer {
+    #[default]
+    Native,
+    Check,
+    Active(Arc<Bridge>),
+}
+
+impl std::fmt::Debug for Dialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Native => "Native",
+            Self::Check => "Browser Dialer (check)",
+            Self::Active(_) => "Browser Dialer",
+        })
+    }
+}
+
+impl Dialer {
+    pub(crate) async fn from_environment(dry_run: bool) -> io::Result<Self> {
+        let Some(address) = std::env::var_os("BLAZECORE_XHTTP_BROWSER_DIALER")
+            .or_else(|| std::env::var_os("xray.browser.dialer"))
+            .or_else(|| std::env::var_os("XRAY_BROWSER_DIALER"))
+            .filter(|address| !address.is_empty())
+        else {
+            return Ok(Self::Native);
+        };
+        let address: SocketAddr = address
+            .to_str()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .parse()
+            .map_err(io::Error::other)?;
+        if !address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "XHTTP Browser Dialer requires a loopback address",
+            ));
+        }
+        if dry_run {
+            return Ok(Self::Check);
+        }
+        let (bridge, bound) = Bridge::listen(address).await?;
+        log::info!("XHTTP Browser Dialer listening on http://{bound}/");
+        Ok(Self::Active(bridge))
+    }
+
+    fn uses_browser(&self, security: &Security) -> bool {
+        self.enabled() && !matches!(security, Security::Reality(_))
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !matches!(self, Self::Native)
+    }
+
+    pub(super) fn select(&self, mode: XhttpMode, upload: &Security, download: &Security) -> Route {
+        if !self.uses_browser(upload) && !self.uses_browser(download) {
+            return Route::Native;
+        }
+        if mode == XhttpMode::PacketUp {
+            Route::PacketUp(self.clone())
+        } else {
+            Route::UnsupportedMode
+        }
+    }
+
+    pub(super) fn bridge(&self, security: &Security) -> Option<&Arc<Bridge>> {
+        match self {
+            Self::Active(bridge) if self.uses_browser(security) => Some(bridge),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn first_hop_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "XHTTP Browser Dialer requires a first-hop proxy",
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Route {
+    #[default]
+    Native,
+    PacketUp(Dialer),
+    UnsupportedMode,
+}
+
+impl Route {
+    pub(super) fn validate(&self, first: bool) -> io::Result<()> {
+        match self {
+            Self::UnsupportedMode => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "XHTTP Browser Dialer supports packet-up",
+            )),
+            Self::PacketUp(_) if !first => Err(Dialer::first_hop_error()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn bridge(&self, security: &Security) -> Option<&Arc<Bridge>> {
+        match self {
+            Self::PacketUp(dialer) => dialer.bridge(security),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) struct Bridge {
     ready: Mutex<mpsc::Receiver<Worker>>,
@@ -69,36 +176,7 @@ struct Extra<'a> {
 }
 
 impl Bridge {
-    pub(crate) async fn from_environment() -> io::Result<Option<Arc<Self>>> {
-        let Some(address) = std::env::var_os("BLAZECORE_XHTTP_BROWSER_DIALER")
-            .or_else(|| std::env::var_os("xray.browser.dialer"))
-            .or_else(|| std::env::var_os("XRAY_BROWSER_DIALER"))
-            .filter(|address| !address.is_empty())
-        else {
-            return Ok(None);
-        };
-        let address: SocketAddr = address
-            .to_str()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .parse()
-            .map_err(io::Error::other)?;
-        let (bridge, bound) = Self::listen(address).await?;
-        *CURRENT.lock() = Some(Arc::downgrade(&bridge));
-        log::info!("XHTTP Browser Dialer listening on http://{bound}/");
-        Ok(Some(bridge))
-    }
-
-    pub(super) fn current() -> Option<Arc<Self>> {
-        CURRENT.lock().as_ref()?.upgrade()
-    }
-
     async fn listen(address: SocketAddr) -> io::Result<(Arc<Self>, SocketAddr)> {
-        if !address.ip().is_loopback() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XHTTP Browser Dialer requires a loopback address",
-            ));
-        }
         let listener = TcpListener::bind(address).await?;
         let bound = listener.local_addr()?;
         let (sender, receiver) = mpsc::channel(MAX_WORKERS);

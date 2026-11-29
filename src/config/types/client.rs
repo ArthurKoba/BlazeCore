@@ -829,6 +829,52 @@ pub enum ResolvedClientProxyConfig {
 }
 
 impl ResolvedClientProxyConfig {
+    /// UDP support of a validated leaf, independent of its position or runtime resources.
+    pub(crate) fn supports_udp(&self) -> bool {
+        match self {
+            Self::Direct | Self::Wireguard(_) => true,
+            Self::Http { .. }
+            | Self::Socks { .. }
+            | Self::Naiveproxy { .. }
+            | Self::PortForward => false,
+            Self::Shadowsocks { udp_enabled, .. }
+            | Self::Snell { udp_enabled, .. }
+            | Self::Anytls { udp_enabled, .. } => *udp_enabled,
+            Self::Vless {
+                udp_enabled, h2mux, ..
+            }
+            | Self::Vmess {
+                udp_enabled, h2mux, ..
+            } => *udp_enabled || h2mux.is_some(),
+            Self::Trojan { h2mux, .. } => h2mux.is_some(),
+            Self::Hysteria2(config) => config.udp_enabled,
+            Self::Tuic(config) => config.udp_enabled,
+            Self::Tls(config) => config.protocol.supports_udp_inside(config.vision),
+            Self::Reality {
+                protocol, vision, ..
+            } => protocol.supports_udp_inside(*vision),
+            Self::ShadowTls { protocol, .. } => protocol.supports_udp(),
+            Self::SudokuMask(config) => config.protocol.supports_udp(),
+            Self::Websocket(config) => config.protocol.supports_udp(),
+            Self::Xhttp(config) => config.protocol.supports_udp(),
+        }
+    }
+
+    fn supports_udp_inside(&self, vision: bool) -> bool {
+        if vision {
+            // TLS/REALITY Vision uses the VLESS framing directly.
+            matches!(
+                self,
+                Self::Vless {
+                    udp_enabled: true,
+                    ..
+                }
+            )
+        } else {
+            self.supports_udp()
+        }
+    }
+
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
     }

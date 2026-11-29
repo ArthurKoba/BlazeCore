@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddrV6;
 
-use gotatun::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
+use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::resolved_visit::visit_client;
 use super::types::wireguard::{WireguardDeviceConfig, invalid};
@@ -115,7 +115,7 @@ fn normalize_round_robin_names(chain: &mut super::ResolvedClientChain) {
     }
 }
 
-fn normalize_client(client: &mut ResolvedClientConfig) -> io::Result<()> {
+pub(super) fn normalize_client(client: &mut ResolvedClientConfig) -> io::Result<()> {
     let ResolvedClientProxyConfig::Wireguard(config) = &mut client.protocol else {
         return Ok(());
     };
@@ -134,7 +134,7 @@ fn normalize_client(client: &mut ResolvedClientConfig) -> io::Result<()> {
     }
     let address = match client.address.address() {
         Address::Hostname(host) if !host.starts_with('[') => {
-            Address::from(&host.to_ascii_lowercase())?
+            crate::address::parse_address(&host.to_ascii_lowercase())?
         }
         Address::Ipv6(ip) if ip.to_ipv4_mapped().is_some() => {
             Address::Ipv4(ip.to_ipv4_mapped().unwrap())
@@ -207,34 +207,65 @@ fn validate_carrier_mtu(device: &WireguardDeviceConfig) -> io::Result<()> {
     let Some(chain) = &device.peer_client_chain else {
         return Ok(());
     };
-    validate_carrier_chain_mtu(chain, device.mtu)
+    let Some(profile) = &device.amnezia else {
+        return validate_carrier_chain_mtu(chain, device.mtu);
+    };
+    let Some(carrier_mtu) = terminal_wireguard_carrier_mtu(chain) else {
+        return Ok(());
+    };
+    let required = profile.required_datagram_size(device.mtu)? + awg_udp_overhead(device);
+    validate_carrier_budget(carrier_mtu, required, "AmneziaWG")
+}
+
+fn awg_udp_overhead(device: &WireguardDeviceConfig) -> usize {
+    let ipv4_only = device.peers.iter().all(|peer| {
+        peer.endpoint
+            .as_deref()
+            .and_then(|endpoint| NetLocation::from_str(endpoint, None).ok())
+            .and_then(|endpoint| endpoint.to_socket_addr_nonblocking())
+            .is_some_and(|endpoint| endpoint.ip().to_canonical().is_ipv4())
+    });
+    // Hostnames and mixed families reserve room for the IPv6 header.
+    if ipv4_only { 28 } else { 48 }
 }
 
 fn validate_carrier_chain_mtu(chain: &super::ResolvedClientChain, mtu: u16) -> io::Result<()> {
-    if chain.hops.iter().count() != 1 {
+    let Some(carrier_mtu) = terminal_wireguard_carrier_mtu(chain) else {
         return Ok(());
-    }
-    let check = |client: &ResolvedClientConfig| {
-        if let ResolvedClientProxyConfig::Wireguard(carrier) = &client.protocol {
-            // IPv6 UDP plus WireGuard header, tag and worst-case padding.
-            let required = mtu.next_multiple_of(16) + 80;
-            if carrier.mtu < required {
-                return Err(invalid(format!(
-                    "WireGuard peer_client_chain requires carrier MTU >= {required}"
-                )));
-            }
-        }
-        Ok(())
     };
-    match chain.hops.iter().next().unwrap() {
-        ResolvedClientHop::Choice(choice) => {
-            for member in &choice.members {
-                validate_carrier_chain_mtu(member, mtu)?;
-            }
-            Ok(())
-        }
-        ResolvedClientHop::Single(selection) => check(selection),
+    // Retain the plain WireGuard bound for IPv6 UDP with alignment padding.
+    validate_carrier_budget(
+        carrier_mtu,
+        usize::from(mtu.next_multiple_of(16)) + 80,
+        "WireGuard",
+    )
+}
+
+fn terminal_wireguard_carrier_mtu(chain: &super::ResolvedClientChain) -> Option<u16> {
+    let mut hops = chain.hops.iter();
+    match (hops.next(), hops.next()) {
+        (Some(ResolvedClientHop::Choice(choice)), None) => choice
+            .members
+            .iter()
+            .filter_map(terminal_wireguard_carrier_mtu)
+            .min(),
+        (Some(ResolvedClientHop::Single(client)), None) => match &client.protocol {
+            ResolvedClientProxyConfig::Wireguard(carrier) => Some(carrier.mtu),
+            _ => None,
+        },
+        // With a subsequent hop, the initial WG connector does not send the
+        // requested datagram directly to the peer endpoint.
+        _ => None,
     }
+}
+
+fn validate_carrier_budget(carrier_mtu: u16, required: usize, backend: &str) -> io::Result<()> {
+    if usize::from(carrier_mtu) < required {
+        return Err(invalid(format!(
+            "{backend} peer_client_chain requires carrier MTU >= {required}"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn collect_devices(
@@ -244,15 +275,9 @@ pub(super) fn collect_devices(
 ) -> io::Result<()> {
     let mut clients = ClientRegistry::default();
     // Unused groups are validated for conflicts but do not start devices.
-    let mut sorted_groups: Vec<_> = groups.iter_mut().collect();
-    sorted_groups.sort_by_key(|(name, _)| *name);
-    for (_, group) in sorted_groups {
-        super::plan_ops::visit_leaves(group, &mut |client| {
-            super::resolved_visit::visit_client(client.resolved_mut(), &mut |client| {
-                clients.register(client)
-            })
-        })?;
-    }
+    groups.visit_named_clients(&mut |client| {
+        super::resolved_visit::visit_client(client, &mut |client| clients.register(client))
+    })?;
     validated.visit_clients(&mut |client| clients.register(client))?;
     if !validated.control.listeners.is_empty() {
         super::validate::refresh_catalog_clients(validated, groups, catalog)?;

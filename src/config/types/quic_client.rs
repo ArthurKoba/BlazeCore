@@ -214,6 +214,47 @@ mod tests {
     }
 
     #[test]
+    fn raw_and_resolved_native_quic_check_placement_before_settings() {
+        use crate::{config::test_support, quic_client};
+
+        let base =
+            "address: '127.0.0.1:443'\nprotocol: {type: tuic, password: secret, uuid: invalid}";
+        let config: ClientConfig = serde_yaml::from_str(base).unwrap();
+        let placement_error =
+            "native QUIC clients require transport: quic at hop 0 without TCP settings";
+        for (first, transport, tcp_settings, expected) in [
+            (false, Transport::Quic, None, placement_error),
+            (true, Transport::Tcp, None, placement_error),
+            (
+                true,
+                Transport::Quic,
+                Some(crate::config::TcpConfig::default()),
+                placement_error,
+            ),
+            (
+                true,
+                Transport::Quic,
+                None,
+                "TUIC requires a hexadecimal UUID",
+            ),
+        ] {
+            let raw = ClientConfig {
+                transport,
+                tcp_settings,
+                ..config.clone()
+            };
+            let resolved = test_support::client(raw.clone());
+            for error in [
+                quic_client::validate(&raw, first).unwrap_err(),
+                quic_client::validate_resolved(&resolved, first).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn hopping_ranges_and_intervals_are_validated() {
         let mut config = HoppingConfig {
             ports: "443, 1000-1002,443,65535".into(),

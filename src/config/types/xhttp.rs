@@ -347,10 +347,6 @@ impl XhttpLimits {
         (stream_window, connection_window)
     }
 
-    pub(crate) fn request_limit(&self) -> usize {
-        self.request_limit_with(crate::resources::limits())
-    }
-
     pub(crate) fn request_limit_with(&self, global_limits: GlobalLimits) -> usize {
         global_limits
             .max_streams_per_connection

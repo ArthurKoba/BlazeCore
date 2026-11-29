@@ -1,3 +1,4 @@
+mod application_contract;
 use super::*;
 use crate::address::{NetLocationMask, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
@@ -275,8 +276,9 @@ pub(crate) fn failure_selector_with_error(
 pub(crate) async fn socks_target(
     expected: Vec<u8>,
     tasks: &mut JoinSet<()>,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
-    socks_target_at(expected, TARGET, "sniff.example", tasks).await
+    socks_target_at(expected, TARGET, "sniff.example", tasks, resources).await
 }
 
 async fn socks_target_at(
@@ -284,6 +286,7 @@ async fn socks_target_at(
     target: &str,
     mask: &str,
     tasks: &mut JoinSet<()>,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let rule = crate::config::test_support::from_yaml(&format!(
@@ -293,9 +296,13 @@ async fn socks_target_at(
     .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let selector = Arc::new(
-        crate::tcp::tcp_client_handler_factory::create_test_selector(vec![rule], resolver.clone())
-            .unwrap()
-            .with_sniff(true),
+        crate::tcp::tcp_client_handler_factory::create_test_selector(
+            vec![rule],
+            resolver.clone(),
+            resources,
+        )
+        .unwrap()
+        .with_sniff(true),
     );
     let target = NetLocation::from_str(target, None).unwrap();
     tasks.spawn(async move {
@@ -338,6 +345,7 @@ impl FakeTcpCase {
     pub(crate) async fn fixture(
         self,
         tasks: &mut JoinSet<()>,
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> (
         Arc<ClientProxySelector>,
         Arc<dyn Resolver>,
@@ -376,6 +384,7 @@ impl FakeTcpCase {
                     "restored.example"
                 },
                 tasks,
+                resources,
             )
             .await
         } else {
@@ -426,6 +435,7 @@ impl FakeTcpCase {
 
 #[tokio::test]
 async fn http_host_routes_only_the_original_destination_and_port() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     for fake in [false, true] {
         let context =
@@ -441,6 +451,7 @@ async fn http_host_routes_only_the_original_destination_and_port() {
         let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
             vec![rule],
             resolver.clone(),
+            &resources,
         )
         .unwrap()
         .with_sniff(true)
@@ -473,6 +484,7 @@ async fn http_host_routes_only_the_original_destination_and_port() {
 
 #[tokio::test]
 async fn http_sniff_example_blocks_private_targets_before_host_allows() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::config::ResolvedServerProxyConfig;
 
     let mut configs = crate::config::create_server_configs(
@@ -492,10 +504,13 @@ async fn http_sniff_example_blocks_private_targets_before_host_allows() {
     ));
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let rules = config.rules.into_vec();
-    let selector =
-        crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
-            .unwrap()
-            .with_sniff(config.sniff);
+    let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
+        rules,
+        resolver.clone(),
+        &resources,
+    )
+    .unwrap()
+    .with_sniff(config.sniff);
     for (target, blocked) in [
         ("0.0.0.0:80", true),
         ("[::]:80", true),
@@ -535,16 +550,20 @@ async fn http_sniff_example_blocks_private_targets_before_host_allows() {
 
 #[tokio::test]
 async fn http_sniff_eligibility_and_misses_keep_ordinary_routing() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     for enabled in [false, true] {
         let rules = crate::config::test_support::from_yaml(
             "- masks: sniff.example\n  action: block\n- masks: 0.0.0.0/0\n  action: allow",
         )
         .unwrap();
-        let selector =
-            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
-                .unwrap()
-                .with_sniff(enabled);
+        let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
+            rules,
+            resolver.clone(),
+            &resources,
+        )
+        .unwrap()
+        .with_sniff(enabled);
         for (target, bytes, blocked) in [
             (TARGET, crate::sniff::tests::http_request(), enabled),
             (

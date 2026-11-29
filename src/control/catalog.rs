@@ -628,7 +628,11 @@ mod tests {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = certificate.cert.pem();
         let key = certificate.signing_key.serialize_pem();
-        for nested in [false, true] {
+        for nested in [
+            false,
+            #[cfg(feature = "wireguard")]
+            true,
+        ] {
             for named_pems in [false, true] {
                 let mut client = json!({
                     "name":"unused-tls", "address":"localhost:443",
@@ -665,9 +669,10 @@ mod tests {
                 let validated = crate::config::create_server_configs(configs).unwrap();
                 assert!(validated.wireguard_endpoints.is_empty());
                 let catalog = validated.catalog.unwrap();
-                crate::clash_api::dto::leaf_udp_support(&catalog).unwrap_or_else(|error| {
-                    panic!("nested={nested}, named_pems={named_pems}: {error}")
-                });
+                assert!(
+                    crate::clash_api::dto::leaf_udp_support(&catalog)["unused-tls"],
+                    "nested={nested}, named_pems={named_pems}"
+                );
                 let CatalogNode::Leaf(client) = &catalog.nodes["unused-tls"] else {
                     panic!()
                 };

@@ -1,11 +1,14 @@
+#[cfg(test)]
+use crate::rules::Compiler;
+use blazecore_matching::budget::Charge;
 use std::io;
 
-use crate::rules::{Compiler, MAX_ENTRIES, MAX_STRING_BYTES, invalid};
+use crate::rules::{MAX_ENTRIES, MAX_STRING_BYTES, invalid, invalid_error};
 
 pub(super) const MAX_INFLATED: usize = 256 * 1024 * 1024;
 
-pub(super) fn inflate(bytes: &[u8], budget: &mut Compiler) -> io::Result<Vec<u8>> {
-    budget.charge(128 * 1024, 0)?;
+pub(super) fn inflate(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<u8>> {
+    budget.charge(128 * 1024, 0).map_err(invalid_error)?;
     let mut decoder = flate2::Decompress::new(true);
     let mut result = Vec::new();
     let mut chunk = [0; 8192];
@@ -32,7 +35,7 @@ pub(super) fn inflate(bytes: &[u8], budget: &mut Compiler) -> io::Result<Vec<u8>
 pub(super) fn append_inflated(
     output: &mut Vec<u8>,
     bytes: &[u8],
-    budget: &mut Compiler,
+    budget: &mut dyn Charge,
 ) -> io::Result<()> {
     let len = output
         .len()
@@ -43,7 +46,7 @@ pub(super) fn append_inflated(
         let capacity = len.max(output.capacity() * 2).min(MAX_INFLATED);
         // Keep prior capacity charges until source compilation ends, covering
         // old and new buffers during a moving reallocation.
-        budget.charge(capacity, 0)?;
+        budget.charge(capacity, 0).map_err(invalid_error)?;
         output
             .try_reserve_exact(capacity - output.len())
             .map_err(io::Error::other)?;
@@ -55,11 +58,11 @@ pub(super) fn append_inflated(
 pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
-    budget: &'a mut Compiler,
+    budget: &'a mut dyn Charge,
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(bytes: &'a [u8], budget: &'a mut Compiler) -> Self {
+    pub fn new(bytes: &'a [u8], budget: &'a mut dyn Charge) -> Self {
         Self {
             bytes,
             pos: 0,
@@ -67,7 +70,7 @@ impl<'a> Reader<'a> {
         }
     }
     pub fn charge(&mut self, bytes: usize) -> io::Result<()> {
-        self.budget.charge(bytes, 0)
+        self.budget.charge(bytes, 0).map_err(invalid_error)
     }
     pub fn remaining(&self) -> usize {
         self.bytes.len() - self.pos
@@ -120,7 +123,9 @@ impl<'a> Reader<'a> {
     }
     pub fn strings(&mut self) -> io::Result<Vec<String>> {
         let count = self.count(false, MAX_ENTRIES, 1)?;
-        self.budget.charge(count * 32, count)?;
+        self.budget
+            .charge(count * 32, count)
+            .map_err(invalid_error)?;
         let mut strings = Vec::with_capacity(count);
         for _ in 0..count {
             let len = self.count(false, MAX_STRING_BYTES, 1)?;
@@ -212,7 +217,7 @@ impl<'a> Reader<'a> {
             if keys.len() == MAX_ENTRIES {
                 return Err(invalid("domain entry limit exceeded"));
             }
-            self.budget.charge(576, 1)?;
+            self.budget.charge(576, 1).map_err(invalid_error)?;
             let mut key = Vec::new();
             let mut n = node;
             // Walking terminal to root reverses the encoded key, recovering the

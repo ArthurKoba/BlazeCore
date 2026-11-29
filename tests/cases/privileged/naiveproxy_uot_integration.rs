@@ -14,7 +14,8 @@ use common::certs::generate_ca_signed_cert_bundle_files;
 use common::port_helper::PortHelper;
 use common::socks5::Socks5UdpAssociation;
 use common::test_fixture::{
-    ProcessGuard, SingBoxCapability, start_blazecore_server, start_singbox_server_with,
+    ProcessGuard, SingBoxCapability, singbox_fixture_hosts, start_blazecore_server,
+    start_singbox_server_with,
 };
 use common::test_servers::start_udp_echo_server;
 
@@ -25,7 +26,9 @@ use tokio::time::{sleep, timeout};
 
 /// Helper to start a sing-box proxy server with naive outbound support
 fn start_singbox_server(config: &str) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
-    start_singbox_server_with(config, SingBoxCapability::NaiveOutbound, &[])
+    let mut config: serde_json::Value = serde_json::from_str(config)?;
+    config["dns"] = singbox_fixture_hosts("naive.test", "127.0.0.1");
+    start_singbox_server_with(&config.to_string(), SingBoxCapability::NaiveOutbound, &[])
 }
 
 // NaiveProxy UoT V2 TESTS (Connect mode - default for sing-box)
@@ -57,7 +60,7 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
 
     // Start blazecore NaiveProxy server (TLS + NaiveProxy inner)
     let blazecore_config = format!(
@@ -65,7 +68,7 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
   protocol:
     type: tls
     tls_targets:
-      "test.local":
+      "naive.test":
         cert: {}
         key: {}
         alpn_protocols: ["h2"]
@@ -107,7 +110,7 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
       "password": "testpassword123",
       "tls": {{
         "enabled": true,
-        "server_name": "test.local",
+        "server_name": "naive.test",
         "certificate_path": "{}"
       }},
       "udp_over_tcp": {{
@@ -166,7 +169,7 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
@@ -174,7 +177,7 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
   protocol:
     type: tls
     tls_targets:
-      "test.local":
+      "naive.test":
         cert: {}
         key: {}
         alpn_protocols: ["h2"]
@@ -204,7 +207,7 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
     "server_port": {},
     "username": "testuser",
     "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "test.local", "certificate_path": "{}" }},
+    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
     "udp_over_tcp": {{ "enabled": true, "version": 2 }}
   }}],
   "route": {{ "final": "naive-out" }}
@@ -260,7 +263,7 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
@@ -268,7 +271,7 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
   protocol:
     type: tls
     tls_targets:
-      "test.local":
+      "naive.test":
         cert: {}
         key: {}
         alpn_protocols: ["h2"]
@@ -298,7 +301,7 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
     "server_port": {},
     "username": "testuser",
     "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "test.local", "certificate_path": "{}" }},
+    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
     "udp_over_tcp": {{ "enabled": true, "version": 1 }}
   }}],
   "route": {{ "final": "naive-out" }}
@@ -351,7 +354,7 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
     let _echo_server2 = start_udp_echo_server(&udp_echo_ip2, udp_echo_port2).await?;
 
     // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
@@ -359,7 +362,7 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
   protocol:
     type: tls
     tls_targets:
-      "test.local":
+      "naive.test":
         cert: {}
         key: {}
         alpn_protocols: ["h2"]
@@ -389,7 +392,7 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
     "server_port": {},
     "username": "testuser",
     "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "test.local", "certificate_path": "{}" }},
+    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
     "udp_over_tcp": {{ "enabled": true, "version": 1 }}
   }}],
   "route": {{ "final": "naive-out" }}
@@ -445,7 +448,7 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
 
     // Start blazecore NaiveProxy server with udp_enabled: false
     let blazecore_config = format!(
@@ -453,7 +456,7 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
   protocol:
     type: tls
     tls_targets:
-      "test.local":
+      "naive.test":
         cert: {}
         key: {}
         alpn_protocols: ["h2"]
@@ -483,7 +486,7 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
     "server_port": {},
     "username": "testuser",
     "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "test.local", "certificate_path": "{}" }},
+    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
     "udp_over_tcp": {{ "enabled": true, "version": 2 }}
   }}],
   "route": {{ "final": "naive-out" }}
@@ -549,7 +552,7 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("test.local")?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
@@ -557,7 +560,7 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
   protocol:
     type: tls
     tls_targets:
-      "test.local":
+      "naive.test":
         cert: {}
         key: {}
         alpn_protocols: ["h2"]
@@ -587,7 +590,7 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
     "server_port": {},
     "username": "testuser",
     "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "test.local", "certificate_path": "{}" }},
+    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
     "udp_over_tcp": {{ "enabled": true, "version": 2 }}
   }}],
   "route": {{ "final": "naive-out" }}

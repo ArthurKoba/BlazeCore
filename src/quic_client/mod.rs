@@ -25,37 +25,58 @@ use crate::{
     },
 };
 
+enum NativeSettings<'a> {
+    Hysteria2(&'a crate::config::quic_client::Hysteria2ClientConfig),
+    Tuic(&'a crate::config::quic_client::TuicClientConfig),
+}
+
 pub(crate) fn validate(config: &ClientConfig, first: bool) -> io::Result<()> {
-    if !config.protocol.is_native_quic() {
-        return Ok(());
-    }
-    if !first || config.transport != Transport::Quic || config.tcp_settings.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "native QUIC clients require transport: quic at hop 0 without TCP settings",
-        ));
-    }
-    match &config.protocol {
-        ClientProxyConfig::Hysteria2(settings) => settings.validate(),
-        ClientProxyConfig::Tuic(settings) => settings.validate(),
-        _ => unreachable!(),
-    }
+    let settings = match &config.protocol {
+        ClientProxyConfig::Hysteria2(settings) => NativeSettings::Hysteria2(settings),
+        ClientProxyConfig::Tuic(settings) => NativeSettings::Tuic(settings),
+        _ => return Ok(()),
+    };
+    validate_native(
+        settings,
+        first,
+        &config.transport,
+        config.tcp_settings.is_some(),
+    )
 }
 
 pub(crate) fn validate_resolved(config: &ResolvedClientConfig, first: bool) -> io::Result<()> {
-    if !config.protocol.is_native_quic() {
-        return Ok(());
-    }
-    if !first || config.transport != Transport::Quic || config.tcp_settings.is_some() {
+    let settings = match &config.protocol {
+        ResolvedClientProxyConfig::Hysteria2(settings) => NativeSettings::Hysteria2(settings),
+        ResolvedClientProxyConfig::Tuic(settings) => NativeSettings::Tuic(settings),
+        _ => return Ok(()),
+    };
+    validate_native(
+        settings,
+        first,
+        &config.transport,
+        config.tcp_settings.is_some(),
+    )
+}
+
+fn validate_native(
+    settings: NativeSettings<'_>,
+    first: bool,
+    transport: &Transport,
+    has_stream_settings: bool,
+) -> io::Result<()> {
+    if !blazecore_domain::graph::native_datagram_placement_allowed(
+        first,
+        *transport == Transport::Quic,
+        has_stream_settings,
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "native QUIC clients require transport: quic at hop 0 without TCP settings",
         ));
     }
-    match &config.protocol {
-        ResolvedClientProxyConfig::Hysteria2(settings) => settings.validate(),
-        ResolvedClientProxyConfig::Tuic(settings) => settings.validate(),
-        _ => unreachable!(),
+    match settings {
+        NativeSettings::Hysteria2(settings) => settings.validate(),
+        NativeSettings::Tuic(settings) => settings.validate(),
     }
 }
 

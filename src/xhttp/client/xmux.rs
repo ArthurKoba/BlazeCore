@@ -15,7 +15,7 @@ use crate::config::xhttp::XhttpXmux;
 
 use crate::xhttp::wire::sample;
 
-struct Policy {
+pub(super) struct Policy {
     connections: (u32, u32),
     concurrency: (u32, u32),
     hard_cap: Option<usize>,
@@ -25,7 +25,7 @@ struct Policy {
 }
 
 impl Policy {
-    fn new(xmux: Option<&XhttpXmux>, hard_cap: Option<usize>) -> io::Result<Self> {
+    pub(super) fn new(xmux: Option<&XhttpXmux>, hard_cap: Option<usize>) -> io::Result<Self> {
         let Some(xmux) = xmux.filter(|config| !config.is_zero()) else {
             return Ok(Self {
                 connections: if hard_cap.is_some() { (0, 0) } else { (3, 3) },
@@ -90,11 +90,16 @@ struct Route {
 }
 
 impl<K: Clone + Eq + Hash> Pool<K> {
+    #[cfg(test)]
     pub(super) fn new(xmux: Option<&XhttpXmux>, hard_cap: Option<usize>) -> io::Result<Self> {
-        Ok(Self {
-            policy: Policy::new(xmux, hard_cap)?,
+        Ok(Self::from_policy(Policy::new(xmux, hard_cap)?))
+    }
+
+    pub(super) fn from_policy(policy: Policy) -> Self {
+        Self {
+            policy,
             routes: Default::default(),
-        })
+        }
     }
 
     pub(super) fn packet_client(&self, route: &K, current: &Arc<Reuse>) -> Arc<Reuse> {

@@ -58,6 +58,20 @@ jobs:
           if ($env:EVENT_NAME -eq 'pull_request') { $baseRevision = $env:PR_BASE_REVISION }
           elseif ($env:BEFORE_REVISION -and $env:BEFORE_REVISION -notmatch '^0+$') { $baseRevision = $env:BEFORE_REVISION }
           ./downstream/scripts/verify.ps1 -BaseRevision $baseRevision
+      - name: Run rootless protocol contracts
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          cargo_args=(test -p blazecore --locked --target x86_64-unknown-linux-gnu --no-default-features --features integration-tests)
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test integration plain_tcp_relay:: -- --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test integration socks5_udp_associate::test_udp_associate_multi_destination -- --exact --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test integration fake_dns:: -- --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test integration http_host_sniffing:: -- --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test integration h2mux::test_h2mux_blazecore_client_to_blazecore_server_with_padding -- --exact --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test integration h2mux_backpressure::first_response_survives_one_byte_credit -- --exact --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test integration socks::test_blazecore_socks_over_shadowtls -- --exact --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test xhttp_interop xhttp::blazecore_default_http_versions_follow_the_transport -- --exact --test-threads=1
+          bash .github/require-tests.sh cargo "${cargo_args[@]}" --test ws_early_data -- --test-threads=1
       - name: Retain build artifacts and diagnostic evidence
         if: always()
         uses: actions/upload-artifact@v4

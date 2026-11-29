@@ -10,22 +10,48 @@ use log::debug;
 
 use super::carrier_dialer::CarrierDialer;
 use super::proxy_connector::ProxyConnector;
-use super::tcp_client_handler_factory::create_tcp_client_handler;
+use super::tcp_client_handler_factory::create_tcp_client_handler_at;
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::config::ResolvedClientConfig;
 use crate::resolver::Resolver;
+#[cfg(test)]
+use crate::resources::ResourceScope;
+use crate::tcp::chain_builder::ClientTransportFactory;
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+#[cfg(test)]
+use crate::thread_util::WorkerCount;
 
+#[cfg(test)]
 pub(crate) fn create_proxy_connector(
     config: ResolvedClientConfig,
     resolver: Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
+) -> std::io::Result<Option<Box<dyn ProxyConnector>>> {
+    create_proxy_connector_for_workers(
+        config,
+        resolver,
+        &ClientTransportFactory::new(
+            resources,
+            WorkerCount::STANDALONE,
+            &Arc::default(),
+            &crate::socket_util::EgressSockets::Standalone,
+        ),
+    )
+}
+
+pub(crate) fn create_proxy_connector_for_workers(
+    config: ResolvedClientConfig,
+    resolver: Arc<dyn Resolver>,
+    factory: &ClientTransportFactory<'_>,
 ) -> std::io::Result<Option<Box<dyn ProxyConnector>>> {
     if config.protocol.is_native_quic() {
         return Ok(Some(Box::new(crate::quic_client::Client::new(config)?)));
     }
-    Ok(ProxyConnectorImpl::from_config(config, resolver)?
-        .map(|connector| Box::new(connector) as Box<dyn ProxyConnector>))
+    Ok(
+        ProxyConnectorImpl::from_config_for_workers(config, resolver, factory)?
+            .map(|connector| Box::new(connector) as Box<dyn ProxyConnector>),
+    )
 }
 
 /// Implementation of ProxyConnector for proxy protocol setup.
@@ -61,9 +87,28 @@ impl ProxyConnectorImpl {
     /// Create a ProxyConnector from a ResolvedClientConfig's protocol-related fields.
     ///
     /// Returns None for direct protocol (direct has no ProxyConnector).
+    #[cfg(test)]
     pub fn from_config(
         config: ResolvedClientConfig,
         resolver: Arc<dyn Resolver>,
+        resources: &Arc<ResourceScope>,
+    ) -> std::io::Result<Option<Self>> {
+        Self::from_config_for_workers(
+            config,
+            resolver,
+            &ClientTransportFactory::new(
+                resources,
+                WorkerCount::STANDALONE,
+                &Arc::default(),
+                &crate::socket_util::EgressSockets::Standalone,
+            ),
+        )
+    }
+
+    pub(crate) fn from_config_for_workers(
+        config: ResolvedClientConfig,
+        resolver: Arc<dyn Resolver>,
+        factory: &ClientTransportFactory<'_>,
     ) -> std::io::Result<Option<Self>> {
         crate::sudoku_mask::validate_resolved_client(&config.protocol, &config.transport)?;
         if config.protocol.is_direct() {
@@ -71,7 +116,7 @@ impl ProxyConnectorImpl {
         }
 
         if let Some((xhttp, client_handler)) =
-            crate::xhttp::connector::build(&config, resolver.clone())?
+            crate::xhttp::connector::build_for_workers(&config, resolver.clone(), factory)?
         {
             return Ok(Some(Self {
                 location: config.address,
@@ -80,7 +125,12 @@ impl ProxyConnectorImpl {
             }));
         }
 
-        let client_handler = create_tcp_client_handler(config.protocol, &config.address, resolver)?;
+        let client_handler = create_tcp_client_handler_at(
+            config.protocol,
+            &config.address,
+            resolver,
+            factory.client_tls(),
+        )?;
 
         Ok(Some(Self {
             xhttp: None,
@@ -402,12 +452,13 @@ mod tests {
 
     #[tokio::test]
     async fn xhttp_pool_hits_do_not_open_the_transport() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let config = crate::config::test_support::from_json(serde_json::json!({
             "address": "localhost:443",
             "protocol": {"type": "xhttp", "mode": "stream-one", "protocol": {"type": "socks"}}
         }))
         .unwrap();
-        let mut connector = ProxyConnectorImpl::from_config(config, mock_resolver())
+        let mut connector = ProxyConnectorImpl::from_config(config, mock_resolver(), &resources)
             .unwrap()
             .unwrap();
         assert!(connector.xhttp.is_some());
@@ -459,6 +510,7 @@ mod tests {
     }
 
     async fn check_warm_naive_reuse(mixed: bool) {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
         use crate::naiveproxy::NaiveProxyTcpClientHandler;
         use crate::tls_client_handler::TlsClientHandler;
@@ -539,7 +591,7 @@ mod tests {
                     connects: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 }),
                 proxy: Box::new(
-                    ProxyConnectorImpl::from_config(config, mock_resolver())
+                    ProxyConnectorImpl::from_config(config, mock_resolver(), &resources)
                         .unwrap()
                         .unwrap(),
                 ),
@@ -582,6 +634,7 @@ mod tests {
 
     #[test]
     fn malformed_protocol_settings_return_errors_without_validation() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         for protocol in [
             serde_json::json!({"type": "reality", "public_key": "invalid", "sni_hostname": "example.com", "protocol": {"type": "socks"}}),
             serde_json::json!({"type": "reality", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "protocol": {"type": "socks"}}),
@@ -597,16 +650,17 @@ mod tests {
                 "address": "127.0.0.1:443", "protocol": protocol
             }))
             .unwrap();
-            assert!(ProxyConnectorImpl::from_config(config, mock_resolver()).is_err());
+            assert!(ProxyConnectorImpl::from_config(config, mock_resolver(), &resources).is_err());
         }
     }
 
     #[test]
     fn test_from_direct_config_returns_none() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let config = ResolvedClientConfig::default();
         assert!(config.protocol.is_direct());
         assert!(
-            ProxyConnectorImpl::from_config(config, mock_resolver())
+            ProxyConnectorImpl::from_config(config, mock_resolver(), &resources)
                 .unwrap()
                 .is_none()
         );
@@ -614,6 +668,7 @@ mod tests {
 
     #[test]
     fn test_from_proxy_config_returns_some() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let config = ResolvedClientConfig {
             address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1080),
             protocol: ResolvedClientProxyConfig::Socks {
@@ -622,7 +677,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let connector = ProxyConnectorImpl::from_config(config, mock_resolver()).unwrap();
+        let connector =
+            ProxyConnectorImpl::from_config(config, mock_resolver(), &resources).unwrap();
         assert!(connector.is_some());
         let connector = connector.unwrap();
         assert_eq!(connector.proxy_location().port(), 1080);

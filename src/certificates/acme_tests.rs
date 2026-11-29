@@ -18,22 +18,20 @@ thread_local! {
 
 #[test]
 fn prebuilt_acme_tls_configs_track_clock_publication() {
-    const CHILD: &str = "BLAZECORE_ACME_TLS_CLOCK_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        blazecore_test_support::isolated::run_isolated(
-            "certificates::acme::tests::prebuilt_acme_tls_configs_track_clock_publication",
-            CHILD,
-            "1",
-        );
-        return;
-    }
+    let clock = Arc::new(crate::clock::RuntimeClock::default());
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut ca = tempfile::NamedTempFile::new().unwrap();
     ca.write_all(certificate.cert.pem().as_bytes()).unwrap();
     let providers = [
-        client_tls(None).unwrap().time_provider.clone(),
-        client_tls(Some(ca.path())).unwrap().time_provider.clone(),
-        challenge::tls_config("localhost", &[0; 32])
+        client_tls_at(None, clock.time_provider())
+            .unwrap()
+            .time_provider
+            .clone(),
+        client_tls_at(Some(ca.path()), clock.time_provider())
+            .unwrap()
+            .time_provider
+            .clone(),
+        challenge::tls_config("localhost", &[0; 32], clock.time_provider())
             .unwrap()
             .time_provider
             .clone(),
@@ -52,9 +50,9 @@ fn prebuilt_acme_tls_configs_track_clock_publication() {
         }
         assert!(now().abs_diff(raw.try_into().unwrap()) <= 1);
     };
-    let positive = crate::clock::test_offset(600_000_000);
+    let positive = crate::clock::test_offset(&clock, 600_000_000);
     assert_providers(raw + 600);
-    let negative = crate::clock::test_offset(-600_000_000);
+    let negative = crate::clock::test_offset(&clock, -600_000_000);
     drop(positive);
     assert_providers(raw - 600);
     drop(negative);
@@ -278,8 +276,8 @@ impl Fixture {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted.unwrap();
+                    _accepted = listener.accept() => {
+                        let (stream, _) = _accepted.unwrap();
                         assert!(connections.len() < 32);
                         let acceptor = acceptor.clone();
                         let state = server_state.clone();
@@ -404,36 +402,7 @@ async fn handle(
     }
     if path.starts_with("/renewal/") {
         assert_eq!(request.method(), http::Method::GET);
-        let stalled = {
-            let mut state = state.lock();
-            state.ari_requests += 1;
-            state.ari_stall
-        };
-        if stalled {
-            std::future::pending::<()>().await;
-        }
-        let mut state = state.lock();
-        let (status, value) = if state.ari_failure {
-            (
-                503,
-                json!({"type":"urn:ietf:params:acme:error:serverInternal", "status":503}),
-            )
-        } else {
-            let (start, end) = state.ari_window.unwrap();
-            (
-                200,
-                json!({"suggestedWindow": {
-                    "start": chrono::DateTime::from_timestamp(start, 0).unwrap().to_rfc3339(),
-                    "end": chrono::DateTime::from_timestamp(end, 0).unwrap().to_rfc3339()
-                }}),
-            )
-        };
-        let mut response = response(&mut state, status, value.to_string(), None);
-        response.headers_mut().insert(
-            "retry-after",
-            state.ari_retry_after.to_string().parse().unwrap(),
-        );
-        return Ok(response);
+        return Ok(renewal_info(&state).await);
     }
     assert_eq!(request.method(), http::Method::POST);
     let bytes = Limited::new(request.into_body(), 64 * 1024)
@@ -450,127 +419,198 @@ async fn handle(
     } else {
         serde_json::from_slice(&payload).unwrap()
     };
+    if let Some(response) =
+        signed_request_response(&mut state.lock(), &path, &jws, &protected, &payload)
     {
-        let mut state = state.lock();
-        assert_eq!(protected["url"], format!("{}{path}", state.base));
-        assert_eq!(protected["alg"], "ES256");
-        assert!(
-            state.nonces.remove(protected["nonce"].as_str().unwrap()),
-            "nonce replay"
-        );
-        let jwk = protected.get("jwk").or(state.jwk.as_ref()).unwrap();
-        let mut key = vec![4];
-        key.extend(B64.decode(jwk["x"].as_str().unwrap()).unwrap());
-        key.extend(B64.decode(jwk["y"].as_str().unwrap()).unwrap());
-        let signature = B64.decode(jws["signature"].as_str().unwrap()).unwrap();
-        aws_lc_rs::signature::UnparsedPublicKey::new(
-            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED,
-            key,
-        )
-        .verify(
-            format!(
-                "{}.{}",
-                jws["protected"].as_str().unwrap(),
-                jws["payload"].as_str().unwrap()
-            )
-            .as_bytes(),
-            &signature,
-        )
-        .unwrap();
-        if path == "/account" {
-            if protected.get("jwk").is_some() {
-                assert_eq!(payload["termsOfServiceAgreed"], true);
-                if state.jwk.is_none() {
-                    state.accounts += 1;
-                }
-                state.jwk = Some(protected["jwk"].clone());
-            }
-            let location = format!("{}/account", state.base);
-            return Ok(response(
-                &mut state,
-                200,
-                json!({"status":"valid"}).to_string(),
-                Some(location),
-            ));
-        }
-        assert_eq!(protected["kid"], format!("{}/account", state.base));
-        if state.fail_state_sync_on == Some(path.as_str()) {
-            state.fail_state_sync_on = None;
-            FAIL_STATE_SYNC.set(true);
-        }
-        if state.bad_nonces > 0 {
-            state.bad_nonces -= 1;
-            let mut response = response(
-                &mut state,
-                400,
-                json!({"type":"urn:ietf:params:acme:error:badNonce"}).to_string(),
-                None,
-            );
-            response
-                .headers_mut()
-                .insert("retry-after", "900".parse().unwrap());
-            return Ok(response);
-        }
-        if path == "/new-order" {
-            assert_eq!(
-                payload["identifiers"],
-                json!([{"type":"dns", "value":"proxy.test"}])
-            );
-            let id = state.orders.len();
-            state.orders.push(Order {
-                status: "pending",
-                challenge_status: "pending",
-                token: B64.encode(rand::random::<[u8; 24]>()),
-                certificate: None,
-            });
-            let order = order_json(&state, id).to_string();
-            let location = format!("{}/order/{id}", state.base);
-            let mut response = response(&mut state, 201, order, Some(location));
-            if let Some(delay) = state.new_order_retry_after {
-                response
-                    .headers_mut()
-                    .insert("retry-after", delay.to_string().parse().unwrap());
-            }
-            return Ok(response);
-        }
+        return Ok(response);
     }
     let (operation, id) = path.trim_start_matches('/').split_once('/').unwrap();
     let id: usize = id.parse().unwrap();
     if operation == "challenge" {
-        let (deferred, stalled) = {
-            let mut state = state.lock();
-            assert_eq!(
-                state.orders[id].challenge_status, "pending",
-                "processing challenges must not be resubmitted"
-            );
-            state.orders[id].challenge_status = "processing";
-            state.challenge_requests += 1;
-            (state.defer_validation, state.challenge_stall)
-        };
-        if stalled {
-            std::future::pending::<()>().await;
-        }
-        if !deferred {
-            validate_challenge(&state, id).await?;
-        }
+        return challenge_response(&state, id).await;
+    }
+    Ok(order_response(
+        &mut state.lock(),
+        &path,
+        operation,
+        id,
+        &payload,
+    ))
+}
+
+async fn renewal_info(state: &Mutex<CaState>) -> http::Response<Full<Bytes>> {
+    let stalled = {
         let mut state = state.lock();
-        let value = json!({"type":state.kind, "url":format!("{}/challenge/{id}", state.base),
-            "token":state.orders[id].token, "status":if deferred {"processing"} else {"valid"}});
-        let mut response = response(&mut state, 200, value.to_string(), None);
-        if let Some(delay) = state.challenge_retry_after {
+        state.ari_requests += 1;
+        state.ari_stall
+    };
+    if stalled {
+        std::future::pending::<()>().await;
+    }
+    let mut state = state.lock();
+    let (status, value) = if state.ari_failure {
+        (
+            503,
+            json!({"type":"urn:ietf:params:acme:error:serverInternal", "status":503}),
+        )
+    } else {
+        let (start, end) = state.ari_window.unwrap();
+        (
+            200,
+            json!({"suggestedWindow": {
+                "start": chrono::DateTime::from_timestamp(start, 0).unwrap().to_rfc3339(),
+                "end": chrono::DateTime::from_timestamp(end, 0).unwrap().to_rfc3339()
+            }}),
+        )
+    };
+    let mut response = response(&mut state, status, value.to_string(), None);
+    response.headers_mut().insert(
+        "retry-after",
+        state.ari_retry_after.to_string().parse().unwrap(),
+    );
+    response
+}
+
+fn signed_request_response(
+    state: &mut CaState,
+    path: &str,
+    jws: &Value,
+    protected: &Value,
+    payload: &Value,
+) -> Option<http::Response<Full<Bytes>>> {
+    verify_signed_request(state, path, jws, protected);
+    if path == "/account" {
+        if protected.get("jwk").is_some() {
+            assert_eq!(payload["termsOfServiceAgreed"], true);
+            if state.jwk.is_none() {
+                state.accounts += 1;
+            }
+            state.jwk = Some(protected["jwk"].clone());
+        }
+        let location = format!("{}/account", state.base);
+        return Some(response(
+            state,
+            200,
+            json!({"status":"valid"}).to_string(),
+            Some(location),
+        ));
+    }
+    assert_eq!(protected["kid"], format!("{}/account", state.base));
+    if state.fail_state_sync_on == Some(path) {
+        state.fail_state_sync_on = None;
+        FAIL_STATE_SYNC.set(true);
+    }
+    if state.bad_nonces > 0 {
+        state.bad_nonces -= 1;
+        let mut response = response(
+            state,
+            400,
+            json!({"type":"urn:ietf:params:acme:error:badNonce"}).to_string(),
+            None,
+        );
+        response
+            .headers_mut()
+            .insert("retry-after", "900".parse().unwrap());
+        return Some(response);
+    }
+    if path == "/new-order" {
+        assert_eq!(
+            payload["identifiers"],
+            json!([{"type":"dns", "value":"proxy.test"}])
+        );
+        let id = state.orders.len();
+        state.orders.push(Order {
+            status: "pending",
+            challenge_status: "pending",
+            token: B64.encode(rand::random::<[u8; 24]>()),
+            certificate: None,
+        });
+        let order = order_json(state, id).to_string();
+        let location = format!("{}/order/{id}", state.base);
+        let mut response = response(state, 201, order, Some(location));
+        if let Some(delay) = state.new_order_retry_after {
             response
                 .headers_mut()
                 .insert("retry-after", delay.to_string().parse().unwrap());
         }
-        return Ok(response);
+        return Some(response);
+    }
+    None
+}
+
+fn verify_signed_request(state: &mut CaState, path: &str, jws: &Value, protected: &Value) {
+    assert_eq!(protected["url"], format!("{}{path}", state.base));
+    assert_eq!(protected["alg"], "ES256");
+    assert!(
+        state.nonces.remove(protected["nonce"].as_str().unwrap()),
+        "nonce replay"
+    );
+    let jwk = protected.get("jwk").or(state.jwk.as_ref()).unwrap();
+    let mut key = vec![4];
+    key.extend(B64.decode(jwk["x"].as_str().unwrap()).unwrap());
+    key.extend(B64.decode(jwk["y"].as_str().unwrap()).unwrap());
+    let signature = B64.decode(jws["signature"].as_str().unwrap()).unwrap();
+    aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED,
+        key,
+    )
+    .verify(
+        format!(
+            "{}.{}",
+            jws["protected"].as_str().unwrap(),
+            jws["payload"].as_str().unwrap()
+        )
+        .as_bytes(),
+        &signature,
+    )
+    .unwrap();
+}
+
+async fn challenge_response(
+    state: &Arc<Mutex<CaState>>,
+    id: usize,
+) -> io::Result<http::Response<Full<Bytes>>> {
+    let (deferred, stalled) = {
+        let mut state = state.lock();
+        assert_eq!(
+            state.orders[id].challenge_status, "pending",
+            "processing challenges must not be resubmitted"
+        );
+        state.orders[id].challenge_status = "processing";
+        state.challenge_requests += 1;
+        (state.defer_validation, state.challenge_stall)
+    };
+    if stalled {
+        std::future::pending::<()>().await;
+    }
+    if !deferred {
+        validate_challenge(state, id).await?;
     }
     let mut state = state.lock();
+    let value = json!({"type":state.kind, "url":format!("{}/challenge/{id}", state.base),
+        "token":state.orders[id].token, "status":if deferred {"processing"} else {"valid"}});
+    let mut response = response(&mut state, 200, value.to_string(), None);
+    if let Some(delay) = state.challenge_retry_after {
+        response
+            .headers_mut()
+            .insert("retry-after", delay.to_string().parse().unwrap());
+    }
+    Ok(response)
+}
+
+fn order_response(
+    state: &mut CaState,
+    path: &str,
+    operation: &str,
+    id: usize,
+    payload: &Value,
+) -> http::Response<Full<Bytes>> {
     let value = match operation {
         "order" => {
             state.order_requests += 1;
             if let Some(status) = state.missing_order_status {
                 let mut response = response(
-                    &mut state,
+                    state,
                     status,
                     json!({"type":"urn:ietf:params:acme:error:malformed", "detail":"order absent"})
                         .to_string(),
@@ -581,53 +621,27 @@ async fn handle(
                         .headers_mut()
                         .insert("retry-after", delay.to_string().parse().unwrap());
                 }
-                return Ok(response);
+                return response;
             }
             if state.invalidate_on_poll {
                 state.orders[id].status = "invalid";
                 state.orders[id].challenge_status = "invalid";
             }
-            order_json(&state, id)
+            order_json(state, id)
         }
-        "auth" => json!({"identifier":{"type":"dns", "value":"proxy.test"},
-            "status": if state.invalid_authorization || state.orders[id].status == "invalid" {"invalid"} else if state.orders[id].status == "pending" {"pending"} else {"valid"},
-            "challenges":[{"type":state.kind, "url":format!("{}/challenge/{id}", state.base),
-                "token":state.orders[id].token, "status":state.orders[id].challenge_status,
-                "error": if state.invalid_authorization || state.orders[id].challenge_status == "invalid" {
-                    Some(json!({"type":"urn:ietf:params:acme:error:connection", "detail":"PRIVATE VALIDATION DATA"}))
-                } else { None }}]}),
+        "auth" => authorization_json(state, id),
         "finalize" => {
             assert_eq!(state.orders[id].status, "ready");
-            let csr = B64.decode(payload["csr"].as_str().unwrap()).unwrap();
-            let mut csr = rcgen::CertificateSigningRequestParams::from_der(&csr.into()).unwrap();
-            assert_eq!(
-                csr.params.subject_alt_names,
-                [rcgen::SanType::DnsName("proxy.test".try_into().unwrap())]
-            );
-            csr.params.serial_number = Some((id as u64 + 1).into());
-            csr.params.use_authority_key_identifier_extension = true;
-            let cert = csr.signed_by(&state.issuer).unwrap();
-            state.orders[id].certificate = Some(format!("{}{}", cert.pem(), state.issuer.pem()));
-            state.orders[id].status =
-                if state.order_retry_after.is_some() || state.finalize_retry_after.is_some() {
-                    "processing"
-                } else {
-                    "valid"
-                };
-            if let Some(directory) = state.break_state.take() {
-                std::fs::rename(directory.join("state.json"), directory.join("state.before"))
-                    .unwrap();
-                std::fs::create_dir(directory.join("state.json")).unwrap();
-            }
-            order_json(&state, id)
+            finalize_order(state, id, payload);
+            order_json(state, id)
         }
         "certificate" => {
             let cert = state.orders[id].certificate.clone().unwrap();
-            return Ok(response(&mut state, 200, cert, None));
+            return response(state, 200, cert, None);
         }
         _ => panic!("unexpected fixture path: {path}"),
     };
-    let mut response = response(&mut state, 200, value.to_string(), None);
+    let mut response = response(state, 200, value.to_string(), None);
     let retry_after = match operation {
         "order" => state.order_retry_after,
         "finalize" => state.finalize_retry_after,
@@ -639,7 +653,40 @@ async fn handle(
             .headers_mut()
             .insert("retry-after", delay.to_string().parse().unwrap());
     }
-    Ok(response)
+    response
+}
+
+fn authorization_json(state: &CaState, id: usize) -> Value {
+    json!({"identifier":{"type":"dns", "value":"proxy.test"},
+            "status": if state.invalid_authorization || state.orders[id].status == "invalid" {"invalid"} else if state.orders[id].status == "pending" {"pending"} else {"valid"},
+            "challenges":[{"type":state.kind, "url":format!("{}/challenge/{id}", state.base),
+                "token":state.orders[id].token, "status":state.orders[id].challenge_status,
+                "error": if state.invalid_authorization || state.orders[id].challenge_status == "invalid" {
+                    Some(json!({"type":"urn:ietf:params:acme:error:connection", "detail":"PRIVATE VALIDATION DATA"}))
+                } else { None }}]})
+}
+
+fn finalize_order(state: &mut CaState, id: usize, payload: &Value) {
+    let csr = B64.decode(payload["csr"].as_str().unwrap()).unwrap();
+    let mut csr = rcgen::CertificateSigningRequestParams::from_der(&csr.into()).unwrap();
+    assert_eq!(
+        csr.params.subject_alt_names,
+        [rcgen::SanType::DnsName("proxy.test".try_into().unwrap())]
+    );
+    csr.params.serial_number = Some((id as u64 + 1).into());
+    csr.params.use_authority_key_identifier_extension = true;
+    let cert = csr.signed_by(&state.issuer).unwrap();
+    state.orders[id].certificate = Some(format!("{}{}", cert.pem(), state.issuer.pem()));
+    state.orders[id].status =
+        if state.order_retry_after.is_some() || state.finalize_retry_after.is_some() {
+            "processing"
+        } else {
+            "valid"
+        };
+    if let Some(directory) = state.break_state.take() {
+        std::fs::rename(directory.join("state.json"), directory.join("state.before")).unwrap();
+        std::fs::create_dir(directory.join("state.json")).unwrap();
+    }
 }
 
 async fn validate_challenge(state: &Arc<Mutex<CaState>>, id: usize) -> io::Result<()> {
@@ -827,8 +874,8 @@ fn serve_challenges(
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted.unwrap();
+                    _accepted = listener.accept() => {
+                        let (stream, _) = _accepted.unwrap();
                         let handler = handler.clone();
                         connections.spawn(async move { handler.setup_server_stream(Box::new(stream)).await });
                     }
@@ -858,37 +905,71 @@ async fn issuance_roundtrip(tls_alpn: bool) {
     let count = Arc::new(AtomicUsize::new(0));
     let mut serving = serve_challenges(listener, source.clone(), tls_alpn, count.clone());
     let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
-    drive(&source, &config, client.clone()).await.unwrap();
+    let first = issue_initial_certificate(&fixture, &source, &config, &client, &count).await;
+    let resumed = load_issued_certificate(&fixture, &config, &client, &first).await;
+    renew_through_failed_persistence(&fixture, &config, &source, &client, &first).await;
+    let _restarted = recover_during_outage(&fixture, &config, &source, &resumed, client).await;
+    wait_for_deferred_retry(&fixture, &config, &source).await;
+    serving.shutdown().await;
+    fixture.tasks.shutdown().await;
+    drop(lock);
+    assert!(lock_state(&config).is_ok());
+}
+
+async fn issue_initial_certificate(
+    fixture: &Fixture,
+    source: &Arc<Source>,
+    config: &AcmeConfig,
+    client: &HttpClient,
+    count: &AtomicUsize,
+) -> rustls::pki_types::CertificateDer<'static> {
+    drive(source, config, client.clone()).await.unwrap();
     let first = source.current().unwrap().cert[0].clone();
     assert!(source.challenges.read().is_empty());
     assert_eq!(fixture.state.lock().accounts, 1);
     assert_eq!(fixture.state.lock().orders.len(), 1);
     assert_eq!(count.load(Ordering::SeqCst), 0);
+    first
+}
+
+async fn load_issued_certificate(
+    fixture: &Fixture,
+    config: &AcmeConfig,
+    client: &HttpClient,
+    first: &rustls::pki_types::CertificateDer<'static>,
+) -> Arc<Source> {
     let resumed = Source::new("fixture".into(), super::super::Spec::Acme(config.clone())).unwrap();
-    load_cached(&resumed, &config).unwrap();
-    assert_eq!(resumed.current().unwrap().cert[0], first);
-    drive(&resumed, &config, client.clone()).await.unwrap();
+    load_cached(&resumed, config).unwrap();
+    assert_eq!(resumed.current().unwrap().cert[0], *first);
+    drive(&resumed, config, client.clone()).await.unwrap();
     assert_eq!(fixture.state.lock().accounts, 1);
     assert_eq!(fixture.state.lock().orders.len(), 1);
-    {
-        let mut material = source.material.write();
-        let material = material.as_mut().unwrap();
-        material.not_before = now() - 600;
-        material.not_after = now() + 30;
-    }
-    drive(&source, &config, client.clone()).await.unwrap();
-    assert_ne!(source.current().unwrap().cert[0], first);
+    resumed
+}
+
+fn mark_due_for_renewal(source: &Source) {
+    let mut material = source.material.write();
+    let material = material.as_mut().unwrap();
+    material.not_before = now() - 600;
+    material.not_after = now() + 30;
+}
+
+async fn renew_through_failed_persistence(
+    fixture: &Fixture,
+    config: &AcmeConfig,
+    source: &Arc<Source>,
+    client: &HttpClient,
+    first: &rustls::pki_types::CertificateDer<'static>,
+) {
+    mark_due_for_renewal(source);
+    drive(source, config, client.clone()).await.unwrap();
+    assert_ne!(source.current().unwrap().cert[0], *first);
     assert_eq!(fixture.state.lock().orders.len(), 2);
     assert_eq!(fixture.state.lock().accounts, 1);
     let durable = source.current().unwrap().cert[0].clone();
-    {
-        let mut material = source.material.write();
-        let material = material.as_mut().unwrap();
-        material.not_before = now() - 600;
-        material.not_after = now() + 30;
-    }
+    mark_due_for_renewal(source);
     fixture.state.lock().break_state = Some(config.state_dir.clone());
-    assert!(drive(&source, &config, client.clone()).await.is_err());
+    assert!(drive(source, config, client.clone()).await.is_err());
     assert_eq!(
         source.current().unwrap().cert[0],
         durable,
@@ -900,46 +981,54 @@ async fn issuance_roundtrip(tls_alpn: bool) {
         config.state_dir.join("state.json"),
     )
     .unwrap();
-    drive(&source, &config, client.clone()).await.unwrap();
+    drive(source, config, client.clone()).await.unwrap();
     assert_ne!(source.current().unwrap().cert[0], durable);
     assert_eq!(
         fixture.state.lock().orders.len(),
         3,
         "resume the persisted order instead of issuing another"
     );
+}
+
+async fn recover_during_outage(
+    fixture: &Fixture,
+    config: &AcmeConfig,
+    source: &Arc<Source>,
+    resumed: &Arc<Source>,
+    client: HttpClient,
+) -> Arc<Source> {
     fixture.fail.store(true, Ordering::SeqCst);
     let before = source.current().unwrap().cert[0].clone();
-    drive(&resumed, &config, client.clone()).await.unwrap();
+    drive(resumed, config, client.clone()).await.unwrap();
     assert_eq!(
         resumed.current().unwrap().cert[0],
         before,
         "recover a durable pair not yet published, even while the CA is unavailable"
     );
     assert_eq!(fixture.state.lock().orders.len(), 3);
-    {
-        let mut material = source.material.write();
-        let material = material.as_mut().unwrap();
-        material.not_before = now() - 600;
-        material.not_after = now() + 30;
-    }
-    let error = drive(&source, &config, client).await.unwrap_err();
+    mark_due_for_renewal(source);
+    let error = drive(source, config, client).await.unwrap_err();
     assert!(failure_message(&error).contains("HTTP 503"));
     assert!(!failure_message(&error).contains("terms_of_service"));
     assert_eq!(source.current().unwrap().cert[0], before);
     let restarted =
         Source::new("fixture".into(), super::super::Spec::Acme(config.clone())).unwrap();
-    load_cached(&restarted, &config).unwrap();
+    load_cached(&restarted, config).unwrap();
     assert!(
         restarted.current().is_some(),
         "cached certificate must not depend on CA availability"
     );
+    restarted
+}
+
+async fn wait_for_deferred_retry(fixture: &Fixture, config: &AcmeConfig, source: &Arc<Source>) {
     let mut renewal = JoinSet::new();
     let worker_source = source.clone();
     let worker_config = config.clone();
-    renewal.spawn(async move { run(worker_source, &worker_config).await });
+    renewal.spawn(async move { run(worker_source, &worker_config, test_runtime()).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if load(&config)
+            if load(config)
                 .unwrap()
                 .is_some_and(|state| state.retry_at >= now() + 100)
             {
@@ -954,10 +1043,6 @@ async fn issuance_roundtrip(tls_alpn: bool) {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fixture.requests.load(Ordering::SeqCst), requests);
     renewal.shutdown().await;
-    serving.shutdown().await;
-    fixture.tasks.shutdown().await;
-    drop(lock);
-    assert!(lock_state(&config).is_ok());
 }
 
 #[tokio::test]
@@ -1114,7 +1199,7 @@ async fn worker_renews_despite_failed_ari_deadline_with_and_without_restart() {
         let mut workers = JoinSet::new();
         let worker_source = source.clone();
         let worker_config = config.clone();
-        workers.spawn(async move { run(worker_source, &worker_config).await });
+        workers.spawn(async move { run(worker_source, &worker_config, test_runtime()).await });
         let mut state = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let state = load(&config).unwrap().unwrap();
@@ -1134,7 +1219,7 @@ async fn worker_renews_despite_failed_ari_deadline_with_and_without_restart() {
             workers.shutdown().await;
             let worker_source = source.clone();
             let worker_config = config.clone();
-            workers.spawn(async move { run(worker_source, &worker_config).await });
+            workers.spawn(async move { run(worker_source, &worker_config, test_runtime()).await });
         } else {
             tokio::time::pause();
             tokio::time::advance(MAINTENANCE_INTERVAL).await;
@@ -1392,7 +1477,7 @@ async fn authorization_hint_is_durable_before_challenge_submission_completes() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
-                result = &mut turn => panic!("stalled submission completed: {result:?}"),
+                _result = &mut turn => panic!("stalled submission completed: {_result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {
                     if fixture.state.lock().challenge_requests == 1 {
                         break;
@@ -1573,7 +1658,7 @@ async fn successful_order_retry_after_is_persisted_and_respected_on_restart() {
         let mut workers = JoinSet::new();
         let worker_config = config.clone();
         let worker_source = source.clone();
-        workers.spawn(async move { run(worker_source, &worker_config).await });
+        workers.spawn(async move { run(worker_source, &worker_config, test_runtime()).await });
         let retry_at = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 if let Some(state) = load(&config).unwrap()
@@ -1699,7 +1784,7 @@ async fn pending_order_deferral_keeps_challenges_until_cancelled() {
             let mut workers = JoinSet::new();
             let worker_source = source.clone();
             let worker_config = config.clone();
-            workers.spawn(async move { run(worker_source, &worker_config).await });
+            workers.spawn(async move { run(worker_source, &worker_config, test_runtime()).await });
             loop {
                 if load(&config)
                     .unwrap()
@@ -1881,6 +1966,7 @@ async fn untrusted_ca_and_unaccepted_terms_never_register() {
             (true, Some("https://ca.test/different-terms".into())),
         ] {
             let client = HttpClient {
+                runtime: test_runtime(),
                 tls: client_tls(if trusted {
                     config.ca_cert.as_deref()
                 } else {
@@ -1916,7 +2002,7 @@ async fn deferred_retries_do_not_reset_failure_backoff() {
     let source = Source::new("backoff".into(), super::super::Spec::Acme(config.clone())).unwrap();
     let mut workers = JoinSet::new();
     let worker_config = config.clone();
-    workers.spawn(async move { run(source, &worker_config).await });
+    workers.spawn(async move { run(source, &worker_config, test_runtime()).await });
     for (attempt, backoff) in [60, 120, 240].into_iter().enumerate() {
         let mut state = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1980,7 +2066,10 @@ async fn tls_challenge_selection_never_dispatches_or_changes_normal_certificate(
             token: "configured-token".into(),
             authorization: authorization.into(),
             expires: Instant::now() + Duration::from_secs(60),
-            tls: Some(challenge::tls_config("proxy.test", digest.as_ref()).unwrap()),
+            tls: Some(
+                challenge::tls_config("proxy.test", digest.as_ref(), Arc::new(DefaultTimeProvider))
+                    .unwrap(),
+            ),
         });
         let count = Arc::new(AtomicUsize::new(0));
         let mut serving = serve_challenges(listener, source.clone(), true, count.clone());
@@ -2122,6 +2211,7 @@ async fn ca_http_client_bounds_response_size_headers_and_time() {
             }
         });
         let client = HttpClient {
+            runtime: test_runtime(),
             tls: client_tls(None).unwrap(),
             directory: format!("{base}/directory"),
             terms: None,

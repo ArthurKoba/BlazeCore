@@ -57,6 +57,7 @@ struct VerificationContext {
 }
 
 pub(super) struct ClientAuthentication {
+    clock: Arc<crate::clock::RuntimeClock>,
     server_key: [u8; 32],
     short_id: [u8; 8],
     shared: Option<Zeroizing<[u8; 32]>>,
@@ -85,10 +86,12 @@ impl fmt::Debug for RealityVerifier {
 pub(super) fn client_authentication(
     config: &RealityClientConfig,
     schemes: Vec<SignatureScheme>,
+    clock: Arc<crate::clock::RuntimeClock>,
 ) -> (ClientAuthentication, RealityVerifier) {
     let context = Arc::new(Mutex::new(VerificationContext::default()));
     (
         ClientAuthentication {
+            clock,
             server_key: config.public_key,
             short_id: config.short_id,
             shared: None,
@@ -198,8 +201,10 @@ impl rustls::reality::ClientHooks for ClientAuthentication {
         let auth = Zeroizing::new(
             derive_auth_key(&shared, &random[..20], b"REALITY").map_err(|_| crypto_error())?,
         );
-        let timestamp =
-            crate::clock::unix_seconds().map_err(|_| Error::FailedToGetCurrentTime)? as u32;
+        let timestamp = self
+            .clock
+            .unix_seconds()
+            .map_err(|_| Error::FailedToGetCurrentTime)? as u32;
         let mut plaintext = Zeroizing::new([0; 16]);
         plaintext[..3].copy_from_slice(&[1, 8, 0]);
         plaintext[4..8].copy_from_slice(&timestamp.to_be_bytes());

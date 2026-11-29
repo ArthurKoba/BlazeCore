@@ -45,7 +45,10 @@ fn wire_validation_preserves_defaults_and_duplicate_rejection() {
     let ip = [0x0a, 4, 192, 0, 2, 1];
     let mut ranges = IpRanges::default();
     cidr(&ip, &mut ranges).unwrap();
-    assert_eq!(ranges.v4, [(0, u32::MAX)]);
+    let ranges = ranges.finish();
+    assert!(ranges.contains("0.0.0.0".parse().unwrap()));
+    assert!(ranges.contains("255.255.255.255".parse().unwrap()));
+    assert!(!ranges.contains("::".parse().unwrap()));
     for fields in [ip.to_vec(), vec![0x10, 24, 0x10, 24]] {
         let bytes = [ip.as_slice(), &fields].concat();
         assert_eq!(

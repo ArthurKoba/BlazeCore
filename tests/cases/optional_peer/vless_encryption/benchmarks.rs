@@ -33,7 +33,6 @@ async fn native_sustained_download_without_injected_latency() {
 }
 
 async fn sustained_downloads() {
-    const BYTES: usize = 2 * 1024 * 1024 * 1024;
     let directory = tempfile::Builder::new()
         .prefix("vless-bulk-")
         .tempdir_in(std::env::var_os("HOME").unwrap())
@@ -51,51 +50,56 @@ async fn sustained_downloads() {
         } else {
             start_local_http_server("0.0.0.0", 0).await.unwrap()
         };
-        let scheme = if https { "https" } else { "http" };
-        let base = format!("{scheme}://127.0.0.1:{}", target.local_addr().port());
-        let url = format!("{base}/bytes/{BYTES}");
-        let elapsed = download(&url, None).await;
-        eprintln!(
-            "direct {scheme} source calibration: {:.2} MiB/s",
-            2048.0 / elapsed.as_secs_f64()
-        );
-        for mode in ["none", "native", "xorpub", "random"] {
-            let (encryption, decryption) = if mode == "none" {
-                ("none".to_owned(), "none".to_owned())
-            } else {
-                let (encryption, decryption, _) = credentials(mode, &["mlkem768"]);
-                (encryption, decryption)
-            };
-            let vision = https && mode != "none";
-            let server_port = free_port().await;
-            let server = start(
-                Kind::Xray,
-                server_port,
-                server_config(Kind::Xray, server_port, &decryption, vision),
+        sustained_downloads_for_target(target.local_addr().port(), https).await;
+    }
+}
+
+async fn sustained_downloads_for_target(port: u16, https: bool) {
+    let scheme = if https { "https" } else { "http" };
+    let base = format!("{scheme}://127.0.0.1:{port}");
+    const BYTES: usize = 2 * 1024 * 1024 * 1024;
+    let url = format!("{base}/bytes/{BYTES}");
+    let elapsed = download(&url, None).await;
+    eprintln!(
+        "direct {scheme} source calibration: {:.2} MiB/s",
+        2048.0 / elapsed.as_secs_f64()
+    );
+    for mode in ["none", "native", "xorpub", "random"] {
+        let (encryption, decryption) = if mode == "none" {
+            ("none".to_owned(), "none".to_owned())
+        } else {
+            let (encryption, decryption, _) = credentials(mode, &["mlkem768"]);
+            (encryption, decryption)
+        };
+        let vision = https && mode != "none";
+        let server_port = free_port().await;
+        let server = start(
+            Kind::Xray,
+            server_port,
+            server_config(Kind::Xray, server_port, &decryption, vision),
+        )
+        .await;
+        for kind in [Kind::BlazeCore, Kind::Xray] {
+            let client_port = free_port().await;
+            let client = start(
+                kind,
+                client_port,
+                client_config(kind, client_port, server_port, &encryption, vision),
             )
             .await;
-            for kind in [Kind::BlazeCore, Kind::Xray] {
-                let client_port = free_port().await;
-                let client = start(
-                    kind,
-                    client_port,
-                    client_config(kind, client_port, server_port, &encryption, vision),
-                )
-                .await;
-                download(&format!("{base}/bytes/65536"), Some(client_port)).await;
-                let mut samples = Vec::new();
-                for _ in 0..3 {
-                    samples.push(download(&url, Some(client_port)).await);
-                }
-                report(
-                    &format!("sustained {kind:?} {mode} {scheme} vision={vision}"),
-                    samples,
-                    BYTES,
-                    &client,
-                );
+            download(&format!("{base}/bytes/65536"), Some(client_port)).await;
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                samples.push(download(&url, Some(client_port)).await);
             }
-            drop(server);
+            report(
+                &format!("sustained {kind:?} {mode} {scheme} vision={vision}"),
+                samples,
+                BYTES,
+                &client,
+            );
         }
+        drop(server);
     }
 }
 
@@ -136,71 +140,82 @@ async fn samples() {
     let baseline: PathBuf = std::env::var_os("BLAZECORE_BASELINE_BINARY")
         .expect("baseline binary required")
         .into();
+    native_samples().await;
+    legacy_samples(baseline).await;
+}
+
+async fn native_samples() {
     let (target, _, mut echo_task) = echo().await;
     for gap in [false, true] {
         for mode in ["native", "xorpub", "random"] {
             for resume in [false, true] {
-                let (mut encryption, mut decryption, _) = credentials(mode, &["mlkem768"]);
-                // Compare reference shaping rather than the fixed schedule used by correctness tests.
-                encryption = encryption.replace(".100-35-35", "");
-                decryption = decryption.replace(
-                    ".100-35-35",
-                    if gap {
-                        ".100-35-35.100-1000-1000.100-35-35"
-                    } else {
-                        ""
-                    },
-                );
-                if !resume {
-                    encryption = encryption.replace("0rtt", "1rtt");
-                }
-                let server_port = free_port().await;
-                let server = start(
-                    Kind::Xray,
-                    server_port,
-                    server_config(Kind::Xray, server_port, &decryption, false),
-                )
-                .await;
-                for kind in [Kind::BlazeCore, Kind::Xray] {
-                    let client_port = free_port().await;
-                    let client = start(
-                        kind,
-                        client_port,
-                        client_config(kind, client_port, server_port, &encryption, false),
-                    )
-                    .await;
-                    exchange(client_port, target, b"warmup").await.unwrap();
-                    let mut setup = Vec::new();
-                    let mut bulk = Vec::new();
-                    for _ in 0..12 {
-                        let started = std::time::Instant::now();
-                        exchange(client_port, target, b"latency").await.unwrap();
-                        setup.push(started.elapsed());
-                        let started = std::time::Instant::now();
-                        exchange(client_port, target, &vec![42; 1048576])
-                            .await
-                            .unwrap();
-                        bulk.push(started.elapsed());
-                    }
-                    report(
-                        &format!("{kind:?} {mode} resume={resume} long_gap={gap} TTFB"),
-                        setup,
-                        7,
-                        &client,
-                    );
-                    report(
-                        &format!("{kind:?} {mode} resume={resume} long_gap={gap} bulk"),
-                        bulk,
-                        2 * 1048576,
-                        &client,
-                    );
-                }
-                drop(server);
+                native_samples_for_case(gap, mode, resume, target).await;
             }
         }
     }
     echo_task.stop().await;
+}
 
+async fn native_samples_for_case(gap: bool, mode: &str, resume: bool, target: u16) {
+    let (mut encryption, mut decryption, _) = credentials(mode, &["mlkem768"]);
+    // Compare reference shaping rather than the fixed schedule used by correctness tests.
+    encryption = encryption.replace(".100-35-35", "");
+    decryption = decryption.replace(
+        ".100-35-35",
+        if gap {
+            ".100-35-35.100-1000-1000.100-35-35"
+        } else {
+            ""
+        },
+    );
+    if !resume {
+        encryption = encryption.replace("0rtt", "1rtt");
+    }
+    let server_port = free_port().await;
+    let server = start(
+        Kind::Xray,
+        server_port,
+        server_config(Kind::Xray, server_port, &decryption, false),
+    )
+    .await;
+    for kind in [Kind::BlazeCore, Kind::Xray] {
+        let client_port = free_port().await;
+        let client = start(
+            kind,
+            client_port,
+            client_config(kind, client_port, server_port, &encryption, false),
+        )
+        .await;
+        exchange(client_port, target, b"warmup").await.unwrap();
+        let mut setup = Vec::new();
+        let mut bulk = Vec::new();
+        for _ in 0..12 {
+            let started = std::time::Instant::now();
+            exchange(client_port, target, b"latency").await.unwrap();
+            setup.push(started.elapsed());
+            let started = std::time::Instant::now();
+            exchange(client_port, target, &vec![42; 1048576])
+                .await
+                .unwrap();
+            bulk.push(started.elapsed());
+        }
+        report(
+            &format!("{kind:?} {mode} resume={resume} long_gap={gap} TTFB"),
+            setup,
+            7,
+            &client,
+        );
+        report(
+            &format!("{kind:?} {mode} resume={resume} long_gap={gap} bulk"),
+            bulk,
+            2 * 1048576,
+            &client,
+        );
+    }
+    drop(server);
+}
+
+async fn legacy_samples(baseline: PathBuf) {
     let (target, connector, mut target_task) = tls_echo(false).await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_pem = cert.cert.pem();
@@ -239,24 +254,7 @@ async fn samples() {
         );
         config[0]["rules"][0]["client_chain"]["protocol"]["vision"] = json!(true);
         let client = start_binary(Kind::BlazeCore, client_port, config, binary).await;
-        let mut samples = Vec::new();
-        for _ in 0..12 {
-            let start = std::time::Instant::now();
-            let socket = socks_connect(client_port, target).await.unwrap();
-            let mut tls = connector
-                .connect("localhost".try_into().unwrap(), socket)
-                .await
-                .unwrap();
-            for size in [64, 64].into_iter().chain(std::iter::repeat_n(8192, 128)) {
-                let data = vec![42; size];
-                tls.write_all(&data).await.unwrap();
-                tls.flush().await.unwrap();
-                let mut reply = vec![0; size];
-                tls.read_exact(&mut reply).await.unwrap();
-                assert_eq!(reply, data);
-            }
-            samples.push(start.elapsed());
-        }
+        let samples = collect_legacy_samples(client_port, target, &connector).await;
         report(
             &format!("legacy TLS Vision {label}"),
             samples,
@@ -266,4 +264,30 @@ async fn samples() {
     }
     drop(server);
     target_task.stop().await;
+}
+
+async fn collect_legacy_samples(
+    client_port: u16,
+    target: u16,
+    connector: &tokio_rustls::TlsConnector,
+) -> Vec<Duration> {
+    let mut samples = Vec::new();
+    for _ in 0..12 {
+        let start = std::time::Instant::now();
+        let socket = socks_connect(client_port, target).await.unwrap();
+        let mut tls = connector
+            .connect("localhost".try_into().unwrap(), socket)
+            .await
+            .unwrap();
+        for size in [64, 64].into_iter().chain(std::iter::repeat_n(8192, 128)) {
+            let data = vec![42; size];
+            tls.write_all(&data).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut reply = vec![0; size];
+            tls.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, data);
+        }
+        samples.push(start.elapsed());
+    }
+    samples
 }

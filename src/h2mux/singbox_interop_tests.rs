@@ -51,6 +51,49 @@ async fn serve_carrier(
     mut retire: Option<oneshot::Receiver<()>>,
     writes: H2Writes,
 ) -> io::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    assert_carrier_handshake(&mut transport).await?;
+    let mut connection = h2::server::handshake(writes.wrap(H2MuxPaddingStream::new(transport)))
+        .await
+        .map_err(io::Error::other)?;
+    let (inbound_tx, mut inbound_rx) = mpsc::channel::<InboundStream>(8);
+    let slots = Arc::new(crate::resources::Budget::new(None));
+    let mut tasks = JoinSet::new();
+    let mut retiring = false;
+    loop {
+        tokio::select! {
+            _command = async { retire.as_mut().unwrap().await }, if retire.is_some() => {
+                _command.map_err(io::Error::other)?;
+                retire = None;
+                retiring = true;
+                connection.graceful_shutdown();
+            }
+            _request = connection.accept() => {
+                let Some((request, respond)) = carrier_request(_request, retiring)? else {
+                    break;
+                };
+                let inbound_tx = inbound_tx.clone();
+                let slots = slots.clone();
+                let resources = resources.clone();
+                tasks.spawn(async move { H2MuxServerSession::handle_stream(
+                    request, respond, inbound_tx, slots, &resources).await });
+            }
+            _inbound = inbound_rx.recv() => {
+                let inbound = _inbound.unwrap();
+                assert_eq!(inbound.request.destination, destination);
+                assert!(!inbound.request.is_udp());
+                streams.send(carrier_id).await.map_err(io::Error::other)?;
+                tasks.spawn(echo_inbound(inbound));
+            }
+            _result = tasks.join_next(), if !tasks.is_empty() => {
+                _result.unwrap().map_err(io::Error::other)??;
+            }
+        }
+    }
+    drain_carrier_tasks(tasks).await
+}
+
+async fn assert_carrier_handshake(transport: &mut TcpStream) -> io::Result<()> {
     let hostname = MUX_DESTINATION_HOST.as_bytes();
     let mut expected = vec![0];
     expected.extend_from_slice(&parse_uuid(TEST_UUID).unwrap());
@@ -63,65 +106,51 @@ async fn serve_carrier(
     assert_eq!(header, expected);
     transport.write_all(&[0, 0]).await?;
     assert_eq!(
-        SessionRequest::decode(&mut transport).await?,
+        SessionRequest::decode(transport).await?,
         SessionRequest::new(MuxProtocol::H2Mux, true)
     );
-    let mut connection = h2::server::handshake(writes.wrap(H2MuxPaddingStream::new(transport)))
-        .await
-        .map_err(io::Error::other)?;
-    let (inbound_tx, mut inbound_rx) = mpsc::channel::<InboundStream>(8);
-    let slots = Arc::new(crate::resources::Budget::new(None));
-    let mut tasks = JoinSet::new();
-    let mut retiring = false;
-    loop {
-        tokio::select! {
-            command = async { retire.as_mut().unwrap().await }, if retire.is_some() => {
-                command.map_err(io::Error::other)?;
-                retire = None;
-                retiring = true;
-                connection.graceful_shutdown();
-            }
-            request = connection.accept() => {
-                let Some(request) = request else { break };
-                let (request, respond) = match request {
-                    Ok(request) => request,
-                    // sing-mux closes on the first GOAWAY without draining the
-                    // following PING, which can reset TCP on the server side.
-                    Err(error) if retiring && error.get_io().is_some_and(|error| matches!(
-                        error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
-                    )) => break,
-                    Err(error) => return Err(io::Error::other(error)),
-                };
-                tasks.spawn(H2MuxServerSession::handle_stream(
-                    request, respond, inbound_tx.clone(), slots.clone(),
-                ));
-            }
-            inbound = inbound_rx.recv() => {
-                let mut inbound = inbound.unwrap();
-                assert_eq!(inbound.request.destination, destination);
-                assert!(!inbound.request.is_udp());
-                streams.send(carrier_id).await.map_err(io::Error::other)?;
-                tasks.spawn(async move {
-                    let mut data = [0; 8192];
-                    loop {
-                        let length = inbound.stream.read(&mut data).await?;
-                        if length == 0 {
-                            return inbound.stream.shutdown().await;
-                        }
-                        inbound.stream.write_all(&data[..length]).await?;
-                        inbound.stream.flush().await?;
-                    }
-                });
-            }
-            result = tasks.join_next(), if !tasks.is_empty() => {
-                result.unwrap().map_err(io::Error::other)??;
-            }
-        }
-    }
+    Ok(())
+}
+
+async fn drain_carrier_tasks(mut tasks: JoinSet<io::Result<()>>) -> io::Result<()> {
     while let Some(result) = tasks.join_next().await {
         result.map_err(io::Error::other)??;
     }
     Ok(())
+}
+
+fn carrier_request<T>(
+    incoming: Option<Result<T, h2::Error>>,
+    retiring: bool,
+) -> io::Result<Option<T>> {
+    match incoming.transpose() {
+        // sing-mux closes on the first GOAWAY without draining the
+        // following PING, which can reset TCP on the server side.
+        Err(error)
+            if retiring
+                && error.get_io().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    )
+                }) =>
+        {
+            Ok(None)
+        }
+        result => result.map_err(io::Error::other),
+    }
+}
+
+async fn echo_inbound(mut inbound: InboundStream) -> io::Result<()> {
+    let mut data = [0; 8192];
+    loop {
+        let length = inbound.stream.read(&mut data).await?;
+        if length == 0 {
+            return inbound.stream.shutdown().await;
+        }
+        inbound.stream.write_all(&data[..length]).await?;
+        inbound.stream.flush().await?;
+    }
 }
 
 #[tokio::test]
@@ -161,8 +190,8 @@ async fn sing_box_padded_goaway_replaces_and_reuses_carrier()
             let mut carriers = 0;
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => {
-                        let (transport, _) = accepted?;
+                    _accepted = listener.accept() => {
+                        let (transport, _) = _accepted?;
                         let id = carriers;
                         carriers += 1;
                         assert!(carriers <= 2, "unexpected third carrier");
@@ -175,8 +204,8 @@ async fn sing_box_padded_goaway_replaces_and_reuses_carrier()
                             Ok::<_, io::Error>(id)
                         });
                     }
-                    result = sessions.join_next(), if !sessions.is_empty() => {
-                        let id = result.unwrap().map_err(io::Error::other)??;
+                    _result = sessions.join_next(), if !sessions.is_empty() => {
+                        let id = _result.unwrap().map_err(io::Error::other)??;
                         closed_tx.send(id).await.map_err(io::Error::other)?;
                     }
                 }

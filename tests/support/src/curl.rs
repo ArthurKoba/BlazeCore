@@ -180,8 +180,12 @@ impl CurlOptions {
 /// # Returns
 /// Command output with stdout/stderr
 pub async fn run_curl(url: &str, options: CurlOptions) -> std::io::Result<Output> {
+    let command = curl_command(url, &options);
+    run_curl_command(command, options.post_data).await
+}
+
+fn curl_command(url: &str, options: &CurlOptions) -> tokio::process::Command {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
 
     let curl = std::env::var_os("BLAZECORE_TEST_CURL_BIN").unwrap_or_else(|| {
         if std::path::Path::new("/usr/bin/curl").is_file() {
@@ -212,17 +216,7 @@ pub async fn run_curl(url: &str, options: CurlOptions) -> std::io::Result<Output
         cmd.arg("--interface").arg(iface);
     }
 
-    if options.insecure {
-        cmd.arg("--insecure");
-    }
-
-    if let Some(version) = &options.tls_version {
-        cmd.arg(format!("--tlsv{}", version));
-    }
-
-    if let Some(max_version) = &options.tls_max_version {
-        cmd.arg("--tls-max").arg(max_version);
-    }
+    configure_curl_tls(&mut cmd, options);
 
     for (name, value) in &options.headers {
         cmd.arg("-H").arg(format!("{}: {}", name, value));
@@ -256,6 +250,27 @@ pub async fn run_curl(url: &str, options: CurlOptions) -> std::io::Result<Output
         cmd.arg("-o").arg(null_device);
     }
 
+    configure_curl_http(&mut cmd, options);
+
+    cmd.arg(url);
+    cmd
+}
+
+fn configure_curl_tls(cmd: &mut tokio::process::Command, options: &CurlOptions) {
+    if options.insecure {
+        cmd.arg("--insecure");
+    }
+
+    if let Some(version) = &options.tls_version {
+        cmd.arg(format!("--tlsv{}", version));
+    }
+
+    if let Some(max_version) = &options.tls_max_version {
+        cmd.arg("--tls-max").arg(max_version);
+    }
+}
+
+fn configure_curl_http(cmd: &mut tokio::process::Command, options: &CurlOptions) {
     match options.http_version.as_deref() {
         Some("1.1") => {
             cmd.arg("--http1.1");
@@ -273,10 +288,16 @@ pub async fn run_curl(url: &str, options: CurlOptions) -> std::io::Result<Output
     if options.headers_to_stderr {
         cmd.arg("-D").arg("/dev/stderr");
     }
+}
 
-    cmd.arg(url);
+async fn run_curl_command(
+    mut cmd: tokio::process::Command,
+    data: Option<Vec<u8>>,
+) -> std::io::Result<Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
 
-    let Some(data) = options.post_data else {
+    let Some(data) = data else {
         return cmd.stdin(Stdio::null()).output().await;
     };
 

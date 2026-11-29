@@ -26,9 +26,9 @@ mod shadowsocks_identity;
 mod clash_api;
 #[path = "cases/optional_peer/naive_transport.rs"]
 mod naive_transport;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[path = "cases/optional_peer/wireguard_interop.rs"]
 mod wireguard;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[path = "cases/wireguard_support.rs"]
 mod wireguard_support;

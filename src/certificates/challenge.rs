@@ -25,7 +25,11 @@ impl Drop for Cleanup {
     }
 }
 
-pub(super) fn tls_config(domain: &str, digest: &[u8]) -> io::Result<Arc<rustls::ServerConfig>> {
+pub(super) fn tls_config(
+    domain: &str,
+    digest: &[u8],
+    time: Arc<dyn rustls::time_provider::TimeProvider>,
+) -> io::Result<Arc<rustls::ServerConfig>> {
     if digest.len() != 32 {
         return Err(invalid("invalid ACME authorization digest"));
     }
@@ -50,12 +54,11 @@ pub(super) fn tls_config(domain: &str, digest: &[u8]) -> io::Result<Arc<rustls::
     // The key and certificate were generated together. with_single_cert's generic
     // WebPKI parsing rejects RFC 8737's intentionally critical acmeIdentifier.
     let certified = rustls::sign::CertifiedKey::new(vec![cert.der().clone()], signing_key);
-    let mut config =
-        rustls::ServerConfig::builder_with_details(provider, crate::clock::time_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(super::FixedCertificate(Some(Arc::new(certified)))));
+    let mut config = rustls::ServerConfig::builder_with_details(provider, time)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(super::FixedCertificate(Some(Arc::new(certified)))));
     config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -75,8 +78,8 @@ async fn serve_listener(listener: Arc<TcpListener>, source: Arc<Source>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (stream, _) = match result {
+            _result = listener.accept() => {
+                let (stream, _) = match _result {
                     Ok(accepted) => accepted,
                     Err(_) => {
                         tokio::time::sleep(Duration::from_secs(1)).await;

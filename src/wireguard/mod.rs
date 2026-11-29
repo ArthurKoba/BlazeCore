@@ -1,50 +1,66 @@
+#[cfg(feature = "amneziawg")]
 mod amnezia;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod backend;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod detour;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod io;
-#[cfg(test)]
+#[cfg(all(test, feature = "wireguard"))]
 #[path = "../../tests/cases/wireguard_support.rs"]
 pub(crate) mod test_support;
-#[cfg(test)]
+#[cfg(all(test, feature = "wireguard"))]
 mod tests;
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use async_trait::async_trait;
-#[cfg(test)]
-use gotatun::x25519::StaticSecret;
-use gotatun::{device::Peer, x25519::PublicKey};
 use ipnetwork::IpNetwork;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use parking_lot::Mutex;
+use std::io as stdio;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use std::{
     collections::HashMap,
-    fmt, io as stdio,
+    fmt,
     net::{IpAddr, SocketAddr},
     sync::{Arc, atomic::Ordering},
 };
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use tokio::task::{JoinHandle, JoinSet};
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use tokio_util::sync::CancellationToken;
+#[cfg(all(test, feature = "wireguard"))]
+use x25519_dalek::{PublicKey, StaticSecret};
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use crate::{
     address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncMessageStream, AsyncStream},
     client_proxy_selector::ClientProxySelector,
-    config::{
-        ResolvedClientProxyConfig, ValidatedConfigs,
-        wireguard::{WireguardDeviceConfig, WireguardPeer},
-    },
-    dns::DnsRegistry,
+    config::wireguard::{WireguardDeviceConfig, WireguardKey, WireguardPeer},
     ip_stack::driver::{PacketStack, StackHandle},
-    resolver::{NativeResolver, Resolver, resolve_addresses},
+    resolver::{Resolver, resolve_addresses},
+    socket_util::EgressSockets,
     tcp::socket_connector::SocketConnector,
+    thread_util::WorkerCount,
+};
+use crate::{
+    config::{ResolvedClientProxyConfig, ValidatedConfigs},
+    dns::DnsRegistry,
+    tcp::chain_builder::ClientTransportFactory,
 };
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 fn canonical_socket_addr(mut address: SocketAddr) -> SocketAddr {
     address.set_ip(address.ip().to_canonical());
     address
 }
 
 // Applies to the AmneziaWG backend and the existing UDP detour carrier.
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 pub(crate) const MAX_DATAGRAM: usize = 2048;
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 struct Connector {
     name: String,
     active: Mutex<Option<ActiveEndpoint>>,
@@ -52,11 +68,13 @@ struct Connector {
     routes: Vec<IpNetwork>,
 }
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 #[derive(Clone)]
 struct ActiveEndpoint {
     handle: StackHandle,
     carrier: Option<Arc<crate::client_proxy_chain::ClientProxyChain>>,
 }
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 impl fmt::Debug for Connector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WireguardConnector")
@@ -64,6 +82,7 @@ impl fmt::Debug for Connector {
             .finish()
     }
 }
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 impl Connector {
     fn handle(&self) -> stdio::Result<StackHandle> {
         let active = self.active.lock().clone().ok_or_else(|| {
@@ -110,6 +129,7 @@ impl Connector {
         Ok(addresses)
     }
 }
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 #[async_trait]
 impl SocketConnector for Connector {
     fn record_demand(&self) {
@@ -151,26 +171,34 @@ impl SocketConnector for Connector {
     }
 }
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+#[derive(Clone, Debug)]
+struct PeerSettings {
+    public_key: WireguardKey,
+    preshared_key: Option<WireguardKey>,
+    allowed_ips: Vec<IpNetwork>,
+    endpoint: Option<SocketAddr>,
+    keepalive: Option<u16>,
+}
+
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 struct PreparedPeer {
-    config: Peer,
+    config: PeerSettings,
     endpoints: Vec<SocketAddr>,
 }
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 impl PreparedPeer {
     async fn resolve(
         config: &WireguardDeviceConfig,
         peer_config: &WireguardPeer,
         resolver: &Arc<dyn Resolver>,
     ) -> stdio::Result<Self> {
-        let mut peer = Peer::new(PublicKey::from(peer_config.public_key.0));
-        peer.allowed_ips = peer_config
+        let allowed_ips = peer_config
             .allowed_ips
             .iter()
             .map(|prefix| prefix.parse().map_err(stdio::Error::other))
             .collect::<stdio::Result<_>>()?;
-        peer.preshared_key = peer_config.pre_shared_key.as_ref().map(|key| key.0);
-        peer.keepalive =
-            (peer_config.persistent_keepalive != 0).then_some(peer_config.persistent_keepalive);
         let endpoints = if let Some(endpoint) = &peer_config.endpoint {
             let address = NetLocation::from_str(endpoint, None)?;
             let addresses = tokio::time::timeout(
@@ -200,36 +228,70 @@ impl PreparedPeer {
             Vec::new()
         };
         Ok(Self {
-            config: peer,
+            config: PeerSettings {
+                public_key: peer_config.public_key.clone(),
+                preshared_key: peer_config.pre_shared_key.clone(),
+                allowed_ips,
+                endpoint: None,
+                keepalive: (peer_config.persistent_keepalive != 0)
+                    .then_some(peer_config.persistent_keepalive),
+            },
             endpoints,
         })
     }
 }
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 struct PreparedEndpoint {
     config: WireguardDeviceConfig,
     peers: Vec<PreparedPeer>,
     connector: Arc<Connector>,
     global_limits: crate::config::GlobalLimits,
     outer_resolver: Arc<dyn Resolver>,
+    workers: WorkerCount,
+    clock: Arc<crate::clock::RuntimeClock>,
+    egress: EgressSockets,
+    resources: Arc<crate::resources::ResourceScope>,
 }
 
 #[derive(Default)]
 pub(crate) struct Prepared {
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
     endpoints: Vec<PreparedEndpoint>,
 }
 
 impl Prepared {
-    pub async fn new(validated: &mut ValidatedConfigs) -> stdio::Result<Self> {
-        Self::with_forbidden(validated, &[]).await
+    #[cfg(all(test, feature = "wireguard"))]
+    pub async fn new(
+        validated: &mut ValidatedConfigs,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> stdio::Result<Self> {
+        Self::with_forbidden(validated, &[], resources).await
     }
 
+    #[cfg(all(test, feature = "wireguard"))]
     pub async fn with_forbidden(
         validated: &mut ValidatedConfigs,
         inherited: &[IpNetwork],
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> stdio::Result<Self> {
-        let mut pending = Vec::new();
-        let mut connectors = HashMap::new();
+        let clock = Arc::new(crate::clock::RuntimeClock::default());
+        let transport = ClientTransportFactory::new(
+            resources,
+            WorkerCount::STANDALONE,
+            &clock,
+            &EgressSockets::Standalone,
+        );
+        Self::for_workers(validated, inherited, &transport).await
+    }
+
+    pub(crate) async fn for_workers(
+        validated: &mut ValidatedConfigs,
+        inherited: &[IpNetwork],
+        transport: &ClientTransportFactory<'_>,
+    ) -> stdio::Result<Self> {
+        #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
+        require_enabled_backends(validated)?;
         let ranges: Result<Vec<IpNetwork>, _> = validated
             .dns_groups
             .iter()
@@ -246,7 +308,27 @@ impl Prepared {
             );
             validated.validate_network_endpoints(&ranges)?;
         }
-        let resolver = crate::dns::real_only(Arc::new(NativeResolver::new()), ranges.into());
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+        {
+            Self::prepare_endpoints(validated, ranges, transport).await
+        }
+        #[cfg(not(any(feature = "wireguard", feature = "amneziawg")))]
+        {
+            let _ = transport;
+            Ok(Self::default())
+        }
+    }
+
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+    async fn prepare_endpoints(
+        validated: &mut ValidatedConfigs,
+        ranges: Vec<IpNetwork>,
+        transport: &ClientTransportFactory<'_>,
+    ) -> stdio::Result<Self> {
+        let mut pending = Vec::new();
+        let mut connectors = HashMap::new();
+        let resolver =
+            crate::dns::real_only(crate::dns::scoped_native_resolver(transport), ranges.into());
         for config in &validated.wireguard_endpoints {
             config.validate()?;
             let mut peers = Vec::new();
@@ -322,7 +404,11 @@ impl Prepared {
                 peers,
                 connector,
                 global_limits: validated.global_limits,
+                workers: transport.workers(),
+                clock: transport.clock().clone(),
+                egress: transport.egress().clone(),
                 outer_resolver: resolver.clone(),
+                resources: transport.resources().clone(),
             };
             endpoint.build_outer_chain()?;
             endpoints.push(endpoint);
@@ -331,18 +417,54 @@ impl Prepared {
     }
 
     pub async fn start(&self, dns: &mut DnsRegistry, running: &mut Running) -> stdio::Result<()> {
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
         for endpoint in &self.endpoints {
             let runtime = endpoint.start(dns).await?;
             running.endpoints.push(runtime);
         }
+        #[cfg(not(any(feature = "wireguard", feature = "amneziawg")))]
+        let _ = (dns, running);
         Ok(())
     }
 }
 
+#[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
+fn require_enabled_backends(validated: &mut ValidatedConfigs) -> stdio::Result<()> {
+    use crate::config::{ResolvedConfig, ResolvedServerProxyConfig, wireguard::require_backend};
+
+    for endpoint in &validated.wireguard_endpoints {
+        require_backend(endpoint.amnezia.is_some())?;
+    }
+    for config in &validated.configs {
+        if let ResolvedConfig::Server(server) = config
+            && let ResolvedServerProxyConfig::Wireguard(protocol) = &server.protocol
+        {
+            require_backend(protocol.amnezia.is_some())?;
+        }
+    }
+    let mut require_client_backend = |client: &mut crate::config::ResolvedClientConfig| {
+        if let ResolvedClientProxyConfig::Wireguard(protocol) = &client.protocol {
+            require_backend(protocol.amnezia.is_some())?;
+        }
+        Ok(())
+    };
+    validated.visit_clients(&mut require_client_backend)?;
+    if let Some(catalog) = &mut validated.catalog {
+        for node in catalog.nodes.values_mut() {
+            if let crate::control::catalog::CatalogNode::Leaf(client) = node {
+                crate::config::resolved_visit::visit_client(client, &mut require_client_backend)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 struct EndpointRuntime {
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 impl Drop for EndpointRuntime {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -351,21 +473,30 @@ impl Drop for EndpointRuntime {
 
 #[derive(Default)]
 pub(crate) struct Running {
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
     endpoints: Vec<EndpointRuntime>,
 }
 impl Running {
     pub async fn stop(&mut self) {
-        for endpoint in &self.endpoints {
-            endpoint.cancel.cancel();
-        }
-        for mut endpoint in self.endpoints.drain(..) {
-            let _ = (&mut endpoint.task).await;
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+        {
+            for endpoint in &self.endpoints {
+                endpoint.cancel.cancel();
+            }
+            for mut endpoint in self.endpoints.drain(..) {
+                let _ = (&mut endpoint.task).await;
+            }
         }
     }
 }
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 impl PreparedEndpoint {
-    fn peers_for_socket(&self, local: Option<SocketAddr>) -> stdio::Result<Vec<Peer>> {
+    fn transport(&self) -> ClientTransportFactory<'_> {
+        ClientTransportFactory::new(&self.resources, self.workers, &self.clock, &self.egress)
+    }
+
+    fn peers_for_socket(&self, local: Option<SocketAddr>) -> stdio::Result<Vec<PeerSettings>> {
         self.peers
             .iter()
             .map(|prepared| {
@@ -398,7 +529,7 @@ impl PreparedEndpoint {
         let Some(config) = &self.config.peer_client_chain else {
             return Ok(None);
         };
-        let chain = crate::tcp::chain_builder::build_client_proxy_chain_with_limits(
+        let chain = self.transport().build_chain(
             config.hops.clone(),
             self.outer_resolver.clone(),
             self.global_limits,
@@ -418,9 +549,10 @@ impl PreparedEndpoint {
             let resolver = dns.get_for_server(inbound.dns.as_ref());
             let rules = inbound.rules.clone().into_vec();
             let selector = Arc::new(
-                crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
+                crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers(
                     rules,
                     resolver.clone(),
+                    &self.transport(),
                 )?
                 .with_sniff(inbound.sniff),
             );
@@ -454,6 +586,7 @@ impl PreparedEndpoint {
                 config.listen,
                 config.bind_interface.clone(),
                 stack.drops.clone(),
+                &self.egress,
             )?;
             let peers = self.peers_for_socket(Some(local))?;
             log::info!("WireGuard endpoint {} listening on {local}", config.id);
@@ -471,6 +604,7 @@ impl PreparedEndpoint {
             },
             io::IpSource {
                 receiver: stack.output.take().unwrap(),
+                #[cfg(feature = "wireguard")]
                 mtu: config.mtu,
             },
         )
@@ -483,12 +617,13 @@ impl PreparedEndpoint {
         let name = config.id.clone();
         let cancel = CancellationToken::new();
         let shutdown = cancel.clone();
+        let resources = Arc::clone(&self.resources);
         let task = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             let mut inbound_udp_count = None;
             if let Some((selector, resolver)) = inbound {
                 inbound_udp_count = Some(spawn_inbound(
-                    &mut tasks, &mut stack, selector, resolver, limits,
+                    &mut tasks, &mut stack, selector, resolver, limits, &resources,
                 ));
             }
             let mut report = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -529,12 +664,14 @@ impl PreparedEndpoint {
     }
 }
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 fn spawn_inbound(
     tasks: &mut JoinSet<()>,
     stack: &mut PacketStack,
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     limits: crate::resources::PacketResourceLimits,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> Arc<crate::resources::Budget> {
     let udp = stack.udp.take().unwrap();
     let (reader, writer) = crate::routing::packet_udp::UdpHandler::new(
@@ -557,6 +694,7 @@ fn spawn_inbound(
         }
     });
     let mut tcp = stack.tcp.take().unwrap();
+    let resources = Arc::clone(resources);
     tasks.spawn(async move {
         let mut flows = JoinSet::new();
         loop {
@@ -569,6 +707,7 @@ fn spawn_inbound(
             };
             let selector = selector.clone();
             let resolver = resolver.clone();
+            let resources = Arc::clone(&resources);
             flows.spawn(async move {
                 log::debug!(
                     "WireGuard TCP {} -> {}",
@@ -583,6 +722,7 @@ fn spawn_inbound(
                     selector,
                     resolver,
                     Some(connection.source),
+                    &resources,
                 )
                 .await;
             });

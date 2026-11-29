@@ -15,7 +15,7 @@ keywords = ["proxy", "proxy-server", "shadowsocks", "v2ray", "vmess"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
-members = ["tests/support"]
+members = ["tests/support", "src/domain", "src/matching", "src/application"]
 exclude = ["vendor/awgtun", "vendor/rustls", "vendor/aws-lc-tls12-cbc", "vendor/h2", "vendor/quinn-proto"]
 resolver = "3"
 
@@ -53,7 +53,9 @@ name = "blazecore"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["wireguard", "amneziawg"]
+wireguard = ["dep:gotatun"]
+amneziawg = ["dep:awgtun"]
 ffi = []  # Enable FFI module for non-Android builds
 integration-tests = []
 optional-peer-tests = ["integration-tests"]
@@ -132,6 +134,9 @@ path = "tests/stress.rs"
 required-features = ["stress-tests"]
 
 [dependencies]
+blazecore-domain = { path = "src/domain" }
+blazecore-application = { path = "src/application" }
+blazecore-matching = { path = "src/matching" }
 aho-corasick = "1"
 anyhow = "1"
 async-trait = "*"
@@ -222,8 +227,10 @@ tempfile = "*"
 tokio-rustls = "*"
 
 [target.'cfg(any(unix, windows))'.dependencies]
-gotatun = { version = "*", default-features = false, features = ["device", "aws-lc-rs"] }
-awgtun = { path = "vendor/awgtun", default-features = false }
+gotatun = { version = "*", optional = true, default-features = false, features = ["device", "aws-lc-rs"] }
+awgtun = { path = "vendor/awgtun", optional = true, default-features = false }
+# Same X25519 types GotaTun reexports, used independently for keys and validation.
+x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
 
 [target.'cfg(windows)'.dependencies]
 tokio-util = { version = "*", features = ["codec"] }

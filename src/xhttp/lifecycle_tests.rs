@@ -70,6 +70,7 @@ fn configured_client(
             version,
             mode,
             Security::Plain,
+            &crate::resources::test_support::new_scope(Default::default()),
         )
         .unwrap(),
     )
@@ -83,7 +84,7 @@ async fn echo_peer(version: XhttpVersion, drain: bool) -> (SocketAddr, Tasks) {
         let mut connections = tokio::task::JoinSet::new();
         loop {
             let (stream, _) = tokio::select! {
-                accepted = listener.accept() => accepted.unwrap(),
+                _accepted = listener.accept() => _accepted.unwrap(),
                 _ = connections.join_next(), if !connections.is_empty() => continue,
             };
             connections.spawn(async move {
@@ -121,7 +122,7 @@ async fn echo_peer(version: XhttpVersion, drain: bool) -> (SocketAddr, Tasks) {
                     let mut requests = tokio::task::JoinSet::new();
                     loop {
                         let request = tokio::select! {
-                            request = connection.accept() => request,
+                            _request = connection.accept() => _request,
                             _ = requests.join_next(), if !requests.is_empty() => continue,
                         };
                         let Some(Ok((request, mut respond))) = request else {
@@ -670,7 +671,7 @@ async fn xmux_packet_rotation_keeps_one_request_budget_across_inflight_uploads()
         let release = [first_ack.clone(), rest_acks.clone()];
         tasks.spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
-            for index in 0.. {
+            for index in 0..=i32::MAX {
                 let (socket, _) = listener.accept().await.unwrap();
                 let seen = seen.clone();
                 let release = release.clone();
@@ -839,7 +840,7 @@ async fn packet_lanes_reacquire_after_h2_goaway() {
                                     draining = true;
                                     continue;
                                 },
-                                request = connection.accept() => request,
+                                _request = connection.accept() => _request,
                             };
                             let Some(Ok((request, mut respond))) = request else {
                                 break;
@@ -2276,9 +2277,13 @@ async fn url_test_pooled_h2_sessions_record_carrier_demand() {
                 }
             }))
             .unwrap();
-            let proxy = ProxyConnectorImpl::from_config(config, resolver.clone())
-                .unwrap()
-                .unwrap();
+            let proxy = ProxyConnectorImpl::from_config(
+                config,
+                resolver.clone(),
+                &crate::resources::test_support::new_scope(Default::default()),
+            )
+            .unwrap()
+            .unwrap();
             let mut groups = AutomaticGroups::default();
             groups
                 .insert(
@@ -2379,7 +2384,7 @@ async fn url_test_h1_packet_redials_preserve_activity_context_without_replay() {
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     let (socket, _) = tokio::select! {
-                        accepted = listener.accept() => accepted.unwrap(),
+                        _accepted = listener.accept() => _accepted.unwrap(),
                         _ = connections.join_next(), if !connections.is_empty() => continue,
                     };
                     let packets = packets.clone();
@@ -2642,7 +2647,8 @@ async fn split_requests_share_service_across_listener_addresses() {
     let config: ServerProxyConfig =
         serde_json::from_value(serde_json::json!({"type":"xhttp","protocol":{"type":"socks"}}))
             .unwrap();
-    let mut services = HandlerServices::default();
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let mut services = HandlerServices::new(&resources);
     let tasks = Tasks::new();
     let mut carriers = Vec::new();
     for ip in ["0.0.0.0", "::"] {
@@ -2753,6 +2759,7 @@ async fn quic_pair_with_window(
         None,
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
         0,
+        crate::resources::test_support::new_scope(Default::default()),
     )
     .unwrap();
     client.set_default_client_config(

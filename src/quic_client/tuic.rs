@@ -105,7 +105,7 @@ pub(super) async fn dissociate_loop(
     loop {
         let command = tokio::select! {
             _ = writer.connection.closed() => return,
-            command = commands.recv() => command,
+            _command = commands.recv() => _command,
         };
         let Some(command) = command else { return };
         let id = command.id.to_be_bytes();
@@ -200,7 +200,7 @@ fn decode_address(input: &mut &[u8]) -> io::Result<Option<NetLocation>> {
                 return Err(invalid("empty TUIC hostname"));
             }
             let name = std::str::from_utf8(take(input, length)?).map_err(io::Error::other)?;
-            Address::from(name)?
+            crate::address::parse_address(name)?
         }
         1 => Address::Ipv4(std::net::Ipv4Addr::from(
             <[u8; 4]>::try_from(take(input, 4)?).unwrap(),

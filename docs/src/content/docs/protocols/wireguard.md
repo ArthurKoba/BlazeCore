@@ -6,8 +6,10 @@ description: blazecore wireguard configuration.
 **Complete example:** [wireguard_server.yaml](/examples/wireguard_server/). Adapt addresses and secrets before deployment.
 
 WireGuard uses `protocol: {type: wireguard}` in ordinary client and server
-configs. It carries TCP/UDP flows over a userspace GotaTun device and smoltcp
-stack, not a TCP stream wrapper. Unix builds support WireGuard; Windows rejects it.
+configs. On Unix and Windows, the default-enabled `wireguard` Cargo feature
+provides plain WireGuard through a userspace GotaTun device and the smoltcp
+stack. Adding an `amnezia` mapping selects the separate `amneziawg` feature.
+Configuration validation returns `Unsupported` when the selected backend is disabled.
 
 See [server](/examples/wireguard_server/) and
 [client](/examples/wireguard_client/) examples. Their demonstration keys

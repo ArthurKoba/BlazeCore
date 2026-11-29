@@ -17,7 +17,7 @@ use crate::async_stream::{
 };
 
 use super::frame::{FrameMetadata, FrameOption, SessionStatus, TargetNetwork};
-use crate::resolver::{NativeResolver, ResolverCache};
+use crate::resolver::{Resolver, ResolverCache};
 
 pub(crate) const MAX_XUDP_ROUTES: usize = 1024;
 
@@ -76,10 +76,8 @@ impl XudpMessageStream {
         }
     }
 
-    pub(crate) fn with_legacy_resolution(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.resolver_cache = Some(ResolverCache::new(Arc::new(NativeResolver::new())));
-        }
+    pub(crate) fn with_legacy_resolution(mut self, resolver: Option<Arc<dyn Resolver>>) -> Self {
+        self.resolver_cache = resolver.map(ResolverCache::new);
         self
     }
 
@@ -590,8 +588,8 @@ mod tests {
             output: Arc::new(Mutex::new(Vec::new())),
             pending: false,
         };
-        let mut stream = XudpMessageStream::new(Box::new(inner)).with_legacy_resolution(true);
-        stream.resolver_cache = Some(ResolverCache::new(Arc::new(FixedResolver)));
+        let mut stream = XudpMessageStream::new(Box::new(inner))
+            .with_legacy_resolution(Some(Arc::new(FixedResolver)));
         stream.start_wire_session(3, original.clone());
         stream.incoming_message = Some((vec![1], original.clone(), 3));
         let mut data = [0; 8];
@@ -800,6 +798,21 @@ mod tests {
         assert_eq!(stream.routes.len(), MAX_XUDP_ROUTES);
 
         stream.close_wire_session(10);
+        assert_closed_routes(&mut stream, first_route, preserved_route);
+
+        assert!(
+            stream
+                .get_or_create_route(20, &rejected_destination)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn assert_closed_routes(
+        stream: &mut XudpMessageStream,
+        first_route: MessageSessionId,
+        preserved_route: MessageSessionId,
+    ) {
         assert_eq!(stream.routes.len(), 1);
         assert!(stream.routes.contains_key(&preserved_route));
         let closed_routes: HashSet<_> =
@@ -808,12 +821,5 @@ mod tests {
         assert!(closed_routes.contains(&first_route));
         assert!(!closed_routes.contains(&preserved_route));
         assert_eq!(stream.take_closed_session(), None);
-
-        assert!(
-            stream
-                .get_or_create_route(20, &rejected_destination)
-                .unwrap()
-                .is_some()
-        );
     }
 }

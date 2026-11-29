@@ -2,6 +2,7 @@
 //! BLAZECORE_TEST_WG_BIN may override the wg executable. Each test owns network/PID namespaces.
 
 use crate::wireguard_support as config;
+use blazecore_test_support::test_fixture::vless_protocol;
 use blazecore_test_support::{
     port_helper::PortHelper,
     socks5::Socks5UdpAssociation,
@@ -376,7 +377,7 @@ async fn run_case(
     let chained_target_ip: IpAddr = if ipv6 { "2001:db8::77" } else { "192.0.2.77" }
         .parse()
         .unwrap();
-    let vless_protocol = config::vless_protocol();
+    let vless_protocol = vless_protocol();
     // The SOCKS listener also provides readiness for inbound-only exchanges.
     let mut socks = config::socks(socks_port);
     if blazecore_server {
@@ -629,7 +630,7 @@ fn detoured_client_configs(
     outer_port: u16,
     peer_host: &str,
 ) -> io::Result<(String, String)> {
-    let protocol = config::vless_protocol();
+    let protocol = vless_protocol();
     let outer_config = serde_yaml::to_string(&json!([{
         "address": format!("0.0.0.0:{outer_port}"), "protocol": protocol,
         "rules": [{"masks": format!("{peer_host}/32"), "action": "allow", "override_address": "127.0.0.1:0"}],
@@ -818,7 +819,7 @@ async fn run_multi_peer_case() -> io::Result<()> {
     assert!(run("ip", &["route", "get", "192.0.2.200"]).is_err());
     let mut ports = PortHelper::new();
     let (_, outer_port) = ports.get_localhost_listener_port();
-    let protocol = config::vless_protocol();
+    let protocol = vless_protocol();
     let mut endpoint = config::server(0);
     endpoint.as_object_mut().unwrap().remove("address");
     endpoint["protocol"]["mtu"] = json!(1280);

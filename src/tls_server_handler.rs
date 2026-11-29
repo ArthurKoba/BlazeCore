@@ -8,7 +8,7 @@ use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
 use crate::naiveproxy::UserLookup;
-use crate::reality::{RealityServerTarget, setup_reality_server_stream};
+use crate::reality::{RealityServerTarget, setup_reality_server_stream_at};
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
 use crate::shadow_tls::{
@@ -24,11 +24,15 @@ pub struct VisionVlessConfig {
     pub user_id: Box<[u8]>,
     pub udp_enabled: bool,
     pub fallback: Option<NetLocation>,
+    pub(crate) fixed_udp: crate::routing::ingress::fixed::FixedUdpIngress,
+    pub(crate) session_udp: crate::routing::ingress::session::SessionUdpIngress,
+    pub(crate) legacy_xudp_resolver: Option<Arc<dyn Resolver>>,
 }
 
 /// Configuration for NaiveProxy inner protocol
 #[derive(Debug, Clone)]
 pub struct NaiveConfig {
+    pub resources: Arc<crate::resources::ResourceScope>,
     pub users: Arc<UserLookup>,
     pub fallback_path: Option<PathBuf>,
     pub udp_enabled: bool,
@@ -71,6 +75,8 @@ pub enum TlsServerTarget {
 
 #[derive(Debug)]
 pub struct TlsServerHandler {
+    egress: crate::socket_util::EgressSockets,
+    clock: Arc<crate::clock::RuntimeClock>,
     sni_targets: FxHashMap<String, TlsServerTarget>,
     default_target: Option<TlsServerTarget>,
     // used to resolve ShadowTLS handshake server hostnames and reality fallback destinations
@@ -79,13 +85,34 @@ pub struct TlsServerHandler {
 }
 
 impl TlsServerHandler {
+    #[cfg(test)]
     pub fn new(
         sni_targets: FxHashMap<String, TlsServerTarget>,
         default_target: Option<TlsServerTarget>,
         tls_buffer_size: Option<usize>,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
+        Self::with_clock(
+            sni_targets,
+            default_target,
+            tls_buffer_size,
+            resolver,
+            Arc::new(crate::clock::RuntimeClock::default()),
+            crate::socket_util::EgressSockets::Standalone,
+        )
+    }
+
+    pub(crate) fn with_clock(
+        sni_targets: FxHashMap<String, TlsServerTarget>,
+        default_target: Option<TlsServerTarget>,
+        tls_buffer_size: Option<usize>,
+        resolver: Arc<dyn Resolver>,
+        clock: Arc<crate::clock::RuntimeClock>,
+        egress: crate::socket_util::EgressSockets,
+    ) -> Self {
         Self {
+            clock,
+            egress,
             sni_targets,
             default_target,
             fallback_resolver: resolver,
@@ -214,13 +241,12 @@ impl TcpServerHandler for TlsServerHandler {
                         handler.setup_server_stream(Box::new(tls_stream)).await
                     }
                     InnerProtocol::VisionVless(vision_cfg) => {
-                        crate::vless::vless_server_handler::setup_custom_tls_vision_vless_server_stream(
+                        crate::vless::vless_server_handler::setup_tls_vision_with_egress(
                             tls_stream,
-                            &vision_cfg.user_id,
-                            vision_cfg.udp_enabled,
+                            vision_cfg,
                             effective_selector.clone(),
                             &self.fallback_resolver,
-                            vision_cfg.fallback.clone(),
+                            &self.egress,
                         )
                         .await
                     }
@@ -230,6 +256,7 @@ impl TcpServerHandler for TlsServerHandler {
                             naive_cfg,
                             effective_selector.clone(),
                             self.fallback_resolver.clone(),
+                            &naive_cfg.resources,
                         )
                         .await
                     }
@@ -254,11 +281,13 @@ impl TcpServerHandler for TlsServerHandler {
                 .await
             }
             TlsServerTarget::Reality(target) => {
-                setup_reality_server_stream(
+                setup_reality_server_stream_at(
                     server_stream,
                     target,
                     parsed_client_hello,
                     &self.fallback_resolver,
+                    &self.clock,
+                    &self.egress,
                 )
                 .await
             }
@@ -334,6 +363,7 @@ mod tests {
                             SocketConnectorImpl::from_config(
                                 &crate::config::ResolvedClientConfig::default(),
                                 None,
+                                &crate::resources::test_support::new_scope(Default::default()),
                             )
                             .unwrap(),
                         ))],

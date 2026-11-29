@@ -10,6 +10,8 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::resolver::Resolver;
+use crate::routing::ingress::fixed::FixedUdpIngress;
+use crate::routing::ingress::targeted::TargetedUdpIngress;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks5_udp_relay::Socks5UdpRelayStream;
 use crate::stream_reader::StreamReader;
@@ -41,6 +43,40 @@ pub const REPLY_SUCCESS: u8 = 0x00;
 pub const REPLY_GENERAL_FAILURE: u8 = 0x01;
 pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 
+#[derive(Clone, Debug)]
+pub struct SocksRouting {
+    egress: crate::socket_util::EgressSockets,
+    tcp: crate::tcp::ingress::IngressCapability,
+    fixed_udp: FixedUdpIngress,
+    targeted_udp: TargetedUdpIngress,
+    udp: Arc<ClientProxySelector>,
+    resources: Arc<crate::resources::ResourceScope>,
+}
+impl SocksRouting {
+    pub(crate) fn new(
+        selector: Arc<ClientProxySelector>,
+        fixed_udp: FixedUdpIngress,
+        targeted_udp: TargetedUdpIngress,
+        resources: &Arc<crate::resources::ResourceScope>,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> Self {
+        Self {
+            egress: egress.clone(),
+            tcp: selector.clone().into(),
+            fixed_udp,
+            targeted_udp,
+            udp: selector,
+            resources: resources.clone(),
+        }
+    }
+    pub(crate) fn resource_scope(&self) -> &Arc<crate::resources::ResourceScope> {
+        &self.resources
+    }
+    pub(crate) fn tcp(&self) -> crate::tcp::ingress::IngressCapability {
+        self.tcp.clone()
+    }
+}
+
 #[derive(Debug)]
 pub struct SocksTcpServerHandler {
     auth_info: Option<(String, String)>,
@@ -48,8 +84,8 @@ pub struct SocksTcpServerHandler {
     udp_enabled: bool,
     /// IP address to bind UDP sockets on (same as TCP server)
     bind_ip: IpAddr,
-    /// Proxy selector for outbound connections
-    proxy_selector: Arc<ClientProxySelector>,
+    /// TCP ingress capability and separate UDP routing dependency.
+    routing: SocksRouting,
     /// DNS resolver
     resolver: Arc<dyn Resolver>,
 }
@@ -63,18 +99,39 @@ impl SocksTcpServerHandler {
     /// * `bind_ip` - IP address to bind UDP sockets on (should match TCP server)
     /// * `proxy_selector` - Proxy selector for outbound connections
     /// * `resolver` - DNS resolver
+    #[cfg(test)]
     pub fn new(
         auth_info: Option<(String, String)>,
         udp_enabled: bool,
         bind_ip: IpAddr,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> Self {
+        let targeted_udp = TargetedUdpIngress::new(proxy_selector.clone());
+        let fixed_udp = FixedUdpIngress::new(proxy_selector.clone());
+        let routing = SocksRouting::new(
+            proxy_selector,
+            fixed_udp,
+            targeted_udp,
+            resources,
+            &crate::socket_util::EgressSockets::Standalone,
+        );
+        Self::for_runtime(auth_info, udp_enabled, bind_ip, routing, resolver)
+    }
+
+    pub(crate) fn for_runtime(
+        auth_info: Option<(String, String)>,
+        udp_enabled: bool,
+        bind_ip: IpAddr,
+        routing: SocksRouting,
+        resolver: Arc<dyn Resolver>,
     ) -> Self {
         Self {
             auth_info,
             udp_enabled,
             bind_ip,
-            proxy_selector,
+            routing,
             resolver,
         }
     }
@@ -95,7 +152,7 @@ impl TcpServerHandler for SocksTcpServerHandler {
         setup_socks_server_stream_inner(
             self.auth_info.as_ref(),
             udp_bind_ip,
-            &self.proxy_selector,
+            &self.routing,
             &self.resolver,
             server_stream,
             stream_reader,
@@ -124,12 +181,59 @@ async fn send_rejection(stream: &mut Box<dyn AsyncStream>, response: &[u8]) -> s
 pub async fn setup_socks_server_stream_inner(
     auth_info: Option<&(String, String)>,
     udp_bind_ip: Option<IpAddr>,
-    proxy_selector: &Arc<ClientProxySelector>,
+    routing: &SocksRouting,
     resolver: &Arc<dyn Resolver>,
     mut server_stream: Box<dyn AsyncStream>,
     mut stream_reader: StreamReader,
 ) -> std::io::Result<TcpServerSetupResult> {
-    let socks_version = stream_reader.read_u8(&mut server_stream).await?;
+    negotiate_socks_method(&mut server_stream, &mut stream_reader, auth_info.is_some()).await?;
+    if let Some((username, password)) = auth_info {
+        authenticate_socks_user(&mut server_stream, &mut stream_reader, username, password).await?;
+    }
+    let (command, reserved) = read_socks_command(&mut server_stream, &mut stream_reader).await?;
+    if command == CMD_UDP_ASSOCIATE {
+        return setup_udp_associate(
+            udp_bind_ip,
+            routing,
+            resolver,
+            server_stream,
+            &mut stream_reader,
+        )
+        .await;
+    }
+    validate_connect_command(command, reserved, &mut server_stream).await?;
+    let connection_success_response = connect_success_response();
+    let location = read_location(&mut server_stream, &mut stream_reader).await?;
+    if let Address::Hostname(host) = location.address()
+        && (host == UOT_V1_MAGIC_ADDRESS || host == UOT_V2_MAGIC_ADDRESS)
+    {
+        return setup_uot(
+            host == UOT_V1_MAGIC_ADDRESS,
+            udp_bind_ip.is_some(),
+            routing,
+            server_stream,
+            stream_reader,
+            connection_success_response,
+        )
+        .await;
+    }
+    Ok(TcpServerSetupResult::TcpForward {
+        remote_location: location,
+        stream: server_stream,
+        need_initial_flush: true,
+        connection_success_response: Some(connection_success_response.to_vec().into_boxed_slice()),
+        connection_failure_response: Some(connect_failure_response),
+        initial_remote_data: stream_reader.unparsed_data_owned(),
+        ingress: routing.tcp(),
+    })
+}
+
+async fn negotiate_socks_method(
+    server_stream: &mut Box<dyn AsyncStream>,
+    stream_reader: &mut StreamReader,
+    authenticate: bool,
+) -> std::io::Result<()> {
+    let socks_version = stream_reader.read_u8(server_stream).await?;
     if socks_version != VER_SOCKS5 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -137,95 +241,105 @@ pub async fn setup_socks_server_stream_inner(
         ));
     }
 
-    let method_len = stream_reader.read_u8(&mut server_stream).await? as usize;
+    let method_len = stream_reader.read_u8(server_stream).await? as usize;
     if method_len < 1 {
-        send_rejection(&mut server_stream, &[VER_SOCKS5, METHOD_INVALID]).await?;
+        send_rejection(server_stream, &[VER_SOCKS5, METHOD_INVALID]).await?;
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("Invalid method length: {method_len}"),
         ));
     }
 
-    let methods = stream_reader
-        .read_slice(&mut server_stream, method_len)
-        .await?;
+    let methods = stream_reader.read_slice(server_stream, method_len).await?;
 
-    let supported_method = if auth_info.is_some() {
+    let supported_method = if authenticate {
         METHOD_USERNAME
     } else {
         METHOD_NONE
     };
 
     if !methods.contains(&supported_method) {
-        send_rejection(&mut server_stream, &[VER_SOCKS5, METHOD_INVALID]).await?;
+        send_rejection(server_stream, &[VER_SOCKS5, METHOD_INVALID]).await?;
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Supported SOCKS method not found",
         ));
     }
 
-    write_all(&mut server_stream, &[VER_SOCKS5, supported_method]).await?;
+    write_all(server_stream, &[VER_SOCKS5, supported_method]).await?;
     // Clients may wait for each reply before sending more, so replies cannot wait for
     // the final flush.
     server_stream.flush().await?;
 
-    if let Some((target_username, target_password)) = auth_info {
-        let auth_version = stream_reader.read_u8(&mut server_stream).await?;
-        if auth_version != VER_AUTH {
-            send_rejection(&mut server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Unsupported SOCKS auth version",
-            ));
-        }
-
-        let username_len = stream_reader.read_u8(&mut server_stream).await? as usize;
-        if username_len == 0 {
-            send_rejection(&mut server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Unsupported SOCKS username length",
-            ));
-        }
-
-        let username = stream_reader
-            .read_slice(&mut server_stream, username_len)
-            .await?;
-        // Copy to owned buffer to release the borrow on stream_reader
-        let username_bytes = username.to_vec();
-
-        let password_len = stream_reader.read_u8(&mut server_stream).await? as usize;
-        if password_len == 0 {
-            send_rejection(&mut server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Unsupported SOCKS password length",
-            ));
-        }
-
-        let password = stream_reader
-            .read_slice(&mut server_stream, password_len)
-            .await?;
-
-        // Use constant-time comparison to prevent timing attacks.
-        // Both username and password are compared together to avoid leaking
-        // which one is incorrect.
-        let username_match = target_username.as_bytes().ct_eq(&username_bytes);
-        let password_match = target_password.as_bytes().ct_eq(password);
-
-        if username_match.unwrap_u8() == 0 || password_match.unwrap_u8() == 0 {
-            send_rejection(&mut server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "SOCKS authentication failed",
-            ));
-        }
-
-        write_all(&mut server_stream, &[VER_AUTH, RESULT_SUCCESS]).await?;
-        server_stream.flush().await?;
+    Ok(())
+}
+async fn authenticate_socks_user(
+    server_stream: &mut Box<dyn AsyncStream>,
+    stream_reader: &mut StreamReader,
+    target_username: &str,
+    target_password: &str,
+) -> std::io::Result<()> {
+    let auth_version = stream_reader.read_u8(server_stream).await?;
+    if auth_version != VER_AUTH {
+        send_rejection(server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unsupported SOCKS auth version",
+        ));
     }
 
-    let connection_request = stream_reader.read_slice(&mut server_stream, 3).await?;
+    let username_len = stream_reader.read_u8(server_stream).await? as usize;
+    if username_len == 0 {
+        send_rejection(server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unsupported SOCKS username length",
+        ));
+    }
+
+    let username = stream_reader
+        .read_slice(server_stream, username_len)
+        .await?;
+    // Copy to owned buffer to release the borrow on stream_reader
+    let username_bytes = username.to_vec();
+
+    let password_len = stream_reader.read_u8(server_stream).await? as usize;
+    if password_len == 0 {
+        send_rejection(server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unsupported SOCKS password length",
+        ));
+    }
+
+    let password = stream_reader
+        .read_slice(server_stream, password_len)
+        .await?;
+
+    // Use constant-time comparison to prevent timing attacks.
+    // Both username and password are compared together to avoid leaking
+    // which one is incorrect.
+    let username_match = target_username.as_bytes().ct_eq(&username_bytes);
+    let password_match = target_password.as_bytes().ct_eq(password);
+
+    if username_match.unwrap_u8() == 0 || password_match.unwrap_u8() == 0 {
+        send_rejection(server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SOCKS authentication failed",
+        ));
+    }
+
+    write_all(server_stream, &[VER_AUTH, RESULT_SUCCESS]).await?;
+    server_stream.flush().await?;
+
+    Ok(())
+}
+async fn read_socks_command(
+    server_stream: &mut Box<dyn AsyncStream>,
+    stream_reader: &mut StreamReader,
+) -> std::io::Result<(u8, u8)> {
+    let connection_request = stream_reader.read_slice(server_stream, 3).await?;
     if connection_request[0] != VER_SOCKS5 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -233,33 +347,37 @@ pub async fn setup_socks_server_stream_inner(
         ));
     }
 
-    if connection_request[1] == CMD_UDP_ASSOCIATE {
-        let bind_ip = match udp_bind_ip {
-            Some(ip) => ip,
-            None => {
-                let response = build_error_response(REPLY_COMMAND_NOT_SUPPORTED);
-                write_all(&mut server_stream, &response).await?;
-                server_stream.flush().await?;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "UDP ASSOCIATE not enabled",
-                ));
-            }
-        };
-        return handle_udp_associate(
-            bind_ip,
-            proxy_selector,
-            resolver,
-            server_stream,
-            &mut stream_reader,
-        )
-        .await;
-    }
-
-    if connection_request[1] != CMD_CONNECT {
-        let command = connection_request[1];
+    Ok((connection_request[1], connection_request[2]))
+}
+async fn setup_udp_associate(
+    udp_bind_ip: Option<IpAddr>,
+    routing: &SocksRouting,
+    resolver: &Arc<dyn Resolver>,
+    mut server_stream: Box<dyn AsyncStream>,
+    stream_reader: &mut StreamReader,
+) -> std::io::Result<TcpServerSetupResult> {
+    let bind_ip = match udp_bind_ip {
+        Some(ip) => ip,
+        None => {
+            let response = build_error_response(REPLY_COMMAND_NOT_SUPPORTED);
+            write_all(&mut server_stream, &response).await?;
+            server_stream.flush().await?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "UDP ASSOCIATE not enabled",
+            ));
+        }
+    };
+    handle_udp_associate(bind_ip, routing, resolver, server_stream, stream_reader).await
+}
+async fn validate_connect_command(
+    command: u8,
+    reserved: u8,
+    server_stream: &mut Box<dyn AsyncStream>,
+) -> std::io::Result<()> {
+    if command != CMD_CONNECT {
         send_rejection(
-            &mut server_stream,
+            server_stream,
             &build_error_response(REPLY_COMMAND_NOT_SUPPORTED),
         )
         .await?;
@@ -269,16 +387,19 @@ pub async fn setup_socks_server_stream_inner(
         ));
     }
 
-    if connection_request[2] != 0x0 {
+    if reserved != 0x0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Invalid reserved bit",
         ));
     }
 
+    Ok(())
+}
+fn connect_success_response() -> &'static [u8] {
     static SUCCESS_RESPONSE: OnceLock<Box<[u8]>> = OnceLock::new();
 
-    let connection_success_response = SUCCESS_RESPONSE.get_or_init(|| {
+    SUCCESS_RESPONSE.get_or_init(|| {
         let mut response_bytes = vec![VER_SOCKS5, RESULT_SUCCESS, 0];
         let mut location_vec = write_location_to_vec(&NetLocation::new(
             Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1)),
@@ -287,104 +408,74 @@ pub async fn setup_socks_server_stream_inner(
         .expect("fixed IP address");
         response_bytes.append(&mut location_vec);
         response_bytes.into_boxed_slice()
-    });
-
-    let location = read_location(&mut server_stream, &mut stream_reader).await?;
-
-    // Checks for UDP-over-TCP (UoT) magic addresses.
-    if let Address::Hostname(host) = location.address() {
-        if host == UOT_V1_MAGIC_ADDRESS {
-            if udp_bind_ip.is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
-            // UoT V1: Multi-destination UDP (ATYP + address + port + length + data per packet).
-            write_all(&mut server_stream, connection_success_response).await?;
-            server_stream.flush().await?;
-
-            let mut uot_stream = UotV1ServerStream::new_uot(server_stream);
-
-            // Feeds unparsed data since first UoT packet might be in same TCP segment.
-            let unparsed_data = stream_reader.unparsed_data();
-            if !unparsed_data.is_empty() {
-                log::debug!(
-                    "SOCKS UoT V1: feeding {} bytes of initial data",
-                    unparsed_data.len()
-                );
-                uot_stream.feed_initial_data(unparsed_data);
-            }
-
-            return Ok(TcpServerSetupResult::MultiDirectionalUdp {
-                stream: Box::new(uot_stream),
-                need_initial_flush: false,
-                proxy_selector: proxy_selector.clone(),
-            });
-        } else if host == UOT_V2_MAGIC_ADDRESS {
-            if udp_bind_ip.is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
-            // UoT V2: Request format is isConnect(u8) + ATYP + address + port.
-            write_all(&mut server_stream, connection_success_response).await?;
-            server_stream.flush().await?;
-
-            let is_connect = stream_reader.read_u8(&mut server_stream).await?;
-            log::debug!("SOCKS UoT V2: is_connect = {}", is_connect);
-
-            let destination = read_location(&mut server_stream, &mut stream_reader).await?;
-            log::debug!("SOCKS UoT V2: destination = {:?}", destination);
-
-            if is_connect == 1 {
-                // V2 Connect mode: Single destination, length-prefixed packets only
-                let unparsed_data = stream_reader.unparsed_data();
-                let mut uot_v2_stream = UotV2Stream::new(server_stream);
-                if !unparsed_data.is_empty() {
-                    uot_v2_stream.feed_initial_read_data(unparsed_data)?;
-                }
-
-                return Ok(TcpServerSetupResult::BidirectionalUdp {
-                    remote_location: destination,
-                    stream: Box::new(uot_v2_stream),
-                    need_initial_flush: false,
-                    proxy_selector: proxy_selector.clone(),
-                });
-            } else {
-                // V2 Non-connect mode: Same as V1 (multi-destination)
-                let mut uot_stream = UotV1ServerStream::new_uot(server_stream);
-
-                let unparsed_data = stream_reader.unparsed_data();
-                if !unparsed_data.is_empty() {
-                    log::debug!(
-                        "SOCKS UoT V2 non-connect: feeding {} bytes of initial data",
-                        unparsed_data.len()
-                    );
-                    uot_stream.feed_initial_data(unparsed_data);
-                }
-
-                return Ok(TcpServerSetupResult::MultiDirectionalUdp {
-                    stream: Box::new(uot_stream),
-                    need_initial_flush: false,
-                    proxy_selector: proxy_selector.clone(),
-                });
-            }
-        }
-    }
-
-    Ok(TcpServerSetupResult::TcpForward {
-        remote_location: location,
-        stream: server_stream,
-        need_initial_flush: true,
-        connection_success_response: Some(connection_success_response.to_vec().into_boxed_slice()),
-        connection_failure_response: Some(connect_failure_response),
-        initial_remote_data: stream_reader.unparsed_data_owned(),
-        proxy_selector: proxy_selector.clone(),
     })
+}
+async fn setup_uot(
+    version_one: bool,
+    enabled: bool,
+    routing: &SocksRouting,
+    mut server_stream: Box<dyn AsyncStream>,
+    mut stream_reader: StreamReader,
+    response: &[u8],
+) -> std::io::Result<TcpServerSetupResult> {
+    if !enabled {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "UDP-over-TCP not enabled",
+        ));
+    }
+    write_all(&mut server_stream, response).await?;
+    server_stream.flush().await?;
+    if version_one {
+        return Ok(uot_multidirectional(
+            server_stream,
+            &stream_reader,
+            &routing.targeted_udp,
+        ));
+    }
+    let is_connect = stream_reader.read_u8(&mut server_stream).await?;
+    log::debug!("SOCKS UoT V2: is_connect = {}", is_connect);
+    let destination = read_location(&mut server_stream, &mut stream_reader).await?;
+    log::debug!("SOCKS UoT V2: destination = {:?}", destination);
+    if is_connect == 1 {
+        let unparsed_data = stream_reader.unparsed_data();
+        let mut stream = UotV2Stream::new(server_stream);
+        if !unparsed_data.is_empty() {
+            stream.feed_initial_read_data(unparsed_data)?;
+        }
+        Ok(TcpServerSetupResult::FixedUdp {
+            remote_location: destination,
+            stream: Box::new(stream),
+            need_initial_flush: false,
+            ingress: routing.fixed_udp.clone(),
+        })
+    } else {
+        Ok(uot_multidirectional(
+            server_stream,
+            &stream_reader,
+            &routing.targeted_udp,
+        ))
+    }
+}
+fn uot_multidirectional(
+    server_stream: Box<dyn AsyncStream>,
+    stream_reader: &StreamReader,
+    ingress: &TargetedUdpIngress,
+) -> TcpServerSetupResult {
+    let mut stream = UotV1ServerStream::new_uot(server_stream);
+    let unparsed_data = stream_reader.unparsed_data();
+    if !unparsed_data.is_empty() {
+        log::debug!(
+            "SOCKS UoT: feeding {} bytes of initial data",
+            unparsed_data.len()
+        );
+        stream.feed_initial_data(unparsed_data);
+    }
+    TcpServerSetupResult::MultiDirectionalUdp {
+        stream: Box::new(stream),
+        need_initial_flush: false,
+        ingress: ingress.clone(),
+    }
 }
 
 /// Handle SOCKS5 UDP ASSOCIATE command.
@@ -392,7 +483,7 @@ pub async fn setup_socks_server_stream_inner(
 /// Takes ownership of `server_stream` for use in the spawned UDP relay task.
 async fn handle_udp_associate(
     bind_ip: IpAddr,
-    proxy_selector: &Arc<ClientProxySelector>,
+    routing: &SocksRouting,
     resolver: &Arc<dyn Resolver>,
     mut server_stream: Box<dyn AsyncStream>,
     stream_reader: &mut StreamReader,
@@ -414,23 +505,22 @@ async fn handle_udp_associate(
     } else {
         SocketAddr::new(bind_ip, 0)
     };
-    let udp_socket: std::net::UdpSocket =
-        match crate::socket_util::new_socket2_udp_socket_with_buffer_size(
-            bind_ip.is_ipv6(),
-            None,
-            Some(udp_bind_addr),
-            false,
-            Some(UDP_BUFFER_SIZE),
-        ) {
-            Ok(s) => s.into(),
-            Err(e) => {
-                log::error!("Failed to bind UDP socket: {}", e);
-                let response = build_error_response(REPLY_GENERAL_FAILURE);
-                write_all(&mut server_stream, &response).await?;
-                server_stream.flush().await?;
-                return Err(e);
-            }
-        };
+    let udp_socket: std::net::UdpSocket = match routing.egress.udp_listener(
+        bind_ip.is_ipv6(),
+        None,
+        Some(udp_bind_addr),
+        false,
+        Some(UDP_BUFFER_SIZE),
+    ) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            log::error!("Failed to bind UDP socket: {}", e);
+            let response = build_error_response(REPLY_GENERAL_FAILURE);
+            write_all(&mut server_stream, &response).await?;
+            server_stream.flush().await?;
+            return Err(e);
+        }
+    };
     let udp_socket = tokio::net::UdpSocket::from_std(udp_socket)?;
 
     let bound_addr = udp_socket.local_addr()?;
@@ -441,12 +531,19 @@ async fn handle_udp_associate(
     server_stream.flush().await?;
 
     let relay_stream = Socks5UdpRelayStream::new(udp_socket);
-    let proxy_selector = proxy_selector.clone();
+    let resources = routing.resources.clone();
+    let proxy_selector = routing.udp.clone();
     let resolver = resolver.clone();
 
     Ok(TcpServerSetupResult::Session(Box::pin(async move {
-        if let Err(e) =
-            run_udp_associate(server_stream, relay_stream, proxy_selector, resolver).await
+        if let Err(e) = run_udp_associate(
+            server_stream,
+            relay_stream,
+            proxy_selector,
+            resolver,
+            resources,
+        )
+        .await
         {
             log::debug!("SOCKS5 UDP ASSOCIATE ended: {}", e);
         }
@@ -512,14 +609,15 @@ async fn run_udp_associate(
     relay_stream: Socks5UdpRelayStream,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+    resources: Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<()> {
     let server_stream: Box<dyn crate::async_stream::AsyncTargetedMessageStream> =
         Box::new(relay_stream);
 
     // Runs per-destination routing in parallel with TCP monitoring.
     tokio::select! {
-        result = run_udp_routing(ServerStream::Targeted(server_stream), proxy_selector, resolver, false) => {
-            result
+        _result = run_udp_routing(ServerStream::Targeted(server_stream), proxy_selector, resolver, false, &resources) => {
+            _result
         }
         _ = monitor_tcp_close(&mut tcp_stream) => {
             log::debug!("SOCKS5 UDP ASSOCIATE: TCP connection closed, terminating relay");
@@ -738,7 +836,10 @@ pub async fn read_location<T: AsyncReadExt + Unpin>(
             );
 
             // Parses as Address since some clients pass IP addresses as hostnames.
-            Ok(NetLocation::new(Address::from(address_str)?, port))
+            Ok(NetLocation::new(
+                crate::address::parse_address(address_str)?,
+                port,
+            ))
         }
 
         _ => Err(std::io::Error::new(
@@ -795,7 +896,10 @@ pub async fn read_location_direct<T: AsyncReadExt + Unpin>(
             let port = u16::from_be_bytes([buf[domain_len], buf[domain_len + 1]]);
 
             // Parse as Address to handle IP literals passed as domain
-            Ok(NetLocation::new(Address::from(domain)?, port))
+            Ok(NetLocation::new(
+                crate::address::parse_address(domain)?,
+                port,
+            ))
         }
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -873,15 +977,18 @@ mod tests {
                     let target = echo.local_addr().unwrap();
                     let resolver: Arc<dyn Resolver> =
                         Arc::new(crate::resolver::NativeResolver::new());
+                    let resources = crate::resources::test_support::new_scope(Default::default());
                     let selector = Arc::new(
                         crate::tcp::tcp_client_handler_factory::create_test_selector(
                             vec![crate::config::ResolvedRuleConfig::default()],
                             resolver.clone(),
+                            &resources,
                         )
                         .unwrap(),
                     );
-                    let handler =
-                        SocksTcpServerHandler::new(None, true, wildcard, selector, resolver);
+                    let handler = SocksTcpServerHandler::new(
+                        None, true, wildcard, selector, resolver, &resources,
+                    );
                     let mut control = tokio::net::TcpStream::connect((
                         loopback,
                         listener.local_addr().unwrap().port(),
@@ -976,6 +1083,7 @@ mod tests {
             "0.0.0.0".parse().unwrap(),
             Arc::new(ClientProxySelector::new(vec![])),
             Arc::new(NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
         )
     }
 
@@ -1132,6 +1240,7 @@ mod tests {
                 "192.0.2.1".parse().unwrap(),
                 Arc::new(ClientProxySelector::new(vec![])),
                 Arc::new(NativeResolver::new()),
+                &crate::resources::test_support::new_scope(Default::default()),
             )
             .setup_server_stream(Box::new(FlushGatedStream::new(server_stream)))
             .await

@@ -1,4 +1,15 @@
 use super::*;
+
+async fn serve_fixture(
+    stream: Box<dyn AsyncStream>,
+    auth: Option<String>,
+    capability: impl Into<IngressCapability> + Send + 'static,
+    resolver: Arc<dyn Resolver>,
+    resources: Arc<ResourceScope>,
+) -> io::Result<()> {
+    super::serve(stream, auth, capability, resolver, &resources).await
+}
+
 use crate::http2::client::H2ClientSession;
 use crate::resolver::NativeResolver;
 use crate::tcp::tcp_client_handler_factory::create_test_selector;
@@ -21,20 +32,22 @@ async fn fake_dns_adapter_contract() {
             FakeTcpCase::Plain,
             FakeTcpCase::Unknown,
         ] {
+            let resources = crate::resources::test_support::new_scope(Default::default());
             let mut tasks = JoinSet::new();
-            let (selector, resolver, target, payload) = case.fixture(&mut tasks).await;
+            let (selector, resolver, target, payload) = case.fixture(&mut tasks, &resources).await;
             let (client, transport) = tokio::io::duplex(8192);
-            let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(serve(
+            let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(serve_fixture(
                 Box::new(transport),
                 None,
                 selector,
                 resolver,
+                resources.clone(),
             )));
             let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
             let (response, mut stream) = session.open(connect(&target.to_string())).await.unwrap();
             if case == FakeTcpCase::Unknown {
                 assert_eq!(response.status, StatusCode::BAD_GATEWAY);
-                let payload = FakeTcpCase::Dns.fixture(&mut tasks).await.3;
+                let payload = FakeTcpCase::Dns.fixture(&mut tasks, &resources).await.3;
                 let (response, mut next) = session.open(connect("198.18.0.1:53")).await.unwrap();
                 assert_eq!(response.status, StatusCode::OK);
                 next.write_all(&payload).await.unwrap();
@@ -62,12 +75,19 @@ async fn fake_dns_adapter_contract() {
 #[tokio::test]
 async fn reply_gated_sniff_routes_and_replays_after_early_data() {
     tokio::time::timeout(Duration::from_secs(5), async {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let mut tasks = JoinSet::new();
         let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
         let (selector, resolver) =
-            crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
+            crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks, &resources).await;
         let (client, transport) = tokio::io::duplex(8192);
-        let server = tokio::spawn(serve(Box::new(transport), None, selector, resolver));
+        let server = tokio::spawn(serve_fixture(
+            Box::new(transport),
+            None,
+            selector,
+            resolver,
+            resources,
+        ));
         let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
         let (response, mut stream) = session
             .open(connect(crate::tcp::ingress::tests::TARGET))
@@ -100,12 +120,14 @@ async fn sniff_failures_reset_after_success_without_a_second_response() {
     for sniff in [false, true] {
         for blocked in [false, true] {
             tokio::time::timeout(Duration::from_secs(5), async {
+                let resources = crate::resources::test_support::new_scope(Default::default());
                 let (client, transport) = tokio::io::duplex(8192);
-                let server = tokio::spawn(serve(
+                let server = tokio::spawn(serve_fixture(
                     Box::new(transport),
                     None,
                     crate::tcp::ingress::tests::failure_selector(sniff, blocked),
                     Arc::new(NativeResolver::new()),
+                    resources,
                 ));
                 let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
                 let (response, mut stream) = session
@@ -148,12 +170,24 @@ async fn sniff_failures_reset_after_success_without_a_second_response() {
 }
 
 async fn peer(auth: bool, mixed: bool, resolver: Arc<dyn Resolver>, blocked: bool) -> Peer {
+    let resources =
+        crate::resources::test_support::new_scope(crate::config::GlobalLimits::default());
+    peer_with_scope(auth, mixed, resolver, blocked, &resources).await
+}
+async fn peer_with_scope(
+    auth: bool,
+    mixed: bool,
+    resolver: Arc<dyn Resolver>,
+    blocked: bool,
+    resources: &Arc<ResourceScope>,
+) -> Peer {
     let selector = Arc::new(if blocked {
         ClientProxySelector::new(vec![])
     } else {
         create_test_selector(
             vec![crate::config::ResolvedRuleConfig::default()],
             resolver.clone(),
+            resources,
         )
         .unwrap()
     });
@@ -165,12 +199,14 @@ async fn peer(auth: bool, mixed: bool, resolver: Arc<dyn Resolver>, blocked: boo
             "0.0.0.0".parse().unwrap(),
             selector,
             resolver,
+            resources,
         ))
     } else {
         Box::new(crate::http_handler::HttpTcpServerHandler::new(
             credentials,
             selector,
             resolver,
+            resources,
         ))
     };
     // A tiny transport fragments both the preface and HEADERS.
@@ -232,7 +268,124 @@ fn connect_block(target: &str, auth: Option<&[u8]>) -> Vec<u8> {
     headers
 }
 
+async fn establish_raw_h2(client: &mut tokio::io::DuplexStream) {
+    client
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    client.write_all(&raw_frame(4, 0, 0, &[])).await.unwrap();
+    loop {
+        let (kind, flags, _, _) = read_raw_frame(client).await;
+        if kind == 4 && flags & 1 == 0 {
+            client.write_all(&raw_frame(4, 1, 0, &[])).await.unwrap();
+            break;
+        }
+    }
+}
+async fn wait_for_accepted_tunnel_and_goaway(
+    client: &mut tokio::io::DuplexStream,
+    target: &str,
+    auth: bool,
+) {
+    let mut connected = false;
+    let mut final_goaway = false;
+    while !connected || !final_goaway {
+        let frame = read_raw_frame(client).await;
+        let (accepted, goaway) = process_shutdown_race_frame(client, target, auth, frame).await;
+        connected |= accepted;
+        final_goaway |= goaway;
+    }
+}
+async fn process_shutdown_race_frame(
+    client: &mut tokio::io::DuplexStream,
+    target: &str,
+    auth: bool,
+    (kind, flags, stream, payload): (u8, u8, u32, Vec<u8>),
+) -> (bool, bool) {
+    match kind {
+        1 if stream == 1 => {
+            assert_eq!(payload[0], 0x88);
+            if auth {
+                client
+                    .write_all(&raw_frame(
+                        1,
+                        4,
+                        3,
+                        &connect_block(target, Some(b"Basic wrong")),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            (true, false)
+        }
+        6 if flags & 1 == 0 => {
+            answer_shutdown_ping(client, target, auth, &payload).await;
+            (false, false)
+        }
+        7 => {
+            let last = u32::from_be_bytes(payload[..4].try_into().unwrap());
+            if last != 0x7fffffff {
+                assert!(last >= 1);
+            }
+            (false, last != 0x7fffffff)
+        }
+        3 if stream == 1 => panic!("accepted tunnel was reset"),
+        _ => (false, false),
+    }
+}
+async fn answer_shutdown_ping(
+    client: &mut tokio::io::DuplexStream,
+    target: &str,
+    auth: bool,
+    payload: &[u8],
+) {
+    if !auth {
+        // This in-flight CONNECT precedes the shutdown PING ACK.
+        client
+            .write_all(&raw_frame(1, 4, 1, &connect_block(target, None)))
+            .await
+            .unwrap();
+    }
+    client
+        .write_all(&raw_frame(6, 1, 0, payload))
+        .await
+        .unwrap();
+}
+
+async fn assert_tunnel_echo_after_shutdown(client: &mut tokio::io::DuplexStream) {
+    client
+        .write_all(&raw_frame(0, 0, 1, b"after"))
+        .await
+        .unwrap();
+    loop {
+        let (kind, _, stream, payload) = read_raw_frame(client).await;
+        if kind == 0 && stream == 1 {
+            assert_eq!(payload, b"after");
+            break;
+        }
+    }
+}
+
+async fn finish_raw_tunnel(client: &mut tokio::io::DuplexStream) {
+    client
+        .write_all(&raw_frame(0, 1, 1, b"tail"))
+        .await
+        .unwrap();
+    let mut tail = Vec::new();
+    loop {
+        let (kind, flags, stream, payload) = read_raw_frame(client).await;
+        if kind == 0 && stream == 1 {
+            tail.extend(payload);
+            if flags & 1 != 0 {
+                break;
+            }
+        }
+    }
+    assert_eq!(tail, b"tail");
+}
+
 async fn accepted_tunnel_survives_graceful_shutdown(auth: bool) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
     let upstream = tokio::spawn(async move {
@@ -246,27 +399,18 @@ async fn accepted_tunnel_survives_graceful_shutdown(auth: bool) {
         create_test_selector(
             vec![crate::config::ResolvedRuleConfig::default()],
             resolver.clone(),
+            &resources,
         )
         .unwrap(),
     );
-    let server = tokio::spawn(serve(
+    let server = tokio::spawn(serve_fixture(
         Box::new(transport),
         auth.then(|| "dXNlcjpwYXNz".into()),
         selector,
         resolver,
+        resources,
     ));
-    client
-        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-        .await
-        .unwrap();
-    client.write_all(&raw_frame(4, 0, 0, &[])).await.unwrap();
-    loop {
-        let (kind, flags, _, _) = read_raw_frame(&mut client).await;
-        if kind == 4 && flags & 1 == 0 {
-            client.write_all(&raw_frame(4, 1, 0, &[])).await.unwrap();
-            break;
-        }
-    }
+    establish_raw_h2(&mut client).await;
     if auth {
         client
             .write_all(&raw_frame(
@@ -282,80 +426,13 @@ async fn accepted_tunnel_survives_graceful_shutdown(auth: bool) {
         tokio::time::advance(Duration::from_secs(60)).await;
         tokio::time::resume();
     }
-    let mut connected = false;
-    let mut final_goaway = false;
-    while !connected || !final_goaway {
-        let (kind, flags, stream, payload) = read_raw_frame(&mut client).await;
-        match kind {
-            1 if stream == 1 => {
-                assert_eq!(payload[0], 0x88); // Static HPACK :status 200.
-                connected = true;
-                if auth {
-                    client
-                        .write_all(&raw_frame(
-                            1,
-                            4,
-                            3,
-                            &connect_block(&target, Some(b"Basic wrong")),
-                        ))
-                        .await
-                        .unwrap();
-                }
-            }
-            6 if flags & 1 == 0 => {
-                if !auth {
-                    // This in-flight CONNECT precedes the shutdown PING ACK.
-                    client
-                        .write_all(&raw_frame(1, 4, 1, &connect_block(&target, None)))
-                        .await
-                        .unwrap();
-                }
-                client
-                    .write_all(&raw_frame(6, 1, 0, &payload))
-                    .await
-                    .unwrap();
-            }
-            7 => {
-                let last = u32::from_be_bytes(payload[..4].try_into().unwrap());
-                if last != 0x7fffffff {
-                    assert!(last >= 1);
-                    final_goaway = true;
-                }
-            }
-            3 if stream == 1 => panic!("accepted tunnel was reset"),
-            _ => {}
-        }
-    }
+    wait_for_accepted_tunnel_and_goaway(&mut client, &target, auth).await;
     tokio::time::pause();
     tokio::time::advance(crate::util::SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
     tokio::time::resume();
-    client
-        .write_all(&raw_frame(0, 0, 1, b"after"))
-        .await
-        .unwrap();
-    loop {
-        let (kind, _, stream, payload) = read_raw_frame(&mut client).await;
-        if kind == 0 && stream == 1 {
-            assert_eq!(payload, b"after");
-            break;
-        }
-    }
+    assert_tunnel_echo_after_shutdown(&mut client).await;
     assert!(!server.is_finished());
-    client
-        .write_all(&raw_frame(0, 1, 1, b"tail"))
-        .await
-        .unwrap();
-    let mut tail = Vec::new();
-    loop {
-        let (kind, flags, stream, payload) = read_raw_frame(&mut client).await;
-        if kind == 0 && stream == 1 {
-            tail.extend(payload);
-            if flags & 1 != 0 {
-                break;
-            }
-        }
-    }
-    assert_eq!(tail, b"tail");
+    finish_raw_tunnel(&mut client).await;
     upstream.await.unwrap();
     server.await.unwrap().unwrap();
 }
@@ -382,6 +459,7 @@ async fn authenticated_tunnel_survives_another_streams_wrong_credentials() {
 
 #[tokio::test]
 async fn final_upload_data_survives_graceful_goaway() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     tokio::time::timeout(Duration::from_secs(3), async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -398,10 +476,17 @@ async fn final_upload_data_survives_graceful_goaway() {
             create_test_selector(
                 vec![crate::config::ResolvedRuleConfig::default()],
                 resolver.clone(),
+                &resources,
             )
             .unwrap(),
         );
-        let server = tokio::spawn(serve(Box::new(transport), None, selector, resolver));
+        let server = tokio::spawn(serve_fixture(
+            Box::new(transport),
+            None,
+            selector,
+            resolver,
+            resources,
+        ));
         // Literal HPACK :method CONNECT and :authority, followed by END_HEADERS.
         let mut headers = b"\x02\x07CONNECT\x01".to_vec();
         headers.push(target.len() as u8);
@@ -460,7 +545,6 @@ async fn reset_cancels_a_relay_blocked_on_upstream() {
             client_stream: Box::new(upstream),
             early_data: None,
         },
-        Vec::new(),
     ));
     assert!(
         tokio::time::timeout(
@@ -483,6 +567,7 @@ async fn reset_cancels_a_relay_blocked_on_upstream() {
 
 #[tokio::test]
 async fn unread_upload_does_not_exhaust_connection_credit() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(PendingResolver {
         started: Arc::new(tokio::sync::Notify::new()),
         dropped: Arc::new(tokio::sync::Notify::new()),
@@ -491,11 +576,18 @@ async fn unread_upload_does_not_exhaust_connection_credit() {
         create_test_selector(
             vec![crate::config::ResolvedRuleConfig::default()],
             resolver.clone(),
+            &resources,
         )
         .unwrap(),
     );
     let (client, transport) = tokio::io::duplex(8192);
-    let server = tokio::spawn(serve(Box::new(transport), None, selector, resolver.clone()));
+    let server = tokio::spawn(serve_fixture(
+        Box::new(transport),
+        None,
+        selector,
+        resolver.clone(),
+        resources,
+    ));
     let (mut sender, connection) = h2::client::handshake(client).await.unwrap();
     let driver = tokio::spawn(connection);
     let (first_response, first_send) = sender
@@ -546,6 +638,7 @@ async fn h1_method_sharing_preface_prefix_remains_h1() {
         None,
         Arc::new(ClientProxySelector::new(vec![])),
         Arc::new(NativeResolver::new()),
+        &crate::resources::test_support::new_scope(crate::config::GlobalLimits::default()),
     );
     let result = handler.setup_server_stream(Box::new(server)).await.unwrap();
     let TcpServerSetupResult::TcpForward {
@@ -667,17 +760,16 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
         );
         return;
     }
-    resources::configure(crate::config::GlobalLimits {
+    let resources = crate::resources::test_support::new_scope(crate::config::GlobalLimits {
         max_streams: Some(1),
         max_streams_per_connection: Some(2),
         ..Default::default()
-    })
-    .unwrap();
+    });
     let resolver = Arc::new(PendingResolver {
         started: Arc::new(tokio::sync::Notify::new()),
         dropped: Arc::new(tokio::sync::Notify::new()),
     });
-    let mut peer = peer(false, false, resolver.clone(), false).await;
+    let mut peer = peer_with_scope(false, false, resolver.clone(), false, &resources).await;
     let mut other = peer.session.clone();
     {
         let first = peer.session.open(connect("pending.test:443"));
@@ -686,12 +778,12 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
             _ = resolver.started.notified() => {},
             _ = &mut first => panic!("unexpected completion"),
         }
-        assert_eq!(resources::snapshot().streams.active, 1);
+        assert_eq!(resources.snapshot().streams.active, 1);
         assert!(other.open(connect("pending.test:443")).await.is_err());
-        assert_eq!(resources::snapshot().streams.active, 1);
+        assert_eq!(resources.snapshot().streams.active, 1);
     }
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while resources::snapshot().streams.active != 0 {
+        while resources.snapshot().streams.active != 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -707,7 +799,7 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
         peer.server.abort();
     }
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while resources::snapshot().streams.active != 0 {
+        while resources.snapshot().streams.active != 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -860,6 +952,7 @@ async fn reset_and_connection_teardown_cancel_pending_setup() {
 
 #[tokio::test(start_paused = true)]
 async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for (during_dial, payload) in [
         (false, Vec::new()),
         (
@@ -879,7 +972,7 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
             )
             .unwrap();
             let selector = Arc::new(
-                create_test_selector(vec![rule], resolver.clone())
+                create_test_selector(vec![rule], resolver.clone(), &resources)
                     .unwrap()
                     .with_sniff(true),
             );
@@ -896,8 +989,7 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
                         request,
                         respond,
                         NetLocation::from_str(crate::tcp::ingress::tests::TARGET, None).unwrap(),
-                        selector,
-                        resolver_clone,
+                        IngressCapability::from(selector).bind(resolver_clone),
                     )
                     .await
                     .unwrap();
@@ -942,6 +1034,7 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
 
 #[tokio::test]
 async fn concurrent_streams_keep_independent_http_host_routes() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     tokio::time::timeout(Duration::from_secs(10), async {
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -970,16 +1063,17 @@ async fn concurrent_streams_keep_independent_http_host_routes() {
             });
         }
         let selector = Arc::new(
-            create_test_selector(rules, resolver.clone())
+            create_test_selector(rules, resolver.clone(), &resources)
                 .unwrap()
                 .with_sniff(true),
         );
         let (client, transport) = tokio::io::duplex(8192);
-        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(serve(
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(serve_fixture(
             Box::new(transport),
             None,
             selector,
             resolver,
+            resources,
         )));
         let mut session = H2ClientSession::new(Box::new(client)).await.unwrap();
         let mut second_session = session.clone();

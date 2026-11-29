@@ -168,7 +168,10 @@ The browser handles packet uploads and the corresponding streaming downloads.
 Use `packet-up` or `auto` on a first-hop outbound, with an HTTP authority the
 browser can resolve and a certificate it trusts when using HTTPS. The browser
 applies its usual origin, certificate and cookie policies. REALITY continues
-to use its native carrier. The dialer page and worker WebSocket listen on
+to use its native carrier. `check`, startup and reload reject an incompatible
+mode or later-hop placement when an upload or download uses the browser.
+`check` validates the dialer address without opening a listener. The dialer
+page and worker WebSocket listen on
 loopback and validate the worker's page origin and token.
 
 ## Modes and transport

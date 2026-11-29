@@ -2,6 +2,8 @@ use super::{Limits, download_source, http, install, load_cached, save_cache};
 use crate::config::Config;
 use crate::dns::DnsRegistry;
 use crate::rule_set::MemorySources;
+use crate::tcp::chain_builder::ClientTransportFactory;
+use crate::xhttp::browser::Dialer;
 use std::io;
 
 pub(crate) async fn prepare(
@@ -9,8 +11,11 @@ pub(crate) async fn prepare(
     retained_ranges: &[ipnetwork::IpNetwork],
     previous: MemorySources,
     lease: Option<std::sync::Arc<install::CacheLease>>,
+    factory: &ClientTransportFactory<'_>,
+    browser: &Dialer,
 ) -> io::Result<(Vec<Config>, MemorySources)> {
     let cache_lease = lease.clone();
+    let browser = browser.clone();
     let (configs, missing, global, persistent, mut memory, mut budget) =
         crate::config::blocking_compile(move || {
             let mut configs = configs;
@@ -49,7 +54,9 @@ pub(crate) async fn prepare(
             let (global, missing) = if missing.is_empty() {
                 (Default::default(), Vec::new())
             } else {
-                crate::config::validate_rule_bootstrap(&configs, missing)?
+                crate::config::validate_rule_bootstrap_with_browser(
+                    &configs, missing, &browser,
+                )?
             };
             Ok((configs, missing, global, persistent, memory, budget))
         })
@@ -57,7 +64,8 @@ pub(crate) async fn prepare(
     if missing.is_empty() {
         return Ok((configs, memory));
     }
-    let dns = DnsRegistry::for_rule_bootstrap(&configs, retained_ranges, global)?;
+    let dns =
+        DnsRegistry::for_rule_bootstrap_with_workers(&configs, retained_ranges, global, factory)?;
     for source in &missing {
         let download = source.download.as_ref().expect("remote source checked");
         let result = async {

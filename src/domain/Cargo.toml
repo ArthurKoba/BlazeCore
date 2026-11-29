@@ -1,0 +1,10 @@
+[package]
+name = "blazecore-domain"
+version = "0.3.7"
+publish = false
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+
+[lib]
+path = "lib.rs"

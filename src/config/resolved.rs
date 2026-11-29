@@ -74,7 +74,28 @@ pub use server::ResolvedServerProxyConfig;
 pub type ResolvedClientConfig = client::ClientRecord<ResolvedClientProxyConfig>;
 pub type ResolvedTlsClientConfig = client::TlsClientRecord<ResolvedClientProxyConfig>;
 pub type ResolvedWebsocketClientConfig = client::WebsocketClientRecord<ResolvedClientProxyConfig>;
-pub type ResolvedXhttpClientConfig = xhttp::XhttpClientRecord<ResolvedClientProxyConfig>;
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedXhttpClientConfig {
+    #[serde(flatten)]
+    pub(crate) settings: xhttp::XhttpClientRecord<ResolvedClientProxyConfig>,
+    #[serde(skip)]
+    pub(crate) browser: crate::xhttp::browser::Route,
+}
+
+impl std::ops::Deref for ResolvedXhttpClientConfig {
+    type Target = xhttp::XhttpClientRecord<ResolvedClientProxyConfig>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.settings
+    }
+}
+
+impl std::ops::DerefMut for ResolvedXhttpClientConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.settings
+    }
+}
+
 pub type ResolvedXhttpServerConfig = xhttp::XhttpServerRecord<ResolvedServerProxyConfig>;
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedWireguardClientConfig {
@@ -207,3 +228,39 @@ impl ResolvedDnsConfig {
 
 #[cfg(test)]
 mod tests;
+
+impl blazecore_domain::source_plan::PlanLeaf for ResolvedClientConfig {
+    type Chain = ResolvedClientChain;
+    fn embedded_metrics(&self) -> blazecore_domain::source_plan::LeafMetrics {
+        blazecore_domain::source_plan::LeafMetrics::unit()
+    }
+    fn carrier(&self) -> Option<&Self::Chain> {
+        match &self.protocol {
+            ResolvedClientProxyConfig::Wireguard(config) => config.peer_client_chain.as_ref(),
+            _ => None,
+        }
+    }
+}
+impl blazecore_domain::source_plan::PlanNode for ResolvedClientHop {
+    type Leaf = ResolvedClientConfig;
+    type Chain = ResolvedClientChain;
+    fn leaf(&self) -> Option<&Self::Leaf> {
+        match self {
+            Self::Single(client) => Some(client),
+            Self::Choice(_) => None,
+        }
+    }
+    fn choice(&self) -> Option<(&[String], &[Self::Chain])> {
+        match self {
+            Self::Choice(choice) => Some((&choice.labels, &choice.members)),
+            Self::Single(_) => None,
+        }
+    }
+}
+impl blazecore_domain::source_plan::PlanChain for ResolvedClientChain {
+    type Leaf = ResolvedClientConfig;
+    type Node = ResolvedClientHop;
+    fn stages(&self) -> impl Iterator<Item = &Self::Node> {
+        self.hops.iter()
+    }
+}

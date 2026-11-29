@@ -33,7 +33,8 @@ pub(crate) struct Session {
     on_link: Vec<ipnetwork::IpNetwork>,
     active: bool,
     started: bool,
-    _policy: crate::socket_policy::SocketPolicy,
+    egress: crate::socket_util::EgressSockets,
+    _bootstrap: Arc<dyn crate::resolver::Resolver>,
     _connection: AbortOnDropHandle<()>,
     _events: AbortOnDropHandle<()>,
     changes: tokio::sync::mpsc::Receiver<()>,
@@ -41,7 +42,25 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) async fn prepare(spec: Spec) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(crate) async fn prepare(
+        spec: Spec,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> io::Result<Self> {
+        let clock = Arc::default();
+        let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+            resources,
+            crate::thread_util::WorkerCount::STANDALONE,
+            &clock,
+            &crate::socket_util::EgressSockets::Standalone,
+        );
+        Self::prepare_scoped(spec, &factory).await
+    }
+
+    pub(crate) async fn prepare_scoped(
+        spec: Spec,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+    ) -> io::Result<Self> {
         let journal = Journal::lock()?;
         let nft = command::executable("nft")?;
         let (connection, handle, mut events) = rtnetlink::new_multicast_connection(&[
@@ -78,18 +97,22 @@ impl Session {
         } else {
             None
         };
-        let bootstrap = crate::dns::controlled_bootstrap(&spec.bootstrap_dns)?;
-        let policy = crate::socket_policy::SocketPolicy::install(
+        let policy = crate::socket_policy::LinuxSocketPolicy::new(
             spec.name.clone(),
             spec.linux.bypass_mark,
             spec.linux.mark_mask,
             spec.addresses.clone(),
-            bootstrap,
             spec.bootstrap_dns.clone(),
         )?;
-        for endpoint in &spec.bootstrap_dns {
-            crate::socket_policy::check_dns_endpoint(endpoint.ip())?;
-        }
+        let egress = crate::socket_util::EgressSockets::ManagedLinux(policy.clone());
+        let managed = crate::tcp::chain_builder::ClientTransportFactory::new(
+            factory.resources(),
+            factory.workers(),
+            factory.clock(),
+            &egress,
+        );
+        let bootstrap = crate::dns::controlled_bootstrap_for(&spec.bootstrap_dns, &managed)?;
+        policy.set_bootstrap(&bootstrap)?;
         let mut token = [0u8; 16];
         SystemRandom::new()
             .fill(&mut token)
@@ -115,7 +138,8 @@ impl Session {
             on_link: Vec::new(),
             active: false,
             started: false,
-            _policy: policy,
+            egress,
+            _bootstrap: bootstrap,
             _connection: connection,
             _events: events,
             changes,
@@ -146,7 +170,7 @@ impl Session {
         .await?;
         self.record.ifindex = Some(index);
         self.journal.save(&self.record)?;
-        let ingress = Ingress::new(&self.record.spec, device, &self.handle).await?;
+        let ingress = Ingress::new(&self.record.spec, device, &self.handle, &self.egress).await?;
         let ingress = self.ingress.insert(Arc::new(ingress));
         self.redirect_ports = ingress.ports()?;
         self.on_link = routes::on_link(&self.handle, index).await?;
@@ -174,6 +198,16 @@ impl Session {
         Ok(())
     }
 
+    fn retire_policy(&self) {
+        if let crate::socket_util::EgressSockets::ManagedLinux(policy) = &self.egress {
+            policy.retire();
+        }
+    }
+
+    pub(crate) fn egress(&self) -> &crate::socket_util::EgressSockets {
+        &self.egress
+    }
+
     pub(crate) fn ingress(&self) -> Option<Arc<Ingress>> {
         self.ingress.clone()
     }
@@ -190,12 +224,8 @@ impl Session {
     }
 
     pub(crate) fn validate(&self, configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
-        if Spec::from_resolved_configs(configs)?.as_ref() != Some(&self.record.spec) {
-            return Err(spec::invalid(
-                "managed TUN topology changes require a restart",
-            ));
-        }
-        Ok(())
+        let proposed = Spec::from_resolved_configs(configs)?;
+        super::validate_topology(Some(&self.record.spec), proposed.as_ref())
     }
 
     pub(crate) async fn activate(&mut self) -> io::Result<()> {
@@ -247,7 +277,7 @@ impl Session {
         while self.changes.try_recv().is_ok() {}
         let index = self.record.ifindex.unwrap();
         for endpoint in &self.record.spec.bootstrap_dns {
-            crate::socket_policy::check_dns_endpoint(endpoint.ip())?;
+            self.egress.check_dns_endpoint(endpoint.ip())?;
         }
         routes::check(&self.handle, &self.record.spec, index, &self.record.alias()).await?;
         self.ingress
@@ -300,6 +330,7 @@ impl Session {
     }
 
     pub(crate) async fn close(&mut self) -> io::Result<()> {
+        self.retire_policy();
         if !self.started {
             return Ok(());
         }
@@ -327,6 +358,12 @@ impl Session {
             self.started = false;
         }
         failures(errors)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.retire_policy();
     }
 }
 

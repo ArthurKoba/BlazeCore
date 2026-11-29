@@ -52,6 +52,7 @@ fn fixture(case: &str) -> String {
 }
 
 fn prepare(source: &str) -> (crate::config::ValidatedConfigs, Vec<ClientProxyChain>) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let validated =
         crate::config::create_server_configs(serde_json::from_str(source).unwrap()).unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
@@ -69,6 +70,7 @@ fn prepare(source: &str) -> (crate::config::ValidatedConfigs, Vec<ClientProxyCha
                     crate::tcp::chain_builder::try_build_client_proxy_chain(
                         chain.hops.clone(),
                         resolver.clone(),
+                        &resources,
                     )
                     .unwrap(),
                 );
@@ -80,6 +82,20 @@ fn prepare(source: &str) -> (crate::config::ValidatedConfigs, Vec<ClientProxyCha
 
 fn select(chain: &ClientProxyChain, udp: bool) {
     drop(black_box(black_box(chain).select(black_box(udp)).unwrap()));
+}
+
+fn seed_automatic_health(validated: &crate::config::ValidatedConfigs) {
+    if let Some(catalog) = &validated.catalog {
+        for group in catalog.selection.automatic.0.values() {
+            for (index, member) in group.members.iter().enumerate() {
+                catalog.selection.automatic.record(
+                    member,
+                    &group.config.url,
+                    Some(10 + index as u16),
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -118,17 +134,7 @@ fn path_measurement() {
     };
     assert_eq!(chains[0].num_hops(), expected_hops);
     assert!(chains[0].supports_udp());
-    if let Some(catalog) = &validated.catalog {
-        for group in catalog.selection.automatic.0.values() {
-            for (index, member) in group.members.iter().enumerate() {
-                catalog.selection.automatic.record(
-                    member,
-                    &group.config.url,
-                    Some(10 + index as u16),
-                );
-            }
-        }
-    }
+    seed_automatic_health(&validated);
     for udp in [false, true] {
         for _ in 0..512 {
             select(&chains[0], udp);

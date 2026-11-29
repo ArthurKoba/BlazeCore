@@ -403,11 +403,8 @@ impl NativeResolver {
     }
 }
 
-impl Resolver for NativeResolver {
-    fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
-        if let Some(bootstrap) = crate::socket_policy::bootstrap() {
-            return bootstrap.resolve_location(location);
-        }
+impl NativeResolver {
+    pub(crate) fn resolve_via_system(location: &NetLocation) -> ResolveFuture {
         let address = location.address().clone();
         let port = location.port();
         Box::pin(
@@ -423,8 +420,14 @@ impl Resolver for NativeResolver {
     }
 }
 
+impl Resolver for NativeResolver {
+    fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
+        Self::resolve_via_system(location)
+    }
+}
+
 pub async fn resolve_single_address(
-    resolver: &Arc<dyn Resolver>,
+    resolver: &Arc<dyn Resolver + '_>,
     location: &NetLocation,
 ) -> std::io::Result<SocketAddr> {
     if let Some(socket_addr) = location.to_socket_addr_nonblocking() {

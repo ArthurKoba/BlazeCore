@@ -1,3 +1,11 @@
+pub(crate) mod deadline;
+pub(crate) mod implicit;
+pub(crate) mod native_quic;
+pub(crate) mod raw;
+mod service;
+pub use service::IngressCapability;
+pub(crate) use service::IngressService;
+
 use std::io;
 use std::sync::Arc;
 
@@ -15,6 +23,14 @@ pub(crate) struct PreparedTcp {
     target: IngressTarget,
     prefix: Vec<u8>,
     probe: Option<StreamProbe>,
+    source: Option<std::net::SocketAddr>,
+    notes: Option<Arc<ConnectionNotes>>,
+}
+
+pub(crate) struct InspectedTcp {
+    target: IngressTarget,
+    prefix: Vec<u8>,
+    hostname: Option<String>,
     source: Option<std::net::SocketAddr>,
     notes: Option<Arc<ConnectionNotes>>,
 }
@@ -39,6 +55,15 @@ enum TcpRouteTarget<'a> {
 }
 
 impl TcpRoute<'_> {
+    pub(crate) fn disposition(&self) -> blazecore_domain::ingress::Disposition {
+        use blazecore_domain::ingress::Disposition;
+        match &self.target {
+            TcpRouteTarget::LocalDns(_) => Disposition::LocalDns,
+            TcpRouteTarget::Forward(ConnectDecision::Block) => Disposition::Blocked,
+            TcpRouteTarget::Forward(ConnectDecision::Allow { .. }) => Disposition::Forward,
+        }
+    }
+
     pub(crate) async fn connect(self, resolver: &Arc<dyn Resolver>) -> io::Result<RoutedTcp> {
         let is_local_dns = matches!(&self.target, TcpRouteTarget::LocalDns(_));
         let setup = match self.target {
@@ -114,29 +139,62 @@ impl PreparedTcp {
             .await
     }
 
-    // Protocol adapters send any required optimistic reply before calling this method.
+    #[cfg(test)]
     pub(crate) async fn route<'a, R: AsyncRead + Unpin + ?Sized>(
         self,
         inbound: &mut R,
         selector: &'a ClientProxySelector,
         resolver: &Arc<dyn Resolver>,
     ) -> io::Result<TcpRoute<'a>> {
+        self.inspect(inbound)
+            .await?
+            .evaluate(selector, resolver)
+            .await
+    }
+
+    pub(crate) async fn inspect<R: AsyncRead + Unpin + ?Sized>(
+        self,
+        inbound: &mut R,
+    ) -> io::Result<InspectedTcp> {
         let (hostname, prefix) = if let Some(probe) = self.probe {
             let result = probe.finish(inbound, SNIFF_TIMEOUT).await?;
             (result.hostname, result.prefix)
         } else {
             (None, self.prefix)
         };
+        Ok(InspectedTcp {
+            target: self.target,
+            prefix,
+            hostname,
+            source: self.source,
+            notes: self.notes,
+        })
+    }
+}
+
+impl InspectedTcp {
+    pub(crate) async fn evaluate<'a>(
+        self,
+        selector: &'a ClientProxySelector,
+        resolver: &Arc<dyn Resolver>,
+    ) -> io::Result<TcpRoute<'a>> {
+        let Self {
+            target,
+            prefix,
+            hostname,
+            source,
+            notes,
+        } = self;
         let mut info = crate::control::flows::FlowInfo::default();
         if selector.tracks_flows()
-            && let IngressTarget::Forward(target) = &self.target
+            && let IngressTarget::Forward(target) = &target
         {
             info = target.flow_info();
-            info.source = self.source;
+            info.source = source;
             info.sniff_host = hostname.clone();
         }
-        info.notes = self.notes;
-        let (wire_destination, target) = match self.target {
+        info.notes = notes;
+        let (wire_destination, target) = match target {
             IngressTarget::LocalDns {
                 wire_destination,
                 context,

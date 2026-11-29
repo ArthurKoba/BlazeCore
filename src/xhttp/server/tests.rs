@@ -42,6 +42,7 @@ fn service_with_limits(limits: XhttpLimits) -> Arc<State> {
     }))
     .unwrap();
     Arc::new(State {
+        resources: crate::resources::test_support::new_scope(crate::config::GlobalLimits::default()),
         path: Path::new(&config.path, config.metadata().uses_path()).unwrap(),
         inner: Arc::new(Echo),
         resolver: Arc::new(crate::resolver::NativeResolver::new()),
@@ -507,6 +508,7 @@ async fn streaming_carrier_with_h3_limit(
     version: XhttpVersion,
     h3_limit: u32,
 ) -> (Arc<carrier::Carrier>, Tasks, Option<quinn::Endpoint>) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let tasks = Tasks::new();
     if version != XhttpVersion::H3 {
         let (client, server) = tokio::io::duplex(8192);
@@ -539,6 +541,7 @@ async fn streaming_carrier_with_h3_limit(
         None,
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
         0,
+        resources.clone(),
     )
     .unwrap();
     client.set_default_client_config(
@@ -1732,7 +1735,9 @@ async fn h2_params_advertise_wire_settings_with_local_limits() {
         .unwrap()
         .unwrap();
     let values: HashMap<u16, u32> = settings
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|entry| {
             let setting = u16::from_be_bytes(entry[..2].try_into().unwrap());
             let value = u32::from_be_bytes(entry[2..].try_into().unwrap());
@@ -2940,6 +2945,14 @@ async fn reserved_predecessors(attach_late: bool) {
         writer.shutdown().await.unwrap();
     }
     last.shutdown().await.unwrap();
+    assert_reserved_predecessor_delivery(reader, download, posts).await;
+}
+
+async fn assert_reserved_predecessor_delivery(
+    mut reader: Option<Reader>,
+    download: Option<Response<Body>>,
+    mut posts: tokio::task::JoinSet<StatusCode>,
+) {
     let mut data = Vec::new();
     tokio::time::timeout(Duration::from_secs(1), async {
         if let Some(reader) = reader.as_mut() {

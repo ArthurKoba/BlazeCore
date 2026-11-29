@@ -5,7 +5,7 @@ description: "blazecore wireguard 配置。"
 
 **完整示例：** [wireguard_server.yaml](/zh-cn/examples/wireguard_server/)。在部署之前调整地址和机密。
 
-WireGuard 在普通客户端和服务器配置中使用 `protocol: {type: wireguard}`。它通过用户空间 GotaTun 设备和 smoltcp 堆栈承载 TCP/UDP 流，而不是 TCP 流包装器。 Unix 构建支持 WireGuard； Windows 拒绝它。
+WireGuard 在普通客户端和服务器配置中使用 `protocol: {type: wireguard}`。在 Unix 和 Windows 上，默认启用的 `wireguard` Cargo 特性通过用户态 GotaTun 设备和 smoltcp 协议栈提供标准 WireGuard。添加 `amnezia` 映射会选择独立的 `amneziawg` 特性。如果所选后端未启用，配置验证将返回 `Unsupported`。
 
 请参阅[服务器](/zh-cn/examples/wireguard_server/)和[客户端](/zh-cn/examples/wireguard_client/)示例。部署前必须更换其演示密钥。使用 `wg genkey` 生成私钥，并使用 `wg pubkey` 导出其公钥。切勿共享私钥。
 

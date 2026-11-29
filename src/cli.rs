@@ -7,7 +7,7 @@ use tokio::runtime::Builder;
 
 use crate::reality::generate_keypair;
 use crate::shadowsocks::ShadowsocksCipher;
-use crate::thread_util::set_num_threads;
+use crate::thread_util::WorkerCount;
 use crate::{logging, process, uuid_util};
 
 mod tendns_generator;
@@ -24,6 +24,8 @@ fn print_usage_and_exit(arg0: String) -> ! {
         "    -d, --dry-run        Validate config and certificates without starting listeners"
     );
     eprintln!("    --no-reload          Disable automatic config reloading on file changes");
+    #[cfg(unix)]
+    eprintln!("    --inherit-tun-fd FD  Take an inherited TUN descriptor (standalone, repeatable)");
     eprintln!(
         "    global_settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)"
     );
@@ -78,7 +80,23 @@ pub fn main() {
     if let Some(status) = windows_service_command() {
         std::process::exit(status);
     }
-    std::process::exit(run());
+    std::process::exit(run(
+        #[cfg(unix)]
+        false,
+    ));
+}
+
+/// Standalone Unix binary entry point.
+///
+/// # Safety
+///
+/// The launcher must transfer exclusive ownership of each descriptor named by
+/// `--inherit-tun-fd`. Run at process entry before installing any owners or
+/// creating other descriptors or threads.
+#[cfg(unix)]
+#[doc(hidden)]
+pub unsafe fn standalone_main() {
+    std::process::exit(run(true));
 }
 
 #[cfg(windows)]
@@ -120,9 +138,11 @@ struct Options {
     dry_run: bool,
     no_reload: bool,
     log_files: Vec<String>,
+    #[cfg(unix)]
+    inherited_tun_fds: Vec<std::os::fd::RawFd>,
 }
 
-fn parse_options() -> Option<Options> {
+fn parse_options(#[cfg(unix)] standalone: bool) -> Option<Options> {
     let mut args: Vec<String> = std::env::args().collect();
     let arg0 = args.remove(0);
     if args.first().is_some_and(|arg| arg == "check") {
@@ -134,6 +154,8 @@ fn parse_options() -> Option<Options> {
     let mut dry_run = false;
     let mut no_reload = false;
     let mut log_files: Vec<String> = Vec::new();
+    #[cfg(unix)]
+    let mut inherited_tun_fds = Vec::new();
 
     while !args.is_empty() && args[0].starts_with("-") {
         match args.remove(0).as_str() {
@@ -156,6 +178,15 @@ fn parse_options() -> Option<Options> {
                     print_usage_and_exit(arg0);
                 }
                 log_files.push(args.remove(0));
+            }
+            #[cfg(unix)]
+            "--inherit-tun-fd" => {
+                if let Err(error) =
+                    take_inherit_tun_option(&mut args, &mut inherited_tun_fds, standalone)
+                {
+                    eprintln!("{error}");
+                    print_usage_and_exit(arg0);
+                }
             }
             "--dry-run" | "-d" => dry_run = true,
             "--no-reload" => no_reload = true,
@@ -182,7 +213,64 @@ fn parse_options() -> Option<Options> {
         dry_run,
         no_reload,
         log_files,
+        #[cfg(unix)]
+        inherited_tun_fds,
     })
+}
+
+#[cfg(unix)]
+fn take_inherit_tun_option(
+    args: &mut Vec<String>,
+    declared: &mut Vec<std::os::fd::RawFd>,
+    standalone: bool,
+) -> Result<(), String> {
+    if !standalone {
+        return Err("--inherit-tun-fd is only available in the standalone executable".into());
+    }
+    let fd = args
+        .first()
+        .and_then(|arg| arg.parse::<std::os::fd::RawFd>().ok())
+        .ok_or_else(|| "--inherit-tun-fd requires a nonnegative descriptor number".to_owned())?;
+    if fd < 0 || matches!(fd, 1 | 2) {
+        return Err(format!("Cannot take descriptor {fd} with --inherit-tun-fd"));
+    }
+    if declared.contains(&fd) {
+        return Err(format!("Duplicate --inherit-tun-fd descriptor {fd}"));
+    }
+    args.remove(0);
+    declared.push(fd);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn claim_inherited_tun_fds(options: &Options) -> std::io::Result<process::InheritedTunFds> {
+    use std::io;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut inherited = process::InheritedTunFds::default();
+    if options.dry_run && !options.inherited_tun_fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--inherit-tun-fd requires a running configuration",
+        ));
+    }
+    for &fd in &options.inherited_tun_fds {
+        // F_GETFD checks availability. The standalone launch contract supplies ownership.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::FD_CLOEXEC != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("TUN descriptor {fd} was not inherited"),
+            ));
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        inherited.insert(fd, unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    Ok(inherited)
 }
 
 fn initialize_logging(log_files: &[String]) -> Result<FileLogShutdownGuard, ()> {
@@ -333,10 +421,23 @@ fn print_shadowsocks_ciphers() {
     eprintln!("  2022-blake3-chacha20-poly1305");
 }
 
-fn run() -> i32 {
-    let Some(options) = parse_options() else {
+fn run(#[cfg(unix)] standalone: bool) -> i32 {
+    let Some(options) = parse_options(
+        #[cfg(unix)]
+        standalone,
+    ) else {
         return 0;
     };
+    #[cfg(unix)]
+    let inherited_tun_fds = match claim_inherited_tun_fds(&options) {
+        Ok(fds) => fds,
+        Err(error) => {
+            eprintln!("Failed to take inherited TUN descriptors: {error}");
+            return 1;
+        }
+    };
+    #[cfg(not(unix))]
+    let inherited_tun_fds = process::InheritedTunFds::default();
     let Ok(_file_logs) = initialize_logging(&options.log_files) else {
         return 1;
     };
@@ -348,6 +449,7 @@ fn run() -> i32 {
         options.num_threads,
         options.dry_run,
         options.no_reload,
+        inherited_tun_fds,
     )
 }
 
@@ -356,6 +458,7 @@ fn run_process(
     mut num_threads: usize,
     dry_run: bool,
     no_reload: bool,
+    inherited_tun_fds: process::InheritedTunFds,
 ) -> i32 {
     if args.is_empty() {
         println!("No config specified, assuming loading from file config.blazecore.yaml");
@@ -378,15 +481,12 @@ fn run_process(
         println!("Using custom thread count ({num_threads})");
     }
 
-    // Used by QUIC to figure out the number of endpoints.
-    // TODO: can we pass it in instead?
-    set_num_threads(num_threads);
-
-    let mut builder = if num_threads == 1 {
+    let workers = WorkerCount::new(num_threads);
+    let mut builder = if workers.get() == 1 {
         Builder::new_current_thread()
     } else {
         let mut mt = Builder::new_multi_thread();
-        mt.worker_threads(num_threads);
+        mt.worker_threads(workers.get());
         mt
     };
 
@@ -401,12 +501,16 @@ fn run_process(
         if !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
             return crate::desktop::cleanup().await;
         }
-        let _browser = if dry_run {
-            None
-        } else {
-            crate::xhttp::browser::Bridge::from_environment().await?
-        };
-        process::run(args, dry_run, no_reload).await
+        let browser = crate::xhttp::browser::Dialer::from_environment(dry_run).await?;
+        process::run_with_inherited_tun(
+            args,
+            dry_run,
+            no_reload,
+            workers,
+            browser,
+            inherited_tun_fds,
+        )
+        .await
     });
     let code = match result {
         Ok(()) => 0,

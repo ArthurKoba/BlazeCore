@@ -1,13 +1,14 @@
 //! PEM file handling - loading certificates and converting file paths to inline data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io;
 
 use log::debug;
 
 use super::types::{
     ClientChainHop, ClientConfig, ClientConfigGroup, ClientProxyConfig, Config, NamedPem,
-    PemSource, RuleActionConfig, ServerConfig, ServerProxyConfig, ShadowTlsServerHandshakeConfig,
-    TlsServerConfig,
+    PemSource, RuleActionConfig, ServerConfig, ServerProxyConfig, ShadowTlsServerConfig,
+    ShadowTlsServerHandshakeConfig, TlsServerConfig,
 };
 use crate::config::ConfigSelection;
 
@@ -18,40 +19,62 @@ use crate::config::ConfigSelection;
 /// - Converts inline file paths in cert/key fields to new named PEM items
 ///
 /// Returns the converted configs and the count of PEM files loaded.
-pub async fn convert_cert_paths(
-    mut all_configs: Vec<Config>,
-) -> std::io::Result<(Vec<Config>, usize)> {
+/// Requires a Tokio runtime.
+pub async fn convert_cert_paths(configs: Vec<Config>) -> std::io::Result<(Vec<Config>, usize)> {
+    // Configuring live certificate sources can read identity files and ACME trust roots.
+    let mut configs = tokio::task::spawn_blocking(move || plan_cert_paths(configs))
+        .await
+        .map_err(io::Error::other)??;
+    let mut loaded = 0;
+    for pem in named_pems_mut(&mut configs) {
+        if let PemSource::Path(path) = &pem.source {
+            debug!("Reading PEM file: {path}");
+            let data = tokio::fs::read_to_string(path)
+                .await
+                .map_err(|error| pem_read_error(path, error))?;
+            pem.source = PemSource::Data(data);
+            loaded += 1;
+        }
+    }
+    Ok((configs, loaded))
+}
+
+pub(super) fn convert_cert_paths_blocking(configs: Vec<Config>) -> io::Result<Vec<Config>> {
+    let mut configs = plan_cert_paths(configs)?;
+    for pem in named_pems_mut(&mut configs) {
+        if let PemSource::Path(path) = &pem.source {
+            debug!("Reading PEM file: {path}");
+            let data =
+                std::fs::read_to_string(path).map_err(|error| pem_read_error(path, error))?;
+            pem.source = PemSource::Data(data);
+        }
+    }
+    Ok(configs)
+}
+
+fn named_pems_mut(configs: &mut [Config]) -> impl Iterator<Item = &mut NamedPem> {
+    configs.iter_mut().filter_map(|config| match config {
+        Config::NamedPem(pem) => Some(pem),
+        _ => None,
+    })
+}
+
+fn plan_cert_paths(mut all_configs: Vec<Config>) -> io::Result<Vec<Config>> {
     crate::rule_set::validate_remote_paths(&mut all_configs, &[])?;
     crate::certificates::configure(&mut all_configs)?;
     let mut path_pem_names: HashMap<String, String> = HashMap::new();
-    let mut data_configs = vec![];
-    let mut load_count = 0usize;
+    let mut pem_configs = vec![];
     let mut server_configs = vec![];
     let mut client_group_configs = vec![];
     let mut other_configs = vec![];
 
-    for config in all_configs.into_iter() {
+    for config in all_configs {
         match config {
-            Config::NamedPem(ref pem) => {
-                let (path, loaded_data) = match pem.source {
-                    PemSource::Path(ref path) => {
-                        let loaded_data = read_pem_to_string(path).await?;
-                        (path.clone(), loaded_data)
-                    }
-                    PemSource::Data(_) => {
-                        data_configs.push(config);
-                        continue;
-                    }
-                };
-
-                let loaded_config = NamedPem {
-                    pem: pem.pem.clone(),
-                    source: PemSource::Data(loaded_data),
-                };
-
-                load_count += 1;
-                path_pem_names.insert(path, loaded_config.pem.clone());
-                data_configs.push(Config::NamedPem(loaded_config));
+            Config::NamedPem(pem) => {
+                if let PemSource::Path(path) = &pem.source {
+                    path_pem_names.insert(path.clone(), pem.pem.clone());
+                }
+                pem_configs.push(pem);
             }
             Config::Server(server_config) => {
                 server_configs.push(Config::Server(server_config));
@@ -63,15 +86,21 @@ pub async fn convert_cert_paths(
         }
     }
 
+    let known_pem_names: HashSet<_> = pem_configs.iter().map(|pem| pem.pem.as_str()).collect();
     let mut unknown_pem_paths = HashMap::new();
+    let mut generated_names = HashSet::new();
 
     let mut collect = |pem: &mut String, _| {
-        process_pem_path(pem, &path_pem_names, &mut unknown_pem_paths);
+        process_pem_path(
+            pem,
+            &path_pem_names,
+            &known_pem_names,
+            &mut unknown_pem_paths,
+            &mut generated_names,
+        );
     };
 
-    // Gather all paths that are inlined but not named.
-    // We do this as a separate step because we can't load the data in an async manner
-    // right away due to recursion.
+    // Resolve references and collect file paths before loading PEM data.
     for config in server_configs.iter_mut() {
         visit_config_pems(config, &mut collect)?;
     }
@@ -84,21 +113,13 @@ pub async fn convert_cert_paths(
         visit_config_pems(config, &mut collect)?;
     }
 
-    let mut updated_configs = vec![];
-
-    updated_configs.append(&mut data_configs);
-
-    // Generate new named configs from inlined paths
-    load_count += unknown_pem_paths.len();
-
-    for (path, new_name) in unknown_pem_paths.into_iter() {
-        let data = read_pem_to_string(&path).await?;
-        let loaded_config = NamedPem {
-            pem: new_name,
-            source: PemSource::Data(data),
-        };
-        updated_configs.push(Config::NamedPem(loaded_config));
-    }
+    let mut updated_configs: Vec<_> = pem_configs.into_iter().map(Config::NamedPem).collect();
+    updated_configs.extend(unknown_pem_paths.into_iter().map(|(path, pem)| {
+        Config::NamedPem(NamedPem {
+            pem,
+            source: PemSource::Path(path),
+        })
+    }));
 
     updated_configs.append(&mut other_configs);
 
@@ -108,7 +129,7 @@ pub async fn convert_cert_paths(
 
     updated_configs.append(&mut server_configs);
 
-    Ok((updated_configs, load_count))
+    Ok(updated_configs)
 }
 
 #[derive(Clone, Copy)]
@@ -353,27 +374,7 @@ fn gather_pem_file_paths_from_server_proxy(
 
             // Process ShadowTLS targets
             for shadowtls_config in shadowtls_targets.values_mut() {
-                if let ShadowTlsServerHandshakeConfig::Local(ref mut handshake) =
-                    shadowtls_config.handshake
-                {
-                    visitor(&mut handshake.cert, PemUsage::Reload);
-                    visitor(&mut handshake.key, PemUsage::Reload);
-                    for cert in handshake.client_ca_certs.iter_mut() {
-                        visitor(cert, PemUsage::Reload);
-                    }
-                } else if let ShadowTlsServerHandshakeConfig::Remote(handshake) =
-                    &mut shadowtls_config.handshake
-                {
-                    for hop in handshake.client_chain.iter_mut() {
-                        gather_pem_file_paths_from_chain_hop(hop, visitor);
-                    }
-                }
-                // Recurse into inner protocol
-                gather_pem_file_paths_from_server_proxy(&mut shadowtls_config.protocol, visitor)?;
-                // Check override rules
-                for rule in shadowtls_config.override_rules.iter_mut() {
-                    gather_pem_file_paths_from_rule(rule, visitor);
-                }
+                gather_pem_file_paths_from_shadowtls_target(shadowtls_config, visitor)?;
             }
 
             // Process Reality targets
@@ -413,6 +414,32 @@ fn gather_pem_file_paths_from_server_proxy(
             gather_pem_file_paths_from_server_proxy(&mut config.protocol, visitor)?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn gather_pem_file_paths_from_shadowtls_target(
+    shadowtls_config: &mut ShadowTlsServerConfig,
+    visitor: &mut PemVisitor<'_>,
+) -> std::io::Result<()> {
+    if let ShadowTlsServerHandshakeConfig::Local(ref mut handshake) = shadowtls_config.handshake {
+        visitor(&mut handshake.cert, PemUsage::Reload);
+        visitor(&mut handshake.key, PemUsage::Reload);
+        for cert in handshake.client_ca_certs.iter_mut() {
+            visitor(cert, PemUsage::Reload);
+        }
+    } else if let ShadowTlsServerHandshakeConfig::Remote(handshake) =
+        &mut shadowtls_config.handshake
+    {
+        for hop in handshake.client_chain.iter_mut() {
+            gather_pem_file_paths_from_chain_hop(hop, visitor);
+        }
+    }
+    // Recurse into inner protocol
+    gather_pem_file_paths_from_server_proxy(&mut shadowtls_config.protocol, visitor)?;
+    // Check override rules
+    for rule in shadowtls_config.override_rules.iter_mut() {
+        gather_pem_file_paths_from_rule(rule, visitor);
     }
     Ok(())
 }
@@ -542,30 +569,46 @@ pub(crate) fn is_pem_file_path(s: &str) -> bool {
             || s.ends_with(".key"))
 }
 
-async fn read_pem_to_string(path: &str) -> std::io::Result<String> {
-    debug!("Reading PEM file: {path}");
-    tokio::fs::read_to_string(path).await.map_err(|e| {
-        std::io::Error::new(e.kind(), format!("Failed to read PEM file '{path}': {e}"))
-    })
+fn pem_read_error(path: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("Failed to read PEM file '{path}': {error}"),
+    )
 }
 
 fn process_pem_path(
     pem: &mut String,
     known_pem_paths: &HashMap<String, String>,
+    known_pem_names: &HashSet<&str>,
     unknown_pem_paths: &mut HashMap<String, String>,
+    generated_names: &mut HashSet<String>,
 ) {
-    if is_pem_file_path(pem) {
-        match known_pem_paths.get(pem) {
-            Some(name) => {
-                *pem = name.clone();
-            }
-            None => {
-                let new_name = format!("inlined-{pem}");
-                unknown_pem_paths.insert(pem.clone(), new_name.clone());
-                *pem = new_name;
-            }
-        }
+    if known_pem_names.contains(pem.as_str()) || !is_pem_file_path(pem) {
+        return;
     }
+    if let Some(name) = known_pem_paths.get(pem) {
+        pem.clone_from(name);
+        return;
+    }
+    let name = unknown_pem_paths
+        .entry(pem.clone())
+        .or_insert_with_key(|path| allocate_pem_name(path, known_pem_names, generated_names));
+    pem.clone_from(name);
+}
+
+fn allocate_pem_name(
+    path: &str,
+    known_pem_names: &HashSet<&str>,
+    generated_names: &mut HashSet<String>,
+) -> String {
+    let base = format!("inlined-{path}");
+    let mut name = base.clone();
+    let mut suffix = 1;
+    while known_pem_names.contains(name.as_str()) || !generated_names.insert(name.clone()) {
+        name = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    name
 }
 
 fn visit_optional_pem(pem: &mut Option<String>, visitor: &mut PemVisitor<'_>) {
@@ -574,21 +617,33 @@ fn visit_optional_pem(pem: &mut Option<String>, visitor: &mut PemVisitor<'_>) {
     }
 }
 
-pub(super) fn embed_pem_from_map(pem: &mut String, named_pems: &HashMap<String, String>) {
+pub(super) fn embed_pem_from_map(
+    pem: &mut String,
+    named_pems: &HashMap<String, String>,
+) -> io::Result<()> {
     if let Some(pem_data) = named_pems.get(pem) {
         *pem = pem_data.clone();
     } else if is_pem_file_path(pem) {
-        panic!("PEM file path {pem} was not loaded during conversion");
+        return Err(unprepared_pem_path(pem));
     }
+    Ok(())
 }
 
 pub(super) fn embed_optional_pem_from_map(
     pem: &mut Option<String>,
     named_pems: &HashMap<String, String>,
-) {
-    if let Some(pem_str) = pem {
-        embed_pem_from_map(pem_str, named_pems);
+) -> io::Result<()> {
+    if let Some(pem) = pem {
+        embed_pem_from_map(pem, named_pems)?;
     }
+    Ok(())
+}
+
+pub(super) fn unprepared_pem_path(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("PEM file path '{path}' was not prepared"),
+    )
 }
 
 #[cfg(test)]

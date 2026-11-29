@@ -34,6 +34,7 @@ fn random(state: &mut u64) -> usize {
 #[test]
 #[ignore = "manual release-mode selector comparison"]
 fn selector_measurement() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let count = variable("BENCH_COUNT", 100_000);
     let policies = variable("BENCH_POLICIES", 1);
     let mode = std::env::var("BENCH_MODE").unwrap_or("ordinary".into());
@@ -79,7 +80,7 @@ fn selector_measurement() {
         vec![NetLocationMask::ANY],
         ConnectAction::new_allow(
             None,
-            crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+            crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources),
         ),
     ));
     let cache_enabled = mode == "warm" || mode == "cold";

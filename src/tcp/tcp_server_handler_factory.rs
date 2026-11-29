@@ -20,29 +20,95 @@ use crate::option_util::{NoneOrSome, OneOrSome};
 use crate::port_forward_handler::PortForwardServerHandler;
 use crate::reality::RealityServerTarget;
 use crate::resolver::Resolver;
-use crate::rustls_config_util::try_create_server_config;
+use crate::routing::ingress::fixed::FixedUdpIngress;
+use crate::routing::ingress::session::SessionUdpIngress;
+use crate::routing::ingress::targeted::TargetedUdpIngress;
 use crate::shadow_tls::{ShadowTlsServerTarget, ShadowTlsServerTargetHandshake};
 use crate::shadowsocks::ShadowsocksTcpHandler;
 use crate::snell::snell_handler::SnellServerHandler;
-use crate::socks_handler::SocksTcpServerHandler;
-use crate::tcp::chain_builder::try_build_client_proxy_chain;
+use crate::socket_util::EgressSockets;
+use crate::socks_handler::{SocksRouting, SocksTcpServerHandler};
+use crate::tcp::chain_builder::ClientTransportFactory;
 use crate::tcp::tcp_handler::TcpServerHandler;
+use crate::thread_util::WorkerCount;
 use crate::tls_server_handler::NaiveConfig;
 use crate::tls_server_handler::{
     InnerProtocol, TlsServerHandler, TlsServerTarget, VisionVlessConfig,
 };
 use crate::trojan_handler::TrojanTcpHandler;
 use crate::uuid_util::parse_uuid;
-use crate::vless::vless_server_handler::VlessTcpServerHandler;
-use crate::vmess::VmessTcpServerHandler;
+use crate::vless::vless_server_handler::{VlessRoutes, VlessTcpServerHandler};
+use crate::vmess::{VmessRoutes, VmessTcpServerHandler};
 use crate::websocket::{WebsocketServerTarget, WebsocketTcpServerHandler};
 
-use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+use super::tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers;
 
-#[derive(Default)]
+/// Authentication time and replay memory shared by every listener of one runtime.
+#[derive(Clone)]
+pub(crate) struct ServerSecurity {
+    clock: Arc<crate::clock::RuntimeClock>,
+    vmess: Arc<crate::vmess::Replay>,
+}
+
+impl ServerSecurity {
+    pub(crate) fn new(clock: Arc<crate::clock::RuntimeClock>) -> Self {
+        Self {
+            vmess: Arc::new(crate::vmess::Replay::new(clock.clone())),
+            clock,
+        }
+    }
+
+    pub(crate) fn clock(&self) -> &Arc<crate::clock::RuntimeClock> {
+        &self.clock
+    }
+}
+
 pub(crate) struct HandlerServices {
+    security: ServerSecurity,
+    resources: Arc<crate::resources::ResourceScope>,
+    workers: WorkerCount,
+    egress: EgressSockets,
     xhttp: std::collections::HashMap<Vec<String>, crate::xhttp::XhttpServer>,
     vless: std::collections::HashMap<Vec<String>, Arc<crate::vless::encryption::ServerEncryption>>,
+}
+
+impl HandlerServices {
+    #[cfg(test)]
+    pub(crate) fn new(resources: &Arc<crate::resources::ResourceScope>) -> Self {
+        let security = ServerSecurity::new(Arc::default());
+        let factory = ClientTransportFactory::new(
+            resources,
+            WorkerCount::STANDALONE,
+            security.clock(),
+            &EgressSockets::Standalone,
+        );
+        Self::for_workers(&factory, &security)
+    }
+
+    pub(crate) fn for_workers(
+        factory: &ClientTransportFactory<'_>,
+        security: &ServerSecurity,
+    ) -> Self {
+        Self {
+            security: security.clone(),
+            resources: factory.resources().clone(),
+            workers: factory.workers(),
+            egress: factory.egress().clone(),
+            xhttp: Default::default(),
+            vless: Default::default(),
+        }
+    }
+}
+
+impl HandlerServices {
+    fn transport(&self) -> ClientTransportFactory<'_> {
+        ClientTransportFactory::new(
+            &self.resources,
+            self.workers,
+            self.security.clock(),
+            &self.egress,
+        )
+    }
 }
 
 struct ServiceScope<'a> {
@@ -75,11 +141,16 @@ fn create_override_selector(
     override_rules: NoneOrSome<ResolvedRuleConfig>,
     parent: &Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
+    services: &HandlerServices,
 ) -> std::io::Result<Arc<ClientProxySelector>> {
     let rules = override_rules.into_vec();
     Ok(Arc::new(
-        create_tcp_client_proxy_selector(rules, resolver.clone())?
-            .inherit_inbound_policy(parent)?,
+        create_tcp_client_proxy_selector_for_workers(
+            rules,
+            resolver.clone(),
+            &services.transport(),
+        )?
+        .inherit_inbound_policy(parent)?,
     ))
 }
 
@@ -94,18 +165,45 @@ fn create_override_selector(
 /// The `bind_ip` is required for:
 /// - `Socks` with `udp_enabled: true` (for UDP ASSOCIATE)
 /// - `Mixed` with `udp_enabled: true` (for UDP ASSOCIATE)
+#[cfg(test)]
 pub fn create_tcp_server_handler(
     server_proxy_config: ResolvedServerProxyConfig,
     client_proxy_selector: &Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
     bind_ip: Option<IpAddr>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> std::io::Result<Box<dyn TcpServerHandler>> {
+    let security = ServerSecurity::new(Arc::default());
+    let factory = ClientTransportFactory::new(
+        resources,
+        WorkerCount::STANDALONE,
+        security.clock(),
+        &EgressSockets::Standalone,
+    );
+    create_tcp_server_handler_for_workers(
+        server_proxy_config,
+        client_proxy_selector,
+        resolver,
+        bind_ip,
+        &factory,
+        &security,
+    )
+}
+
+pub(crate) fn create_tcp_server_handler_for_workers(
+    server_proxy_config: ResolvedServerProxyConfig,
+    client_proxy_selector: &Arc<ClientProxySelector>,
+    resolver: &Arc<dyn Resolver>,
+    bind_ip: Option<IpAddr>,
+    factory: &ClientTransportFactory<'_>,
+    security: &ServerSecurity,
 ) -> std::io::Result<Box<dyn TcpServerHandler>> {
     create_tcp_server_handler_shared(
         server_proxy_config,
         client_proxy_selector,
         resolver,
         bind_ip,
-        &mut HandlerServices::default(),
+        &mut HandlerServices::for_workers(factory, security),
     )
 }
 
@@ -135,6 +233,9 @@ fn create_handler(
     bind_ip: Option<IpAddr>,
     scope: &mut ServiceScope<'_>,
 ) -> std::io::Result<Box<dyn TcpServerHandler>> {
+    let resources = scope.services.resources.clone();
+    let addressed_udp = || TargetedUdpIngress::new(client_proxy_selector.clone());
+    let fixed_udp = || FixedUdpIngress::new(client_proxy_selector.clone());
     Ok(match server_proxy_config {
         ResolvedServerProxyConfig::SudokuMask(config) => {
             let prepared = config.prepare()?;
@@ -150,11 +251,24 @@ fn create_handler(
             })
         }
         ResolvedServerProxyConfig::Xhttp(config) => {
+            let factory = ClientTransportFactory::new(
+                &resources,
+                scope.services.workers,
+                scope.services.security.clock(),
+                &scope.services.egress,
+            );
             let service = match scope.services.xhttp.entry(scope.path.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    crate::xhttp::XhttpServer::new(*config, client_proxy_selector, resolver, None)?,
-                ),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(crate::xhttp::XhttpServer::new(
+                        *config,
+                        client_proxy_selector,
+                        resolver,
+                        None,
+                        &factory,
+                        &scope.services.security,
+                    )?)
+                }
             };
             Box::new(service.clone())
         }
@@ -163,6 +277,7 @@ fn create_handler(
                 create_auth_credentials(username, password),
                 client_proxy_selector.clone(),
                 resolver.clone(),
+                &resources,
             ))
         }
         ResolvedServerProxyConfig::Socks {
@@ -172,11 +287,17 @@ fn create_handler(
         } => {
             // Use 0.0.0.0 as default if bind_ip not provided
             let ip = bind_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-            Box::new(SocksTcpServerHandler::new(
+            Box::new(SocksTcpServerHandler::for_runtime(
                 create_auth_credentials(username, password),
                 udp_enabled,
                 ip,
-                client_proxy_selector.clone(),
+                SocksRouting::new(
+                    client_proxy_selector.clone(),
+                    fixed_udp(),
+                    addressed_udp(),
+                    &resources,
+                    &scope.services.egress,
+                ),
                 resolver.clone(),
             ))
         }
@@ -187,11 +308,17 @@ fn create_handler(
         } => {
             // Use 0.0.0.0 as default if bind_ip not provided
             let ip = bind_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-            Box::new(MixedTcpServerHandler::new(
+            Box::new(MixedTcpServerHandler::for_runtime(
                 create_auth_credentials(username, password),
                 udp_enabled,
                 ip,
-                client_proxy_selector.clone(),
+                SocksRouting::new(
+                    client_proxy_selector.clone(),
+                    fixed_udp(),
+                    addressed_udp(),
+                    &resources,
+                    &scope.services.egress,
+                ),
                 resolver.clone(),
             ))
         }
@@ -204,8 +331,9 @@ fn create_handler(
                     cipher,
                     &password,
                     udp_enabled,
-                    client_proxy_selector.clone(),
+                    (client_proxy_selector.clone(), fixed_udp(), addressed_udp()),
                     resolver.clone(),
+                    &resources,
                 ))
             }
             ShadowsocksConfig::Aead2022 {
@@ -214,8 +342,10 @@ fn create_handler(
                 cipher,
                 &key_bytes,
                 udp_enabled,
-                client_proxy_selector.clone(),
+                (client_proxy_selector.clone(), fixed_udp(), addressed_udp()),
                 resolver.clone(),
+                &resources,
+                scope.services.security.clock.clone(),
             )),
         },
         ResolvedServerProxyConfig::Snell {
@@ -227,7 +357,9 @@ fn create_handler(
             &password,
             udp_enabled,
             client_proxy_selector.clone(),
+            addressed_udp(),
             resolver.clone(),
+            &resources,
         )),
         ResolvedServerProxyConfig::Vless {
             user_id,
@@ -258,14 +390,18 @@ fn create_handler(
                 };
                 Some(service.clone())
             };
-            Box::new(VlessTcpServerHandler::new(
+            Box::new(VlessTcpServerHandler::for_runtime(
                 &user_id,
                 udp_enabled,
-                client_proxy_selector.clone(),
+                VlessRoutes {
+                    selector: client_proxy_selector.clone(),
+                    fixed_udp: FixedUdpIngress::new(client_proxy_selector.clone()),
+                    session_udp: SessionUdpIngress::new(client_proxy_selector.clone()),
+                },
                 resolver.clone(),
                 fallback,
-                encryption,
-                vision,
+                crate::vless::vless_server_handler::VlessSecurity { encryption, vision },
+                &scope.services.transport(),
             )?)
         }
         ResolvedServerProxyConfig::Trojan {
@@ -276,6 +412,7 @@ fn create_handler(
             &shadowsocks,
             client_proxy_selector.clone(),
             resolver.clone(),
+            &resources,
         )),
         ResolvedServerProxyConfig::Tls {
             tls_targets,
@@ -342,23 +479,31 @@ fn create_handler(
                 })
                 .collect::<std::io::Result<FxHashMap<String, TlsServerTarget>>>()?;
             all_targets.extend(reality_server_targets);
-            Box::new(TlsServerHandler::new(
+            Box::new(TlsServerHandler::with_clock(
                 all_targets,
                 default_tls_target,
                 tls_buffer_size,
                 resolver.clone(),
+                scope.services.security.clock.clone(),
+                scope.services.egress.clone(),
             ))
         }
         ResolvedServerProxyConfig::Vmess {
             cipher,
             user_id,
             udp_enabled,
-        } => Box::new(VmessTcpServerHandler::new(
+        } => Box::new(VmessTcpServerHandler::with_replay(
             &cipher,
             &user_id,
             udp_enabled,
-            client_proxy_selector.clone(),
+            VmessRoutes {
+                selector: client_proxy_selector.clone(),
+                fixed_udp: FixedUdpIngress::new(client_proxy_selector.clone()),
+                session_udp: SessionUdpIngress::new(client_proxy_selector.clone()),
+            },
             resolver.clone(),
+            &scope.services.transport(),
+            scope.services.security.vmess.clone(),
         )?),
         ResolvedServerProxyConfig::Websocket { targets } => {
             let server_targets: Vec<WebsocketServerTarget> = targets
@@ -405,13 +550,14 @@ fn create_handler(
 
             // AnyTLS handles its logical streams internally, so it needs the proxy
             // provider directly (it won't inherit from outer handler through TcpForward)
-            Box::new(AnyTlsServerHandler::new(
+            Box::new(AnyTlsServerHandler::for_runtime(
                 users,
                 padding,
                 resolver.clone(),
                 Arc::clone(client_proxy_selector),
                 udp_enabled,
                 fallback,
+                &scope.services.transport(),
             ))
         }
         ResolvedServerProxyConfig::Naiveproxy { .. } => {
@@ -431,6 +577,8 @@ fn create_handler(
 
 fn create_vision_vless_config(
     protocol: &ResolvedServerProxyConfig,
+    selector: &Arc<ClientProxySelector>,
+    factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
 ) -> std::io::Result<VisionVlessConfig> {
     crate::config::validate_resolved_server_vision(true, protocol)?;
     let ResolvedServerProxyConfig::Vless {
@@ -450,6 +598,9 @@ fn create_vision_vless_config(
         user_id: parse_uuid(user_id)?.into_boxed_slice(),
         udp_enabled: *udp_enabled,
         fallback: fallback.clone(),
+        fixed_udp: FixedUdpIngress::new(selector.clone()),
+        session_udp: SessionUdpIngress::new(selector.clone()),
+        legacy_xudp_resolver: crate::xudp::legacy_resolver(*udp_enabled, selector, factory),
     })
 }
 
@@ -510,14 +661,17 @@ fn create_tls_server_target(
         alpn_protocols.into_vec()
     };
 
-    let mut server_config = crate::rustls_config_util::try_create_server_config_with_source(
-        &cert_bytes,
-        &key_bytes,
+    let mut server_config = crate::rustls_config_util::try_create_server_config_at(
+        crate::rustls_config_util::ServerTlsIdentity {
+            cert_bytes: &cert_bytes,
+            key_bytes: &key_bytes,
+            source: certificate_binding.as_ref(),
+        },
         client_ca_certs,
         &effective_alpn,
         &client_fingerprints.into_vec(),
         &key_exchange_groups,
-        certificate_binding.as_ref(),
+        scope.services.security.clock.time_provider(),
     )?;
     if allow_legacy_tls12_cbc {
         server_config.enable_legacy_tls12_cbc();
@@ -525,7 +679,12 @@ fn create_tls_server_target(
     let server_config = Arc::new(server_config);
 
     let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
+        create_override_selector(
+            override_rules,
+            client_proxy_selector,
+            resolver,
+            scope.services,
+        )?
     } else {
         client_proxy_selector.clone()
     };
@@ -546,13 +705,18 @@ fn create_tls_server_target(
             .collect();
 
         InnerProtocol::Naive(NaiveConfig {
+            resources: scope.services.resources.clone(),
             users: Arc::new(UserLookup::new(users_vec)),
             fallback_path: fallback.map(|f| f.0),
             udp_enabled,
             padding_enabled: padding,
         })
     } else if vision {
-        InnerProtocol::VisionVless(create_vision_vless_config(&protocol)?)
+        InnerProtocol::VisionVless(create_vision_vless_config(
+            &protocol,
+            &effective_selector,
+            &scope.services.transport(),
+        )?)
     } else {
         let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
         InnerProtocol::Normal(handler)
@@ -592,13 +756,17 @@ fn create_shadow_tls_server_target(
                 .map(|cert| cert.as_bytes().to_vec())
                 .collect();
 
-            let server_config = Arc::new(try_create_server_config(
-                &cert_bytes,
-                &key_bytes,
+            let server_config = Arc::new(crate::rustls_config_util::try_create_server_config_at(
+                crate::rustls_config_util::ServerTlsIdentity {
+                    cert_bytes: &cert_bytes,
+                    key_bytes: &key_bytes,
+                    source: None,
+                },
                 client_ca_certs,
                 &handshake.alpn_protocols.into_vec(),
                 &handshake.client_fingerprints.into_vec(),
                 &Default::default(),
+                scope.services.security.clock.time_provider(),
             )?);
 
             ShadowTlsServerTargetHandshake::new_local(server_config)
@@ -606,14 +774,22 @@ fn create_shadow_tls_server_target(
         ResolvedShadowTlsServerHandshakeConfig::Remote(handshake) => {
             // Build ClientProxyChain from client_chain
             // client_chain is guaranteed to be non-empty (defaults to direct hop)
-            let client_chain =
-                try_build_client_proxy_chain(handshake.client_chain, resolver.clone())?;
+            let client_chain = scope.services.transport().build_chain(
+                handshake.client_chain,
+                resolver.clone(),
+                scope.services.resources.limits(),
+            )?;
             ShadowTlsServerTargetHandshake::new_remote(handshake.address, client_chain)
         }
     };
 
     let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
+        create_override_selector(
+            override_rules,
+            client_proxy_selector,
+            resolver,
+            scope.services,
+        )?
     } else {
         client_proxy_selector.clone()
     };
@@ -668,7 +844,12 @@ fn create_reality_server_target(
         .collect::<std::io::Result<_>>()?;
 
     let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
+        create_override_selector(
+            override_rules,
+            client_proxy_selector,
+            resolver,
+            scope.services,
+        )?
     } else {
         client_proxy_selector.clone()
     };
@@ -689,13 +870,18 @@ fn create_reality_server_target(
             .collect();
 
         InnerProtocol::Naive(NaiveConfig {
+            resources: scope.services.resources.clone(),
             users: Arc::new(UserLookup::new(users_vec)),
             fallback_path: fallback.map(|f| f.0),
             udp_enabled,
             padding_enabled: padding,
         })
     } else if vision {
-        InnerProtocol::VisionVless(create_vision_vless_config(&protocol)?)
+        InnerProtocol::VisionVless(create_vision_vless_config(
+            &protocol,
+            &effective_selector,
+            &scope.services.transport(),
+        )?)
     } else {
         let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
         InnerProtocol::Normal(handler)
@@ -706,12 +892,17 @@ fn create_reality_server_target(
         let hops = dest_client_chain.into_vec();
         if hops.is_empty() {
             // Default to direct connection
-            try_build_client_proxy_chain(
+            scope.services.transport().build_chain(
                 OneOrSome::One(ResolvedClientHop::Single(ResolvedClientConfig::default())),
                 resolver.clone(),
+                scope.services.resources.limits(),
             )
         } else {
-            try_build_client_proxy_chain(OneOrSome::Some(hops), resolver.clone())
+            scope.services.transport().build_chain(
+                OneOrSome::Some(hops),
+                resolver.clone(),
+                scope.services.resources.limits(),
+            )
         }
     }?;
 
@@ -767,7 +958,12 @@ fn create_websocket_server_target(
     });
 
     let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
+        create_override_selector(
+            override_rules,
+            client_proxy_selector,
+            resolver,
+            scope.services,
+        )?
     } else {
         client_proxy_selector.clone()
     };
@@ -794,6 +990,7 @@ mod tests {
 
     #[test]
     fn override_selectors_inherit_context_and_sniff_but_keep_their_own_rules() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         use crate::address::{NetLocation, NetLocationMask};
         use crate::client_proxy_selector::IngressTarget;
         use crate::config::ResolvedRuleActionConfig;
@@ -801,6 +998,7 @@ mod tests {
 
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let context = Arc::new(DnsContext::new(Default::default(), resolver.clone()).unwrap());
+        let services = HandlerServices::new(&resources);
         let parent = Arc::new(
             ClientProxySelector::new(vec![])
                 .with_sniff(true)
@@ -820,7 +1018,7 @@ mod tests {
             rule.compile(&mut crate::rules::Compiler::default())
                 .unwrap();
             let rules = NoneOrSome::One(rule);
-            let child = create_override_selector(rules, &parent, &resolver).unwrap();
+            let child = create_override_selector(rules, &parent, &resolver, &services).unwrap();
             assert!(!Arc::ptr_eq(&child, &parent));
             let IngressTarget::LocalDns {
                 context: inherited, ..
@@ -854,8 +1052,8 @@ mod tests {
         *override_address = Some(NetLocation::from_str("198.18.0.9:53", None).unwrap());
         rule.compile(&mut crate::rules::Compiler::default())
             .unwrap();
-        let error =
-            create_override_selector(NoneOrSome::One(rule), &parent, &resolver).unwrap_err();
+        let error = create_override_selector(NoneOrSome::One(rule), &parent, &resolver, &services)
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             error.to_string(),
@@ -871,6 +1069,7 @@ mod tests {
     }
 
     fn check_native_service_scope(mask_depth: usize) {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let selector = Arc::new(ClientProxySelector::new(vec![]));
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let mut value = json!({
@@ -883,7 +1082,7 @@ mod tests {
         let config: ResolvedServerProxyConfig =
             crate::config::test_support::from_json(value).unwrap();
         let path = vec!["sudoku_mask".to_owned(); mask_depth];
-        let mut services = HandlerServices::default();
+        let mut services = HandlerServices::new(&resources);
         let first = create_tcp_server_handler_shared(
             config.clone(),
             &selector,
@@ -918,7 +1117,7 @@ mod tests {
         let mut other_path = vec!["other-target".into()];
         other_path.extend(path.clone());
         assert!(!Arc::ptr_eq(&session, &services.vless[&other_path]));
-        let mut next_generation = HandlerServices::default();
+        let mut next_generation = HandlerServices::new(&resources);
         let next = create_tcp_server_handler_shared(
             config,
             &selector,
@@ -934,6 +1133,7 @@ mod tests {
 
     #[test]
     fn unsupported_protocols_return_errors_without_credentials() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let selector = Arc::new(ClientProxySelector::new(vec![]));
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         for (value, expected_kind, expected_message) in [
@@ -964,8 +1164,8 @@ mod tests {
             ),
         ] {
             let protocol = crate::config::test_support::from_json(value).unwrap();
-            let error =
-                create_tcp_server_handler(protocol, &selector, &resolver, None).unwrap_err();
+            let error = create_tcp_server_handler(protocol, &selector, &resolver, None, &resources)
+                .unwrap_err();
             assert_eq!(error.kind(), expected_kind);
             assert_eq!(error.to_string(), expected_message);
             assert!(!error.to_string().contains("do-not-log"));

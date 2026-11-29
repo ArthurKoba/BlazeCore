@@ -307,11 +307,7 @@ pub use feat_brotli::BROTLI_COMPRESSOR;
 
 #[cfg(feature = "xray-cert-compression")]
 pub(crate) fn xray_cert_decompressors() -> &'static [&'static dyn CertDecompressor] {
-    &[
-        feat_zlib_rs::ZLIB_DECOMPRESSOR,
-        feat_brotli::BROTLI_DECOMPRESSOR,
-        &ZstdDecompressor,
-    ]
+    &[ZLIB_DECOMPRESSOR, BROTLI_DECOMPRESSOR, &ZstdDecompressor]
 }
 
 #[cfg(feature = "xray-cert-compression")]

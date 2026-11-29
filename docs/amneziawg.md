@@ -1,9 +1,11 @@
 # AmneziaWG 3.1
 
-On Unix and Windows, a WireGuard client or server can opt into AmneziaWG 3.1 by adding an
-`amnezia` mapping inside its existing `protocol` configuration. Each server
-uses one AmneziaWG profile for all its peers. Omit the mapping to use plain
-WireGuard. Keep the existing keys, addresses, routes, and peer settings.
+On Unix and Windows, a WireGuard client or server selects AmneziaWG 3.1 with
+an `amnezia` mapping inside its existing `protocol` configuration. This
+requires the default-enabled `amneziawg` Cargo feature. Each server uses one
+AmneziaWG profile for all its peers. Keep the existing keys, addresses, routes,
+and peer settings. Omit the mapping to use plain WireGuard, which requires
+the `wireguard` feature. See the [build options](../README.md#wireguard-build-options).
 The Windows port uses ordinary UDP sockets and routes internal to the userspace
 proxy. On Windows x64, a native client and server exchanged TCP and UDP traffic
 through SOCKS using both WireGuard and AmneziaWG 3.1. A mismatched AmneziaWG
@@ -48,9 +50,15 @@ batch at 256 KiB, including per-packet storage overhead. The existing
 
 If `peer_client_chain` carries encrypted AWG datagrams through another
 WireGuard device, the carrier's inner MTU must accommodate the AWG datagrams
-plus UDP and IP headers. This nested transport remains unverified. Servers
-using `peer_client_chain` still require an endpoint and a nonzero
+plus UDP and IP headers. On Linux, an AWG client with an inner MTU of 1,280 bytes
+passed TCP and UDP echo over IPv4 and IPv6 through a standard WireGuard carrier.
+The same traffic also passed through an AWG inbound routed to a WireGuard outbound.
+Servers using `peer_client_chain` still require an endpoint and a nonzero
 `persistent_keepalive` on every peer.
+
+On Linux, changing the server's AmneziaWG profile on reload rejected traffic
+from the old client profile. TCP and UDP recovered after the client reloaded
+the matching profile, and shutdown released the server port.
 
 See the [WireGuard configuration reference](src/content/docs/protocols/wireguard.md)
 for the surrounding client and server settings, and the [provider documentation](../vendor/awgtun/README.md)

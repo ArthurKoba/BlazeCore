@@ -1,20 +1,15 @@
-use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use blazecore_application::selection::{SelectionError, SelectionState};
+use blazecore_domain::manual_selection::SelectionError as RuleError;
+pub use blazecore_domain::manual_selection::{Choices, SelectorDefinition, SelectorDefinitions};
 use parking_lot::RwLock;
 
-use super::store::{ExplicitSelections, SelectionStore, encoded, valid_name};
-
-#[derive(Debug, Clone)]
-pub struct SelectorDefinition {
-    pub members: Vec<String>,
-    pub default: Option<String>,
-}
-
-pub type SelectorDefinitions = BTreeMap<String, SelectorDefinition>;
-pub type Choices = BTreeMap<String, String>;
+use super::store::{ExplicitSelections, SelectionStore};
 
 #[derive(Debug, Default)]
 pub struct SelectionView {
@@ -44,7 +39,7 @@ impl SelectionView {
 }
 
 pub struct SelectionOwner {
-    explicit: ExplicitSelections,
+    state: SelectionState,
     store: Option<SelectionStore>,
     active: Arc<SelectionView>,
 }
@@ -59,17 +54,19 @@ impl SelectionOwner {
             None => (None, ExplicitSelections::new()),
         };
         Ok(Self {
-            explicit,
+            state: SelectionState::new(explicit),
             store,
             active: Arc::default(),
         })
     }
 
     pub fn prepare(&self, definitions: SelectorDefinitions) -> io::Result<Arc<SelectionView>> {
-        validate(&definitions)?;
-        self.check_capacity(&definitions)?;
+        let choices = self
+            .state
+            .prepare(&definitions, &self.store)
+            .map_err(selection_error)?;
         Ok(Arc::new(SelectionView {
-            choices: RwLock::new(Arc::new(effective(&definitions, &self.explicit))),
+            choices: RwLock::new(Arc::new(choices)),
             definitions,
             automatic: Default::default(),
         }))
@@ -81,7 +78,8 @@ impl SelectionOwner {
             .definitions
             .iter()
             .filter(|(name, definition)| {
-                self.explicit
+                self.state
+                    .explicit()
                     .get(*name)
                     .is_some_and(|member| !definition.members.contains(member))
             })
@@ -96,93 +94,39 @@ impl SelectionOwner {
     }
 
     pub fn reconcile(&self, candidate: &SelectionView) -> io::Result<()> {
-        self.check_capacity(&candidate.definitions)?;
-        candidate.publish_choices(Arc::new(effective(&candidate.definitions, &self.explicit)));
+        let choices = self
+            .state
+            .reconcile(&candidate.definitions, &self.store)
+            .map_err(selection_error)?;
+        candidate.publish_choices(Arc::new(choices));
         Ok(())
     }
 
     pub fn select(&mut self, group: &str, member: &str) -> io::Result<()> {
-        let definition =
-            self.active.definitions.get(group).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "selector does not exist")
-            })?;
-        if !definition.members.iter().any(|name| name == member) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "member does not belong to selector",
-            ));
-        }
-        let mut explicit = self.explicit.clone();
-        explicit.insert(group.to_owned(), member.to_owned());
-        let choices = Arc::new(effective(&self.active.definitions, &explicit));
-        if let Some(store) = &mut self.store {
-            store.save(&explicit).map_err(|error| {
-                log::error!("Could not persist selector choice: {error}");
-                io::Error::other(format!("selection was not applied: {error}"))
-            })?;
-        }
-        self.explicit = explicit;
-        self.active.publish_choices(choices);
+        let choices = self
+            .state
+            .select(&self.active.definitions, group, member, &mut self.store)
+            .map_err(selection_error)?;
+        self.active.publish_choices(Arc::new(choices));
         Ok(())
     }
-
-    fn check_capacity(&self, definitions: &SelectorDefinitions) -> io::Result<()> {
-        if self.store.is_none() {
-            return Ok(());
-        }
-        let mut worst = self.explicit.clone();
-        for (name, definition) in definitions {
-            let value = definition
-                .members
-                .iter()
-                .chain(self.explicit.get(name))
-                .max_by_key(|value| {
-                    serde_json::to_vec(value)
-                        .expect("string serialization")
-                        .len()
-                })
-                .expect("validated nonempty selector");
-            worst.insert(name.clone(), value.clone());
-        }
-        encoded(&worst).map(|_| ())
-    }
 }
 
-fn validate(definitions: &SelectorDefinitions) -> io::Result<()> {
-    for (name, definition) in definitions {
-        let mut members = HashSet::new();
-        if !valid_name(name)
-            || definition.members.is_empty()
-            || definition
-                .members
-                .iter()
-                .any(|member| !valid_name(member) || !members.insert(member))
-            || definition
-                .default
-                .as_ref()
-                .is_some_and(|value| !members.contains(value))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid selector name, membership, or default",
-            ));
+fn selection_error(error: SelectionError<io::Error>) -> io::Error {
+    match error {
+        SelectionError::Rule(RuleError::UnknownSelector) => {
+            io::Error::new(io::ErrorKind::NotFound, "selector does not exist")
         }
+        SelectionError::Rule(RuleError::UnknownMember) => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "member does not belong to selector",
+        ),
+        SelectionError::Rule(RuleError::InvalidDefinition) => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid selector name, membership, or default",
+        ),
+        SelectionError::Persistence(error) => error,
     }
-    Ok(())
-}
-
-fn effective(definitions: &SelectorDefinitions, explicit: &ExplicitSelections) -> Choices {
-    definitions
-        .iter()
-        .map(|(name, definition)| {
-            let selected = explicit
-                .get(name)
-                .filter(|value| definition.members.contains(value))
-                .or(definition.default.as_ref())
-                .unwrap_or(&definition.members[0]);
-            (name.clone(), selected.clone())
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -197,6 +141,21 @@ mod tests {
                 default: Some(default.into()),
             },
         )])
+    }
+
+    #[test]
+    fn no_op_selection_and_reconciliation_preserve_snapshot_identity() {
+        let mut owner = SelectionOwner::new(None).unwrap();
+        let view = owner.prepare(definitions("east")).unwrap();
+        owner.activate(view.clone()).unwrap();
+        let snapshot = view.snapshot();
+        owner.select("outbound", "east").unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &view.snapshot()));
+        owner.reconcile(&view).unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &view.snapshot()));
+        owner.select("outbound", "west").unwrap();
+        assert!(!Arc::ptr_eq(&snapshot, &view.snapshot()));
+        assert_eq!(snapshot["outbound"], "east");
     }
 
     #[test]
@@ -271,7 +230,7 @@ mod tests {
             let fallback = owner.prepare(reduced.clone()).unwrap();
             owner.activate(fallback.clone()).unwrap();
             assert_eq!(fallback.snapshot()["outbound"], default.unwrap_or("north"));
-            assert_eq!(owner.explicit["outbound"], "west");
+            assert_eq!(owner.state.explicit()["outbound"], "west");
             assert_eq!(std::fs::read(&path).unwrap(), saved);
 
             drop(owner);
@@ -314,18 +273,20 @@ mod tests {
                 .activate(owner.prepare(definitions("east")).unwrap())
                 .unwrap();
             owner.select("outbound", "east").unwrap();
+            let snapshot = owner.active.snapshot();
             owner.store.as_mut().unwrap().fail_at = Some(fault);
             let error = owner.select("outbound", "west").unwrap_err();
             assert_eq!(
                 error.to_string().contains("uncertain"),
                 fault == FailPoint::DirectorySync
             );
+            assert!(Arc::ptr_eq(&snapshot, &owner.active.snapshot()));
             assert_eq!(owner.active.snapshot()["outbound"], "east");
-            assert_eq!(owner.explicit["outbound"], "east");
+            assert_eq!(owner.state.explicit()["outbound"], "east");
             owner.select("outbound", "east").unwrap();
             drop(owner);
             let owner = SelectionOwner::new(Some(&path)).unwrap();
-            assert_eq!(owner.explicit["outbound"], "east");
+            assert_eq!(owner.state.explicit()["outbound"], "east");
         }
     }
 }

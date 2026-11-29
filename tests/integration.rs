@@ -8,6 +8,7 @@ mod fake_dns;
 mod h2mux;
 #[path = "cases/integration/h2mux_backpressure.rs"]
 mod h2mux_backpressure;
+#[cfg(feature = "optional-peer-tests")]
 #[path = "cases/integration/h2mux_singbox.rs"]
 mod h2mux_singbox;
 #[path = "cases/integration/hostname_sniffing.rs"]
@@ -56,6 +57,7 @@ mod tls_hybrid;
 mod tuic;
 #[path = "cases/integration/tuic_udp_integration.rs"]
 mod tuic_udp;
+#[cfg(feature = "optional-peer-tests")]
 #[path = "cases/integration/udp_protocol_routing.rs"]
 mod udp_protocol_routing;
 #[path = "cases/integration/vless_integration.rs"]
@@ -76,9 +78,9 @@ mod vless_xudp_true_multiplexing;
 mod vmess;
 #[path = "cases/integration/vmess_xudp_integration.rs"]
 mod vmess_xudp;
-#[cfg(unix)]
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
 #[path = "cases/integration/wireguard_integration.rs"]
 mod wireguard;
-#[cfg(unix)]
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
 #[path = "cases/wireguard_support.rs"]
 mod wireguard_support;

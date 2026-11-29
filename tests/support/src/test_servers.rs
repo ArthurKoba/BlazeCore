@@ -153,7 +153,7 @@ pub async fn start_tcp_eof_echo_server(ip: &str, port: u16) -> std::io::Result<T
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                result = listener.accept() => match result {
+                _result = listener.accept() => match _result {
                     Ok((mut stream, _)) => {
                         connections.spawn(async move {
                             let mut payload = Vec::new();
@@ -167,8 +167,8 @@ pub async fn start_tcp_eof_echo_server(ip: &str, port: u16) -> std::io::Result<T
                         break;
                     }
                 },
-                result = connections.join_next(), if !connections.is_empty() => {
-                    match result {
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    match _result {
                         Some(Ok(Err(error))) => {
                             eprintln!("[TEST_SERVER] TCP echo connection failed: {error}");
                         }
@@ -205,7 +205,7 @@ pub async fn start_tcp_stream_echo_server(ip: &str, port: u16) -> std::io::Resul
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => match accepted {
+                _accepted = listener.accept() => match _accepted {
                     Ok((stream, _)) => {
                         connections.spawn(echo_stream(stream));
                     }
@@ -214,8 +214,8 @@ pub async fn start_tcp_stream_echo_server(ip: &str, port: u16) -> std::io::Resul
                         break;
                     }
                 },
-                result = connections.join_next(), if !connections.is_empty() => {
-                    match result {
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    match _result {
                         Some(Ok(Err(error))) => {
                             eprintln!("[TEST_SERVER] TCP echo connection failed: {error}");
                         }
@@ -489,8 +489,8 @@ pub async fn start_local_http_server(ip: &str, port: u16) -> std::io::Result<Tes
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (tcp, _) = match accepted {
+                _accepted = listener.accept() => {
+                    let (tcp, _) = match _accepted {
                         Ok(connection) => connection,
                         Err(error) => {
                             eprintln!("[TEST_SERVER] Accept error: {}", error);
@@ -509,8 +509,8 @@ pub async fn start_local_http_server(ip: &str, port: u16) -> std::io::Result<Tes
                         }
                     });
                 }
-                result = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = result {
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(error)) = _result {
                         eprintln!("[TEST_SERVER] Connection task failed: {}", error);
                     }
                 }
@@ -601,8 +601,8 @@ pub async fn start_local_https_server(
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (stream, _) = match accepted {
+                _accepted = listener.accept() => {
+                    let (stream, _) = match _accepted {
                         Ok(connection) => connection,
                         Err(error) => {
                             eprintln!("[TEST_SERVER] Accept error: {}", error);
@@ -628,8 +628,8 @@ pub async fn start_local_https_server(
                         }
                     });
                 }
-                result = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = result {
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(error)) = _result {
                         eprintln!("[TEST_SERVER] Connection task failed: {}", error);
                     }
                 }
@@ -654,7 +654,7 @@ pub async fn start_tls_stream_echo_server(
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => match accepted {
+                _accepted = listener.accept() => match _accepted {
                     Ok((stream, _)) => {
                         let acceptor = acceptor.clone();
                         connections.spawn(async move {
@@ -667,8 +667,8 @@ pub async fn start_tls_stream_echo_server(
                         break;
                     }
                 },
-                result = connections.join_next(), if !connections.is_empty() => {
-                    match result {
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    match _result {
                         Some(Ok(Err(error))) => {
                             eprintln!("[TEST_SERVER] TLS echo connection failed: {error}");
                         }
@@ -763,7 +763,7 @@ pub async fn start_reality_tls_template() -> std::io::Result<TestServer> {
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => match accepted {
+                _accepted = listener.accept() => match _accepted {
                     Ok((mut stream, _)) => {
                         let config = config.clone();
                         connections.spawn(async move {
@@ -777,8 +777,8 @@ pub async fn start_reality_tls_template() -> std::io::Result<TestServer> {
                         break;
                     }
                 },
-                result = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = result {
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(error)) = _result {
                         eprintln!("[TEST_SERVER] TLS template task failed: {error}");
                     }
                 }
@@ -826,12 +826,8 @@ mod tests {
 
     /// Test helper that verifies local HTTP server works and returns correct data size
     async fn test_local_http_with_size(data_size: usize) -> Result<(), Box<dyn std::error::Error>> {
-        let mut port_helper = super::super::port_helper::PortHelper::new();
-        let (ip, port) = port_helper.get_listener_port();
-        let _server = start_local_http_server(&ip, port).await?;
-        port_helper.wait_for_all_ports().await?;
-
-        let url = format!("http://{}:{}/bytes/{}", ip, port, data_size);
+        let server = start_local_http_server("127.0.0.1", 0).await?;
+        let url = format!("http://{}/bytes/{data_size}", server.local_addr());
         let output = super::super::curl::curl_direct(&url).await?;
 
         assert!(
@@ -848,21 +844,18 @@ mod tests {
     async fn test_local_https_tls13_with_size(
         data_size: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut port_helper = super::super::port_helper::PortHelper::new();
-        let (ip, port) = port_helper.get_listener_port();
         let (cert_path, key_path) = generate_test_cert()?;
 
-        let _server = start_local_https_server(
-            &ip,
-            port,
+        let server = start_local_https_server(
+            "127.0.0.1",
+            0,
             AsRef::<Path>::as_ref(&cert_path),
             AsRef::<Path>::as_ref(&key_path),
             TlsVersion::Tls13Only,
         )
         .await?;
-        port_helper.wait_for_all_ports().await?;
 
-        let url = format!("https://{}:{}/bytes/{}", ip, port, data_size);
+        let url = format!("https://{}/bytes/{data_size}", server.local_addr());
         let output = super::super::curl::curl_https_insecure_direct(&url).await?;
 
         assert!(
@@ -879,21 +872,18 @@ mod tests {
     async fn test_local_https_tls12_with_size(
         data_size: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut port_helper = super::super::port_helper::PortHelper::new();
-        let (ip, port) = port_helper.get_listener_port();
         let (cert_path, key_path) = generate_test_cert()?;
 
-        let _server = start_local_https_server(
-            &ip,
-            port,
+        let server = start_local_https_server(
+            "127.0.0.1",
+            0,
             AsRef::<Path>::as_ref(&cert_path),
             AsRef::<Path>::as_ref(&key_path),
             TlsVersion::Tls12Only,
         )
         .await?;
-        port_helper.wait_for_all_ports().await?;
 
-        let url = format!("https://{}:{}/bytes/{}", ip, port, data_size);
+        let url = format!("https://{}/bytes/{data_size}", server.local_addr());
         let output = super::super::curl::curl_https_tls12_direct(&url).await?;
 
         assert!(
@@ -936,12 +926,9 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_server_guard_stops_listener() -> Result<(), Box<dyn std::error::Error>> {
-        let mut port_helper = super::super::port_helper::PortHelper::new();
-        let (ip, port) = port_helper.get_listener_port();
-        let server = start_local_http_server(&ip, port).await?;
-        port_helper.wait_for_all_ports().await?;
-
+        let server = start_local_http_server("127.0.0.1", 0).await?;
         let address = server.local_addr();
+        drop(tokio::net::TcpStream::connect(address).await?);
         drop(server);
         wait_for_listener_close(address).await?;
 

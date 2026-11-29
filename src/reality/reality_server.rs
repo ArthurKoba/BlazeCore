@@ -14,6 +14,7 @@ use super::reality_hello::{
 use super::reality_rustls_adapter::{RealitySigningKey, provider};
 use super::reality_target_flight::{flight_plan, verify_staged_flight};
 use crate::address::{Address, NetLocation};
+use crate::clock::RuntimeClock;
 use crate::crypto::{TlsConnection, tls_error};
 
 #[derive(Clone)]
@@ -42,7 +43,16 @@ impl std::fmt::Debug for AuthenticatedClientHello {
 }
 
 impl RealityServerConfig {
+    #[cfg(test)]
     pub fn authenticate_client_hello(self, hello: &[u8]) -> io::Result<AuthenticatedClientHello> {
+        self.authenticate_client_hello_at(hello, &RuntimeClock::default())
+    }
+
+    pub(super) fn authenticate_client_hello_at(
+        self,
+        hello: &[u8],
+        clock: &RuntimeClock,
+    ) -> io::Result<AuthenticatedClientHello> {
         let random = extract_client_random(hello)?;
         let session = extract_session_id_slice(hello)?;
         let shares = extract_client_key_shares(hello)?;
@@ -74,7 +84,7 @@ impl RealityServerConfig {
         }
         if let Some(max_ms) = self.max_time_diff {
             let timestamp = u32::from_be_bytes(metadata[4..8].try_into().unwrap()) as u64;
-            let now = crate::clock::unix_seconds()?;
+            let now = clock.unix_seconds()?;
             if now.abs_diff(timestamp) > max_ms / 1000 {
                 return Err(denied("REALITY timestamp outside allowed window"));
             }
@@ -88,7 +98,16 @@ impl RealityServerConfig {
 }
 
 impl AuthenticatedClientHello {
+    #[cfg(test)]
     pub fn into_connection(self, records: &[Bytes]) -> io::Result<TlsConnection> {
+        self.into_connection_at(records, &Arc::new(RuntimeClock::default()))
+    }
+
+    pub(super) fn into_connection_at(
+        self,
+        records: &[Bytes],
+        clock: &Arc<RuntimeClock>,
+    ) -> io::Result<TlsConnection> {
         let plan = flight_plan(records)?;
         let crypto = provider(&self.config.cipher_suites);
         let hello = &self.record[5..];
@@ -122,14 +141,12 @@ impl AuthenticatedClientHello {
             vec![certificate.der().clone()],
             Arc::new(RealitySigningKey::new(key)),
         );
-        let config = rustls::ServerConfig::builder_with_details(
-            Arc::new(crypto),
-            crate::clock::time_provider(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(tls_error)?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
+        let config =
+            rustls::ServerConfig::builder_with_details(Arc::new(crypto), clock.time_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(tls_error)?
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
         let expected_hello = prepared.server_hello().to_vec();
         let server =
             rustls::ServerConnection::new_reality(Arc::new(config), prepared).map_err(tls_error)?;

@@ -147,8 +147,8 @@ impl XhttpQuicParams {
         params: Option<&Self>,
         server: &mut quinn::ServerConfig,
         max_requests: u32,
+        limits: GlobalLimits,
     ) -> usize {
-        let limits = crate::resources::limits();
         let memory = crate::resources::configure_quic_with_limits(server, max_requests, 16, limits);
         let transport = Arc::get_mut(&mut server.transport).unwrap();
         let max_requests = params.map_or(max_requests, |params| {

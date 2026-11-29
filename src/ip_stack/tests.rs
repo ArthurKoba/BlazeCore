@@ -178,9 +178,13 @@ fn shutdown_during_wake_acknowledgment_never_parks_the_worker() {
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for _ in 0..256 {
-            let stack = stack(false, "10.77.0.2");
+            let mut stack = stack(false, "10.77.0.2");
+            let mut done = std::mem::replace(&mut stack.done, tokio::sync::oneshot::channel().1);
+            let replies = stack.replies.clone();
             stack.handle.wake.notify();
             drop(stack);
+            done.try_recv().expect("worker exited without completing");
+            assert!(replies.is_closed(), "worker retained its reply receiver");
         }
         sent.send(()).unwrap();
     });

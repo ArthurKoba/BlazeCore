@@ -24,6 +24,7 @@ fn payload(size: usize, session: usize) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_uplink_formats_in_both_directions() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -80,6 +81,7 @@ async fn xray_xhttp_uplink_formats_in_both_directions() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 async fn check_uplink_exchange(
     socks: SocketAddr,
     tcp: SocketAddr,
@@ -97,6 +99,7 @@ async fn check_uplink_exchange(
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_default_uplink_cookie_and_long_session_in_both_directions() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -123,6 +126,7 @@ async fn xray_xhttp_default_uplink_cookie_and_long_session_in_both_directions() 
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_h3_quic_params_in_both_directions() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -150,6 +154,7 @@ async fn xray_xhttp_h3_quic_params_in_both_directions() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_h3_bbr_profiles_in_both_directions() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -171,6 +176,7 @@ async fn xray_xhttp_h3_bbr_profiles_in_both_directions() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_h3_force_brutal_paces_blazecore_in_both_roles() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -205,6 +211,7 @@ async fn xray_xhttp_h3_force_brutal_paces_blazecore_in_both_roles() -> fixture::
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_h3_disable_stateless_reset_in_both_roles() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -224,6 +231,7 @@ async fn xray_xhttp_h3_disable_stateless_reset_in_both_roles() -> fixture::Resul
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_h3_chrome_initial_profile() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -247,6 +255,7 @@ async fn xray_xhttp_h3_chrome_initial_profile() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_xmux_rotates_packet_carriers_in_both_directions() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -291,6 +300,7 @@ async fn exchange(
     Ok(stream)
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn split_download_uses_its_own_endpoint_with_xray() -> fixture::Result {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -361,6 +371,7 @@ async fn split_download_uses_its_own_endpoint_with_xray() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 async fn relay_download(
     listener: tokio::net::TcpListener,
     upload: SocketAddr,
@@ -379,6 +390,7 @@ async fn relay_download(
     Ok(head)
 }
 
+#[cfg(feature = "optional-peer-tests")]
 async fn download_request_head(socket: &mut tokio::net::TcpStream) -> std::io::Result<String> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -390,6 +402,7 @@ async fn download_request_head(socket: &mut tokio::net::TcpStream) -> std::io::R
     String::from_utf8(head).map_err(std::io::Error::other)
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn split_download_from_xray_reaches_the_same_blazecore_session() -> fixture::Result {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -428,6 +441,7 @@ async fn split_download_from_xray_reaches_the_same_blazecore_session() -> fixtur
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn split_download_uses_its_own_quic_endpoint_with_xray() -> fixture::Result {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -466,6 +480,7 @@ async fn split_download_uses_its_own_quic_endpoint_with_xray() -> fixture::Resul
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn split_download_negotiates_independent_tls_and_http_with_xray() -> fixture::Result {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -503,6 +518,7 @@ async fn split_download_negotiates_independent_tls_and_http_with_xray() -> fixtu
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn split_download_over_h3_with_xray_tcp_upload() -> fixture::Result {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -526,11 +542,11 @@ async fn split_download_over_h3_with_xray_tcp_upload() -> fixture::Result {
     let mut relay = tokio::spawn(serve_h3_download(endpoint, upload));
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::select! {
-            result = &mut relay => {
-                result.map_err(std::io::Error::other)??;
+            _result = &mut relay => {
+                _result.map_err(std::io::Error::other)??;
                 Err(std::io::Error::other("download relay ended before the VLESS exchange"))
             }
-            result = exchange(pair.socks, echo.local_addr(), 4) => result.map(|_| ()),
+            _result = exchange(pair.socks, echo.local_addr(), 4) => _result.map(|_| ()),
         }
     })
     .await;
@@ -539,9 +555,10 @@ async fn split_download_over_h3_with_xray_tcp_upload() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 async fn serve_h3_download(endpoint: quinn::Endpoint, upload: SocketAddr) -> std::io::Result<()> {
     use bytes::Bytes;
-    use http::header::{CONNECTION, HOST, TRANSFER_ENCODING};
+    use http::header::{CONNECTION, TRANSFER_ENCODING};
     use http_body_util::{BodyExt, Empty};
     use hyper_util::rt::TokioIo;
     use std::io::Error;
@@ -560,23 +577,7 @@ async fn serve_h3_download(endpoint: quinn::Endpoint, upload: SocketAddr) -> std
         .map_err(Error::other)?
         .ok_or_else(|| Error::other("missing H3 download"))?;
     let (mut request, mut downstream) = resolver.resolve_request().await.map_err(Error::other)?;
-    assert_eq!(request.method(), http::Method::GET);
-    *request.version_mut() = http::Version::HTTP_11;
-    let host = request
-        .uri()
-        .authority()
-        .unwrap()
-        .as_str()
-        .parse()
-        .map_err(Error::other)?;
-    request.headers_mut().insert(HOST, host);
-    *request.uri_mut() = request
-        .uri()
-        .path_and_query()
-        .unwrap()
-        .as_str()
-        .parse()
-        .map_err(Error::other)?;
+    translate_h3_download_request(&mut request)?;
     let socket = tokio::net::TcpStream::connect(upload).await?;
     let (mut h1, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
@@ -608,6 +609,32 @@ async fn serve_h3_download(endpoint: quinn::Endpoint, upload: SocketAddr) -> std
     downstream.finish().await.map_err(Error::other)
 }
 
+#[cfg(feature = "optional-peer-tests")]
+fn translate_h3_download_request(request: &mut http::Request<()>) -> std::io::Result<()> {
+    use http::header::HOST;
+    use std::io::Error;
+
+    assert_eq!(request.method(), http::Method::GET);
+    *request.version_mut() = http::Version::HTTP_11;
+    let host = request
+        .uri()
+        .authority()
+        .unwrap()
+        .as_str()
+        .parse()
+        .map_err(Error::other)?;
+    request.headers_mut().insert(HOST, host);
+    *request.uri_mut() = request
+        .uri()
+        .path_and_query()
+        .unwrap()
+        .as_str()
+        .parse()
+        .map_err(Error::other)?;
+    Ok(())
+}
+
+#[cfg(feature = "optional-peer-tests")]
 async fn relay_quic_download(
     download: tokio::net::UdpSocket,
     upload: SocketAddr,
@@ -623,12 +650,13 @@ async fn relay_quic_download(
     let _ = observed.send(());
     loop {
         tokio::select! {
-            received = download.recv(&mut incoming) => { upstream.send(&incoming[..received?]).await?; }
-            received = upstream.recv(&mut outgoing) => { download.send(&outgoing[..received?]).await?; }
+            _received = download.recv(&mut incoming) => { upstream.send(&incoming[.._received?]).await?; }
+            _received = upstream.recv(&mut outgoing) => { download.send(&outgoing[.._received?]).await?; }
         }
     }
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_xhttp_sequence_metadata_in_both_directions() -> fixture::Result {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
@@ -710,6 +738,7 @@ async fn matrix_peer(
                     assert_eq!(next.read(&mut [0]).await?, 0);
                 }
                 drop(next);
+                #[cfg(feature = "optional-peer-tests")]
                 if peer == Peer::Xray
                     && !blazecore_client
                     && protocol == "vless"
@@ -811,7 +840,9 @@ async fn blazecore_default_http_versions_follow_the_transport() -> fixture::Resu
 async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fixture::Result {
     fragmented_udp(&[
         (Peer::BlazeCore, true),
+        #[cfg(feature = "optional-peer-tests")]
         (Peer::Xray, true),
+        #[cfg(feature = "optional-peer-tests")]
         (Peer::Xray, false),
     ])
     .await
@@ -858,6 +889,7 @@ async fn fragmented_udp(cases: &[(Peer, bool)]) -> fixture::Result {
 async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Result {
     mixed_transport_chain(&[
         (Peer::BlazeCore, false),
+        #[cfg(feature = "optional-peer-tests")]
         (Peer::Xray, false),
         (Peer::BlazeCore, true),
     ])
@@ -957,6 +989,18 @@ async fn pressure(peer: Peer, blazecore_client: bool, version: &str) -> fixture:
     pressure_with_limits(peer, blazecore_client, version, true).await
 }
 
+async fn write_pressure_payload(
+    stream: &mut tokio::net::TcpStream,
+    size: usize,
+    session: usize,
+) -> std::io::Result<()> {
+    // A single large Winsock write can complete while the peer's receive queue is full.
+    for chunk in payload(size, session).chunks(64 * 1024) {
+        stream.write_all(chunk).await?;
+    }
+    Ok(())
+}
+
 async fn pressure_with_limits(
     peer: Peer,
     blazecore_client: bool,
@@ -984,6 +1028,7 @@ async fn pressure_with_limits(
     let size = 16 * 1024 * 1024;
     tasks.spawn(async move {
         let (mut socket, _) = listener.accept().await?;
+        socket2::SockRef::from(&socket).set_recv_buffer_size(65536)?;
         let mut data = vec![0; size];
         socket.read_exact(&mut data).await?;
         assert_eq!(data, payload(size, 70), "invalid upload control");
@@ -1003,7 +1048,7 @@ async fn pressure_with_limits(
         let mut upload = xray::connect(pair.socks, target).await?;
         socket2::SockRef::from(&upload).set_send_buffer_size(65536)?;
         let start = tokio::time::Instant::now();
-        upload.write_all(&payload(size, 70)).await?;
+        write_pressure_payload(&mut upload, size, 70).await?;
         let mut response = [0; 8];
         upload.read_exact(&mut response).await?;
         assert_eq!(&response, b"control!");
@@ -1011,7 +1056,7 @@ async fn pressure_with_limits(
         let mut writers = tokio::task::JoinSet::new();
         let (sent, mut uploaded) = oneshot::channel();
         writers.spawn(async move {
-            upload.write_all(&payload(size, 71)).await?;
+            write_pressure_payload(&mut upload, size, 71).await?;
             sent.send(()).unwrap();
             let mut response = [0; 8];
             upload.read_exact(&mut response).await?;
@@ -1023,12 +1068,13 @@ async fn pressure_with_limits(
         tokio::pin!(other);
         // Shared flow-control credit may block both sessions until consumption resumes.
         let completed = pause_with_exchange(upload_pause, &mut other).await?;
+        let upload_state = uploaded.try_recv();
+        if matches!(upload_state, Err(oneshot::error::TryRecvError::Closed)) {
+            writers.join_next().await.unwrap().unwrap()?;
+        }
         assert!(
-            matches!(
-                uploaded.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ),
-            "{peer:?}, blazecore_client={blazecore_client}, {version}: stalled upload was entirely buffered or failed after {upload_pause:?}"
+            matches!(upload_state, Err(oneshot::error::TryRecvError::Empty)),
+            "{peer:?}, blazecore_client={blazecore_client}, {version}: stalled upload was entirely buffered after {upload_pause:?}"
         );
         resume.notify_one();
         if !completed {
@@ -1045,9 +1091,9 @@ async fn pressure_with_limits(
             let (mut socket, _) = source.accept().await?;
             socket2::SockRef::from(&socket).set_send_buffer_size(65536)?;
             socket.read_exact(&mut [0]).await?;
-            socket.write_all(&payload(download_size, 72)).await?;
+            write_pressure_payload(&mut socket, download_size, 72).await?;
             socket.read_exact(&mut [0]).await?;
-            socket.write_all(&payload(download_size, 73)).await?;
+            write_pressure_payload(&mut socket, download_size, 73).await?;
             Ok::<_, std::io::Error>(())
         });
         let mut download = xray::connect(pair.socks, target).await?;
@@ -1111,6 +1157,7 @@ async fn blazecore_backpressure_cancellation_and_churn() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_backpressure_cancellation_and_churn() -> fixture::Result {
     for blazecore_client in [true, false] {
@@ -1121,6 +1168,7 @@ async fn xray_backpressure_cancellation_and_churn() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_h2_packet_inactivity_bounds_permanent_stalls() -> fixture::Result {
     let mut fixture = Fixture::new().await?;
@@ -1174,21 +1222,25 @@ async fn xray_h2_packet_inactivity_bounds_permanent_stalls() -> fixture::Result 
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_h2_default_byte_budgets_stalled_upload() -> fixture::Result {
     xray_stalled_upload("h2", None).await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_h3_default_byte_budgets_stalled_upload() -> fixture::Result {
     xray_stalled_upload("h3", None).await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_h2_explicit_request_cap_stalled_upload() -> fixture::Result {
     xray_stalled_upload("h2", Some(128)).await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 async fn xray_stalled_upload(version: &str, request_limit: Option<usize>) -> fixture::Result {
     let mut fixture = Fixture::new().await?;
     fixture.server_request_limit = request_limit;
@@ -1272,16 +1324,19 @@ async fn xray_stalled_upload(version: &str, request_limit: Option<usize>) -> fix
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_h2_packet_upload_survives_peer_stalls_with_default_limits() -> fixture::Result {
     pressure_with_limits(Peer::Xray, true, "h2", false).await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn h1_packet_upload_survives_peer_stalls() -> fixture::Result {
     pressure_with_limits(Peer::Xray, true, "h1", false).await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 #[ignore = "real-peer throughput and stall qualification; configure XHTTP_BENCH_* sweeps"]
 async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
@@ -1452,7 +1507,9 @@ async fn packet_up_throughput_and_stall_qualification() -> fixture::Result {
 async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
     reject_wrong_credentials(&[
         (Peer::BlazeCore, true),
+        #[cfg(feature = "optional-peer-tests")]
         (Peer::Xray, true),
+        #[cfg(feature = "optional-peer-tests")]
         (Peer::Xray, false),
     ])
     .await
@@ -1512,6 +1569,7 @@ async fn reject_wrong_credentials(cases: &[(Peer, bool)]) -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_client_matching_headers() -> fixture::Result {
     let peer = Peer::Xray;
@@ -1572,6 +1630,7 @@ async fn xray_client_matching_headers() -> fixture::Result {
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn blazecore_client_xray_server_all_modes_and_versions()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1584,6 +1643,7 @@ async fn blazecore_client_xray_server_all_modes_and_versions()
     .await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_client_blazecore_server_all_modes_and_versions()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1596,6 +1656,7 @@ async fn xray_client_blazecore_server_all_modes_and_versions()
     .await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn trojan_transport_independence() -> Result<(), Box<dyn std::error::Error>> {
     matrix_peer(
@@ -1710,6 +1771,7 @@ async fn blazecore_reality_client_and_udp_through_a_tcp_prefix()
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn xray_packet_upload_survives_a_slow_consumer() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
@@ -1837,6 +1899,7 @@ async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
     Ok(())
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn blazecore_client_xray_reality_server() -> Result<(), Box<dyn std::error::Error>> {
     matrix_peer(Peer::Xray, true, "vless", &["reality"]).await

@@ -92,6 +92,41 @@ async fn binds_tcp_and_udp_to_the_named_interface() {
 }
 
 #[tokio::test]
+async fn managed_egress_applies_its_own_windows_socket_selection() {
+    use crate::socket_util::EgressSockets;
+    use std::sync::Arc;
+
+    let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let (_, index) = interface_for(local);
+    let loopback = NonZeroU32::new(index).unwrap();
+    let policy = Arc::new(
+        WindowsSocketPolicy::new(
+            [Some(loopback), None],
+            [Some(loopback), None],
+            Vec::new(),
+            vec!["192.0.2.53:53".parse().unwrap()],
+        )
+        .unwrap(),
+    );
+    let managed = EgressSockets::ManagedWindows(policy.clone());
+    let tcp = managed.tcp_for(None, local).unwrap();
+    let udp = managed.udp_for(local, None).unwrap();
+    assert_eq!(selected_index(&tcp, false), index);
+    assert_eq!(selected_index(&udp, false), index);
+    policy.set_tunnel(loopback);
+    assert_eq!(
+        managed.tcp_for(None, local).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(EgressSockets::Standalone.tcp_for(None, local).is_ok());
+    policy.retire();
+    assert_eq!(
+        managed.udp_for(local, None).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+}
+
+#[tokio::test]
 async fn hostname_udp_uses_the_interface_for_mapped_ipv4() {
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let (alias, index) = interface_for(bind);

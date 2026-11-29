@@ -13,6 +13,7 @@ use crate::async_stream::{
 };
 use crate::client_proxy_chain::{ClientChainGroup, ClientProxyChain, InitialHopEntry};
 use crate::client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule};
+use crate::routing::ingress::fixed::FixedUdpIngress;
 use crate::tcp::socket_connector::SocketConnector;
 
 #[tokio::test]
@@ -110,13 +111,14 @@ async fn tcp_preparation_defers_ipv4_mapped_listener_transitions() {
 
 #[tokio::test]
 async fn fake_dns_udp_modes() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     timeout(Duration::from_secs(10), async {
         for fixed in [false, true] {
             for case in UdpCase::ALL {
                 let mut tasks = tokio::task::JoinSet::new();
-                let fixture = UdpFixture::new(case, &mut tasks).await;
+                let fixture = UdpFixture::new(case, &mut tasks, &resources).await;
                 let mode = if fixed {
                     PacketMode::Fixed
                 } else {
@@ -128,11 +130,16 @@ async fn fake_dns_udp_modes() {
                     "127.0.0.1".parse().unwrap(),
                     fixture.selector.clone(),
                     fixture.resolver.clone(),
+                    &resources,
                 ));
                 let (server, mut peer) = tokio::io::duplex(8192);
-                let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                    process_stream(server, handler, fixture.resolver.clone()),
-                ));
+                let _server =
+                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_test_stream(
+                        resources.clone(),
+                        server,
+                        handler,
+                        fixture.resolver.clone(),
+                    )));
                 peer.write_all(&[5, 1, 0]).await.unwrap();
                 let mut auth = [0; 2];
                 peer.read_exact(&mut auth).await.unwrap();
@@ -173,7 +180,7 @@ impl TcpServerHandler for Handler {
             remote_location: NetLocation::from_str("127.0.0.1:80", None)?,
             stream,
             need_initial_flush: true,
-            proxy_selector: self.0.clone(),
+            ingress: (self.0.clone()).into(),
             connection_success_response: Some(b"response".to_vec().into_boxed_slice()),
             connection_failure_response: None,
             initial_remote_data: Some(b"request".to_vec().into_boxed_slice()),
@@ -205,32 +212,31 @@ impl TcpServerHandler for BufferedUdpHandler {
     ) -> io::Result<TcpServerSetupResult> {
         let mut stream = tokio::io::BufStream::new(stream);
         stream.write_all(b"ready").await?;
-        Ok(TcpServerSetupResult::BidirectionalUdp {
+        Ok(TcpServerSetupResult::FixedUdp {
             remote_location: self.target.clone(),
             stream: Box::new(crate::vless::VlessMessageStream::new(stream)),
             need_initial_flush: true,
-            proxy_selector: self.selector.clone(),
+            ingress: FixedUdpIngress::new(self.selector.clone()),
         })
     }
 }
 
 #[tokio::test]
 async fn udp_sniff_flushes_buffered_success_before_waiting_for_a_packet() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
     use tokio::io::AsyncReadExt;
     timeout(Duration::from_secs(5), async {
         let mut tasks = tokio::task::JoinSet::new();
-        let fixture = UdpFixture::new(UdpCase::Stun, &mut tasks).await;
+        let fixture = UdpFixture::new(UdpCase::Stun, &mut tasks, &resources).await;
         let handler = Arc::new(BufferedUdpHandler {
             selector: fixture.selector.clone(),
             target: fixture.target.clone(),
         });
         let (server, mut peer) = tokio::io::duplex(8192);
-        let forwarding = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_stream(
-            server,
-            handler,
-            fixture.resolver.clone(),
-        )));
+        let forwarding = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            process_test_stream(resources.clone(), server, handler, fixture.resolver.clone()),
+        ));
         let mut status = [0; 5];
         peer.read_exact(&mut status).await.unwrap();
         assert_eq!(&status, b"ready");
@@ -250,6 +256,7 @@ async fn udp_sniff_flushes_buffered_success_before_waiting_for_a_packet() {
 
 #[tokio::test]
 async fn udp_sniff_failures_close_after_buffered_success_without_another_response() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::routing::ingress::tests::{PacketMode, protocol_failure_selector};
     use tokio::io::AsyncReadExt;
     timeout(Duration::from_secs(5), async {
@@ -273,9 +280,13 @@ async fn udp_sniff_failures_close_after_buffered_success_without_another_respons
                 target: target.clone(),
             });
             let (server, mut peer) = tokio::io::duplex(8192);
-            let forwarding = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                process_stream(server, handler, Arc::new(crate::resolver::NativeResolver)),
-            ));
+            let forwarding =
+                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_test_stream(
+                    resources.clone(),
+                    server,
+                    handler,
+                    Arc::new(crate::resolver::NativeResolver),
+                )));
             let mut status = [0; 5];
             peer.read_exact(&mut status).await.unwrap();
             assert_eq!(&status, b"ready");
@@ -319,7 +330,7 @@ impl TcpServerHandler for FlushOnlyHandler {
             remote_location: NetLocation::from_str(super::super::ingress::tests::TARGET, None)?,
             stream,
             need_initial_flush: true,
-            proxy_selector: self.0.clone(),
+            ingress: (self.0.clone()).into(),
             connection_success_response: None,
             connection_failure_response: None,
             initial_remote_data: None,
@@ -329,12 +340,13 @@ impl TcpServerHandler for FlushOnlyHandler {
 
 #[tokio::test]
 async fn sniff_flushes_buffered_inbound_without_an_explicit_reply() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::AsyncReadExt;
     timeout(Duration::from_secs(5), async {
         let mut tasks = tokio::task::JoinSet::new();
         let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
         let (selector, resolver) =
-            super::super::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
+            super::super::ingress::tests::socks_target(hello.clone(), &mut tasks, &resources).await;
         let (server, mut peer) = tokio::io::duplex(8192);
         let flushes = Arc::new(AtomicUsize::new(0));
         let server = FlushStream {
@@ -342,10 +354,16 @@ async fn sniff_flushes_buffered_inbound_without_an_explicit_reply() {
             stalled: false,
             flushes: flushes.clone(),
         };
+        let stream_resources = resources.clone();
         tasks.spawn(async move {
-            process_stream(server, Arc::new(FlushOnlyHandler(selector)), resolver)
-                .await
-                .unwrap();
+            process_test_stream(
+                stream_resources,
+                server,
+                Arc::new(FlushOnlyHandler(selector)),
+                resolver,
+            )
+            .await
+            .unwrap();
         });
         while flushes.load(Ordering::Relaxed) == 0 {
             tokio::task::yield_now().await;
@@ -434,6 +452,7 @@ impl SocketConnector for ReadyConnector {
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_flow_drops_a_blocked_initial_response() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::control::catalog::RuleDescription;
     use crate::control::flows::{FlowContext, FlowRegistry};
     let registry = Arc::new(FlowRegistry::default());
@@ -465,7 +484,8 @@ async fn cancelled_flow_drops_a_blocked_initial_response() {
         vec![crate::address::NetLocationMask::ANY],
         ConnectAction::new_allow(None, group),
     )]));
-    let relay = tokio::spawn(process_stream(
+    let relay = tokio::spawn(process_test_stream(
+        resources.clone(),
         inbound,
         Arc::new(Handler(selector)),
         Arc::new(PendingResolver),
@@ -489,6 +509,7 @@ async fn cancelled_flow_drops_a_blocked_initial_response() {
 
 #[tokio::test]
 async fn fixed_tcp_releases_setup_owners_before_relay_and_half_close() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::AsyncReadExt;
     timeout(Duration::from_secs(5), async {
         let (inbound, mut peer) = tokio::io::duplex(64);
@@ -513,7 +534,12 @@ async fn fixed_tcp_releases_setup_owners_before_relay_and_half_close() {
         let weak_resolver = Arc::downgrade(&resolver);
         let weak_handler = Arc::downgrade(&handler);
         drop(selector);
-        let relay = tokio::spawn(process_stream(inbound, handler, resolver));
+        let relay = tokio::spawn(process_test_stream(
+            resources.clone(),
+            inbound,
+            handler,
+            resolver,
+        ));
         let mut response = [0; 8];
         peer.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"response");
@@ -543,6 +569,7 @@ async fn fixed_tcp_releases_setup_owners_before_relay_and_half_close() {
 
 #[tokio::test(start_paused = true)]
 async fn initial_writes_and_flushes_have_deadlines() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::AsyncReadExt;
     for (inbound_capacity, outbound_capacity, stall_response, stall_request) in [
         (1, 64, false, false),
@@ -577,7 +604,8 @@ async fn initial_writes_and_flushes_have_deadlines() {
         let started = tokio::time::Instant::now();
         let error = timeout(
             Duration::from_secs(61),
-            process_stream(
+            process_test_stream(
+                resources.clone(),
                 inbound,
                 Arc::new(Handler(selector)),
                 Arc::new(PendingResolver),
@@ -601,6 +629,7 @@ async fn initial_writes_and_flushes_have_deadlines() {
 
 #[tokio::test]
 async fn protocol_response_precedes_chained_greeting() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rule = crate::config::test_support::from_yaml(&format!(
@@ -613,6 +642,7 @@ async fn protocol_response_precedes_chained_greeting() {
         super::super::tcp_client_handler_factory::create_test_selector(
             vec![rule],
             resolver.clone(),
+            &resources,
         )
         .unwrap(),
     )));
@@ -632,8 +662,11 @@ async fn protocol_response_precedes_chained_greeting() {
         assert_eq!(&request, b"request");
         socket.write_all(b"later").await.unwrap();
     });
+    let stream_resources = resources.clone();
     tasks.spawn(async move {
-        process_stream(server, handler, resolver).await.unwrap();
+        process_test_stream(stream_resources, server, handler, resolver)
+            .await
+            .unwrap();
     });
     let mut response = [0; 21];
     timeout(Duration::from_secs(3), peer.read_exact(&mut response))
@@ -652,13 +685,14 @@ async fn protocol_response_precedes_chained_greeting() {
 
 #[tokio::test]
 async fn reply_gated_socks_and_connect_sniff_route_and_preserve_proxy_ip() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use super::super::ingress::tests::{TARGET, socks_target};
     use tokio::io::AsyncReadExt;
     for socks in [true, false] {
         timeout(Duration::from_secs(5), async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
-            let (selector, resolver) = socks_target(hello.clone(), &mut tasks).await;
+            let (selector, resolver) = socks_target(hello.clone(), &mut tasks, &resources).await;
             let handler: Arc<dyn TcpServerHandler> = if socks {
                 Arc::new(crate::socks_handler::SocksTcpServerHandler::new(
                     None,
@@ -666,17 +700,22 @@ async fn reply_gated_socks_and_connect_sniff_route_and_preserve_proxy_ip() {
                     "0.0.0.0".parse().unwrap(),
                     selector,
                     resolver.clone(),
+                    &resources,
                 ))
             } else {
                 Arc::new(crate::http_handler::HttpTcpServerHandler::new(
                     None,
                     selector,
                     resolver.clone(),
+                    &resources,
                 ))
             };
             let (server, mut peer) = tokio::io::duplex(8192);
+            let stream_resources = resources.clone();
             tasks.spawn(async move {
-                process_stream(server, handler, resolver).await.unwrap();
+                process_test_stream(stream_resources, server, handler, resolver)
+                    .await
+                    .unwrap();
             });
             if socks {
                 peer.write_all(&[5, 1, 0]).await.unwrap();
@@ -718,6 +757,7 @@ async fn reply_gated_socks_and_connect_sniff_route_and_preserve_proxy_ip() {
 
 #[tokio::test]
 async fn coalesced_connect_dns_pipeline_drains_replies_during_prefix_replay() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use hickory_resolver::proto::op::{Message, Query};
     use hickory_resolver::proto::rr::{Name, RecordType};
     use tokio::io::AsyncReadExt;
@@ -735,6 +775,7 @@ async fn coalesced_connect_dns_pipeline_drains_replies_during_prefix_replay() {
             None,
             selector,
             resolver.clone(),
+            &resources,
         ));
         let (server, mut peer) = tokio::io::duplex(65536);
         let mut prefix = b"CONNECT 192.0.2.1:53 HTTP/1.1\r\nHost: 192.0.2.1:53\r\n\r\n".to_vec();
@@ -752,8 +793,11 @@ async fn coalesced_connect_dns_pipeline_drains_replies_during_prefix_replay() {
         assert!(prefix.len() > 30 * 1024 && prefix.len() < 32 * 1024);
         peer.write_all(&prefix).await.unwrap();
         peer.shutdown().await.unwrap();
-        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_stream(
-            server, handler, resolver,
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_test_stream(
+            resources.clone(),
+            server,
+            handler,
+            resolver,
         )));
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
@@ -776,6 +820,7 @@ async fn coalesced_connect_dns_pipeline_drains_replies_during_prefix_replay() {
 
 #[tokio::test(start_paused = true)]
 async fn sniff_wait_does_not_consume_outbound_connect_budget() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::AsyncReadExt;
     #[derive(Debug)]
     struct DelayedConnector(std::sync::Mutex<Option<tokio::io::DuplexStream>>);
@@ -823,13 +868,15 @@ async fn sniff_wait_does_not_consume_outbound_connect_budget() {
     );
     let (server, mut peer) = tokio::io::duplex(64);
     let started = tokio::time::Instant::now();
-    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_stream_with_permit(
-        server,
-        Arc::new(FlushOnlyHandler(selector)),
-        Arc::new(PendingResolver),
-        crate::resources::try_stream().unwrap(),
-        Duration::from_secs(1),
-    )));
+    let task =
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_test_stream_with_permit(
+            resources.clone(),
+            server,
+            Arc::new(FlushOnlyHandler(selector)),
+            Arc::new(PendingResolver),
+            resources.try_stream().unwrap(),
+            Duration::from_secs(1),
+        )));
     let mut bytes = [0; 5];
     peer.read_exact(&mut bytes).await.unwrap();
     assert_eq!(&bytes, b"ready");
@@ -840,6 +887,7 @@ async fn sniff_wait_does_not_consume_outbound_connect_budget() {
 
 #[tokio::test]
 async fn sniff_failures_close_socks_and_connect_without_a_second_reply() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use super::super::ingress::tests::{TARGET, failure_selector};
     use tokio::io::AsyncReadExt;
     for socks in [true, false] {
@@ -854,16 +902,23 @@ async fn sniff_failures_close_socks_and_connect_without_a_second_reply() {
                         "0.0.0.0".parse().unwrap(),
                         selector,
                         resolver.clone(),
+                        &resources,
                     ))
                 } else {
                     Arc::new(crate::http_handler::HttpTcpServerHandler::new(
                         None,
                         selector,
                         resolver.clone(),
+                        &resources,
                     ))
                 };
                 let (server, mut peer) = tokio::io::duplex(8192);
-                let server = tokio::spawn(process_stream(server, handler, resolver));
+                let server = tokio::spawn(process_test_stream(
+                    resources.clone(),
+                    server,
+                    handler,
+                    resolver,
+                ));
                 if socks {
                     peer.write_all(&[5, 1, 0]).await.unwrap();
                     let mut method = [0; 2];
@@ -908,6 +963,7 @@ async fn sniff_failures_close_socks_and_connect_without_a_second_reply() {
 
 #[tokio::test]
 async fn socks_dial_failures_flush_exact_reply_before_eof() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use super::super::ingress::tests::failure_selector_with_error;
     use tokio::io::AsyncReadExt;
     timeout(Duration::from_secs(5), async {
@@ -927,6 +983,7 @@ async fn socks_dial_failures_flush_exact_reply_before_eof() {
                 "0.0.0.0".parse().unwrap(),
                 failure_selector_with_error(false, blocked, kind),
                 resolver.clone(),
+                &resources,
             ));
             let (inner, mut peer) = tokio::io::duplex(1024);
             let flushes = Arc::new(AtomicUsize::new(0));
@@ -935,7 +992,12 @@ async fn socks_dial_failures_flush_exact_reply_before_eof() {
                 stalled: false,
                 flushes: flushes.clone(),
             };
-            let task = tokio::spawn(process_stream(stream, handler, resolver));
+            let task = tokio::spawn(process_test_stream(
+                resources.clone(),
+                stream,
+                handler,
+                resolver,
+            ));
             peer.write_all(&[5, 1, 0, 5, 1, 0, 1, 203, 0, 113, 1, 1, 187, 42])
                 .await
                 .unwrap();
@@ -955,12 +1017,37 @@ async fn socks_dial_failures_flush_exact_reply_before_eof() {
     .unwrap();
 }
 
+async fn failed_tcp_ingress(
+    stream: Box<dyn AsyncStream>,
+    response: Option<fn(io::ErrorKind) -> Vec<u8>>,
+    kind: io::ErrorKind,
+) {
+    let selector = crate::tcp::ingress::tests::failure_selector_with_error(false, false, kind);
+    let resolver: Arc<dyn crate::resolver::Resolver> =
+        Arc::new(crate::resolver::NativeResolver::new());
+    let service = crate::tcp::ingress::IngressCapability::from(selector).bind(resolver);
+    let request = crate::tcp::ingress::raw::Request {
+        target: NetLocation::from_str(crate::tcp::ingress::tests::TARGET, None).unwrap(),
+        source: None,
+        prefix: Vec::new(),
+        success: None,
+        failure: response,
+        need_flush: false,
+        timeout: Duration::from_secs(60),
+    };
+    assert!(
+        crate::tcp::ingress::raw::setup(&service, stream, request)
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn failure_reply_write_and_flush_stalls_are_bounded() {
     for capacity in [8, 1024] {
         let (inner, _peer) = tokio::io::duplex(capacity);
         let flushes = Arc::new(AtomicUsize::new(0));
-        let mut stream: Box<dyn AsyncStream> = Box::new(FlushStream {
+        let stream: Box<dyn AsyncStream> = Box::new(FlushStream {
             inner,
             stalled: true,
             flushes: flushes.clone(),
@@ -968,7 +1055,7 @@ async fn failure_reply_write_and_flush_stalls_are_bounded() {
         let start = tokio::time::Instant::now();
         timeout(
             crate::util::SHUTDOWN_TIMEOUT * 2,
-            send_connect_failure(&mut stream, Some(|_| vec![0; 64]), io::ErrorKind::TimedOut),
+            failed_tcp_ingress(stream, Some(|_| vec![0; 64]), io::ErrorKind::TimedOut),
         )
         .await
         .expect("failure reply stalled beyond its cleanup deadline");
@@ -980,7 +1067,7 @@ async fn failure_reply_write_and_flush_stalls_are_bounded() {
 #[tokio::test(start_paused = true)]
 async fn failure_reply_and_shutdown_share_the_cleanup_deadline() {
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut stream: Box<dyn AsyncStream> = Box::new(CleanupStream {
+    let stream: Box<dyn AsyncStream> = Box::new(CleanupStream {
         events: events.clone(),
         failure: Some(CleanupFailure::PendingShutdown),
         accepted: 0,
@@ -989,7 +1076,7 @@ async fn failure_reply_and_shutdown_share_the_cleanup_deadline() {
     let start = tokio::time::Instant::now();
     timeout(
         crate::util::SHUTDOWN_TIMEOUT * 2,
-        send_connect_failure(&mut stream, Some(|_| vec![0; 64]), io::ErrorKind::TimedOut),
+        failed_tcp_ingress(stream, Some(|_| vec![0; 64]), io::ErrorKind::TimedOut),
     )
     .await
     .expect("shutdown stalled beyond the shared cleanup deadline");
@@ -1094,14 +1181,14 @@ async fn failure_reply_errors_preserve_cleanup_order() {
         (None, false, vec!["shutdown"]),
     ] {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut stream: Box<dyn AsyncStream> = Box::new(CleanupStream {
+        let stream: Box<dyn AsyncStream> = Box::new(CleanupStream {
             events: events.clone(),
             failure,
             accepted: 0,
             flush_delay: None,
         });
         let response = respond.then_some((|_| vec![42; 8]) as fn(io::ErrorKind) -> Vec<u8>);
-        send_connect_failure(&mut stream, response, io::ErrorKind::ConnectionRefused).await;
+        failed_tcp_ingress(stream, response, io::ErrorKind::ConnectionRefused).await;
         assert_eq!(
             *events.lock().unwrap(),
             expected,
@@ -1112,6 +1199,7 @@ async fn failure_reply_errors_preserve_cleanup_order() {
 
 #[tokio::test]
 async fn direct_tcp_startup_rejects_duplicate_fixed_but_allows_automatic_ports() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
     drop(reservation);
@@ -1123,6 +1211,7 @@ async fn direct_tcp_startup_rejects_duplicate_fixed_but_allows_automatic_ports()
         let result = start_servers(
             configs.configs.into_iter().next().unwrap(),
             Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
         )
         .await;
         if port == 0 {
@@ -1143,6 +1232,7 @@ async fn direct_tcp_startup_rejects_duplicate_fixed_but_allows_automatic_ports()
 
 #[tokio::test]
 async fn tcp_bind_failure_releases_all_prepared_listeners() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let first_addr = first.local_addr().unwrap();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1156,6 +1246,7 @@ async fn tcp_bind_failure_releases_all_prepared_listeners() {
     let error = start_servers(
         configs.configs.into_iter().next().unwrap(),
         Arc::new(crate::resolver::NativeResolver::new()),
+        &resources,
     )
     .await
     .unwrap_err();
@@ -1227,14 +1318,14 @@ impl TcpServerHandler for UdpHandler {
         &self,
         _: Box<dyn AsyncStream>,
     ) -> io::Result<TcpServerSetupResult> {
-        Ok(TcpServerSetupResult::BidirectionalUdp {
+        Ok(TcpServerSetupResult::FixedUdp {
             remote_location: self.remote.clone(),
             stream: Box::new(StalledMessageShutdown {
                 _marker: self.marker.clone(),
                 shutdowns: self.shutdowns.clone(),
             }),
             need_initial_flush: false,
-            proxy_selector: self.selector.clone(),
+            ingress: FixedUdpIngress::new(self.selector.clone()),
         })
     }
 }
@@ -1277,6 +1368,7 @@ impl SocketConnector for PendingConnector {
 
 #[tokio::test(start_paused = true)]
 async fn fixed_udp_protocol_read_errors_do_not_fall_back_to_routing() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let handler = Arc::new(UdpHandler {
         remote: NetLocation::from_str("192.0.2.1:443", None).unwrap(),
         selector: crate::routing::ingress::tests::protocol_failure_selector(false),
@@ -1284,14 +1376,20 @@ async fn fixed_udp_protocol_read_errors_do_not_fall_back_to_routing() {
         shutdowns: Arc::new(AtomicUsize::new(0)),
     });
     let (stream, _peer) = tokio::io::duplex(64);
-    let error = process_stream(stream, handler, Arc::new(PendingResolver))
-        .await
-        .unwrap_err();
+    let error = process_test_stream(
+        resources.clone(),
+        stream,
+        handler,
+        Arc::new(PendingResolver),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 }
 
 #[tokio::test(start_paused = true)]
 async fn fixed_udp_preserves_transport_permission_denials() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     #[derive(Debug)]
     struct DeniedConnector;
 
@@ -1343,9 +1441,14 @@ async fn fixed_udp_preserves_transport_permission_denials() {
             shutdowns: Arc::new(AtomicUsize::new(0)),
         });
         let (stream, _peer) = tokio::io::duplex(64);
-        let error = process_stream(stream, handler, Arc::new(PendingResolver))
-            .await
-            .unwrap_err();
+        let error = process_test_stream(
+            resources.clone(),
+            stream,
+            handler,
+            Arc::new(PendingResolver),
+        )
+        .await
+        .unwrap_err();
         let (kind, message) = if blocked {
             (
                 io::ErrorKind::ConnectionRefused,
@@ -1361,6 +1464,7 @@ async fn fixed_udp_preserves_transport_permission_denials() {
 
 #[tokio::test(start_paused = true)]
 async fn udp_setup_and_error_cleanup_have_deadlines() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     for remote in ["pending.test:53", "192.0.2.1:53"] {
         let marker = Arc::new(());
         let shutdowns = Arc::new(AtomicUsize::new(0));
@@ -1382,7 +1486,12 @@ async fn udp_setup_and_error_cleanup_have_deadlines() {
         let started = tokio::time::Instant::now();
         let result = timeout(
             Duration::from_secs(66),
-            process_stream(stream, handler, Arc::new(PendingResolver)),
+            process_test_stream(
+                resources.clone(),
+                stream,
+                handler,
+                Arc::new(PendingResolver),
+            ),
         )
         .await
         .expect("UDP setup or cleanup retained the stream indefinitely");
@@ -1443,10 +1552,12 @@ impl TcpServerHandler for SessionHandler {
 
 #[tokio::test(start_paused = true)]
 async fn session_outlives_setup_deadline_but_not_its_owner() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let marker = Arc::new(());
     let handler = Arc::new(SessionHandler(marker.clone()));
     let (stream, _peer) = tokio::io::duplex(64);
-    let task = tokio::spawn(process_stream(
+    let task = tokio::spawn(process_test_stream(
+        resources.clone(),
         stream,
         handler,
         Arc::new(crate::resolver::NativeResolver),
@@ -1458,4 +1569,32 @@ async fn session_outlives_setup_deadline_but_not_its_owner() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(Arc::strong_count(&marker), 1);
+}
+
+async fn process_test_stream<AS: AsyncStream + 'static>(
+    resources: Arc<crate::resources::ResourceScope>,
+    stream: AS,
+    handler: Arc<dyn TcpServerHandler>,
+    resolver: Arc<dyn Resolver>,
+) -> io::Result<()> {
+    process_stream(stream, handler, resolver, &resources).await
+}
+
+async fn process_test_stream_with_permit<AS: AsyncStream + 'static>(
+    resources: Arc<crate::resources::ResourceScope>,
+    stream: AS,
+    handler: Arc<dyn TcpServerHandler>,
+    resolver: Arc<dyn Resolver>,
+    permit: crate::resources::BudgetPermit,
+    connect_timeout: Duration,
+) -> io::Result<()> {
+    process_stream_with_permit(
+        stream,
+        handler,
+        resolver,
+        permit,
+        connect_timeout,
+        &resources,
+    )
+    .await
 }

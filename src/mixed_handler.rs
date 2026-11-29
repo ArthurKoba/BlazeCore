@@ -14,10 +14,15 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 use crate::async_stream::AsyncStream;
+#[cfg(test)]
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::http_handler::setup_http_server_stream_inner;
 use crate::resolver::Resolver;
-use crate::socks_handler::{VER_SOCKS5, setup_socks_server_stream_inner};
+#[cfg(test)]
+use crate::routing::ingress::fixed::FixedUdpIngress;
+#[cfg(test)]
+use crate::routing::ingress::targeted::TargetedUdpIngress;
+use crate::socks_handler::{SocksRouting, VER_SOCKS5, setup_socks_server_stream_inner};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 
@@ -35,8 +40,8 @@ pub struct MixedTcpServerHandler {
     udp_enabled: bool,
     /// IP address to bind UDP sockets on (same as TCP server)
     bind_ip: IpAddr,
-    /// Proxy selector for outbound connections
-    proxy_selector: Arc<ClientProxySelector>,
+    /// TCP capability and separate UDP routing dependency.
+    routing: SocksRouting,
     /// DNS resolver
     resolver: Arc<dyn Resolver>,
 }
@@ -50,11 +55,32 @@ impl MixedTcpServerHandler {
     /// * `bind_ip` - IP address to bind UDP sockets on (should match TCP server)
     /// * `proxy_selector` - Proxy selector for outbound connections
     /// * `resolver` - DNS resolver
+    #[cfg(test)]
     pub fn new(
         auth_info: Option<(String, String)>,
         udp_enabled: bool,
         bind_ip: IpAddr,
         proxy_selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> Self {
+        let targeted_udp = TargetedUdpIngress::new(proxy_selector.clone());
+        let fixed_udp = FixedUdpIngress::new(proxy_selector.clone());
+        let routing = SocksRouting::new(
+            proxy_selector,
+            fixed_udp,
+            targeted_udp,
+            resources,
+            &crate::socket_util::EgressSockets::Standalone,
+        );
+        Self::for_runtime(auth_info, udp_enabled, bind_ip, routing, resolver)
+    }
+
+    pub(crate) fn for_runtime(
+        auth_info: Option<(String, String)>,
+        udp_enabled: bool,
+        bind_ip: IpAddr,
+        routing: SocksRouting,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
         let http_auth_token = auth_info
@@ -66,7 +92,7 @@ impl MixedTcpServerHandler {
             http_auth_token,
             udp_enabled,
             bind_ip,
-            proxy_selector,
+            routing,
             resolver,
         }
     }
@@ -96,7 +122,7 @@ impl TcpServerHandler for MixedTcpServerHandler {
             setup_socks_server_stream_inner(
                 self.auth_info.as_ref(),
                 udp_bind_ip,
-                &self.proxy_selector,
+                &self.routing,
                 &self.resolver,
                 server_stream,
                 stream_reader,
@@ -113,8 +139,9 @@ impl TcpServerHandler for MixedTcpServerHandler {
                 self.http_auth_token.as_deref(),
                 server_stream,
                 stream_reader,
-                self.proxy_selector.clone(),
+                self.routing.tcp(),
                 self.resolver.clone(),
+                self.routing.resource_scope().clone(),
             )
             .await
         }
@@ -135,6 +162,7 @@ mod tests {
             "0.0.0.0".parse().unwrap(),
             Arc::new(ClientProxySelector::new(vec![])),
             Arc::new(NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
         )
     }
 

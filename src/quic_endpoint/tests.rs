@@ -59,12 +59,14 @@ async fn listener_runtime_reaps_a_completed_driver_and_its_watcher() {
 
 #[tokio::test]
 async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (client_config, server_config) = configs();
     let (server, mut released) = QuicEndpoint::listen(
         quinn::EndpointConfig::default(),
         server_config,
         std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
         1,
+        resources.clone(),
     )
     .unwrap();
     let address = server.local_addr().unwrap();
@@ -178,25 +180,29 @@ pub(crate) fn test_endpoints_with_config(
 }
 
 fn endpoints() -> (QuicEndpoint, QuicEndpoint) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (client_config, server_config) = configs();
-    endpoints_with_configs(client_config, server_config, 1)
+    endpoints_with_configs(client_config, server_config, 1, &resources)
 }
 
 fn endpoints_with_configs(
     client_config: quinn::ClientConfig,
     server_config: quinn::ServerConfig,
     memory_bytes: usize,
+    resources: &Arc<crate::resources::ResourceScope>,
 ) -> (QuicEndpoint, QuicEndpoint) {
     let server = QuicEndpoint::new(
         Some(server_config),
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
         memory_bytes,
+        resources.clone(),
     )
     .unwrap();
     let mut client = QuicEndpoint::new(
         None,
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
         memory_bytes,
+        resources.clone(),
     )
     .unwrap();
     client.set_default_client_config(client_config);
@@ -205,12 +211,19 @@ fn endpoints_with_configs(
 
 #[tokio::test]
 async fn pending_handshake_backlog_does_not_limit_active_connections() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (client_config, mut server_config) = configs();
-    let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
+    let memory_bytes = crate::resources::configure_quic_with_limits(
+        &mut server_config,
+        100,
+        0,
+        resources.limits(),
+    );
     let server = QuicEndpoint::new(
         Some(server_config),
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
         memory_bytes,
+        resources.clone(),
     )
     .unwrap();
     let mut client = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
@@ -279,27 +292,37 @@ async fn endpoint_reservations_survive_window_reload() {
         return;
     }
 
+    let resources = crate::resources::test_support::new_scope(GlobalLimits::default());
     let configured_endpoints = || {
         let (mut client_config, mut server_config) = configs();
-        let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
+        let memory_bytes = crate::resources::configure_quic_with_limits(
+            &mut server_config,
+            100,
+            0,
+            resources.limits(),
+        );
         let mut transport = quinn::TransportConfig::default();
         assert_eq!(
-            crate::resources::configure_quic_transport(&mut transport),
+            crate::resources::configure_quic_transport_with_limits(
+                &mut transport,
+                resources.limits()
+            ),
             memory_bytes,
         );
         client_config.transport_config(Arc::new(transport));
-        endpoints_with_configs(client_config, server_config, memory_bytes)
+        endpoints_with_configs(client_config, server_config, memory_bytes, &resources)
     };
-    crate::resources::configure(GlobalLimits::default()).unwrap();
+    resources.configure(GlobalLimits::default()).unwrap();
     let (large_client, large_server) = configured_endpoints();
-    crate::resources::configure(GlobalLimits {
-        quic_memory_bytes: Some(1 << 20),
-        quic_receive_window: 65536,
-        quic_send_window: 65536,
-        quic_stream_window: 16384,
-        ..Default::default()
-    })
-    .unwrap();
+    resources
+        .configure(GlobalLimits {
+            quic_memory_bytes: Some(1 << 20),
+            quic_receive_window: 65536,
+            quic_send_window: 65536,
+            quic_stream_window: 16384,
+            ..Default::default()
+        })
+        .unwrap();
     let (small_client, small_server) = configured_endpoints();
     let large_address =
         SocketAddr::from(([127, 0, 0, 1], large_server.local_addr().unwrap().port()));
@@ -331,14 +354,15 @@ async fn endpoint_reservations_survive_window_reload() {
     timeout(Duration::from_secs(5), small_client.wait_idle())
         .await
         .unwrap();
-    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
 
     let small_reservation = 2 * 65536 + (512 << 10);
-    crate::resources::configure(GlobalLimits {
-        quic_memory_bytes: Some(2 * small_reservation),
-        ..Default::default()
-    })
-    .unwrap();
+    resources
+        .configure(GlobalLimits {
+            quic_memory_bytes: Some(2 * small_reservation),
+            ..Default::default()
+        })
+        .unwrap();
     let (client, server) = timeout(Duration::from_secs(5), async {
         tokio::join!(
             async {
@@ -363,7 +387,7 @@ async fn endpoint_reservations_survive_window_reload() {
     .await
     .unwrap();
     assert_eq!(
-        crate::resources::snapshot().quic_buffer_bytes.active,
+        resources.snapshot().quic_buffer_bytes.active,
         2 * small_reservation,
     );
     client.close(0u32.into(), b"done");
@@ -373,7 +397,7 @@ async fn endpoint_reservations_survive_window_reload() {
     })
     .await
     .unwrap();
-    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
 }
 
 async fn connect(
@@ -524,6 +548,7 @@ async fn reservations_survive_driver_completion_until_last_stream_handle_drops()
 
 #[tokio::test]
 async fn socket_reservation_survives_draining_and_retained_streams() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (client_config, server_config) = configs();
     let budget = Arc::new(Budget::new(Some(1)));
     let socket = socket_with_memory(
@@ -543,6 +568,7 @@ async fn socket_reservation_survives_draining_and_retained_streams() {
         Some(server_config),
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
         1,
+        resources.clone(),
     )
     .unwrap();
     let server_budget = Arc::new(Budget::new(Some(1)));

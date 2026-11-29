@@ -49,6 +49,7 @@ impl NonceSequence for IncreasingSequence {
 }
 
 pub struct ShadowsocksStream {
+    clock: Option<Arc<crate::clock::RuntimeClock>>,
     stream: Box<dyn AsyncStream>,
 
     stream_type: ShadowsocksStreamType,
@@ -390,6 +391,7 @@ mod tests {
             );
             return;
         }
+        let clock = Arc::new(crate::clock::RuntimeClock::default());
         let make = |kind| {
             let (transport, _) = tokio::io::duplex(1);
             ShadowsocksStream::new(
@@ -403,9 +405,10 @@ mod tests {
                 ))),
                 None,
             )
+            .with_clock(Some(clock.clone()))
         };
-        let raw = crate::clock::unix_seconds().unwrap();
-        let guard = crate::clock::test_offset(600_000_000);
+        let raw = clock.unix_seconds().unwrap();
+        let guard = crate::clock::test_offset(&clock, 600_000_000);
         let mut client = make(ShadowsocksStreamType::AEAD2022Client);
         let mut server = make(ShadowsocksStreamType::AEAD2022Server);
         client.process_write_header(b"request").unwrap();
@@ -518,6 +521,7 @@ impl ShadowsocksStream {
         let sealing_key = SealingKey::new(unbound_key, IncreasingSequence::new());
 
         Self {
+            clock: None,
             stream,
 
             stream_type,
@@ -548,6 +552,21 @@ impl ShadowsocksStream {
             is_initial_write: true,
             is_eof: false,
         }
+    }
+
+    pub(super) fn with_clock(mut self, clock: Option<Arc<crate::clock::RuntimeClock>>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn unix_seconds(&self) -> std::io::Result<u64> {
+        if let Some(clock) = &self.clock {
+            return clock.unix_seconds();
+        }
+        Ok(std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_secs())
     }
 
     fn process_opening_key(&mut self) -> std::io::Result<()> {
@@ -853,7 +872,7 @@ impl ShadowsocksStream {
 
                 let timestamp_bytes = &self.unprocessed_buf[self.salt_len + 1..self.salt_len + 9];
                 let timestamp_secs = u64::from_be_bytes(timestamp_bytes.try_into().unwrap());
-                let current_time_secs = crate::clock::unix_seconds()?;
+                let current_time_secs = self.unix_seconds()?;
                 validate_timestamp(timestamp_secs, current_time_secs)?;
 
                 let decrypt_iv = &self.unprocessed_buf[0..self.salt_len];
@@ -906,7 +925,7 @@ impl ShadowsocksStream {
 
                 let timestamp_bytes = &self.unprocessed_buf[self.salt_len + 1..self.salt_len + 9];
                 let timestamp_secs = u64::from_be_bytes(timestamp_bytes.try_into().unwrap());
-                let current_time_secs = crate::clock::unix_seconds()?;
+                let current_time_secs = self.unix_seconds()?;
                 validate_timestamp(timestamp_secs, current_time_secs)?;
 
                 if let Some(salt_checker) = &self.salt_checker {
@@ -965,7 +984,7 @@ impl ShadowsocksStream {
             ShadowsocksStreamType::AEAD2022Server => {
                 assert!(!self.is_initial_read);
 
-                let timestamp = crate::clock::unix_seconds()?;
+                let timestamp = self.unix_seconds()?;
                 let decrypt_iv = self.decrypt_iv.take().unwrap();
 
                 self.write_cache[0..self.salt_len].copy_from_slice(&self.encrypt_iv);
@@ -1033,7 +1052,7 @@ impl ShadowsocksStream {
 
                 // HeaderTypeClientStream = 0
                 request_header[0] = 0;
-                request_header[1..9].copy_from_slice(&crate::clock::unix_seconds()?.to_be_bytes());
+                request_header[1..9].copy_from_slice(&self.unix_seconds()?.to_be_bytes());
                 request_header[9..11].copy_from_slice(&(buf_len as u16).to_be_bytes());
 
                 self.encrypt_single(&request_header, false)
@@ -1364,7 +1383,9 @@ fn validate_timestamp(timestamp: u64, now: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod flush_tests {
     use super::*;
-    use crate::copy_bidirectional::tests::{copy_response_with_flush_pressure, quota_test_payload};
+    use crate::copy_bidirectional::tests::{
+        Capture, copy_response_with_flush_pressure, quota_test_payload,
+    };
     use crate::prepend_stream::PrependStream;
     use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1436,20 +1457,7 @@ mod flush_tests {
             )
             .await;
 
-            if payload.is_empty() {
-                assert!(capture.data.is_empty());
-                assert!(capture.first_write_offer.is_empty());
-            } else {
-                let overhead = if aead2022 {
-                    salt_len + 11 + salt_len + 2 * TAG_LEN
-                } else {
-                    salt_len + METADATA_SIZE
-                };
-                assert!(capture.first_write_offer.len() > overhead);
-                if payload.len() < 1024 {
-                    assert_eq!(capture.first_write_offer.len(), overhead + payload.len());
-                }
-            }
+            assert_response_framing(&capture, payload.len(), salt_len, aead2022);
 
             let (transport, _) = tokio::io::duplex(1);
             client.stream = Box::new(PrependStream::new(
@@ -1459,6 +1467,28 @@ mod flush_tests {
             let mut decoded = Vec::new();
             client.read_to_end(&mut decoded).await.unwrap();
             assert_eq!(decoded, payload);
+        }
+    }
+
+    fn assert_response_framing(
+        capture: &Capture,
+        payload_len: usize,
+        salt_len: usize,
+        aead2022: bool,
+    ) {
+        if payload_len == 0 {
+            assert!(capture.data.is_empty());
+            assert!(capture.first_write_offer.is_empty());
+            return;
+        }
+        let overhead = if aead2022 {
+            salt_len + 11 + salt_len + 2 * TAG_LEN
+        } else {
+            salt_len + METADATA_SIZE
+        };
+        assert!(capture.first_write_offer.len() > overhead);
+        if payload_len < 1024 {
+            assert_eq!(capture.first_write_offer.len(), overhead + payload_len);
         }
     }
 

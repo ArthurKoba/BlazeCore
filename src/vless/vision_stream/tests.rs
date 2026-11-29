@@ -365,138 +365,178 @@ fn raw_write_direction_never_sends_tls_alerts() {
 
 #[test]
 fn direct_write_never_sends_later_tls_alerts() {
-    use std::io::{BufRead, Read};
-
-    let hello = inner_server_hello();
-    let application = b"\x17\x03\x03\x00\x03app";
-    let uuid = [7; 16];
     for backend in BACKENDS {
         for flush_first in [false, true] {
             for blocked in [false, true] {
-                let (mut peer, session) = connection_pair(backend);
-                let gate = Arc::new(std::sync::Mutex::new(WriteGate::default()));
-                let io = GatedIo {
-                    input: ScriptedIo {
-                        reads: VecDeque::from([bytes::Bytes::from_static(
-                            b"\x17\x03\x03\x00\x03bad",
-                        )]),
-                    },
-                    gate: gate.clone(),
-                };
-                let tls = CryptoTlsStream::new(io, session, Some(TlsDeframer::new()));
-                let mut vision = VisionStream::new_server(tls, uuid, b"").unwrap();
-                let mut cx = Context::from_waker(noop_waker_ref());
-                assert!(matches!(
-                    Pin::new(&mut vision).poll_write(&mut cx, &hello),
-                    Poll::Ready(Ok(n)) if n == hello.len()
-                ));
-                gate.lock().unwrap().blocked = blocked;
-                assert!(matches!(
-                    Pin::new(&mut vision).poll_write(&mut cx, application),
-                    Poll::Ready(Ok(n)) if n == application.len()
-                ));
-                if flush_first {
-                    let result = Pin::new(&mut vision).poll_flush(&mut cx);
-                    if blocked {
-                        assert!(result.is_pending());
-                    } else {
-                        assert!(matches!(result, Poll::Ready(Ok(()))));
-                    }
-                }
-                let sent_before_read = gate.lock().unwrap().output.clone();
-                let mut bytes = [0; 8];
-                assert!(matches!(
-                    Pin::new(&mut vision).poll_read(&mut cx, &mut ReadBuf::new(&mut bytes)),
-                    Poll::Ready(Err(_))
-                ));
-                assert_eq!(gate.lock().unwrap().output, sent_before_read);
-
-                gate.lock().unwrap().blocked = false;
-                assert!(matches!(
-                    Pin::new(&mut vision).poll_flush(&mut cx),
-                    Poll::Ready(Ok(()))
-                ));
-                assert!(matches!(
-                    Pin::new(&mut vision).poll_shutdown(&mut cx),
-                    Poll::Ready(Ok(()))
-                ));
-                let ciphertext = gate.lock().unwrap().output.clone();
-                peer.feed(&ciphertext).unwrap();
-                let mut plaintext = Vec::new();
-                if let Err(error) = peer.reader().read_to_end(&mut plaintext) {
-                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-                }
-                assert!(matches!(peer.reader().fill_buf(),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock));
-                assert_eq!(&plaintext[..2], &[0, 0]);
-                let result = VisionUnpadder::new(uuid).unpad(&plaintext[2..]).unwrap();
-                assert_eq!(result.command, Some(UnpadCommand::Direct));
-                assert_eq!(result.content, [hello.as_ref(), application].concat());
+                assert_direct_write_sends_no_alert(backend, flush_first, blocked);
             }
         }
     }
 }
 
-#[test]
-fn direct_transition_keeps_reads_live_under_output_backpressure() {
+fn assert_direct_write_sends_no_alert(backend: Backend, flush_first: bool, blocked: bool) {
     let hello = inner_server_hello();
     let application = b"\x17\x03\x03\x00\x03app";
     let uuid = [7; 16];
-    for backend in BACKENDS {
-        let (mut peer, session) = connection_pair(backend);
-        let mut reply = uuid.to_vec();
-        reply.extend_from_slice(&[COMMAND_CONTINUE, 0, 5, 0, 0]);
-        reply.extend_from_slice(b"reply");
-        let gate = Arc::new(std::sync::Mutex::new(WriteGate::default()));
-        let io = GatedIo {
-            input: ScriptedIo {
-                reads: VecDeque::from([encrypt(&mut peer, &reply).into()]),
-            },
-            gate: gate.clone(),
-        };
-        let tls = CryptoTlsStream::new(io, session, Some(TlsDeframer::new()));
-        let mut vision = VisionStream::new_server(tls, uuid, b"").unwrap();
-        let mut cx = Context::from_waker(noop_waker_ref());
-        assert!(matches!(
-            Pin::new(&mut vision).poll_write(&mut cx, &hello),
-            Poll::Ready(Ok(n)) if n == hello.len()
-        ));
-        gate.lock().unwrap().blocked = true;
-        gate.lock().unwrap().flush_blocked = true;
-        assert!(matches!(
-            Pin::new(&mut vision).poll_write(&mut cx, application),
-            Poll::Ready(Ok(n)) if n == application.len()
-        ));
-        assert!(
-            Pin::new(&mut vision)
-                .poll_write(&mut cx, b"raw")
-                .is_pending()
-        );
-        let mut bytes = [0; 8];
-        let mut buf = ReadBuf::new(&mut bytes);
-        assert!(matches!(
-            Pin::new(&mut vision).poll_read(&mut cx, &mut buf),
-            Poll::Ready(Ok(()))
-        ));
-        assert_eq!(buf.filled(), b"reply");
+    let (mut peer, session) = connection_pair(backend);
+    let gate = Arc::new(std::sync::Mutex::new(WriteGate::default()));
+    let io = GatedIo {
+        input: ScriptedIo {
+            reads: VecDeque::from([bytes::Bytes::from_static(b"\x17\x03\x03\x00\x03bad")]),
+        },
+        gate: gate.clone(),
+    };
+    let tls = CryptoTlsStream::new(io, session, Some(TlsDeframer::new()));
+    let mut vision = VisionStream::new_server(tls, uuid, b"").unwrap();
+    let mut cx = Context::from_waker(noop_waker_ref());
+    begin_direct_write(
+        &mut vision,
+        &mut cx,
+        &gate,
+        &hello,
+        application,
+        flush_first,
+        blocked,
+    );
+    let sent_before_read = gate.lock().unwrap().output.clone();
+    let mut bytes = [0; 8];
+    assert!(matches!(
+        Pin::new(&mut vision).poll_read(&mut cx, &mut ReadBuf::new(&mut bytes)),
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(gate.lock().unwrap().output, sent_before_read);
 
-        gate.lock().unwrap().blocked = false;
-        assert!(
-            Pin::new(&mut vision)
-                .poll_write(&mut cx, b"raw")
-                .is_pending()
-        );
-        let ciphertext = gate.lock().unwrap().output.clone();
-        gate.lock().unwrap().flush_blocked = false;
-        assert!(matches!(
-            Pin::new(&mut vision).poll_write(&mut cx, b"raw"),
-            Poll::Ready(Ok(3))
-        ));
-        assert_eq!(
-            gate.lock().unwrap().output,
-            [ciphertext.as_slice(), b"raw"].concat()
-        );
+    gate.lock().unwrap().blocked = false;
+    assert!(matches!(
+        Pin::new(&mut vision).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        Pin::new(&mut vision).poll_shutdown(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let ciphertext = gate.lock().unwrap().output.clone();
+    assert_direct_payload_without_alert(
+        &mut peer,
+        &ciphertext,
+        uuid,
+        &[hello.as_ref(), application].concat(),
+    );
+}
+
+fn begin_direct_write(
+    vision: &mut VisionStream<CryptoTlsStream<GatedIo>>,
+    cx: &mut Context<'_>,
+    gate: &std::sync::Mutex<WriteGate>,
+    hello: &[u8],
+    application: &[u8],
+    flush_first: bool,
+    blocked: bool,
+) {
+    assert!(matches!(
+        Pin::new(&mut *vision).poll_write(cx, hello),
+        Poll::Ready(Ok(n)) if n == hello.len()
+    ));
+    gate.lock().unwrap().blocked = blocked;
+    assert!(matches!(
+        Pin::new(&mut *vision).poll_write(cx, application),
+        Poll::Ready(Ok(n)) if n == application.len()
+    ));
+    if flush_first {
+        let result = Pin::new(&mut *vision).poll_flush(cx);
+        if blocked {
+            assert!(result.is_pending());
+        } else {
+            assert!(matches!(result, Poll::Ready(Ok(()))));
+        }
     }
+}
+
+fn assert_direct_payload_without_alert(
+    peer: &mut TlsConnection,
+    ciphertext: &[u8],
+    uuid: [u8; 16],
+    expected: &[u8],
+) {
+    use std::io::{BufRead, Read};
+
+    peer.feed(ciphertext).unwrap();
+    let mut plaintext = Vec::new();
+    if let Err(error) = peer.reader().read_to_end(&mut plaintext) {
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+    assert!(matches!(peer.reader().fill_buf(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    assert_eq!(&plaintext[..2], &[0, 0]);
+    let result = VisionUnpadder::new(uuid).unpad(&plaintext[2..]).unwrap();
+    assert_eq!(result.command, Some(UnpadCommand::Direct));
+    assert_eq!(result.content, expected);
+}
+
+#[test]
+fn direct_transition_keeps_reads_live_under_output_backpressure() {
+    for backend in BACKENDS {
+        assert_direct_read_under_backpressure(backend);
+    }
+}
+
+fn assert_direct_read_under_backpressure(backend: Backend) {
+    let hello = inner_server_hello();
+    let application = b"\x17\x03\x03\x00\x03app";
+    let uuid = [7; 16];
+    let (mut peer, session) = connection_pair(backend);
+    let mut reply = uuid.to_vec();
+    reply.extend_from_slice(&[COMMAND_CONTINUE, 0, 5, 0, 0]);
+    reply.extend_from_slice(b"reply");
+    let gate = Arc::new(std::sync::Mutex::new(WriteGate::default()));
+    let io = GatedIo {
+        input: ScriptedIo {
+            reads: VecDeque::from([encrypt(&mut peer, &reply).into()]),
+        },
+        gate: gate.clone(),
+    };
+    let tls = CryptoTlsStream::new(io, session, Some(TlsDeframer::new()));
+    let mut vision = VisionStream::new_server(tls, uuid, b"").unwrap();
+    let mut cx = Context::from_waker(noop_waker_ref());
+    assert!(matches!(
+        Pin::new(&mut vision).poll_write(&mut cx, &hello),
+        Poll::Ready(Ok(n)) if n == hello.len()
+    ));
+    gate.lock().unwrap().blocked = true;
+    gate.lock().unwrap().flush_blocked = true;
+    assert!(matches!(
+        Pin::new(&mut vision).poll_write(&mut cx, application),
+        Poll::Ready(Ok(n)) if n == application.len()
+    ));
+    assert!(
+        Pin::new(&mut vision)
+            .poll_write(&mut cx, b"raw")
+            .is_pending()
+    );
+    let mut bytes = [0; 8];
+    let mut buf = ReadBuf::new(&mut bytes);
+    assert!(matches!(
+        Pin::new(&mut vision).poll_read(&mut cx, &mut buf),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(buf.filled(), b"reply");
+
+    gate.lock().unwrap().blocked = false;
+    assert!(
+        Pin::new(&mut vision)
+            .poll_write(&mut cx, b"raw")
+            .is_pending()
+    );
+    let ciphertext = gate.lock().unwrap().output.clone();
+    gate.lock().unwrap().flush_blocked = false;
+    assert!(matches!(
+        Pin::new(&mut vision).poll_write(&mut cx, b"raw"),
+        Poll::Ready(Ok(3))
+    ));
+    assert_eq!(
+        gate.lock().unwrap().output,
+        [ciphertext.as_slice(), b"raw"].concat()
+    );
 }
 
 #[test]
@@ -569,7 +609,7 @@ async fn vision_target_plain_udp_preserves_preread_and_following_records() {
             )
             .await
             .unwrap();
-            let TcpServerSetupResult::BidirectionalUdp {
+            let TcpServerSetupResult::FixedUdp {
                 mut stream,
                 need_initial_flush,
                 ..

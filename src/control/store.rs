@@ -1,4 +1,8 @@
 use std::collections::BTreeMap;
+
+use blazecore_application::selection::SelectionPersistence;
+use blazecore_domain::manual_selection::SelectorDefinitions;
+pub use blazecore_domain::manual_selection::{ExplicitSelections, valid_name};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -6,7 +10,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_CACHE_BYTES: usize = 1024 * 1024;
-pub type ExplicitSelections = BTreeMap<String, String>;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -120,8 +123,37 @@ pub fn encoded(selections: &ExplicitSelections) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+impl SelectionPersistence for SelectionStore {
+    type Error = io::Error;
+
+    fn check_capacity(
+        &self,
+        definitions: &SelectorDefinitions,
+        explicit: &ExplicitSelections,
+    ) -> io::Result<()> {
+        let mut worst = explicit.clone();
+        for (name, definition) in definitions {
+            let value = definition
+                .members
+                .iter()
+                .chain(explicit.get(name))
+                .max_by_key(|value| {
+                    serde_json::to_vec(value)
+                        .expect("string serialization")
+                        .len()
+                })
+                .expect("validated nonempty selector");
+            worst.insert(name.clone(), value.clone());
+        }
+        encoded(&worst).map(|_| ())
+    }
+
+    fn persist(&mut self, explicit: &ExplicitSelections) -> io::Result<()> {
+        self.save(explicit).map_err(|error| {
+            log::error!("Could not persist selector choice: {error}");
+            io::Error::other(format!("selection was not applied: {error}"))
+        })
+    }
 }
 
 impl SelectionStore {

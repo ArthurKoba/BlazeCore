@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::config::GlobalLimits;
 use crate::quic_stream::QuicStream;
-use crate::resources::{Budget, BudgetPermit};
+use crate::resources::{Budget, BudgetPermit, ResourceScope};
 
 use super::{COMMAND_TYPE_AUTHENTICATE, COMMAND_TYPE_DISSOCIATE, COMMAND_TYPE_PACKET};
 
@@ -53,9 +53,13 @@ impl AsRef<[u8]> for ChargedBytes {
     }
 }
 
-fn allocate(size: usize, budget: &Arc<Budget>) -> Option<ChargedBytes> {
+fn allocate(
+    size: usize,
+    budget: &Arc<Budget>,
+    resources: &Arc<ResourceScope>,
+) -> Option<ChargedBytes> {
     let local = budget.acquire(size)?;
-    let global = crate::resources::try_quic_memory(size)?;
+    let global = resources.try_quic_memory(size)?;
     Some(ChargedBytes {
         bytes: vec![0; size],
         filled: size,
@@ -127,16 +131,21 @@ pub(super) async fn read_uni_stream(stream: quinn::RecvStream) -> io::Result<Opt
     read_uni(stream, None).await
 }
 
+struct Staging {
+    budget: Arc<Budget>,
+    readers: Arc<Mutex<Readers>>,
+    resources: Arc<ResourceScope>,
+}
 async fn read_uni(
     mut stream: quinn::RecvStream,
-    staging: Option<(Arc<Budget>, Arc<Mutex<Readers>>)>,
+    staging: Option<Staging>,
 ) -> io::Result<Option<UniCommand>> {
     let mut prefix = [0; 12];
     AsyncReadExt::read_exact(&mut stream, &mut prefix[..2]).await?;
     command_len(&prefix[..2])?;
     if prefix[1] == COMMAND_TYPE_AUTHENTICATE {
-        if let Some((_, readers)) = &staging {
-            let mut readers = readers.lock();
+        if let Some(staging) = &staging {
+            let mut readers = staging.readers.lock();
             if readers.authenticating {
                 return Err(invalid("duplicate TUIC authentication"));
             }
@@ -155,8 +164,8 @@ async fn read_uni(
         AsyncReadExt::read_exact(&mut stream, &mut prefix[filled..needed]).await?;
         filled = needed;
     };
-    let data = if let Some((budget, _)) = staging {
-        let Some(mut data) = allocate(total, &budget) else {
+    let data = if let Some(staging) = staging {
+        let Some(mut data) = allocate(total, &staging.budget, &staging.resources) else {
             log::debug!("Dropping pre-auth TUIC command: staging budget exhausted");
             return Ok(None);
         };
@@ -188,6 +197,7 @@ async fn read_bi(
     peer: std::net::SocketAddr,
     budget: Arc<Budget>,
     authenticated: CancellationToken,
+    resources: Arc<ResourceScope>,
 ) -> io::Result<Option<BufferedBi>> {
     let mut prefix = VecDeque::new();
     let mut tail: Option<ChargedBytes> = None;
@@ -195,8 +205,8 @@ async fn read_bi(
         let chunk = tokio::select! {
             biased;
             _ = authenticated.cancelled() => break,
-            chunk = recv.read_chunk(4096, true) => match chunk {
-                Ok(chunk) => chunk,
+            _chunk = recv.read_chunk(4096, true) => match _chunk {
+                Ok(_chunk) => _chunk,
                 Err(_) => return Ok(None),
             },
         };
@@ -211,7 +221,7 @@ async fn read_bi(
                 let allocation = if available == 0 {
                     None
                 } else {
-                    allocate(available.min(4096), &budget)
+                    allocate(available.min(4096), &budget, &resources)
                 };
                 let Some(mut data) = allocation else {
                     log::debug!("Rejecting pre-auth TUIC TCP stream: staging budget exhausted");
@@ -332,6 +342,7 @@ pub(super) async fn authenticate(
     uuid: &[u8],
     password: &str,
     settings: Settings,
+    resources: &Arc<ResourceScope>,
 ) -> io::Result<Pending> {
     let budget = Arc::new(Budget::new(Some(settings.bytes)));
     collect(
@@ -341,6 +352,7 @@ pub(super) async fn authenticate(
         settings,
         budget,
         Arc::new(Mutex::new(Readers::default())),
+        resources,
     )
     .await
 }
@@ -352,6 +364,7 @@ async fn collect(
     settings: Settings,
     budget: Arc<Budget>,
     readers: Arc<Mutex<Readers>>,
+    resources: &Arc<ResourceScope>,
 ) -> io::Result<Pending> {
     use subtle::ConstantTimeEq;
     let mut token = [0; 32];
@@ -366,16 +379,16 @@ async fn collect(
     loop {
         let command = tokio::select! {
             biased;
-            Some(result) = uni_reads.next(), if !uni_reads.is_empty() => result?,
-            Some(result) = bi_reads.next(), if !bi_reads.is_empty() => {
-                if let Some(stream) = result? { bi.push(stream); }
+            Some(_result) = uni_reads.next(), if !uni_reads.is_empty() => _result?,
+            Some(_result) = bi_reads.next(), if !bi_reads.is_empty() => {
+                if let Some(stream) = _result? { bi.push(stream); }
                 continue;
             },
-            stream = connection.accept_uni(), if uni_reads.len() <= settings.uni_streams => {
-                let stream = stream?;
-                // An unread stream may be AUTH whose first bytes were delayed; only complete
+            _stream = connection.accept_uni(), if uni_reads.len() <= settings.uni_streams => {
+                let _stream = _stream?;
+                // An unread _stream may be AUTH whose first bytes were delayed; only complete
                 // commands or budget-denied bodies are discarded before the auth deadline.
-                let reader = read_uni(stream, Some((budget.clone(), readers.clone()))).boxed();
+                let reader = read_uni(_stream, Some(Staging{budget:budget.clone(),readers:readers.clone(),resources:resources.clone()})).boxed();
                 #[cfg(test)]
                 let reader = {
                     readers.lock().accepted += 1;
@@ -389,9 +402,9 @@ async fn collect(
                 uni_reads.push(reader);
                 continue;
             },
-            stream = connection.accept_bi(), if bi_reads.len() + bi.len() < settings.bi_streams => {
-                let (send, recv) = stream?;
-                let reader = read_bi(ResetOnDrop(Some(send)), recv, connection.remote_address(), budget.clone(), authenticated.clone());
+            _stream = connection.accept_bi(), if bi_reads.len() + bi.len() < settings.bi_streams => {
+                let (send, recv) = _stream?;
+                let reader = read_bi(ResetOnDrop(Some(send)), recv, connection.remote_address(), budget.clone(), authenticated.clone(), resources.clone());
                 bi_reads.push(reader.boxed());
                 continue;
             },
@@ -432,6 +445,32 @@ mod tests {
     const UUID: [u8; 16] = [9; 16];
     const PASSWORD: &str = "pre-auth";
 
+    async fn collect_fixture(
+        connection: &quinn::Connection,
+        uuid: &[u8],
+        password: &str,
+        settings: Settings,
+        budget: Arc<Budget>,
+        readers: Arc<Mutex<Readers>>,
+    ) -> io::Result<Pending> {
+        let resources = crate::resources::test_support::new_scope(GlobalLimits::default());
+        super::collect(
+            connection, uuid, password, settings, budget, readers, &resources,
+        )
+        .await
+    }
+
+    async fn read_bi_fixture(
+        send: ResetOnDrop,
+        recv: quinn::RecvStream,
+        peer: std::net::SocketAddr,
+        budget: Arc<Budget>,
+        authenticated: CancellationToken,
+    ) -> io::Result<Option<BufferedBi>> {
+        let resources = crate::resources::test_support::new_scope(GlobalLimits::default());
+        super::read_bi(send, recv, peer, budget, authenticated, resources).await
+    }
+
     async fn pair(
         limits: GlobalLimits,
     ) -> (
@@ -469,7 +508,7 @@ mod tests {
     ) -> tokio::task::JoinHandle<io::Result<Pending>> {
         let budget = budget.clone();
         tokio::spawn(async move {
-            collect(
+            collect_fixture(
                 &server,
                 &UUID,
                 PASSWORD,
@@ -524,7 +563,9 @@ mod tests {
                 let task = tokio::spawn({
                     let readers = readers.clone();
                     let budget = budget.clone();
-                    async move { collect(&server, &UUID, PASSWORD, settings, budget, readers).await }
+                    async move {
+                        collect_fixture(&server, &UUID, PASSWORD, settings, budget, readers).await
+                    }
                 });
                 let mut streams = Vec::new();
                 for index in 0..count {
@@ -546,7 +587,9 @@ mod tests {
                 client.close(0u32.into(), b"done");
             }
             assert!(counts[1] <= 2 * counts[0] + 16);
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -598,7 +641,7 @@ mod tests {
                 let budget = budget.clone();
                 async move {
                     let (send, recv) = server.accept_bi().await.unwrap();
-                    read_bi(
+                    read_bi_fixture(
                         ResetOnDrop(Some(send)),
                         recv,
                         server.remote_address(),
@@ -636,7 +679,7 @@ mod tests {
             send.write_all(&[5]).await.unwrap();
             let (server_send, server_recv) = server.accept_bi().await.unwrap();
             let budget = Arc::new(Budget::new(Some(65804)));
-            let reader = read_bi(
+            let reader = read_bi_fixture(
                 ResetOnDrop(Some(server_send)),
                 server_recv,
                 server.remote_address(),

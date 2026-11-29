@@ -725,7 +725,7 @@ fn test_shadowtls_handshake_serialization() {
 }
 
 #[test]
-fn test_shadowtls_handshake_error_messages() {
+fn test_rejects_shadowtls_local_handshake_without_key() {
     // Test invalid handshake config with cert but missing key
     let invalid_missing_key = r#"
 cert: "server.crt"
@@ -739,7 +739,10 @@ cert: "server.crt"
     assert!(error_msg.contains("Failed to parse local ShadowTLS handshake config"));
     assert!(error_msg.contains("missing field `key`"));
     assert!(error_msg.contains("Local handshake requires 'cert' and 'key' fields"));
+}
 
+#[test]
+fn test_rejects_shadowtls_mixed_handshake_fields() {
     // Test invalid handshake config with mixed fields (cert + address)
     let invalid_mixed = r#"
 cert: "server.crt"
@@ -753,7 +756,10 @@ address: "example.com:443"
     // Since it has cert, it will try to parse as Local and reject the unknown 'address' field
     assert!(error_msg.contains("Failed to parse local ShadowTLS handshake config"));
     assert!(error_msg.contains("unknown field `address`"));
+}
 
+#[test]
+fn test_rejects_shadowtls_unknown_handshake_fields() {
     // Test invalid handshake with unknown fields only
     let invalid_unknown = r#"
 unknown_field: "value"
@@ -768,7 +774,10 @@ another_field: 123
     assert!(error_msg.contains("Found fields:"));
     assert!(error_msg.contains("unknown_field"));
     assert!(error_msg.contains("another_field"));
+}
 
+#[test]
+fn test_parses_shadowtls_local_and_remote_handshakes() {
     // Test valid local handshake
     let valid_local = r#"
 cert: "server.crt"
@@ -793,7 +802,10 @@ address: "example.com:443"
         result.unwrap(),
         ShadowTlsServerHandshakeConfig::Remote(_)
     ));
+}
 
+#[test]
+fn test_rejects_shadowtls_remote_handshake_without_address_value() {
     // Test invalid remote with missing address value
     let invalid_remote_syntax = r#"
 address:

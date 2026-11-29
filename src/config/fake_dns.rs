@@ -227,48 +227,9 @@ impl ValidatedConfigs {
         if let Some(ntp) = &self.ntp {
             target(ranges, &ntp.server, "NTP server")?;
         }
-        for source in &self.remote_rules {
-            let bootstrap = source
-                .download
-                .as_ref()
-                .map(|download| &download.bootstrap_url)
-                .filter(|name| {
-                    !self
-                        .dns_groups
-                        .iter()
-                        .any(|group| group.name == name.as_str())
-                });
-            for value in source.url.iter().chain(bootstrap) {
-                if let Ok(url) = url::Url::parse(value) {
-                    let ip = match url.host() {
-                        Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-                        Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-                        Some(url::Host::Domain(host)) => host.parse::<IpAddr>().ok(),
-                        _ => None,
-                    };
-                    if let Some(ip) = ip {
-                        reject(ranges, ip, "rule download/bootstrap endpoint")?;
-                    }
-                }
-            }
-        }
+        self.validate_rule_source_endpoints(ranges)?;
         if let Some(selection) = selection {
-            let urls = selection
-                .automatic
-                .0
-                .values()
-                .map(|group| group.config.url.as_str());
-            for url in urls {
-                let url = url::Url::parse(url).map_err(io::Error::other)?;
-                let ip = match url.host() {
-                    Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-                    Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-                    _ => None,
-                };
-                if let Some(ip) = ip {
-                    reject(ranges, ip, "url-test URL")?;
-                }
-            }
+            validate_probe_endpoints(ranges, selection)?;
         }
         for config in &self.configs {
             match config {
@@ -284,6 +245,36 @@ impl ValidatedConfigs {
                 }
             }
         }
+        self.validate_dns_endpoints(ranges)?;
+        self.validate_wireguard_endpoints(ranges)?;
+        self.visit_clients(&mut |client| {
+            target(ranges, &client.address, "proxy endpoint")?;
+            if let Some(download) = crate::xhttp::connector::download_endpoint(&client.protocol) {
+                target(ranges, download, "XHTTP download endpoint")?;
+            }
+            Ok(())
+        })
+    }
+    fn validate_rule_source_endpoints(&self, ranges: &[IpNetwork]) -> io::Result<()> {
+        for source in &self.remote_rules {
+            let bootstrap = source
+                .download
+                .as_ref()
+                .map(|download| &download.bootstrap_url)
+                .filter(|name| {
+                    !self
+                        .dns_groups
+                        .iter()
+                        .any(|group| group.name == name.as_str())
+                });
+            for value in source.url.iter().chain(bootstrap) {
+                reject_literal_url(ranges, value, "rule download/bootstrap endpoint")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_dns_endpoints(&self, ranges: &[IpNetwork]) -> io::Result<()> {
         for group in &self.dns_groups {
             for ip in group.hosts.addresses() {
                 reject(ranges, ip, "static hosts address")?;
@@ -291,20 +282,14 @@ impl ValidatedConfigs {
             for spec in &group.specs {
                 for value in std::iter::once(spec.url.as_str()).chain(spec.bootstrap_url.as_deref())
                 {
-                    if let Ok(url) = url::Url::parse(value) {
-                        let ip = match url.host() {
-                            Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-                            Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-                            Some(url::Host::Domain(host)) => host.parse::<IpAddr>().ok(),
-                            _ => None,
-                        };
-                        if let Some(ip) = ip {
-                            reject(ranges, ip, "DNS/bootstrap endpoint")?;
-                        }
-                    }
+                    reject_literal_url(ranges, value, "DNS/bootstrap endpoint")?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_wireguard_endpoints(&self, ranges: &[IpNetwork]) -> io::Result<()> {
         for endpoint in &self.wireguard_endpoints {
             if let Some(inbound) = &endpoint.inbound {
                 rules(ranges, &inbound.rules)?;
@@ -316,14 +301,44 @@ impl ValidatedConfigs {
                 }
             }
         }
-        self.visit_clients(&mut |client| {
-            target(ranges, &client.address, "proxy endpoint")?;
-            if let Some(download) = crate::xhttp::connector::download_endpoint(&client.protocol) {
-                target(ranges, download, "XHTTP download endpoint")?;
-            }
-            Ok(())
-        })
+        Ok(())
     }
+}
+
+fn validate_probe_endpoints(
+    ranges: &[IpNetwork],
+    selection: &crate::control::selection::SelectionView,
+) -> io::Result<()> {
+    let urls = selection
+        .automatic
+        .0
+        .values()
+        .map(|group| group.config.url.as_str());
+    for url in urls {
+        let url = url::Url::parse(url).map_err(io::Error::other)?;
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+            _ => None,
+        };
+        if let Some(ip) = ip {
+            reject(ranges, ip, "url-test URL")?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_literal_url(ranges: &[IpNetwork], value: &str, label: &str) -> io::Result<()> {
+    let Ok(url) = url::Url::parse(value) else {
+        return Ok(());
+    };
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+        Some(url::Host::Domain(host)) => host.parse::<IpAddr>().ok(),
+        _ => None,
+    };
+    ip.map_or(Ok(()), |ip| reject(ranges, ip, label))
 }
 
 #[cfg(test)]

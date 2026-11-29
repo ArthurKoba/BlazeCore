@@ -134,7 +134,7 @@ mod tests {
         client_proxy_selector::ClientProxySelector,
         h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT},
         resolver::NativeResolver,
-        vless::vless_server_handler::VlessTcpServerHandler,
+        vless::vless_server_handler::{VlessSecurity, VlessTcpServerHandler},
     };
 
     #[tokio::test]
@@ -157,6 +157,7 @@ mod tests {
                             "0.0.0.0".parse().unwrap(),
                             Arc::new(ClientProxySelector::new(vec![])),
                             Arc::new(NativeResolver::new()),
+                            &crate::resources::test_support::new_scope(Default::default()),
                         ));
                     for layer in 0..layers {
                         let config = super::super::tests::config(
@@ -232,8 +233,11 @@ mod tests {
                             Arc::new(ClientProxySelector::new(vec![])),
                             Arc::new(NativeResolver::new()),
                             None,
-                            None,
-                            false,
+                            VlessSecurity {
+                                encryption: None,
+                                vision: false,
+                            },
+                            &crate::resources::test_support::new_scope(Default::default()),
                         )
                         .unwrap(),
                     );
@@ -268,7 +272,7 @@ mod tests {
                                     .unwrap();
                                 stream.flush().await.unwrap();
                             }
-                            TcpServerSetupResult::BidirectionalUdp {
+                            TcpServerSetupResult::FixedUdp {
                                 mut stream,
                                 need_initial_flush,
                                 ..

@@ -37,7 +37,14 @@ async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
         Some(&previous),
         &mut |_, _, _| {},
         &mut None,
-        &crate::desktop::NetworkSession::default(),
+        PreparationServices {
+            browser: &previous.browser,
+            security: &previous.security,
+            egress: &previous.egress,
+            network: &crate::desktop::NetworkSession::default(),
+            resources: &previous.resources,
+            workers: previous.workers,
+        },
     )
     .await
     .unwrap();
@@ -56,6 +63,123 @@ async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
         .unwrap()
         .unwrap();
     running.shutdown(&[&candidate, &previous]).await.unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
+    use blazecore_application::runtime;
+    use blazecore_domain::runtime::Replacement;
+    use std::{collections::VecDeque, sync::Mutex};
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+    use tokio_util::task::AbortOnDropHandle;
+
+    const REDIRECT_ERROR: &str = "injected managed REDIRECT startup failure";
+
+    type Worker = AbortOnDropHandle<io::Result<()>>;
+    struct CaptureProbe {
+        starts: usize,
+        workers: VecDeque<Worker>,
+        retired: oneshot::Receiver<()>,
+        rejected: oneshot::Receiver<()>,
+    }
+
+    async fn ready_worker() -> (Worker, oneshot::Receiver<()>) {
+        let (entered, ready) = oneshot::channel();
+        let (lifetime, stopped) = oneshot::channel();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _lifetime = lifetime;
+            entered.send(()).unwrap();
+            std::future::pending().await
+        }));
+        ready.await.unwrap();
+        (task, stopped)
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        std::fs::write(&path, "- address: '127.0.0.1:0'\n  protocol: {type: socks}\n").unwrap();
+        let paths = [path.to_str().unwrap().to_owned()];
+        let mut previous = prepare(&paths, None).await.unwrap();
+        let mut candidate = prepare(&paths, Some(&previous)).await.unwrap();
+
+        let raw = serde_yaml::from_str::<Vec<Config>>(
+            "- device_name: capture-probe\n  auto_route: true\n  auto_dns: false\n  sniff: false\n  addresses: [192.0.2.181/30]\n  route_address: [198.51.100.211/32]\n  bootstrap_dns: ['203.0.113.53:53']\n  rules: block-all\n",
+        )
+        .unwrap();
+        let mut compiled = config::create_server_configs(raw).unwrap();
+        let ResolvedConfig::TunServer(mut tun) = compiled.configs.remove(0) else {
+            panic!("expected managed TUN config");
+        };
+        previous.validated.configs = vec![ResolvedConfig::TunServer(tun.clone())];
+        tun.sniff = true;
+        candidate.validated.configs = vec![ResolvedConfig::TunServer(tun)];
+
+        // The fake supplies already-ready workers. Real driver readiness is exercised separately.
+        let (initial, retired) = ready_worker().await;
+        let (partial, rejected) = ready_worker().await;
+        let (restored, mut restored_stopped) = ready_worker().await;
+        let probe = Arc::new(Mutex::new(CaptureProbe {
+            starts: 0,
+            workers: VecDeque::from([initial, partial, restored]),
+            retired,
+            rejected,
+        }));
+        let retained = Arc::downgrade(&probe);
+        let attachment = crate::desktop::CaptureAttachment::for_test(move |tun, tasks| {
+            let mut probe = probe.lock().unwrap();
+            let attempt = probe.starts;
+            let is_candidate = attempt == 1;
+            assert!(tun.auto_route);
+            assert_eq!(tun.sniff, is_candidate);
+            assert!(tasks.is_empty());
+            if is_candidate {
+                assert_eq!(probe.retired.try_recv(), Err(TryRecvError::Closed));
+            }
+            if attempt == 2 {
+                assert_eq!(probe.rejected.try_recv(), Err(TryRecvError::Closed));
+            }
+
+            tasks.push(probe.workers.pop_front().expect("unexpected TUN start").detach());
+            probe.starts += 1;
+            if is_candidate {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, REDIRECT_ERROR));
+            }
+            Ok(())
+        });
+        previous.capture = Some(attachment.clone());
+        candidate.capture = Some(attachment);
+
+        let mut running = RunningServers::default();
+        running.start(&mut previous).await.unwrap();
+        assert_eq!(running.tun.len(), 1);
+
+        let mut effects = ReloadEffects { control: None };
+        runtime::reserve(&mut effects, &mut previous, &mut candidate, &mut running)
+            .await
+            .unwrap();
+        let Replacement::Restored(error) =
+            runtime::replace(&mut effects, &mut previous, &mut candidate, &mut running).await
+        else {
+            panic!("partially started capture candidate must restore the previous generation");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), REDIRECT_ERROR);
+        assert_eq!(retained.upgrade().unwrap().lock().unwrap().starts, 3);
+        assert_eq!(running.tun.len(), 1);
+        assert_eq!(restored_stopped.try_recv(), Err(TryRecvError::Empty));
+
+        running.shutdown(&[&previous, &candidate]).await.unwrap();
+        assert_eq!(restored_stopped.try_recv(), Err(TryRecvError::Closed));
+        assert!(retained.upgrade().is_some());
+        drop(candidate);
+        assert!(retained.upgrade().is_some());
+        drop(previous);
+        assert!(retained.upgrade().is_none());
+    })
+    .await
+    .expect("managed capture reload did not finish");
 }
 
 #[cfg(unix)]
@@ -106,7 +230,7 @@ async fn network_reconciliation_does_not_cancel_inflight_refresh() {
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            result = wait_with_reconciliation(remote_rule_change(&mut prepared), &mut network) => result.unwrap(),
+            _result = wait_with_reconciliation(remote_rule_change(&mut prepared), &mut network) => _result.unwrap(),
             _ = fixture => unreachable!(),
         }
         assert_eq!(std::fs::read(path).unwrap(), body);
@@ -118,7 +242,14 @@ async fn load_validated(
     discovered: &mut DiscoverDependencies<'_>,
 ) -> io::Result<ValidatedConfigs> {
     let configs = config::load_config_files(paths).await?;
-    validate_configs(paths, configs, discovered).await
+    validate_configs(
+        paths,
+        configs,
+        discovered,
+        WorkerCount::STANDALONE,
+        &Dialer::Native,
+    )
+    .await
 }
 
 #[cfg(unix)]
@@ -153,9 +284,16 @@ async fn runtime_reload_retains_a_lost_lease_without_reacquiring_it() {
             &paths,
             configs,
             &mut |_, _, _| {},
-            true,
+            preparation::CandidateMode::Runtime,
             Some(&previous),
-            &mut lease,
+            CandidateServices {
+                browser: &previous.browser,
+                clock: &Arc::new(crate::clock::RuntimeClock::default()),
+                egress: &EgressSockets::Standalone,
+                cache_lease: &mut lease,
+                resources: &previous.resources,
+                workers: previous.workers,
+            },
             &[],
         )
         .await
@@ -215,7 +353,7 @@ async fn unchanged_tcp_socket_queues_connections_between_generations() {
         let mut previous = prepare(&paths, None).await.unwrap();
         let mut running = RunningServers::default();
         running.start(&mut previous).await.unwrap();
-        let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
+        let mut next = prepare(&paths, Some(&previous)).await.unwrap();
         next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
         running.stop().await;
         previous.tcp.retain_shared(&next.tcp);
@@ -279,7 +417,7 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
                 .to_string(),
             )
             .unwrap();
-            let mut candidate = prepare(&paths, Some(&previous.dns)).await.unwrap();
+            let mut candidate = prepare(&paths, Some(&previous)).await.unwrap();
             let resolver =
                 std::sync::Arc::downgrade(&candidate.dns.get_by_name("candidate").unwrap());
             candidate.tcp =
@@ -308,16 +446,20 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
                 running.shutdown(&[&previous, &candidate]).await.unwrap();
             } else {
                 // Covers failure after listener startup but before activation commits.
-                running
-                    .rollback(&mut previous, &mut candidate, None)
-                    .await
-                    .unwrap();
+                blazecore_application::runtime::restore(
+                    &mut ReloadEffects { control: None },
+                    &mut previous,
+                    &mut candidate,
+                    &mut running,
+                )
+                .await
+                .unwrap();
             }
             drop(candidate);
             assert!(resolver.upgrade().is_none());
 
             // Queued clients stay open while the same persistent pool is acquired again.
-            let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
+            let mut next = prepare(&paths, Some(&previous)).await.unwrap();
             running.stop().await;
             next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
             running.start(&mut next).await.unwrap();
@@ -418,6 +560,7 @@ async fn activation_discards_candidate_identity_events_but_preserves_reload_even
 
 #[tokio::test]
 async fn dependencies_are_discovered_before_the_candidate_reads_them() {
+    let resources = resources::test_support::new_scope(Default::default());
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("local.json");
     let config = dir.path().join("config.yaml");
@@ -444,9 +587,16 @@ async fn dependencies_are_discovered_before_the_candidate_reads_them() {
             assert!(paths.contains(&source));
             std::fs::write(&source, "invalid").unwrap();
         },
-        true,
+        preparation::CandidateMode::Runtime,
         None,
-        &mut None,
+        CandidateServices {
+            browser: &Dialer::Native,
+            clock: &Arc::new(crate::clock::RuntimeClock::default()),
+            egress: &EgressSockets::Standalone,
+            cache_lease: &mut None,
+            resources: &resources,
+            workers: WorkerCount::STANDALONE,
+        },
         &[],
     )
     .await
@@ -541,7 +691,7 @@ async fn fake_dns_rejected_reload_keeps_inherited_guards_without_freezing_live_p
     )
     .unwrap();
     load_validated(&paths, &mut |_, _, _| {}).await.unwrap();
-    let error = prepare(&paths, Some(&live.dns)).await.err().unwrap();
+    let error = prepare(&paths, Some(&live)).await.err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(
         error
@@ -565,7 +715,7 @@ async fn fake_dns_removed_context_rejects_forwarding_and_override_reload_targets
     .unwrap();
     let live = prepare(&paths, None).await.unwrap();
     std::fs::write(&path, "[]").unwrap();
-    let removed = prepare(&paths, Some(&live.dns)).await.unwrap();
+    let removed = prepare(&paths, Some(&live)).await.unwrap();
     assert!(!removed.dns.forbidden_ranges().is_empty());
 
     for server in [
@@ -576,7 +726,7 @@ async fn fake_dns_removed_context_rejects_forwarding_and_override_reload_targets
     ] {
         std::fs::write(&path, json!([server]).to_string()).unwrap();
         load_validated(&paths, &mut |_, _, _| {}).await.unwrap();
-        let error = prepare(&paths, Some(&removed.dns)).await.err().unwrap();
+        let error = prepare(&paths, Some(&removed)).await.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(
             error
@@ -618,7 +768,7 @@ async fn fake_dns_retained_pools_reject_tun_endpoint_reload_collisions() {
         json!([]),
     ] {
         std::fs::write(&path, config.to_string()).unwrap();
-        let retained = prepare(&paths, Some(&live.dns)).await.unwrap();
+        let retained = prepare(&paths, Some(&live)).await.unwrap();
         for field in ["address", "destination"] {
             for (endpoint, allowed) in [
                 ("198.18.0.5", false),
@@ -637,7 +787,7 @@ async fn fake_dns_retained_pools_reject_tun_endpoint_reload_collisions() {
                 let tun = tun_config_for_platform(fields);
                 std::fs::write(&path, json!([tun]).to_string()).unwrap();
                 load_validated(&paths, &mut |_, _, _| {}).await.unwrap();
-                let result = prepare(&paths, Some(&retained.dns)).await;
+                let result = prepare(&paths, Some(&retained)).await;
                 if allowed {
                     result.unwrap();
                 } else {

@@ -1113,7 +1113,9 @@ fn codes(data: &[u8]) -> io::Result<Vec<u16>> {
         return Err(invalid("odd length of TLS code list"));
     }
     Ok(data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| grease(u16::from_be_bytes([b[0], b[1]])))
         .collect())
 }

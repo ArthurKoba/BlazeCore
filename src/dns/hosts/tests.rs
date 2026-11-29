@@ -404,6 +404,7 @@ async fn hosts_survive_backend_refresh_without_using_it() {
 
 #[tokio::test]
 async fn hosts_only_inline_and_default_maps_share_native_fallback_without_leaking() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::config::{ResolvedConfig, create_server_configs};
 
     let validated = create_server_configs(
@@ -422,7 +423,9 @@ async fn hosts_only_inline_and_default_maps_share_native_fallback_without_leakin
             .iter()
             .all(|group| group.use_default_resolver)
     );
-    let mut registry = build_dns_registry(validated.dns_groups).await.unwrap();
+    let mut registry = build_dns_registry(validated.dns_groups, &resources)
+        .await
+        .unwrap();
     for (config, ip) in validated.configs.iter().zip(["192.0.2.1", "192.0.2.2"]) {
         let ResolvedConfig::Server(server) = config else {
             panic!()
@@ -454,6 +457,7 @@ async fn hosts_only_inline_and_default_maps_share_native_fallback_without_leakin
 
 #[tokio::test]
 async fn hosts_registry_covers_native_pooled_mixed_and_fake_resolvers() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let endpoint = format!("udp://127.0.0.1:{}", trap.local_addr().unwrap().port());
     for servers in [
@@ -466,7 +470,7 @@ async fn hosts_registry_covers_native_pooled_mixed_and_fake_resolvers() {
             let registry = build_dns_registry(groups(json!([{
                 "dns_group": "static", "dns_servers": servers, "fake_ip": fake,
                 "hosts": {"proxy.invalid": ["192.0.2.1", "192.0.2.2"], "localhost": "192.0.2.11"}
-            }])))
+            }])), &resources)
             .await
             .unwrap();
             let resolver = registry.get_by_name("static").unwrap();
@@ -531,6 +535,7 @@ async fn hosts_registry_covers_native_pooled_mixed_and_fake_resolvers() {
 
 #[tokio::test]
 async fn hosts_bootstrap_and_reload_remain_scoped() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::dns::build_dns_registry_reusing;
     let config = |ip: &str| {
         json!([
@@ -539,13 +544,14 @@ async fn hosts_bootstrap_and_reload_remain_scoped() {
             {"dns_group": "other", "dns_servers": "system", "hosts": {"proxy.invalid": "192.0.2.99"}}
         ])
     };
-    let old = build_dns_registry(groups(config("192.0.2.1")))
+    let old = build_dns_registry(groups(config("192.0.2.1")), &resources)
         .await
         .unwrap();
     let new = build_dns_registry_reusing(
         groups(config("192.0.2.2")),
         crate::config::GlobalLimits::default(),
         Some(&old),
+        &resources,
     )
     .await
     .unwrap();
@@ -570,15 +576,17 @@ async fn hosts_bootstrap_and_reload_remain_scoped() {
         .find(|group| group.name == "other")
         .unwrap()
         .hosts = hosts("bad.test: 198.18.0.5");
-    let fake = build_dns_registry(groups(
-        json!([{"dns_group": "fake", "dns_servers": "udp://127.0.0.1:9", "fake_ip": true}]),
-    ))
+    let fake = build_dns_registry(
+        groups(json!([{"dns_group": "fake", "dns_servers": "udp://127.0.0.1:9", "fake_ip": true}])),
+        &resources,
+    )
     .await
     .unwrap();
     let error = build_dns_registry_reusing(
         protected,
         crate::config::GlobalLimits::default(),
         Some(&fake),
+        &resources,
     )
     .await
     .err()
@@ -595,6 +603,7 @@ async fn hosts_bootstrap_and_reload_remain_scoped() {
         None,
         &["192.0.2.1".parse().unwrap()],
         true,
+        &resources,
     )
     .await
     .err()
@@ -609,13 +618,17 @@ async fn hosts_bootstrap_and_reload_remain_scoped() {
 
 #[tokio::test]
 async fn hosts_static_answers_obey_tcp_framing_udp_limits_and_prechecks() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let ips: Vec<_> = (1..=100).map(|last| format!("192.0.2.{last}")).collect();
     for fake in [false, true] {
-        let registry = build_dns_registry(groups(json!([{
-            "dns_group": "static", "dns_servers": "udp://127.0.0.1:9", "fake_ip": fake,
-            "hosts": {"large.test": ips}
-        }])))
+        let registry = build_dns_registry(
+            groups(json!([{
+                "dns_group": "static", "dns_servers": "udp://127.0.0.1:9", "fake_ip": fake,
+                "hosts": {"large.test": ips}
+            }])),
+            &resources,
+        )
         .await
         .unwrap();
         let resolver = registry.get_by_name("static").unwrap();
@@ -676,6 +689,7 @@ async fn hosts_static_answers_obey_tcp_framing_udp_limits_and_prechecks() {
 
 #[tokio::test]
 async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use crate::tcp::chain_builder::build_direct_chain_group;
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -684,7 +698,7 @@ async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
         Arc::new(hosts("proxy.invalid: ['::1', 127.0.0.1]")),
         fallback.clone(),
     );
-    let chain = build_direct_chain_group(resolver.clone());
+    let chain = build_direct_chain_group(resolver.clone(), &resources);
     let target = NetLocation::from_str(&format!("proxy.invalid:{port}"), None).unwrap();
     let (result, accepted) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(

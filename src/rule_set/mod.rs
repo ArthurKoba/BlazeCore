@@ -14,10 +14,16 @@ use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use blazecore_application::rule_source::{
+    self, InputExpansion, InspectedSource, MemoryLookup, ReadSource,
+};
+use blazecore_matching::budget::{Charge, CompileBudget};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, rule_visit};
-use crate::rules::{Compiler, Predicate, invalid};
+use crate::rules::{
+    Compiler, CompilerEffects, Expression, Predicate, RuleCompileError, invalid, invalid_error,
+};
 pub use mihomo::Behavior;
 
 /// Conservative YAML parser scratch reservation, excluding retained entries.
@@ -69,20 +75,25 @@ pub struct Download<C = crate::config::ClientChain> {
 }
 
 pub(crate) type ResolvedRuleSource = RuleSource<crate::config::ResolvedClientChain>;
+#[cfg(unix)]
 pub(crate) type ResolvedDownload = Download<crate::config::ResolvedClientChain>;
 
 pub(crate) type MemorySources = std::collections::BTreeMap<PathBuf, Arc<MemorySource>>;
 
 pub(crate) struct MemorySource {
+    #[cfg(unix)]
     identity: blake3::Hash,
     format: Format,
     predicate: Arc<Predicate>,
     retained_bytes: usize,
+    #[cfg(unix)]
     pub(crate) digest: blake3::Hash,
+    #[cfg(unix)]
     pub(crate) updated: std::time::Instant,
 }
 
 impl MemorySource {
+    #[cfg(unix)]
     pub(crate) fn matches<C>(&self, source: &RuleSource<C>) -> io::Result<bool> {
         Ok(self.identity == source.content_identity()?)
     }
@@ -594,24 +605,23 @@ pub fn anchor(configs: &mut [Config], config_file: &Path) -> io::Result<()> {
 }
 
 pub fn load(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
-    compiler
-        .policy_groups
-        .extend(["allow-all-direct".into(), "block-all".into()]);
-    let mut names: HashSet<_> = compiler.policy_groups.clone();
+    compiler.groups.register_policy("allow-all-direct".into());
+    compiler.groups.register_policy("block-all".into());
+    let mut names = compiler.groups.policy_names().clone();
     for config in configs.iter() {
         let name = match config {
             Config::RuleConfigGroup(group) => {
                 if group.rules.iter().next().is_none() {
                     return Err(invalid("rule group cannot be empty"));
                 }
-                compiler.policy_groups.insert(group.rule_group.clone());
+                compiler.groups.register_policy(group.rule_group.clone());
                 &group.rule_group
             }
             Config::RuleSourceGroup(group) => {
                 if group.rules.is_empty() {
                     return Err(invalid("rule source group cannot be empty"));
                 }
-                compiler.source_groups.insert(
+                compiler.groups.register(
                     group.rule_source_group.clone(),
                     crate::rules::Expression::or(group.rules.clone()),
                 );
@@ -625,10 +635,9 @@ pub fn load(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
             )));
         }
     }
-    compiler.source_group_depths =
-        crate::rules::Expression::check_source_group_depths(&compiler.source_groups)?;
+    compiler.groups.validate_depths().map_err(invalid_error)?;
     rule_visit::visit(configs, &mut |_| Ok(()), &mut |name| {
-        if compiler.policy_groups.contains(name) {
+        if compiler.groups.policy_names().contains(name) {
             Ok(())
         } else if names.contains(name) {
             Err(invalid(format!(
@@ -649,110 +658,59 @@ pub fn load(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
 }
 
 pub fn load_source(source: &RuleSource, compiler: &mut Compiler) -> io::Result<Arc<Predicate>> {
-    read_source(source, compiler).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("rule source {}: {e}", source.path.display()),
-        )
-    })
+    compiler.with_effects(|budget, effects| compile_source(source, effects, budget))
 }
 
-fn read_source(source: &RuleSource, compiler: &mut Compiler) -> io::Result<Arc<Predicate>> {
-    if compiler.remote_files.contains_key(&source.path) {
-        if let Some(loaded) = compiler
-            .memory
-            .as_ref()
-            .and_then(|memory| memory.get(&source.path))
-            .cloned()
-        {
-            let key = SourceKey::new(source.path.clone(), loaded.format, source);
-            if let Some(predicate) = compiler.sources.get(&key) {
-                return Ok(predicate.clone());
-            }
-            if compiler.sources.len() >= 1024 {
-                return Err(invalid(
-                    "rule source limit exceeded (1024 distinct sources)",
-                ));
-            }
-            compiler.charge(loaded.retained_bytes(), 0)?;
-            compiler.sources.insert(key, loaded.predicate.clone());
-            return Ok(loaded.predicate.clone());
-        }
-        if compiler.memory.is_some() {
-            return Err(invalid(
-                "remote rules unavailable in memory; offline checks never download; daemon startup fetches remote sources",
-            ));
-        }
-    }
-    if !source.path.is_absolute() {
-        return Err(invalid(
-            "rule source path must be absolute for string configs; file configs anchor paths to their declaring file",
-        ));
-    }
-    #[cfg(unix)]
-    if source.url.is_some() || compiler.remote_files.contains_key(&source.path) {
-        let file = crate::rule_updater::cache_file(&source.path, None)
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "remote cache unavailable; offline checks never download; daemon startup can fetch missing caches: {error}"
-                ),
-            )
-        })?;
-        return read_file(source, file, source.path.clone(), compiler).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "{error}; offline checks never download; daemon startup can refetch invalid caches"
-                ),
-            )
-        });
-    }
-    let path = std::fs::canonicalize(&source.path)?;
-    if !std::fs::metadata(&path)?.is_file() {
-        return Err(invalid("rule source must be a regular file"));
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A concurrent replacement with a FIFO must not strand the compiler worker.
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    read_file(source, options.open(&path)?, path, compiler)
-}
-
-fn read_file(
+pub(crate) fn compile_source(
     source: &RuleSource,
-    file: std::fs::File,
-    path: PathBuf,
-    compiler: &mut Compiler,
-) -> io::Result<Arc<Predicate>> {
-    read_data(source, path, SourceInput::File(file), compiler).map(|(_, predicate)| predicate)
+    effects: &mut CompilerEffects<'_>,
+    budget: &mut CompileBudget,
+) -> Result<Arc<Predicate>, RuleCompileError> {
+    let mut reader = SourceReader::new(source, None);
+    rule_source::load(effects, budget, &mut reader)
+        .map(|(_, predicate)| predicate)
+        .map_err(|error| {
+            let error = error.0;
+            #[cfg(unix)]
+            let error = if reader.remote_cache_opened {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; offline checks never download; daemon startup can refetch invalid caches"
+                    ),
+                )
+            } else {
+                error
+            };
+            io::Error::new(
+                error.kind(),
+                format!("rule source {}: {error}", source.path.display()),
+            )
+            .into()
+        })
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn load_memory<C>(
     source: &RuleSource<C>,
     bytes: &[u8],
-    digest: blake3::Hash,
+    _digest: blake3::Hash,
     retained_bytes: usize,
 ) -> io::Result<MemorySource> {
     let mut compiler = Compiler::default();
     compiler.charge(retained_bytes, 0)?;
-    let (format, predicate) = read_data(
-        source,
-        source.path.clone(),
-        SourceInput::Memory(bytes),
-        &mut compiler,
-    )?;
+    let mut reader = SourceReader::new(source, Some(bytes));
+    let (format, predicate) =
+        compiler.with_effects(|budget, effects| rule_source::load(effects, budget, &mut reader))?;
     Ok(MemorySource {
+        #[cfg(unix)]
         identity: source.content_identity()?,
         format,
         retained_bytes: predicate.retained_bytes(),
         predicate,
-        digest,
+        #[cfg(unix)]
+        digest: _digest,
+        #[cfg(unix)]
         updated: std::time::Instant::now(),
     })
 }
@@ -762,132 +720,281 @@ enum SourceInput<'a> {
     Memory(&'a [u8]),
 }
 
-fn read_data<C>(
-    source: &RuleSource<C>,
-    path: PathBuf,
-    mut input: SourceInput<'_>,
-    compiler: &mut Compiler,
-) -> io::Result<(Format, Arc<Predicate>)> {
-    let url_hint = source.url_format()?;
-    let start = std::time::Instant::now();
-    let size = match &mut input {
-        SourceInput::File(file) => {
-            file.rewind()?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(invalid("rule source must be a regular file"));
-            }
-            metadata.len()
-        }
-        SourceInput::Memory(bytes) => bytes.len() as u64,
-    };
-    if size > MAX_INPUT as u64 {
-        return Err(invalid("rule source input exceeds 64 MiB"));
-    }
-    let size = size as usize;
-    let mut prefix = [0; 4];
-    let prefix = &mut prefix[..size.min(4)];
-    match &mut input {
-        SourceInput::File(file) => {
-            file.read_exact(prefix)?;
-            file.rewind()?;
-        }
-        SourceInput::Memory(bytes) => prefix.copy_from_slice(&bytes[..prefix.len()]),
-    }
-    let remote_hint = compiler.remote_files.get(&path).copied().flatten();
-    let format = source.format_with_hint(prefix, url_hint.or(remote_hint))?;
-    if !matches!(
-        format,
-        Format::MihomoYaml | Format::MihomoText | Format::Mrs
-    ) && source.behavior.is_some()
-    {
-        return Err(invalid("behavior is only valid for Mihomo formats"));
-    }
-    if !matches!(format, Format::GeositeDat | Format::GeoipDat)
-        && (source.code.is_some() || !source.attributes.is_empty())
-    {
-        return Err(invalid(
-            "code and attributes are only valid for DAT formats",
-        ));
-    }
-    let remote = source.url.is_some() || compiler.remote_files.contains_key(&path);
-    let key = SourceKey::new(path, format, source);
-    if let Some(predicate) = compiler.sources.get(&key) {
-        if remote && matches!(predicate.kind, crate::rules::Kind::Constant(false)) {
-            return Err(invalid("refusing an empty remote rule set"));
-        }
-        return Ok((format, predicate.clone()));
-    }
-    if compiler.sources.len() >= 1024 {
-        return Err(invalid(
-            "rule source limit exceeded (1024 distinct sources)",
-        ));
-    }
-    let predicate = compiler
-        .source(|compiler| {
-            // JSON may retain doubled escape scratch alongside an owned map key.
-            let factor = if format == Format::SingboxJson { 4 } else { 2 };
-            compiler.charge(size.saturating_mul(factor).saturating_add(64), 0)?;
-            let bytes = match input {
-                SourceInput::Memory(bytes) => std::borrow::Cow::Borrowed(bytes),
-                SourceInput::File(file) => {
-                    let mut bytes = Vec::with_capacity(size + 1);
-                    file.take(size as u64 + 1).read_to_end(&mut bytes)?;
-                    if bytes.len() != size {
-                        return Err(invalid("rule source changed while reading; retry with an atomic file replacement"));
-                    }
-                    std::borrow::Cow::Owned(bytes)
+impl SourceInput<'_> {
+    fn size(&mut self) -> io::Result<usize> {
+        let size = match self {
+            Self::File(file) => {
+                file.rewind()?;
+                let metadata = file.metadata()?;
+                if !metadata.is_file() {
+                    return Err(invalid("rule source must be a regular file"));
                 }
-            };
-            match format {
-                Format::Srs => srs::decode(&bytes, compiler),
-                Format::SingboxJson => singbox::decode(&bytes, compiler),
-                Format::MihomoYaml | Format::MihomoText => mihomo::decode(
-                    &bytes,
-                    format == Format::MihomoYaml,
-                    source
-                        .behavior
-                        .ok_or_else(|| invalid("Mihomo YAML/text requires behavior"))?,
-                    compiler,
-                ),
-                Format::Mrs => mrs::decode(&bytes, source.behavior, compiler),
-                Format::GeositeDat | Format::GeoipDat => geodata::decode(
-                    &bytes,
-                    format == Format::GeoipDat,
-                    source
-                        .code
-                        .as_deref()
-                        .ok_or_else(|| invalid("DAT sources require an explicit code"))?,
-                    &source.attributes,
-                    compiler,
-                ),
+                metadata.len()
             }
-        })
-        .map_err(|error| {
-            if remote {
+            Self::Memory(bytes) => bytes.len() as u64,
+        };
+        if size > MAX_INPUT as u64 {
+            return Err(invalid("rule source input exceeds 64 MiB"));
+        }
+        Ok(size as usize)
+    }
+
+    fn read_prefix(&mut self, prefix: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::File(file) => {
+                file.read_exact(prefix)?;
+                file.rewind()?;
+            }
+            Self::Memory(bytes) => prefix.copy_from_slice(&bytes[..prefix.len()]),
+        }
+        Ok(())
+    }
+}
+
+impl<'a> SourceInput<'a> {
+    fn read_all(self, size: usize) -> io::Result<std::borrow::Cow<'a, [u8]>> {
+        match self {
+            Self::Memory(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
+            Self::File(file) => {
+                let mut bytes = Vec::with_capacity(size + 1);
+                file.take(size as u64 + 1).read_to_end(&mut bytes)?;
+                if bytes.len() != size {
+                    return Err(invalid(
+                        "rule source changed while reading; retry with an atomic file replacement",
+                    ));
+                }
+                Ok(std::borrow::Cow::Owned(bytes))
+            }
+        }
+    }
+}
+
+struct SourceReader<'a, C> {
+    source: &'a RuleSource<C>,
+    bytes: Option<&'a [u8]>,
+    started: Option<std::time::Instant>,
+    #[cfg(unix)]
+    remote_cache_opened: bool,
+}
+
+impl<'a, C> SourceReader<'a, C> {
+    fn new(source: &'a RuleSource<C>, bytes: Option<&'a [u8]>) -> Self {
+        Self {
+            source,
+            bytes,
+            started: None,
+            #[cfg(unix)]
+            remote_cache_opened: false,
+        }
+    }
+
+    fn open(
+        &mut self,
+        #[cfg(unix)] owner: &CompilerEffects<'_>,
+    ) -> io::Result<(PathBuf, SourceInput<'a>)> {
+        let source = self.source;
+        if let Some(bytes) = self.bytes {
+            return Ok((source.path.clone(), SourceInput::Memory(bytes)));
+        }
+        if !source.path.is_absolute() {
+            return Err(invalid(
+                "rule source path must be absolute for string configs; file configs anchor paths to their declaring file",
+            ));
+        }
+        #[cfg(unix)]
+        if source.url.is_some() || owner.remote_files.contains_key(&source.path) {
+            let file = crate::rule_updater::cache_file(&source.path, None).map_err(|error| {
                 io::Error::new(
                     error.kind(),
-                    "remote rule data failed validation (details redacted)",
+                    format!(
+                        "remote cache unavailable; offline checks never download; daemon startup can fetch missing caches: {error}"
+                    ),
                 )
-            } else {
-                error
-            }
-        })?;
-    if remote && matches!(predicate.kind, crate::rules::Kind::Constant(false)) {
-        return Err(invalid("refusing an empty remote rule set"));
+            })?;
+            self.remote_cache_opened = true;
+            return Ok((source.path.clone(), SourceInput::File(file)));
+        }
+        let path = std::fs::canonicalize(&source.path)?;
+        if !std::fs::metadata(&path)?.is_file() {
+            return Err(invalid("rule source must be a regular file"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A concurrent replacement with a FIFO must not strand the compiler worker.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(&path)?;
+        Ok((path, SourceInput::File(file)))
     }
-    log::info!(
-        "Loaded rule source {} ({format:?}, {size} bytes) in {:?}",
-        source.path.display(),
-        start.elapsed()
-    );
-    compiler.sources.insert(key, predicate.clone());
-    Ok((format, predicate))
+
+    fn validate_format_options(&self, format: Format) -> io::Result<()> {
+        if !matches!(
+            format,
+            Format::MihomoYaml | Format::MihomoText | Format::Mrs
+        ) && self.source.behavior.is_some()
+        {
+            return Err(invalid("behavior is only valid for Mihomo formats"));
+        }
+        if !matches!(format, Format::GeositeDat | Format::GeoipDat)
+            && (self.source.code.is_some() || !self.source.attributes.is_empty())
+        {
+            return Err(invalid(
+                "code and attributes are only valid for DAT formats",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<'a, C> ReadSource<Expression, CompilerEffects<'_>> for SourceReader<'a, C> {
+    type Format = Format;
+    type Input = SourceInput<'a>;
+
+    fn memory(&mut self, owner: &CompilerEffects<'_>) -> MemoryLookup<SourceKey, Format> {
+        if self.bytes.is_some() || !owner.remote_files.contains_key(&self.source.path) {
+            return MemoryLookup::Fallback;
+        }
+        let Some(memory) = owner.memory else {
+            return MemoryLookup::Fallback;
+        };
+        let Some(loaded) = memory.get(&self.source.path) else {
+            return MemoryLookup::AuthoritativeMiss;
+        };
+        MemoryLookup::Present {
+            key: SourceKey::new(self.source.path.clone(), loaded.format, self.source),
+            format: loaded.format,
+            predicate: loaded.predicate.clone(),
+            retained_bytes: loaded.retained_bytes(),
+        }
+    }
+
+    fn inspect(
+        &mut self,
+        owner: &CompilerEffects<'_>,
+    ) -> Result<InspectedSource<SourceKey, Format, Self::Input>, RuleCompileError> {
+        let (path, mut input) = self.open(
+            #[cfg(unix)]
+            owner,
+        )?;
+        let source = self.source;
+        let url_hint = source.url_format()?;
+        self.started = Some(std::time::Instant::now());
+        let size = input.size()?;
+        let mut prefix = [0; 4];
+        let prefix = &mut prefix[..size.min(4)];
+        input.read_prefix(prefix)?;
+        let remote_hint = owner.remote_files.get(&path).copied().flatten();
+        let format = source.format_with_hint(prefix, url_hint.or(remote_hint))?;
+        self.validate_format_options(format)?;
+        let remote = source.url.is_some() || owner.remote_files.contains_key(&path);
+        Ok(InspectedSource {
+            key: SourceKey::new(path, format, source),
+            format,
+            input,
+            size,
+            remote,
+            expansion: match format {
+                Format::SingboxJson => InputExpansion::Json,
+                _ => InputExpansion::Other,
+            },
+        })
+    }
+
+    fn decode(
+        &mut self,
+        format: Format,
+        input: Self::Input,
+        size: usize,
+        charge: &mut dyn Charge,
+    ) -> Result<Expression, RuleCompileError> {
+        let bytes = input.read_all(size)?;
+        let source = self.source;
+        let expression = match format {
+            Format::Srs => srs::decode(&bytes, charge),
+            Format::SingboxJson => singbox::decode(&bytes, charge),
+            Format::MihomoYaml | Format::MihomoText => mihomo::decode(
+                &bytes,
+                format == Format::MihomoYaml,
+                source
+                    .behavior
+                    .ok_or_else(|| invalid("Mihomo YAML/text requires behavior"))?,
+                charge,
+            ),
+            Format::Mrs => mrs::decode(&bytes, source.behavior, charge),
+            Format::GeositeDat | Format::GeoipDat => geodata::decode(
+                &bytes,
+                format == Format::GeoipDat,
+                source
+                    .code
+                    .as_deref()
+                    .ok_or_else(|| invalid("DAT sources require an explicit code"))?,
+                &source.attributes,
+                charge,
+            ),
+        }?;
+        Ok(expression)
+    }
+
+    fn redact_remote(&self, error: RuleCompileError) -> RuleCompileError {
+        io::Error::new(
+            error.0.kind(),
+            "remote rule data failed validation (details redacted)",
+        )
+        .into()
+    }
+
+    fn loaded(&self, format: Format, size: usize) {
+        log::info!(
+            "Loaded rule source {} ({format:?}, {size} bytes) in {:?}",
+            self.source.path.display(),
+            self.started.expect("inspected rule source").elapsed()
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_or_cached_source_does_not_charge_new_retained_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rules.json");
+        let source = RuleSource::from_path(path.clone());
+        let mut compiler = Compiler::default();
+        compiler.charge(4_096, 7).unwrap();
+
+        std::fs::write(&path, b"invalid json").unwrap();
+        assert!(load_source(&source, &mut compiler).is_err());
+        assert_eq!(compiler.charged_bytes(), 4_096);
+        assert!(compiler.sources.is_empty());
+
+        std::fs::write(
+            &path,
+            br#"{"version":1,"rules":[{"domain":["example.com"]}]}"#,
+        )
+        .unwrap();
+        compiler.remote_files.insert(path.clone(), None);
+        compiler.memory = Some(MemorySources::new());
+        let error = load_source(&source, &mut compiler).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("remote rules unavailable in memory")
+        );
+        assert_eq!(compiler.charged_bytes(), 4_096);
+        compiler.remote_files.clear();
+
+        let first = load_source(&source, &mut compiler).unwrap();
+        let retained = 4_096 + first.retained_bytes();
+        assert_eq!(compiler.charged_bytes(), retained);
+        let cached = load_source(&source, &mut compiler).unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert_eq!(compiler.charged_bytes(), retained);
+    }
 
     #[test]
     fn programmatic_source_groups_must_be_nonempty() {
@@ -1006,9 +1113,12 @@ mod tests {
         assert!(load(&mut configs, &mut Compiler::default()).is_err());
         anchor(&mut configs, &dir.path().join("config.yaml")).unwrap();
         load(&mut configs, &mut compiler).unwrap();
-        assert!(Arc::ptr_eq(&compiler.groups["a"], &compiler.groups["b"]));
+        assert!(Arc::ptr_eq(
+            compiler.groups.compiled("a").unwrap(),
+            compiler.groups.compiled("b").unwrap()
+        ));
         let inline = load_source(&RuleSource::from_path(path), &mut compiler).unwrap();
-        assert!(Arc::ptr_eq(&inline, &compiler.groups["a"]));
+        assert!(Arc::ptr_eq(&inline, compiler.groups.compiled("a").unwrap()));
         assert!(
             load(
                 &mut [configs[0].clone(), configs[0].clone()],

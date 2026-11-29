@@ -1,13 +1,16 @@
+#[cfg(test)]
+use crate::rules::Compiler;
+use blazecore_matching::budget::Charge;
 use std::io::{self, Read};
 
 use super::binary::{Reader, append_inflated};
 use super::mihomo::{Behavior, domain_entry};
-use crate::rules::{Compiler, Expression, IpRanges, MAX_ENTRIES, invalid};
+use crate::rules::{Expression, IpRanges, MAX_ENTRIES, invalid, invalid_error};
 
 const MAX_WINDOW: usize = 8 * 1024 * 1024;
 
-fn inflate(bytes: &[u8], budget: &mut Compiler) -> io::Result<Vec<u8>> {
-    budget.charge(MAX_WINDOW * 3, 0)?;
+fn inflate(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<u8>> {
+    budget.charge(MAX_WINDOW * 3, 0).map_err(invalid_error)?;
     let mut decoder =
         ruzstd::decoding::StreamingDecoder::new_with_max_window_size(bytes, MAX_WINDOW as u64)
             .map_err(|e| invalid(format!("MRS zstd header: {e}")))?;
@@ -38,7 +41,7 @@ fn inflate(bytes: &[u8], budget: &mut Compiler) -> io::Result<Vec<u8>> {
 pub(super) fn decode(
     bytes: &[u8],
     behavior: Option<Behavior>,
-    budget: &mut Compiler,
+    budget: &mut dyn Charge,
 ) -> io::Result<Expression> {
     let payload = inflate(bytes, budget)?;
     let mut r = Reader::new(&payload, budget);
@@ -91,7 +94,9 @@ pub(super) fn decode(
             r.charge(count * 64)?;
             let mut ranges = IpRanges::default();
             for _ in 0..count {
-                ranges.add_encoded(r.take(16)?, r.take(16)?, true)?;
+                ranges
+                    .add_encoded(r.take(16)?, r.take(16)?, true)
+                    .map_err(invalid_error)?;
             }
             Expression::Ranges(ranges, false)
         }

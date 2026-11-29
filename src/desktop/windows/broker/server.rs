@@ -33,7 +33,7 @@ pub(super) async fn run(
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            connected = pipe.connect() => connected?,
+            _connected = pipe.connect() => _connected?,
         }
         if let Err(error) = serve(&mut pipe, &stop).await {
             log::debug!("Windows TUN client disconnected: {error}");
@@ -53,7 +53,7 @@ async fn serve(pipe: &mut NamedPipeServer, stop: &CancellationToken) -> io::Resu
     let open = tokio::select! {
         biased;
         _ = stop.cancelled() => return Ok(()),
-        open = wire::timeout(wire::CONTROL_TIMEOUT, read_open(&mut pipe)) => open?,
+        _open = wire::timeout(wire::CONTROL_TIMEOUT, read_open(&mut pipe)) => _open?,
     };
     let config = open.validate()?;
     // Join the adapter creation before returning so a stopped service owns no Wintun handles.
@@ -64,7 +64,7 @@ async fn serve(pipe: &mut NamedPipeServer, stop: &CancellationToken) -> io::Resu
     let result = tokio::select! {
         biased;
         _ = stop.cancelled() => Ok(()),
-        result = exchange(&mut pipe, &open, &mut capture, &mut reader.packets) => result,
+        _result = exchange(&mut pipe, &open, &mut capture, &mut reader.packets) => _result,
     };
     drop(reader);
     let cleanup = capture.deactivate().inspect_err(|error| {
@@ -94,8 +94,8 @@ async fn exchange(
     let (mut output, mut input) = pipe.split();
     let (acknowledge, mut replies) = mpsc::channel(1);
     tokio::select! {
-        result = receive(&mut input, capture, open, acknowledge) => result,
-        result = transmit(&mut output, &mut replies, packets) => result,
+        _result = receive(&mut input, capture, open, acknowledge) => _result,
+        _result = transmit(&mut output, &mut replies, packets) => _result,
     }
 }
 
@@ -133,11 +133,11 @@ async fn transmit(
     loop {
         tokio::select! {
             biased;
-            reply = replies.recv() => {
-                wire::send(output, reply.ok_or(io::ErrorKind::BrokenPipe)?, &[]).await?;
+            _reply = replies.recv() => {
+                wire::send(output, _reply.ok_or(io::ErrorKind::BrokenPipe)?, &[]).await?;
             }
-            packet = packets.recv() => {
-                let packet = packet.ok_or(io::ErrorKind::BrokenPipe)??;
+            _packet = packets.recv() => {
+                let packet = _packet.ok_or(io::ErrorKind::BrokenPipe)??;
                 wire::send(output, wire::PACKET, &packet).await?;
             }
         }

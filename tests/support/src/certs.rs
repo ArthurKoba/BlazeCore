@@ -90,13 +90,10 @@ fn generate_test_ca() -> io::Result<(CaState, String)> {
         rcgen::KeyUsagePurpose::CrlSign,
     ];
 
-    // IMPORTANT: Chromium/libcronet enforces a maximum certificate validity of 398 days.
-    // The default rcgen validity (1975-4096) will be rejected with "cert validity too long".
-    // This affects sing-box naive outbound which uses libcronet for TLS.
-    // See: https://chromium.googlesource.com/chromium/src/+/master/net/cert/cert_verify_proc.cc
+    // Keep test certificates short-lived for Chromium and libcronet.
     let now = SystemTime::now();
     ca_params.not_before = (now - Duration::from_secs(24 * 60 * 60)).into();
-    ca_params.not_after = (now + Duration::from_secs(397 * 24 * 60 * 60)).into();
+    ca_params.not_after = (now + Duration::from_secs(30 * 24 * 60 * 60)).into();
 
     // Generate self-signed CA certificate
     let ca_cert = ca_params
@@ -160,11 +157,9 @@ fn generate_ca_signed_cert_with(
     server_dn.push(rcgen::DnType::CommonName, hostname);
     server_params.distinguished_name = server_dn;
 
-    // IMPORTANT: Chromium/libcronet enforces a maximum certificate validity of 398 days.
-    // See comment in do_init_test_ca() for details.
     let now = SystemTime::now();
     server_params.not_before = (now - Duration::from_secs(24 * 60 * 60)).into();
-    server_params.not_after = (now + Duration::from_secs(365 * 24 * 60 * 60)).into();
+    server_params.not_after = (now + Duration::from_secs(7 * 24 * 60 * 60)).into();
 
     // Sign with CA
     let server_cert = server_params

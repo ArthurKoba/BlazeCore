@@ -1,0 +1,14 @@
+[package]
+name = "blazecore-application"
+version = "0.3.7"
+publish = false
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+blazecore-domain = { path = "../domain" }
+blazecore-matching = { path = "../matching" }

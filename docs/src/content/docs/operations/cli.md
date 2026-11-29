@@ -11,6 +11,7 @@ OPTIONS:
   -l, --log-file PATH  Log to a file; repeatable ("-" means stderr)
   -d, --dry-run        Validate config and certificates without starting listeners
   --no-reload          Disable automatic reloads on file changes
+  --inherit-tun-fd FD  Transfer an inherited TUN descriptor (Unix, repeatable)
   -V                   Print the short version
   --version            Print version, target, and compiler
 
@@ -29,6 +30,19 @@ COMMANDS:
 `generate-vless-encryption` accepts repeated `--auth x25519|mlkem768`,
 `--mode native|xorpub|random`, `--rtt 0rtt|1rtt`, and
 `--lifetime 600s|N-Ms|0s`. See [VLESS encryption](/protocols/vless-encryption/).
+On Unix, a numeric `device_fd` in YAML is duplicated by default. To transfer an
+inherited descriptor to the standalone process, pass `--inherit-tun-fd FD`
+before the configuration paths and keep the same number in `device_fd`. Repeat
+the option for descriptors that a later reload may use. The launcher must
+provide each descriptor at exec with exclusive ownership transferred to
+BlazeCore. Descriptor 0 is accepted. Descriptors 1 and 2 and duplicate
+declarations are rejected. The process keeps each declaration available until
+a configuration successfully activates it, including after rejected reloads.
+The active configuration then owns the descriptor. Removing its TUN on a
+successful reload closes the descriptor and retires its number for the rest of
+the process. Keep any numeric descriptor supplied without this option open
+until BlazeCore duplicates it during startup.
+
 SIGHUP reloads configuration even with `--no-reload`; SIGINT/SIGTERM stop
 listeners without waiting for the TCP reload drain.
 

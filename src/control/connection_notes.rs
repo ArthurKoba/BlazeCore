@@ -3,6 +3,7 @@ use std::fmt::{self, Write};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use blazecore_application::connection_observations::SetupObservations;
 use parking_lot::Mutex;
 use serde::{Serialize, Serializer};
 use tokio::sync::OwnedSemaphorePermit;
@@ -11,7 +12,7 @@ use crate::address::NetLocation;
 use crate::resolver::{DnsExchangeFuture, ResolveFuture, Resolver};
 
 pub const MAX_FLOWS: usize = 256;
-pub const MAX_EVENTS: usize = 32;
+pub use blazecore_application::connection_observations::MAX_SETUP_OBSERVATIONS as MAX_EVENTS;
 pub const TEXT_BYTES: usize = 128;
 pub const BUFFER_BYTES: usize = 8 * 1024;
 
@@ -70,15 +71,9 @@ pub struct Note {
 }
 
 #[derive(Debug)]
-struct State {
-    events: Vec<Note>,
-    omitted: u64,
-}
-
-#[derive(Debug)]
 pub struct ConnectionNotes {
     began: Instant,
-    state: Mutex<State>,
+    observations: Mutex<SetupObservations<Note>>,
     // One permit bounds the buffer until its last owner releases it.
     _permit: OwnedSemaphorePermit,
 }
@@ -93,21 +88,13 @@ impl ConnectionNotes {
     pub(super) fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
             began: Instant::now(),
-            state: Mutex::new(State {
-                events: Vec::with_capacity(MAX_EVENTS),
-                omitted: 0,
-            }),
+            observations: Mutex::new(SetupObservations::default()),
             _permit: permit,
         }
     }
 
     pub fn event(&self, phase: Phase, args: fmt::Arguments<'_>) {
-        let mut state = self.state.lock();
-        if state.events.len() == MAX_EVENTS {
-            state.omitted = state.omitted.saturating_add(1);
-            return;
-        }
-        state.events.push(Note {
+        self.observations.lock().record(|| Note {
             elapsed_us: micros(self.began),
             phase,
             text: Text::new(args),
@@ -115,14 +102,15 @@ impl ConnectionNotes {
     }
 
     pub fn snapshot(&self) -> Vec<Note> {
-        let state = self.state.lock();
-        let mut notes = Vec::with_capacity(state.events.len() + usize::from(state.omitted != 0));
-        notes.extend_from_slice(&state.events);
-        if state.omitted != 0 {
+        let observations = self.observations.lock();
+        let (retained, omitted) = observations.snapshot();
+        let mut notes = Vec::with_capacity(retained.len() + usize::from(omitted != 0));
+        notes.extend_from_slice(retained);
+        if omitted != 0 {
             notes.push(Note {
                 elapsed_us: micros(self.began),
-                phase: state.events.last().unwrap().phase,
-                text: Text::new(format_args!("{} events omitted", state.omitted)),
+                phase: retained.last().unwrap().phase,
+                text: Text::new(format_args!("{omitted} events omitted")),
             });
         }
         notes

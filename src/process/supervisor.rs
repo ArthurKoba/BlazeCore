@@ -5,8 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use blazecore_application::desktop_initial;
 use tokio::sync::mpsc;
 
+use crate::thread_util::WorkerCount;
 use crate::{
     clash_api::ApiService, config, control::runtime::ControlService, desktop::NetworkSession,
     tcp::tcp_server::TcpListeners,
@@ -17,15 +19,31 @@ use super::{
     prepare_tracking, remote_rule_change, wait_with_reconciliation,
 };
 
+pub(super) struct RunOptions {
+    pub(super) paths: Vec<String>,
+    pub(super) no_reload: bool,
+    pub(super) workers: WorkerCount,
+    pub(super) browser: super::Dialer,
+    pub(super) inherited_tun_fds: super::InheritedTunFds,
+}
+
 pub(super) async fn run(
-    paths: Vec<String>,
-    no_reload: bool,
+    options: RunOptions,
     control: &mut Option<ControlService>,
     api: &mut Option<ApiService>,
     network: &mut NetworkSession,
     shutdown: &mut ShutdownSignals,
     reload: &mut ReloadSignal,
 ) -> io::Result<()> {
+    let RunOptions {
+        paths,
+        no_reload,
+        workers,
+        browser,
+        inherited_tun_fds,
+    } = options;
+    let resources = crate::resources::ResourceScope::new(config::GlobalLimits::default())?;
+    crate::resources::designate_snapshot(&resources);
     let (change_tx, changes) = mpsc::channel(1);
     let watches = ConfigWatches::new(&paths, change_tx, no_reload)?;
     let mut supervisor = Supervisor {
@@ -37,11 +55,22 @@ pub(super) async fn run(
         network,
         shutdown,
         reload,
+        resources,
+        workers,
+        browser,
+        egress: super::EgressSockets::Standalone,
+        security: crate::tcp::tcp_server_handler_factory::ServerSecurity::new(std::sync::Arc::new(
+            crate::clock::RuntimeClock::default(),
+        )),
     };
     let Some(mut prepared) = supervisor.prepare_initial().await? else {
         return Ok(());
     };
+    #[cfg(not(unix))]
+    let _ = inherited_tun_fds;
     let mut running = RunningServers::default();
+    #[cfg(unix)]
+    running.use_inherited_tun_fds(inherited_tun_fds);
     if !supervisor
         .start_initial(&mut running, &mut prepared)
         .await?
@@ -60,6 +89,11 @@ struct Supervisor<'a> {
     network: &'a mut NetworkSession,
     shutdown: &'a mut ShutdownSignals,
     reload: &'a mut ReloadSignal,
+    resources: std::sync::Arc<crate::resources::ResourceScope>,
+    egress: super::EgressSockets,
+    security: crate::tcp::tcp_server_handler_factory::ServerSecurity,
+    workers: WorkerCount,
+    browser: super::Dialer,
 }
 
 enum Change {
@@ -74,35 +108,90 @@ enum ReloadActivation {
     Shutdown,
 }
 
-impl Supervisor<'_> {
-    async fn prepare_initial(&mut self) -> io::Result<Option<PreparedServers>> {
-        let configs = tokio::select! {
+impl desktop_initial::Effects for Supervisor<'_> {
+    type Configs = Vec<config::Config>;
+    type Candidate = PreparedServers;
+    type Error = io::Error;
+
+    async fn load_configs_unless_shutdown(&mut self) -> io::Result<Option<Self::Configs>> {
+        tokio::select! {
             biased;
-            _ = self.shutdown.recv() => return Ok(None),
-            result = config::load_config_files(&self.paths) => result?,
-        };
-        *self.network = NetworkSession::prepare(&configs).await?;
+            _ = self.shutdown.recv() => Ok(None),
+            _result = config::load_config_files(&self.paths) => _result.map(Some),
+        }
+    }
+
+    async fn prepare_network_session(&mut self, configs: &Self::Configs) -> io::Result<()> {
+        let initial_factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+            &self.resources,
+            self.workers,
+            self.security.clock(),
+            &self.egress,
+        );
+        *self.network = NetworkSession::prepare(configs, &initial_factory).await?;
+        self.egress = self.network.egress();
+        Ok(())
+    }
+
+    async fn prepare_tracked_candidate_unless_shutdown(
+        &mut self,
+        configs: Self::Configs,
+    ) -> io::Result<Option<PreparedServers>> {
         let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
             self.watches.discovered(paths, recovery, root)
         };
-        let mut prepared = tokio::select! {
+        tokio::select! {
             biased;
-            _ = self.shutdown.recv() => return Ok(None),
-            result = prepare_tracking(&self.paths, configs, None, None, &mut discovered, self.control, self.network) => result?,
-        };
+            _ = self.shutdown.recv() => Ok(None),
+            _result = prepare_tracking(
+                &self.paths,
+                configs,
+                None,
+                None,
+                &mut discovered,
+                self.control,
+                super::PreparationServices {
+                    browser: &self.browser,
+                    network: self.network,
+                    resources: &self.resources,
+                    workers: self.workers,
+                    security: &self.security,
+                    egress: &self.egress,
+                },
+            ) => _result.map(Some),
+        }
+    }
+
+    async fn prepare_and_attach_network(
+        &mut self,
+        _prepared: &mut PreparedServers,
+    ) -> io::Result<()> {
         self.network.prepare_network().await?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            prepared.managed = self.network.ingress();
+            _prepared.capture = self.network.capture_attachment();
         }
-        #[cfg(windows)]
-        {
-            prepared.managed = self.network.windows_device();
-        }
-        prepared.tcp =
-            TcpListeners::prepare(&prepared.validated.configs, &TcpListeners::default(), &[])?;
+        Ok(())
+    }
+
+    fn reserve_listeners(&mut self, prepared: &mut PreparedServers) -> io::Result<()> {
+        prepared.tcp = TcpListeners::prepare_with_egress(
+            &prepared.validated.configs,
+            &TcpListeners::default(),
+            &[],
+            &prepared.egress,
+        )?;
+        Ok(())
+    }
+
+    fn activate_reload_watches(&mut self, prepared: &PreparedServers) {
         self.watches.activated(&prepared.validated.reload_files);
-        Ok(Some(prepared))
+    }
+}
+
+impl Supervisor<'_> {
+    async fn prepare_initial(&mut self) -> io::Result<Option<PreparedServers>> {
+        desktop_initial::prepare(self).await
     }
 
     async fn start_initial(
@@ -110,51 +199,56 @@ impl Supervisor<'_> {
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
     ) -> io::Result<bool> {
-        self.publish_initial_generation(prepared).await?;
+        blazecore_application::runtime::before_workers(
+            blazecore_domain::runtime::Mode::Initial,
+            &mut super::ActivationEffects {
+                control: self.control.as_ref(),
+                api: Some(self.api),
+                network: Some(self.network),
+            },
+            prepared,
+            running,
+        )
+        .await
+        .map_err(|failure| failure.error)?;
         let started = tokio::select! {
             biased;
             _ = self.shutdown.recv() => {
                 running.shutdown_network(&[prepared], self.network).await?;
                 return Ok(false);
             }
-            result = running.start(prepared) => result,
+            _result = running.start(prepared) => _result,
         };
         if let Err(error) = started {
             let _ = running.shutdown_network(&[prepared], self.network).await;
             return Err(error);
         }
-        if let Some(control) = self.control.as_ref()
-            && let Err(error) = control.runtime.resume().await
-        {
+        let activation = blazecore_application::runtime::after_workers(
+            blazecore_domain::runtime::Mode::Initial,
+            &mut super::ActivationEffects {
+                control: self.control.as_ref(),
+                api: Some(self.api),
+                network: Some(self.network),
+            },
+            prepared,
+            running,
+        )
+        .await;
+        if let Err(failure) = activation {
             let cleanup = running.shutdown_network(&[prepared], self.network).await;
+            let context = match failure.step {
+                blazecore_domain::runtime::Step::ResumeControl => "controller activation failed",
+                _ => "managed network activation failed",
+            };
             return Err(io::Error::other(format!(
-                "controller activation failed: {error}; shutdown: {cleanup:?}"
+                "{context}: {}; shutdown: {cleanup:?}",
+                failure.error,
             )));
         }
-        prepared.certificates.start().await;
-        prepared.tcp.activate();
-        if let Err(error) = self.network.activate().await {
-            let cleanup = running.shutdown_network(&[prepared], self.network).await;
-            return Err(io::Error::other(format!(
-                "managed network activation failed: {error}; shutdown: {cleanup:?}"
-            )));
-        }
+        #[cfg(unix)]
+        running.commit_tun_descriptors(prepared);
         println!("Servers ready");
         Ok(true)
-    }
-
-    async fn publish_initial_generation(&mut self, prepared: &PreparedServers) -> io::Result<()> {
-        let (Some(control), Some(generation)) =
-            (self.control.as_ref(), prepared.generation.as_ref())
-        else {
-            return Ok(());
-        };
-        control.runtime.begin_activation(generation).await?;
-        control.runtime.publish(generation.clone()).await?;
-        if !control.runtime.config.listeners.is_empty() {
-            *self.api = Some(ApiService::start(control.runtime.clone()).await?);
-        }
-        Ok(())
     }
 
     async fn supervise(
@@ -167,11 +261,11 @@ impl Supervisor<'_> {
             let candidate = tokio::select! {
                 biased;
                 _ = self.shutdown.recv() => return running.shutdown_network(&[prepared], self.network).await,
-                error = running.tun_failure() => {
+                _error = running.tun_failure() => {
                     let _ = running.shutdown_network(&[prepared], self.network).await;
-                    return Err(error);
+                    return Err(_error);
                 },
-                result = prepare_reload(&self.paths, &mut self.watches, prepared, self.control, self.network) => result,
+                _result = Box::pin(prepare_reload(&self.paths, &mut self.watches, prepared, self.control, self.network)) => _result,
             };
             let mut candidate = match candidate {
                 Ok(candidate) => candidate,
@@ -186,14 +280,14 @@ impl Supervisor<'_> {
                 eprintln!("Reload rejected; current servers retained: {error}");
                 continue;
             }
-            match self
-                .activate_reload(running, prepared, &mut candidate)
-                .await?
-            {
+            // Keep replacement state out of the supervisor's native stack frame.
+            match Box::pin(self.activate_reload(running, prepared, &mut candidate)).await? {
                 ReloadActivation::Shutdown => return Ok(()),
                 ReloadActivation::Restored => continue,
                 ReloadActivation::Applied => {}
             }
+            #[cfg(unix)]
+            running.commit_tun_descriptors(&candidate);
             self.watches.activated(&candidate.validated.reload_files);
             let mut retired = std::mem::replace(prepared, candidate);
             retired.certificates.shutdown().await;
@@ -220,7 +314,7 @@ impl Supervisor<'_> {
                 tokio::select! {
                     biased;
                     _ = shutdown.recv() => Change::Shutdown,
-                    error = running.tun_failure() => Change::TunFailure(error),
+                    _error = running.tun_failure() => Change::TunFailure(_error),
                     _ = reload.recv() => Change::Reload { debounce: false },
                     _ = remote_rule_change(prepared) => Change::Reload { debounce: false },
                     _ = watches.changed(changes) => Change::Reload { debounce: true },
@@ -253,9 +347,9 @@ impl Supervisor<'_> {
                     running.shutdown_network(&[prepared], network).await?;
                     return Ok(false);
                 },
-                error = running.tun_failure() => {
+                _error = running.tun_failure() => {
                     let _ = running.shutdown_network(&[prepared], network).await;
-                    return Err(error);
+                    return Err(_error);
                 },
                 _ = reload.recv() => {}
                 _ = watches.debounce(changes) => {}
@@ -270,50 +364,49 @@ impl Supervisor<'_> {
         prepared: &mut PreparedServers,
         candidate: &mut PreparedServers,
     ) -> io::Result<ReloadActivation> {
-        let retirement = retire_previous(running, prepared, candidate);
-        let retired = tokio::select! {
-            biased;
-            _ = self.shutdown.recv() => {
-                running.shutdown_network(&[prepared, candidate], self.network).await?;
-                return Ok(ReloadActivation::Shutdown);
+        let replacement = blazecore_application::runtime::replace(
+            &mut super::CancellableReplacement {
+                effects: super::ReloadEffects {
+                    control: self.control.as_ref(),
+                },
+                shutdown: self.shutdown,
+            },
+            prepared,
+            candidate,
+            running,
+        )
+        .await;
+        use blazecore_domain::runtime::Replacement;
+        match replacement {
+            Replacement::Applied => Ok(ReloadActivation::Applied),
+            Replacement::Cancelled => {
+                running
+                    .shutdown_network(&[prepared, candidate], self.network)
+                    .await?;
+                Ok(ReloadActivation::Shutdown)
             }
-            result = retirement => result,
-        };
-        if let Err(error) = retired {
-            let _ = running
-                .shutdown_network(&[prepared, candidate], self.network)
-                .await;
-            return Err(error);
+            Replacement::Restored(error) => {
+                eprintln!("Reload rejected; previous servers restored: {error}");
+                Ok(ReloadActivation::Restored)
+            }
+            Replacement::RetirementFailed(error) => {
+                let _ = running
+                    .shutdown_network(&[prepared, candidate], self.network)
+                    .await;
+                Err(error)
+            }
+            Replacement::Failed {
+                activation,
+                restoration,
+            } => {
+                let cleanup = running
+                    .shutdown_network(&[prepared, candidate], self.network)
+                    .await;
+                Err(io::Error::other(format!(
+                    "Reload activation failed: {activation}; rollback failed: {restoration}; shutdown: {cleanup:?}"
+                )))
+            }
         }
-        let activated = tokio::select! {
-            biased;
-            _ = self.shutdown.recv() => {
-                running.shutdown_network(&[prepared, candidate], self.network).await?;
-                return Ok(ReloadActivation::Shutdown);
-            }
-            result = running.activate(candidate, self.control.as_ref()) => result,
-        };
-        let Err(error) = activated else {
-            return Ok(ReloadActivation::Applied);
-        };
-        let rollback = tokio::select! {
-            biased;
-            _ = self.shutdown.recv() => {
-                running.shutdown_network(&[prepared, candidate], self.network).await?;
-                return Ok(ReloadActivation::Shutdown);
-            }
-            result = running.rollback(prepared, candidate, self.control.as_ref()) => result,
-        };
-        if let Err(rollback) = rollback {
-            let cleanup = running
-                .shutdown_network(&[prepared, candidate], self.network)
-                .await;
-            return Err(io::Error::other(format!(
-                "Reload activation failed: {error}; rollback failed: {rollback}; shutdown: {cleanup:?}"
-            )));
-        }
-        eprintln!("Reload rejected; previous servers restored: {error}");
-        Ok(ReloadActivation::Restored)
     }
 }
 
@@ -335,40 +428,28 @@ async fn prepare_reload(
         Some(prepared),
         &mut discovered,
         control,
-        network,
+        super::PreparationServices {
+            browser: &prepared.browser,
+            network,
+            resources: &prepared.resources,
+            workers: prepared.workers,
+            security: &prepared.security,
+            egress: &prepared.egress,
+        },
     )
     .await
 }
 
-async fn retire_previous(
-    running: &mut RunningServers,
-    prepared: &mut PreparedServers,
-    candidate: &PreparedServers,
-) -> io::Result<()> {
-    running.stop().await;
-    prepared.tcp.retain_shared(&candidate.tcp);
-    prepared
-        .certificates
-        .retire_unused(&candidate.certificates)
-        .await;
-    if let Err(error) = prepared.dns.checkpoint().await {
-        log::warn!("Reload Fake DNS checkpoint failed; continuing reload: {error}");
-    }
-    running.quic_retirements.wait().await
-}
-
 async fn reserve_reload(
-    prepared: &PreparedServers,
+    prepared: &mut PreparedServers,
     candidate: &mut PreparedServers,
     control: Option<&ControlService>,
 ) -> io::Result<()> {
-    candidate.tcp = TcpListeners::prepare(
-        &candidate.validated.configs,
-        &prepared.tcp,
-        &prepared.certificates.listener_addresses(),
-    )?;
-    if let (Some(control), Some(generation)) = (control, candidate.generation.as_ref()) {
-        control.runtime.begin_activation(generation).await?;
-    }
-    Ok(())
+    blazecore_application::runtime::reserve(
+        &mut super::ReloadEffects { control },
+        prepared,
+        candidate,
+        &mut RunningServers::default(),
+    )
+    .await
 }

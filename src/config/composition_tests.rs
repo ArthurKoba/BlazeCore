@@ -80,7 +80,7 @@ fn composition_validation_preserves_fixed_and_variable_prefixes() {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 fn wireguard(carrier: Value) -> Value {
     let mut group = crate::wireguard::test_support::client(51820);
     group["client_chains"][0]["protocol"]["peer_client_chain"] = carrier;
@@ -115,7 +115,7 @@ fn naive_choice_entries_and_shared_variable_suffixes_are_supported() {
     .unwrap();
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn health_review5_dynamic_wireguard_allowed_in_unused_groups_and_all_policies() {
     for kind in ["round-robin", "selector", "url-test"] {
@@ -133,7 +133,7 @@ fn health_review5_dynamic_wireguard_allowed_in_unused_groups_and_all_policies() 
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn health_review5_wireguard_health_covers_recursive_and_separate_hops() {
     let carrier = json!({"client_group":"carrier", "type":"selector", "client_chains":[{"chain": ["direct"]}, {"chain": [proxy("tcp-only")]}]});
@@ -186,6 +186,7 @@ fn health_review5_wireguard_health_covers_recursive_and_separate_hops() {
 
 #[test]
 fn naive_acceptance_covers_prefixes_wrappers_and_dns() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let naive = json!({"type":"naive", "username":"user", "password":"secret"});
     for protocol in [
         naive.clone(),
@@ -200,6 +201,7 @@ fn naive_acceptance_covers_prefixes_wrappers_and_dns() {
         let connector = crate::tcp::proxy_connector_impl::create_proxy_connector(
             crate::config::test_support::from_json(hop.clone()).unwrap(),
             std::sync::Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
         )
         .unwrap()
         .unwrap();
@@ -221,7 +223,7 @@ fn naive_acceptance_covers_prefixes_wrappers_and_dns() {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn health_review5_inline_carriers_are_expanded_without_route_health_restrictions() {
     let mut inner = wireguard(json!("carrier"))["client_chains"][0].clone();
@@ -239,7 +241,7 @@ fn health_review5_inline_carriers_are_expanded_without_route_health_restrictions
     validate(json!([outer, carrier, selector(json!(["direct"]))])).unwrap();
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn health_review7_peer_chains_accept_dynamic_carriers_with_group_health() {
     let carrier = json!({"client_group":"carrier", "type":"selector",
@@ -254,7 +256,7 @@ fn health_review7_peer_chains_accept_dynamic_carriers_with_group_health() {
         json!(crate::wireguard::test_support::public(45));
     inner["client_chains"][0]["protocol"]["addresses"] = json!(["10.78.0.2/32"]);
     let members = json!([{"name":"end", "address":"192.0.2.10:80",
-        "protocol":crate::wireguard::test_support::vless_protocol()}]);
+        "protocol":blazecore_test_support::test_fixture::vless_protocol()}]);
 
     for chain in [
         json!({"chain":["inner", "out"]}),
@@ -302,7 +304,7 @@ fn naive_allows_fixed_and_shared_variable_prefixes() {
     .unwrap();
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
 #[test]
 fn health_review5_static_wireguard_and_resolver_only_dynamics_remain_supported() {
     validate(json!([

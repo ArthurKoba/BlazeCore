@@ -129,11 +129,11 @@ async fn check_protocol_routes(carrier: Carrier, fixed: bool) -> TestResult {
             let mut routed_bytes = [0; 4096];
             let mut requested_bytes = [0; 4096];
             tokio::select! {
-                result = blocked.send_to_with_timeout(
+                _result = blocked.send_to_with_timeout(
                     SocksDestination::Ip(target), b"not a protocol", Duration::from_secs(1),
-                ) => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut),
-                result = routed.recv_from(&mut routed_bytes) => panic!("blocked datagram reached routed socket: {result:?}"),
-                result = requested.recv_from(&mut requested_bytes) => panic!("datagram bypassed routing: {result:?}"),
+                ) => assert_eq!(_result.unwrap_err().kind(), io::ErrorKind::TimedOut),
+                _result = routed.recv_from(&mut routed_bytes) => panic!("blocked datagram reached routed socket: {_result:?}"),
+                _result = requested.recv_from(&mut requested_bytes) => panic!("datagram bypassed routing: {_result:?}"),
             }
             assert_eq!(
                 exchange(&allowed, target, &routed, b"media after rejected sibling", fixed).await?,

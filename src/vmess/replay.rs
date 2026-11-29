@@ -1,25 +1,42 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::OnceLock;
+use std::sync::Arc;
 #[cfg(test)]
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
 
+use crate::clock::RuntimeClock;
+
 use super::vmess_handler::{AUTH_ID_TIME_WINDOW_SECS, unix_time_secs};
 
-static AUTH_IDS: OnceLock<Mutex<ReplayCache>> = OnceLock::new();
+pub(crate) struct Replay {
+    clock: Arc<RuntimeClock>,
+    cache: Mutex<ReplayCache>,
+}
 
-pub(super) fn admit(identity: [u8; 16], auth_id: [u8; 16], timestamp: u64) -> io::Result<()> {
-    let mut cache = AUTH_IDS
-        .get_or_init(|| Mutex::new(ReplayCache::new(65536)))
-        .lock();
-    cache.admit(
-        identity,
-        auth_id,
-        timestamp,
-        unix_time_secs(crate::clock::now()?)?,
-    )
+impl Replay {
+    pub(crate) fn new(clock: Arc<RuntimeClock>) -> Self {
+        Self {
+            clock,
+            cache: Mutex::new(ReplayCache::new(65_536)),
+        }
+    }
+
+    pub(super) fn admit(
+        &self,
+        identity: [u8; 16],
+        auth_id: [u8; 16],
+        timestamp: u64,
+    ) -> io::Result<()> {
+        // Read the time while the cache is locked, so concurrent admissions stay ordered.
+        self.cache.lock().admit(
+            identity,
+            auth_id,
+            timestamp,
+            unix_time_secs(self.clock.now()?)?,
+        )
+    }
 }
 
 struct ReplayCache {
@@ -106,13 +123,14 @@ mod tests {
     }
 
     #[test]
-    fn process_cache_admits_a_concurrent_identity_only_once() {
+    fn runtime_cache_admits_a_concurrent_identity_only_once() {
+        let replay = Replay::new(Arc::new(RuntimeClock::default()));
         let identity = rand::random();
         let auth_id = rand::random();
         let timestamp = unix_time_secs(SystemTime::now()).unwrap();
         let admitted = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| admit(identity, auth_id, timestamp).is_ok()))
+                .map(|_| scope.spawn(|| replay.admit(identity, auth_id, timestamp).is_ok()))
                 .collect();
             threads
                 .into_iter()
@@ -121,6 +139,6 @@ mod tests {
                 .count()
         });
         assert_eq!(admitted, 1);
-        assert!(admit(identity, auth_id, timestamp).is_err());
+        assert!(replay.admit(identity, auth_id, timestamp).is_err());
     }
 }

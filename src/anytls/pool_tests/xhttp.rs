@@ -30,6 +30,7 @@ async fn h1_stream_one_reuses_a_live_carrier_for_tcp_and_uot() {
 }
 
 async fn check_reuse(disable_reuse: bool) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let selector = Arc::new(ClientProxySelector::new(vec![ConnectRule::new(
         vec![NetLocationMask::ANY],
@@ -58,6 +59,7 @@ async fn check_reuse(disable_reuse: bool) {
         &selector,
         &resolver,
         None,
+        &resources,
     )
     .unwrap()
     .into();
@@ -84,7 +86,7 @@ async fn check_reuse(disable_reuse: bool) {
         }
     }))
     .unwrap();
-    let proxy = ProxyConnectorImpl::from_config(config, resolver)
+    let proxy = ProxyConnectorImpl::from_config(config, resolver, &resources)
         .unwrap()
         .unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -94,8 +96,8 @@ async fn check_reuse(disable_reuse: bool) {
         let mut sessions = JoinSet::new();
         loop {
             tokio::select! {
-                socket = listener.accept() => {
-                    let (socket, _) = socket.unwrap();
+                _socket = listener.accept() => {
+                    let (socket, _) = _socket.unwrap();
                     count.fetch_add(1, Ordering::Relaxed);
                     let server = server.clone();
                     sessions.spawn(async move {
@@ -106,8 +108,8 @@ async fn check_reuse(disable_reuse: bool) {
                         run.await;
                     });
                 }
-                result = sessions.join_next(), if !sessions.is_empty() => {
-                    result.unwrap().unwrap();
+                _result = sessions.join_next(), if !sessions.is_empty() => {
+                    _result.unwrap().unwrap();
                 }
             }
         }
@@ -123,15 +125,15 @@ async fn check_reuse(disable_reuse: bool) {
         let mut clients = JoinSet::new();
         loop {
             tokio::select! {
-                socket = echo.accept() => {
-                    let (mut socket, _) = socket.unwrap();
+                _socket = echo.accept() => {
+                    let (mut socket, _) = _socket.unwrap();
                     clients.spawn(async move {
                         let (mut reader, mut writer) = socket.split();
                         tokio::io::copy(&mut reader, &mut writer).await.unwrap();
                     });
                 }
-                result = clients.join_next(), if !clients.is_empty() => {
-                    result.unwrap().unwrap();
+                _result = clients.join_next(), if !clients.is_empty() => {
+                    _result.unwrap().unwrap();
                 }
             }
         }
@@ -192,7 +194,7 @@ async fn check_reuse(disable_reuse: bool) {
     };
     tokio::select! {
         () = exchange => {}
-        result = tasks.join_next() => panic!("fixture ended early: {result:?}"),
+        _result = tasks.join_next() => panic!("fixture ended early: {_result:?}"),
     }
     tasks.shutdown().await;
 }

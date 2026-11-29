@@ -104,6 +104,7 @@ struct ShadowsocksData {
 
 #[derive(Debug)]
 pub struct TrojanTcpHandler {
+    resources: Option<Arc<crate::resources::ResourceScope>>,
     password_hash: Box<[u8]>,
     shadowsocks_data: Option<ShadowsocksData>,
     /// Proxy selector for server handler use. None when used as client handler.
@@ -119,18 +120,20 @@ impl TrojanTcpHandler {
         shadowsocks_config: &Option<ShadowsocksConfig>,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
         Self::new_inner(
             password,
             shadowsocks_config,
             Some(proxy_selector),
             Some(resolver),
+            Some(resources.clone()),
         )
     }
 
     /// Create a new handler for client use (no proxy_selector needed)
     pub fn new_client(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
-        Self::new_inner(password, shadowsocks_config, None, None)
+        Self::new_inner(password, shadowsocks_config, None, None, None)
     }
 
     fn new_inner(
@@ -138,6 +141,7 @@ impl TrojanTcpHandler {
         shadowsocks_config: &Option<ShadowsocksConfig>,
         proxy_selector: Option<Arc<ClientProxySelector>>,
         resolver: Option<Arc<dyn Resolver>>,
+        resources: Option<Arc<crate::resources::ResourceScope>>,
     ) -> Self {
         let password_hash = create_password_hash(password);
         let shadowsocks_data = shadowsocks_config.as_ref().map(|config| match config {
@@ -160,6 +164,7 @@ impl TrojanTcpHandler {
         });
 
         Self {
+            resources,
             password_hash,
             shadowsocks_data,
             proxy_selector,
@@ -243,6 +248,10 @@ impl TcpServerHandler for TrojanTcpHandler {
                 .clone()
                 .expect("proxy_selector required for server handler");
             let resolver = self.resolver.clone().expect("resolver required for h2mux");
+            let resources = self
+                .resources
+                .clone()
+                .expect("resources required for server handler");
 
             let initial_data = stream_reader.unparsed_data_owned();
 
@@ -253,6 +262,7 @@ impl TcpServerHandler for TrojanTcpHandler {
                     false,
                     proxy_selector,
                     resolver,
+                    &resources,
                 )
                 .await
                 {
@@ -268,10 +278,11 @@ impl TcpServerHandler for TrojanTcpHandler {
             connection_success_response: None,
             connection_failure_response: None,
             initial_remote_data: stream_reader.unparsed_data_owned(),
-            proxy_selector: self
+            ingress: (self
                 .proxy_selector
                 .clone()
-                .expect("proxy_selector required for server handler"),
+                .expect("proxy_selector required for server handler"))
+            .into(),
         })
     }
 }
@@ -358,6 +369,7 @@ mod tests {
             &None,
             Arc::new(ClientProxySelector::new(vec![])),
             Arc::new(NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
         )
     }
 

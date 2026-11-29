@@ -83,7 +83,7 @@ ClientHello и обмен VLESS в обе стороны с ECDHE + AES-CBC в T
 
 ```sh
 BLAZECORE_TEST_XRAY_BIN=/path/to/xray BLAZECORE_TEST_XRAY_VERSION=26.11.9 \
-  cargo test --locked --features integration-tests --test xhttp_interop -- --test-threads=1
+  cargo test --locked --features optional-peer-tests --test xhttp_interop -- --test-threads=1
 ```
 
 В WSL с Xray v26.11.9 прошёл весь обычный набор из 41 теста.
@@ -95,7 +95,7 @@ RTT 0 и 150 мс и POST размером 32 768 и 1 000 000 байт запу
 с теми же переменными Xray:
 
 ```sh
-XHTTP_BENCH_PAUSE_SECS=2 cargo test --locked --features integration-tests \
+XHTTP_BENCH_PAUSE_SECS=2 cargo test --locked --features optional-peer-tests \
   --test xhttp_interop packet_up_throughput_and_stall_qualification \
   -- --ignored --nocapture --test-threads=1
 ```

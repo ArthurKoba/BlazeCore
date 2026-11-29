@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 
 use super::store::{absolute_path, lock_path};
 use crate::config::{BindLocation, ResolvedConfig, Transport, ValidatedConfigs};
+use crate::socket_util::EgressSockets;
 
-pub fn validate_resources(validated: &ValidatedConfigs) -> io::Result<()> {
+pub fn validate_resources(validated: &ValidatedConfigs, egress: &EgressSockets) -> io::Result<()> {
     let mut paths = HashSet::new();
     for group in &validated.dns_groups {
         if let Some(path) = group
@@ -41,7 +42,7 @@ pub fn validate_resources(validated: &ValidatedConfigs) -> io::Result<()> {
             }
             BindLocation::Address(ranges) => {
                 for range in ranges.iter() {
-                    for address in range.to_socket_addrs()? {
+                    for address in range.to_socket_addrs_for(egress)? {
                         if addresses.iter().any(|other| overlaps(*other, address)) {
                             return Err(io::Error::new(
                                 io::ErrorKind::AddrInUse,
@@ -101,7 +102,7 @@ pub fn validate_resources(validated: &ValidatedConfigs) -> io::Result<()> {
                 {
                     for range in ranges.iter() {
                         if range
-                            .to_socket_addrs()?
+                            .to_socket_addrs_for(egress)?
                             .iter()
                             .any(|address| addresses.iter().any(|other| overlaps(*address, *other)))
                         {
@@ -177,7 +178,7 @@ mod tests {
             )
             .unwrap();
             let validated = crate::config::create_server_configs(configs).unwrap();
-            validate_resources(&validated).unwrap();
+            validate_resources(&validated, &EgressSockets::Standalone).unwrap();
         }
     }
 
@@ -195,7 +196,7 @@ mod tests {
             )
             .unwrap();
             let validated = crate::config::create_server_configs(configs).unwrap();
-            let error = validate_resources(&validated).unwrap_err();
+            let error = validate_resources(&validated, &EgressSockets::Standalone).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
             assert_eq!(
                 error.to_string(),
@@ -220,7 +221,7 @@ mod tests {
             )
             .unwrap();
             let validated = crate::config::create_server_configs(configs).unwrap();
-            validate_resources(&validated).unwrap();
+            validate_resources(&validated, &EgressSockets::Standalone).unwrap();
         }
     }
 }

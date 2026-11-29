@@ -157,7 +157,6 @@ async fn decision_case(
     eprintln!(
         "legacy decisions: {peer:?} client={peer_client} {transport:?} inner_tls12={inner_tls12:?}"
     );
-    let (server_kind, client_kind) = peer_roles(peer, peer_client);
     let (cover, _, mut cover_task) = tls_echo(false).await;
     let (target, connector, mut target_task) = if let Some(tls12) = inner_tls12 {
         let (port, connector, task) = tls_echo(tls12).await;
@@ -166,6 +165,45 @@ async fn decision_case(
         let (port, _, task) = echo().await;
         (port, None, task)
     };
+    let (client_port, server, client) =
+        start_decision_peers(peer, peer_client, transport, cover).await;
+    timeout(
+        Duration::from_secs(20),
+        verify_decision_transfer(client_port, target, connector, half_close_before_reply),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)))
+    .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)));
+    let blazecore = if peer_client { &server } else { &client };
+    let direct = inner_tls12 == Some(false);
+    for direction in ["READ", "WRITE"] {
+        let logs = blazecore.logs();
+        assert_eq!(
+            logs.contains(&format!(
+                "VISION {direction}: Switching to direct copy mode"
+            )),
+            direct,
+            "{logs}"
+        );
+        if !direct {
+            assert!(
+                logs.contains(&format!("VISION {direction}: Switching to Tls mode")),
+                "{logs}"
+            );
+        }
+    }
+    drop((client, server));
+    cover_task.stop().await;
+    target_task.stop().await;
+}
+
+async fn start_decision_peers(
+    peer: Kind,
+    peer_client: bool,
+    transport: Transport,
+    cover: u16,
+) -> (u16, Peer, Peer) {
+    let (server_kind, client_kind) = peer_roles(peer, peer_client);
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
     let server_port = free_port().await;
@@ -206,54 +244,37 @@ async fn decision_case(
     }
     let server = start(server_kind, server_port, server_settings).await;
     let client = start(client_kind, client_port, client_settings).await;
-    timeout(Duration::from_secs(20), async {
-        let socket = socks_connect(client_port, target).await?;
-        if let Some(connector) = connector {
-            let mut tls = checked_transfer(
-                connector
-                    .connect("localhost".try_into().unwrap(), socket)
-                    .await?,
-                half_close_before_reply,
-            )
-            .await?;
-            if !half_close_before_reply {
-                tls.get_mut().1.send_close_notify();
-                tls.flush().await?;
-                assert_eq!(tls.read(&mut [0]).await?, 0, "data after TLS close");
-            }
-        } else {
-            let mut socket = checked_transfer(socket, half_close_before_reply).await?;
-            if !half_close_before_reply {
-                socket.shutdown().await?;
-                assert_eq!(socket.read(&mut [0]).await?, 0, "data after expected reply");
-            }
+    (client_port, server, client)
+}
+
+async fn verify_decision_transfer(
+    client_port: u16,
+    target: u16,
+    connector: Option<tokio_rustls::TlsConnector>,
+    half_close_before_reply: bool,
+) -> io::Result<()> {
+    let socket = socks_connect(client_port, target).await?;
+    if let Some(connector) = connector {
+        let mut tls = checked_transfer(
+            connector
+                .connect("localhost".try_into().unwrap(), socket)
+                .await?,
+            half_close_before_reply,
+        )
+        .await?;
+        if !half_close_before_reply {
+            tls.get_mut().1.send_close_notify();
+            tls.flush().await?;
+            assert_eq!(tls.read(&mut [0]).await?, 0, "data after TLS close");
         }
-        Ok::<_, io::Error>(())
-    })
-    .await
-    .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)))
-    .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)));
-    let blazecore = if peer_client { &server } else { &client };
-    let direct = inner_tls12 == Some(false);
-    for direction in ["READ", "WRITE"] {
-        let logs = blazecore.logs();
-        assert_eq!(
-            logs.contains(&format!(
-                "VISION {direction}: Switching to direct copy mode"
-            )),
-            direct,
-            "{logs}"
-        );
-        if !direct {
-            assert!(
-                logs.contains(&format!("VISION {direction}: Switching to Tls mode")),
-                "{logs}"
-            );
+    } else {
+        let mut socket = checked_transfer(socket, half_close_before_reply).await?;
+        if !half_close_before_reply {
+            socket.shutdown().await?;
+            assert_eq!(socket.read(&mut [0]).await?, 0, "data after expected reply");
         }
     }
-    drop((client, server));
-    cover_task.stop().await;
-    target_task.stop().await;
+    Ok::<_, io::Error>(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -293,18 +314,44 @@ async fn exchange_legacy(
     blazecore_server: bool,
 ) -> LegacyObservation {
     let (target, connector, mut target_task) = tls_echo(false).await;
+    let (client_port, server, client) =
+        start_legacy_binary_pair(binary, transport, blazecore_server, target).await;
+    let socket = socks_connect(client_port, target).await.unwrap();
+    let tls = connector
+        .connect("localhost".try_into().unwrap(), socket)
+        .await
+        .unwrap();
+    let eof = verify_backpressured_half_close(tls).await;
+    let logs = if blazecore_server {
+        server.logs()
+    } else {
+        client.logs()
+    };
+    let observation = LegacyObservation {
+        eof,
+        read_direct: logs.contains("VISION READ: Switching to direct copy mode"),
+        write_direct: logs.contains("VISION WRITE: Switching to direct copy mode"),
+    };
+    assert!(observation.eof, "half-close did not reach EOF\n{logs}");
+    assert!(observation.read_direct, "read never entered DIRECT\n{logs}");
+    assert!(
+        observation.write_direct,
+        "write never entered DIRECT\n{logs}"
+    );
+    drop((client, server));
+    target_task.stop().await;
+    observation
+}
+
+async fn start_legacy_binary_pair(
+    binary: PathBuf,
+    transport: Transport,
+    blazecore_server: bool,
+    target: u16,
+) -> (u16, Peer, Peer) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let server_kind = if blazecore_server {
-        Kind::BlazeCore
-    } else {
-        Kind::Xray
-    };
-    let client_kind = if blazecore_server {
-        Kind::Xray
-    } else {
-        Kind::BlazeCore
-    };
+    let (server_kind, client_kind) = peer_roles(Kind::Xray, blazecore_server);
     let server_port = free_port().await;
     let client_port = free_port().await;
     let mut server_config = wrap(
@@ -366,11 +413,12 @@ async fn exchange_legacy(
         },
     )
     .await;
-    let socket = socks_connect(client_port, target).await.unwrap();
-    let mut tls = connector
-        .connect("localhost".try_into().unwrap(), socket)
-        .await
-        .unwrap();
+    (client_port, server, client)
+}
+
+async fn verify_backpressured_half_close(
+    mut tls: tokio_rustls::client::TlsStream<TcpStream>,
+) -> bool {
     // Small records finish the Vision decision before the backpressured DIRECT transfer.
     for _ in 0..2 {
         tls.write_all(&[42; 64]).await.unwrap();
@@ -404,28 +452,9 @@ async fn exchange_legacy(
         }
     );
     assert_eq!(output, data);
-    let eof = match timeout(Duration::from_secs(5), read.read(&mut [0; 1])).await {
+    match timeout(Duration::from_secs(5), read.read(&mut [0; 1])).await {
         Ok(Ok(0)) => true,
         Err(_) => false,
         result => panic!("unexpected data or read error after half-close: {result:?}"),
-    };
-    let logs = if blazecore_server {
-        server.logs()
-    } else {
-        client.logs()
-    };
-    let observation = LegacyObservation {
-        eof,
-        read_direct: logs.contains("VISION READ: Switching to direct copy mode"),
-        write_direct: logs.contains("VISION WRITE: Switching to direct copy mode"),
-    };
-    assert!(observation.eof, "half-close did not reach EOF\n{logs}");
-    assert!(observation.read_direct, "read never entered DIRECT\n{logs}");
-    assert!(
-        observation.write_direct,
-        "write never entered DIRECT\n{logs}"
-    );
-    drop((client, server));
-    target_task.stop().await;
-    observation
+    }
 }

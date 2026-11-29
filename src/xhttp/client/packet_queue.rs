@@ -54,8 +54,8 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
         }
         loop {
             tokio::select! {
-                event = reader.receiver.recv() => return event.ok_or(io::ErrorKind::BrokenPipe.into()),
-                done = self.inflight.next(), if !self.inflight.is_empty() => self.acknowledge(done.unwrap())?,
+                _event = reader.receiver.recv() => return _event.ok_or(io::ErrorKind::BrokenPipe.into()),
+                _done = self.inflight.next(), if !self.inflight.is_empty() => self.acknowledge(_done.unwrap())?,
             }
         }
     }
@@ -106,13 +106,13 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
         loop {
             tokio::select! {
                 biased;
-                done = self.inflight.next(), if !self.inflight.is_empty() => {
-                    self.acknowledge(done.unwrap())?;
+                _done = self.inflight.next(), if !self.inflight.is_empty() => {
+                    self.acknowledge(_done.unwrap())?;
                     if Instant::now() >= self.next_post_at { return Ok(None); }
                 }
                 _ = tokio::time::sleep_until(self.next_post_at),
                     if !self.h1_lookahead || self.inflight.is_empty() => return Ok(None),
-                event = reader.receiver.recv() => return Ok(event),
+                _event = reader.receiver.recv() => return Ok(_event),
             }
         }
     }
@@ -121,7 +121,7 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(self.next_post_at) => return Ok(()),
-                done = self.inflight.next(), if !self.inflight.is_empty() => self.acknowledge(done.unwrap())?,
+                _done = self.inflight.next(), if !self.inflight.is_empty() => self.acknowledge(_done.unwrap())?,
             }
         }
     }
@@ -139,8 +139,8 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
             }
             tokio::select! {
                 _ = released => {},
-                done = self.inflight.next(), if !self.inflight.is_empty() => {
-                    self.acknowledge(done.unwrap())?;
+                _done = self.inflight.next(), if !self.inflight.is_empty() => {
+                    self.acknowledge(_done.unwrap())?;
                 }
             }
         }
@@ -172,11 +172,11 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
             return Ok(lane);
         }
         let done = tokio::select! {
-            result = dial => match result {
+            _result = dial => match _result {
                 Ok(lane) => return Ok(lane),
                 Err(error) => self.inflight.next().await.ok_or(error)?,
             },
-            done = self.inflight.next(), if !self.inflight.is_empty() => done.unwrap(),
+            _done = self.inflight.next(), if !self.inflight.is_empty() => _done.unwrap(),
         };
         Ok(self.window.acknowledge(done?))
     }
@@ -191,8 +191,8 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
         self.inflight.push(request);
         loop {
             tokio::select! {
-                result = &mut uploaded => return result.map_err(|_| io::ErrorKind::BrokenPipe.into()),
-                done = self.inflight.next(), if !self.inflight.is_empty() => self.acknowledge(done.unwrap())?,
+                _result = &mut uploaded => return _result.map_err(|_| io::ErrorKind::BrokenPipe.into()),
+                _done = self.inflight.next(), if !self.inflight.is_empty() => self.acknowledge(_done.unwrap())?,
             }
         }
     }

@@ -4,7 +4,11 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+#[cfg(all(unix, feature = "wireguard"))]
+use blazecore_test_support::test_fixture::vless_protocol;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -13,11 +17,11 @@ struct Process {
     lines: tokio::sync::mpsc::UnboundedReceiver<String>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "wireguard", feature = "amneziawg")))]
 #[path = "cases/wireguard_support.rs"]
 mod wireguard_support;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[path = "cases/process_contract/wireguard_dns.rs"]
 mod wireguard_dns;
 
@@ -44,6 +48,9 @@ mod clash_api;
 #[path = "cases/process_contract/config_tooling.rs"]
 mod config_tooling;
 
+#[path = "cases/process_contract/xhttp_browser.rs"]
+mod xhttp_browser;
+
 #[cfg(windows)]
 #[path = "cases/process_contract/windows_tun.rs"]
 mod windows_tun;
@@ -60,19 +67,19 @@ mod file_logging;
 #[path = "cases/process_contract/ntp.rs"]
 mod ntp;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[tokio::test]
 async fn wireguard_reload_retains_invalid_candidates_rebinds_and_releases_on_exit() {
     wireguard_reload(false).await;
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[tokio::test]
 async fn wireguard_outer_chain_reload_retains_invalid_candidates_and_releases_on_exit() {
     wireguard_reload(true).await;
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[test]
 fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
     use serde_json::json;
@@ -90,7 +97,7 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
                 json!({"type": "vless", "user_id": blazecore_test_support::test_fixture::TEST_UUID, "udp_enabled": false}),
                 false,
             ),
-            (wireguard_support::vless_protocol(), true),
+            (vless_protocol(), true),
         ] {
             endpoint["client_chains"][0]["protocol"]["peer_client_chain"] = json!([{
                 "address": "unresolvable.invalid:443", "protocol": protocol,
@@ -130,7 +137,7 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[tokio::test]
 async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
     use blazecore_test_support::socks5::Socks5UdpAssociation;
@@ -178,7 +185,79 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
     std::net::TcpListener::bind(("0.0.0.0", entry)).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "amneziawg"))]
+#[tokio::test]
+async fn amnezia_profile_reload_replaces_both_tunnel_backends() -> io::Result<()> {
+    use blazecore_test_support::{
+        port_helper::PortHelper,
+        socks5::{Socks5UdpAssociation, SocksDestination},
+        wireguard::EchoTargets,
+    };
+    use serde_json::json;
+
+    let directory = tempfile::tempdir()?;
+    let server_path = directory.path().join("server.yaml");
+    let client_path = directory.path().join("client.yaml");
+    let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    let port = reservation.local_addr()?.port();
+    let mut ports = PortHelper::new();
+    let (_, entry) = ports.get_localhost_listener_port();
+    let profile = |base: u16| {
+        json!({
+            "version": "3.1",
+            "h1": base + 1, "h2": base + 2, "h3": base + 3, "h4": base + 4,
+            "s1": 12, "s2": 12, "s3": 12, "s4": 12,
+            "random_trailers": true,
+        })
+    };
+    let mut server_config = json!([wireguard_support::server(port)]);
+    let mut client_config = json!([
+        wireguard_support::client(port),
+        wireguard_support::socks(entry)
+    ]);
+    server_config[0]["protocol"]["amnezia"] = profile(100);
+    client_config[0]["client_chains"][0]["protocol"]["amnezia"] = profile(100);
+    std::fs::write(&server_path, serde_yaml::to_string(&server_config).unwrap())?;
+    std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap())?;
+    drop(reservation);
+
+    let mut server = Process::start(&server_path, &["--no-reload"]);
+    let mut client = Process::start(&client_path, &["--no-reload"]);
+    server.wait_for("Servers ready").await;
+    client.wait_for("Servers ready").await;
+    let echo = EchoTargets::new(false).await?;
+    echo.check(entry, None).await?;
+
+    server_config[0]["protocol"]["amnezia"] = profile(200);
+    std::fs::write(&server_path, serde_yaml::to_string(&server_config).unwrap())?;
+    server.signal(libc::SIGHUP);
+    server.wait_for("Servers ready").await;
+    let association = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
+    let response = association
+        .send_to_with_timeout(
+            SocksDestination::Ip(echo.udp()),
+            b"old Amnezia profile",
+            Duration::from_secs(2),
+        )
+        .await;
+    assert_eq!(response.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    drop(association);
+
+    client_config[0]["client_chains"][0]["protocol"]["amnezia"] = profile(200);
+    std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap())?;
+    client.signal(libc::SIGHUP);
+    client.wait_for("Servers ready").await;
+    echo.check(entry, None).await?;
+
+    client.signal(libc::SIGTERM);
+    server.signal(libc::SIGTERM);
+    assert!(client.exit().await.success());
+    assert!(server.exit().await.success());
+    let _rebound = std::net::UdpSocket::bind(("0.0.0.0", port))?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
 async fn wireguard_reload(detour: bool) {
     use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
@@ -192,7 +271,7 @@ async fn wireguard_reload(detour: bool) {
     let mut endpoint = wireguard_support::client(port);
     if detour {
         let (_, outer_port) = ports.get_localhost_listener_port();
-        let protocol = wireguard_support::vless_protocol();
+        let protocol = vless_protocol();
         endpoint["client_chains"][0]["address"] = json!(format!("192.0.2.200:{port}"));
         endpoint["client_chains"][0]["protocol"]["peer_client_chain"] =
             json!([{"address": format!("127.0.0.1:{outer_port}"), "protocol": protocol}]);
@@ -345,7 +424,7 @@ async fn wireguard_reload(detour: bool) {
     std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[tokio::test]
 async fn wireguard_partial_startup_releases_previously_started_endpoint() {
     use serde_json::json;
@@ -409,6 +488,11 @@ fn tendns_generator_uses_only_the_environment_key_and_prints_one_txt_value() {
     );
     assert!(!stdout.contains(key));
     assert!(!String::from_utf8_lossy(&output.stderr).contains(key));
+    assert_tendns_rejects_missing_or_invalid_key(&args);
+    assert_tendns_rejects_invalid_args(&args, key);
+}
+
+fn assert_tendns_rejects_missing_or_invalid_key(args: &[&str]) {
     for secret in [None, Some("invalid-key-must-not-appear")] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_blazecore"));
         command.args(args).env_remove("TENDNS_KEY");
@@ -424,6 +508,9 @@ fn tendns_generator_uses_only_the_environment_key_and_prints_one_txt_value() {
             assert!(!stderr.contains(secret));
         }
     }
+}
+
+fn assert_tendns_rejects_invalid_args(args: &[&str], key: &str) {
     for invalid in [["--key", key], ["--entry", ":A:192.0.2.7"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(args)
@@ -827,12 +914,14 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
     }
 }
 
+#[cfg(unix)]
 fn forward(address: SocketAddr, target: SocketAddr) -> String {
     format!(
         "- global_settings: {{reload_grace_secs: 2}}\n- address: '{address}'\n  protocol:\n    type: forward\n    target: '{target}'\n"
     )
 }
 
+#[cfg(unix)]
 async fn roundtrip(stream: &mut TcpStream) {
     timeout(Duration::from_secs(2), async {
         stream.write_all(b"still serving").await.unwrap();
@@ -1833,7 +1922,7 @@ async fn check_descriptor_tun_reload(initially_enabled: bool) {
     let (mut peer, device) = std::os::unix::net::UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-        .args(["-t", "1", "--no-reload"])
+        .args(["-t", "1", "--no-reload", "--inherit-tun-fd", "0"])
         .arg(&path)
         .stdin(Stdio::from(OwnedFd::from(device)))
         .stdout(Stdio::piped())
@@ -1859,6 +1948,32 @@ async fn check_descriptor_tun_reload(initially_enabled: bool) {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     ));
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
+    if !initially_enabled {
+        // Commit an unrelated configuration after the first attempt to activate this TUN failed.
+        let other_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(&path, forward(address, other_target.local_addr().unwrap())).unwrap();
+        child.signal(libc::SIGHUP);
+        child.wait_for("Servers ready").await;
+        timeout(Duration::from_secs(2), async {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let (mut target, _) = other_target.accept().await.unwrap();
+            target.write_all(b"new").await.unwrap();
+            let mut received = [0; 3];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"new");
+        })
+        .await
+        .expect("unrelated reload did not activate the new forward target");
+        peer.set_nonblocking(true).unwrap();
+        let observation = std::io::Read::read(&mut peer, &mut [0]);
+        peer.set_nonblocking(false).unwrap();
+        assert_eq!(
+            observation
+                .expect_err("unrelated reload closed a descriptor before its first successful use")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
     std::fs::write(&path, config).unwrap();
     child.signal(libc::SIGHUP);
     child.wait_for("Servers ready").await;

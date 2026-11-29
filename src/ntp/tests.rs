@@ -1,5 +1,62 @@
 use super::*;
+use crate::resolver::NativeResolver;
 use std::sync::atomic::AtomicUsize;
+
+#[cfg(target_os = "linux")]
+fn managed_network(
+    bootstrap: &Arc<dyn crate::resolver::Resolver>,
+    addresses: Vec<IpNetwork>,
+) -> NtpNetwork {
+    let policy = crate::socket_policy::LinuxSocketPolicy::new(
+        "test0".into(),
+        0x40000000,
+        0x60000000,
+        addresses,
+        Vec::new(),
+    )
+    .unwrap();
+    policy.set_bootstrap(bootstrap).unwrap();
+    let egress = EgressSockets::ManagedLinux(policy);
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let clock = Arc::default();
+    let factory = ClientTransportFactory::new(
+        &resources,
+        crate::thread_util::WorkerCount::STANDALONE,
+        &clock,
+        &egress,
+    );
+    let resolver = crate::dns::scoped_native_resolver(&factory);
+    NtpNetwork { resolver, egress }
+}
+
+fn standalone_network(forbidden: Arc<[IpNetwork]>) -> NtpNetwork {
+    NtpNetwork {
+        resolver: crate::dns::real_only(Arc::new(NativeResolver::new()), forbidden),
+        egress: EgressSockets::Standalone,
+    }
+}
+
+async fn query(config: &NtpConfig, forbidden: Arc<[IpNetwork]>) -> Result<i64, QueryError> {
+    super::query(config, &standalone_network(forbidden)).await
+}
+
+async fn query_addresses(addresses: &[SocketAddr], deadline: Instant) -> Result<i64, QueryError> {
+    super::query_addresses(addresses, deadline, &EgressSockets::Standalone).await
+}
+
+async fn exchange(peer: SocketAddr) -> Result<i64, QueryError> {
+    super::exchange(peer, &EgressSockets::Standalone).await
+}
+
+async fn start(
+    prepared: &Prepared,
+    runtime: &Arc<RuntimeClock>,
+    forbidden: Arc<[IpNetwork]>,
+) -> Running {
+    prepared
+        .start_with_network(runtime, standalone_network(forbidden))
+        .await
+}
 
 type PacketMutation = fn(&mut Vec<u8>);
 
@@ -348,7 +405,7 @@ async fn malformed_refusals_allow_failover_and_keep_polling() {
         );
         let prepared = Prepared::new(Some(config.clone()), None);
         let started = Instant::now();
-        refresh(&config, &prepared.state, Arc::from([])).await;
+        refresh(&config, &prepared.state, &standalone_network(Arc::from([]))).await;
         let interval = Duration::from_secs(config.interval_secs);
         let due = prepared.state.schedule.lock().next.unwrap();
         assert!(
@@ -434,6 +491,7 @@ fn raw_timestamp_failure_is_latched_across_generator_copies() {
 
 #[tokio::test]
 async fn lifecycle_reuses_deadlines_retains_offsets_and_restores_publication() {
+    let runtime_clock = Arc::new(RuntimeClock::default());
     const CHILD: &str = "BLAZECORE_NTP_LIFECYCLE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         blazecore_test_support::isolated::run_isolated(
@@ -443,56 +501,62 @@ async fn lifecycle_reuses_deadlines_retains_offsets_and_restores_publication() {
         );
         return;
     }
-    let raw = crate::clock::unix_seconds().unwrap();
+    let raw = runtime_clock.unix_seconds().unwrap();
     let server = FakeServer::new(Reply::Offset(600)).await;
     let prepared = Prepared::new(Some(server.config()), None);
     assert_eq!(server.requests(), 0);
     let started = Instant::now();
-    let mut running = prepared.start(Arc::from([])).await;
+    let mut running = start(&prepared, &runtime_clock, Arc::from([])).await;
     let due = prepared.state.schedule.lock().next;
     let interval = Duration::from_secs(server.config().interval_secs);
     assert!((started + interval..=Instant::now() + interval).contains(&due.unwrap()));
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
     let offset = query(&server.config(), Arc::from([])).await.unwrap();
     assert!(
         offset.abs_diff(600_000_000) < 250_000,
         "corrected-clock feedback: {offset}"
     );
     running.stop().await;
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
     let same = Prepared::new(Some(server.config()), Some(&prepared));
-    let mut replacement = same.start(Arc::from([])).await;
+    let mut replacement = start(&same, &runtime_clock, Arc::from([])).await;
     drop(running);
     assert_eq!(server.requests(), 2);
     assert_eq!(same.state.schedule.lock().next, due);
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
     *server.reply.lock() = Reply::Mutate(|p| p[24] ^= 1);
-    refresh(&server.config(), &same.state, Arc::from([])).await;
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
+    refresh(
+        &server.config(),
+        &same.state,
+        &standalone_network(Arc::from([])),
+    )
+    .await;
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
     replacement.stop().await;
     let next_server = FakeServer::new(Reply::Offset(1200)).await;
     let next = Prepared::new(Some(next_server.config()), Some(&same));
-    let mut candidate = next.start(Arc::from([])).await;
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 1200) <= 2);
+    let mut candidate = start(&next, &runtime_clock, Arc::from([])).await;
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 1200) <= 2);
     candidate.stop().await;
     let count = server.requests();
-    let mut rollback = prepared.start(Arc::from([])).await;
+    let mut rollback = start(&prepared, &runtime_clock, Arc::from([])).await;
     drop(candidate);
     drop(replacement);
     assert_eq!(server.requests(), count);
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 600) <= 2);
     rollback.stop().await;
     let disabled = Prepared::new(None, Some(&prepared));
-    let disabled_running = disabled.start(Arc::from([])).await;
+    let disabled_running = start(&disabled, &runtime_clock, Arc::from([])).await;
     drop(rollback);
     prepared.state.clock.set_offset(3_600_000_000).unwrap();
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw) <= 2);
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw) <= 2);
     drop(disabled_running);
-    assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw) <= 2);
+    assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw) <= 2);
 }
 
 #[tokio::test]
 async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
+    let runtime_clock = Arc::new(RuntimeClock::default());
     const CHILD: &str = "BLAZECORE_NTP_WORKER_CHILD";
     if std::env::var_os(CHILD).is_none() {
         blazecore_test_support::isolated::run_isolated(
@@ -504,19 +568,19 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
     }
     let server = FakeServer::new(Reply::Offset(600)).await;
     let prepared = Prepared::new(Some(server.config()), None);
-    let mut first = prepared.start(Arc::from([])).await;
+    let mut first = start(&prepared, &runtime_clock, Arc::from([])).await;
     first.stop().await;
     *server.reply.lock() = Reply::Offset(-600);
     prepared.state.schedule.lock().next = Some(Instant::now() + Duration::from_millis(50));
     let same = Prepared::new(Some(server.config()), Some(&prepared));
-    let mut running = same.start(Arc::from([])).await;
+    let mut running = start(&same, &runtime_clock, Arc::from([])).await;
     drop(first);
     let has_negative_offset = || {
         let raw = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        crate::clock::unix_seconds().unwrap().abs_diff(raw - 600) <= 2
+        runtime_clock.unix_seconds().unwrap().abs_diff(raw - 600) <= 2
     };
     tokio::time::timeout(Duration::from_secs(2), async {
         while !has_negative_offset() {
@@ -531,7 +595,7 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
     for (index, stop) in [false, true].into_iter().enumerate() {
         let due = Some(Instant::now());
         prepared.state.schedule.lock().next = due;
-        let mut running = same.start(Arc::from([])).await;
+        let mut running = start(&same, &runtime_clock, Arc::from([])).await;
         let expected_requests = index + 3;
         tokio::time::timeout(Duration::from_secs(2), async {
             while server.requests() < expected_requests {
@@ -553,7 +617,7 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
         }
         drop(running);
         assert!(
-            crate::clock::unix_seconds().unwrap().abs_diff(
+            runtime_clock.unix_seconds().unwrap().abs_diff(
                 SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap()
@@ -574,9 +638,12 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
     // Reusing the sample must not reuse the previous generation's resolver guards.
     let forced = Instant::now();
     prepared.state.schedule.lock().next = Some(forced);
-    let mut guarded = same
-        .start(vec!["127.0.0.0/8".parse().unwrap()].into())
-        .await;
+    let mut guarded = start(
+        &same,
+        &runtime_clock,
+        vec!["127.0.0.0/8".parse().unwrap()].into(),
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while prepared.state.schedule.lock().next == Some(forced) {
             tokio::task::yield_now().await;
@@ -591,23 +658,23 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
 #[cfg(all(unix, feature = "ffi"))]
 #[tokio::test]
 async fn ntp_protector_failure_sends_no_datagram() {
-    const CHILD: &str = "BLAZECORE_NTP_PROTECTOR_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        blazecore_test_support::isolated::run_isolated(
-            "ntp::tests::ntp_protector_failure_sends_no_datagram",
-            CHILD,
-            "1",
-        );
-        return;
-    }
     let server = FakeServer::new(Reply::Offset(600)).await;
-    crate::tun::set_global_socket_protector(Arc::new(crate::tun::FnSocketProtector::new(|_| {
+    let egress = EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "test protection failed",
         ))
     })));
-    let result = query(&server.config(), Arc::from([])).await;
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let clock = Arc::new(RuntimeClock::default());
+    let transport = ClientTransportFactory::new(
+        &resources,
+        crate::thread_util::WorkerCount::STANDALONE,
+        &clock,
+        &egress,
+    );
+    let network = NtpNetwork::new(&transport, Arc::from([]));
+    let result = super::query(&server.config(), &network).await;
     assert!(
         matches!(result, Err(QueryError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
     );
@@ -686,16 +753,9 @@ async fn ntp_managed_resolution_failure_does_not_fall_back_to_native() {
         None,
     )
     .unwrap();
-    let _policy = crate::socket_policy::SocketPolicy::install(
-        "test0".into(),
-        0x40000000,
-        0x60000000,
-        vec![],
-        Arc::new(Unavailable),
-        vec![],
-    )
-    .unwrap();
-    let error = query(&config, Arc::from([])).await.unwrap_err();
+    let bootstrap: Arc<dyn crate::resolver::Resolver> = Arc::new(Unavailable);
+    let network = managed_network(&bootstrap, Vec::new());
+    let error = super::query(&config, &network).await.unwrap_err();
     assert!(
         error.to_string().contains("test bootstrap unavailable"),
         "{error}"
@@ -743,22 +803,15 @@ async fn ntp_deadline_cancels_pending_dns_resolution() {
         calls: AtomicUsize::new(0),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
-    let _policy = crate::socket_policy::SocketPolicy::install(
-        "test0".into(),
-        0x40000000,
-        0x60000000,
-        vec![],
-        resolver.clone(),
-        vec![],
-    )
-    .unwrap();
+    let bootstrap: Arc<dyn crate::resolver::Resolver> = resolver.clone();
+    let network = managed_network(&bootstrap, Vec::new());
     let config = NtpConfig {
         server: crate::address::NetLocation::from_str("localhost:123", None).unwrap(),
         interval_secs: 60,
         timeout_secs: 1,
     };
     let started = Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(2), query(&config, Arc::from([])))
+    let result = tokio::time::timeout(Duration::from_secs(2), super::query(&config, &network))
         .await
         .expect("DNS resolution escaped the synchronization deadline");
     assert!(
@@ -794,36 +847,33 @@ async fn ntp_resolved_tun_subnet_is_rejected_before_socket_creation() {
     let server = FakeServer::new(Reply::Offset(600)).await;
     let mut config = server.config();
     config.server = crate::address::NetLocation::from_str("ntp.invalid:123", None).unwrap();
-    #[cfg(feature = "ffi")]
-    let protected = Arc::new(AtomicUsize::new(0));
-    #[cfg(feature = "ffi")]
-    {
-        let calls = protected.clone();
-        crate::tun::set_global_socket_protector(Arc::new(crate::tun::FnSocketProtector::new(
-            move |_| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            },
-        )));
-    }
-    let _policy = crate::socket_policy::SocketPolicy::install(
-        "test0".into(),
-        0x40000000,
-        0x60000000,
-        vec!["127.0.0.0/8".parse().unwrap()],
-        Arc::new(Resolved(server.address)),
-        vec![],
-    )
-    .unwrap();
-    let error = query(&config, Arc::from([])).await.unwrap_err();
+    let bootstrap: Arc<dyn crate::resolver::Resolver> = Arc::new(Resolved(server.address));
+    let network = managed_network(&bootstrap, vec!["127.0.0.0/8".parse().unwrap()]);
+    let error = super::query(&config, &network).await.unwrap_err();
     assert!(error.to_string().contains("managed TUN subnet"), "{error}");
     assert_eq!(server.requests(), 0);
     #[cfg(feature = "ffi")]
-    assert_eq!(protected.load(Ordering::Relaxed), 0);
+    {
+        let protected = Arc::new(AtomicUsize::new(0));
+        let calls = protected.clone();
+        let unrelated = NtpNetwork {
+            resolver: bootstrap.clone(),
+            egress: EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(
+                move |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            ))),
+        };
+        super::query(&config, &unrelated).await.unwrap();
+        assert_eq!(server.requests(), 1);
+        assert_eq!(protected.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[tokio::test]
 async fn ntp_changed_settings_inherit_the_last_active_sample() {
+    let runtime_clock = Arc::new(RuntimeClock::default());
     const CHILD: &str = "BLAZECORE_NTP_INHERIT_CHILD";
     if std::env::var_os(CHILD).is_none() {
         blazecore_test_support::isolated::run_isolated(
@@ -836,29 +886,34 @@ async fn ntp_changed_settings_inherit_the_last_active_sample() {
     for reply in [Reply::KissOfDeath(*b"DENY"), Reply::Mutate(|p| p[24] ^= 1)] {
         let server = FakeServer::new(Reply::Offset(600)).await;
         let previous = Prepared::new(Some(server.config()), None);
-        let mut old = previous.start(Arc::from([])).await;
+        let mut old = start(&previous, &runtime_clock, Arc::from([])).await;
         let changed = FakeServer::new(reply).await;
         let candidate = Prepared::new(Some(changed.config()), Some(&previous));
         assert!(!Arc::ptr_eq(&candidate.state.clock, &previous.state.clock));
         *server.reply.lock() = Reply::Offset(1200);
-        refresh(&server.config(), &previous.state, Arc::from([])).await;
+        refresh(
+            &server.config(),
+            &previous.state,
+            &standalone_network(Arc::from([])),
+        )
+        .await;
         old.stop().await;
         let raw = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut running = candidate.start(Arc::from([])).await;
-        assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 1200) <= 2);
+        let mut running = start(&candidate, &runtime_clock, Arc::from([])).await;
+        assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 1200) <= 2);
         running.stop().await;
         candidate.state.clock.set_offset(1_800_000_000).unwrap();
-        let mut retry = candidate.start(Arc::from([])).await;
+        let mut retry = start(&candidate, &runtime_clock, Arc::from([])).await;
         drop(running);
-        assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 1800) <= 2);
+        assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 1800) <= 2);
         assert_eq!(changed.requests(), 1, "bind retry repeated synchronization");
         retry.stop().await;
-        let mut rollback = previous.start(Arc::from([])).await;
+        let mut rollback = start(&previous, &runtime_clock, Arc::from([])).await;
         drop(retry);
-        assert!(crate::clock::unix_seconds().unwrap().abs_diff(raw + 1200) <= 2);
+        assert!(runtime_clock.unix_seconds().unwrap().abs_diff(raw + 1200) <= 2);
         assert_eq!(server.requests(), 2, "rollback repeated synchronization");
         rollback.stop().await;
         drop(rollback);
@@ -901,6 +956,7 @@ async fn ntp_status_codes_control_address_failover() {
 
 #[tokio::test]
 async fn ntp_non_refusal_codes_retain_samples_and_retry_after_reload() {
+    let runtime_clock = Arc::new(RuntimeClock::default());
     const CHILD: &str = "BLAZECORE_NTP_STATUS_CHILD";
     if std::env::var_os(CHILD).is_none() {
         blazecore_test_support::isolated::run_isolated(
@@ -914,17 +970,17 @@ async fn ntp_non_refusal_codes_retain_samples_and_retry_after_reload() {
         let server = FakeServer::new(Reply::KissOfDeath(code)).await;
         let prepared = Prepared::new(Some(server.config()), None);
         prepared.state.clock.set_offset(600_000_000).unwrap();
-        let mut running = prepared.start(Arc::from([])).await;
+        let mut running = start(&prepared, &runtime_clock, Arc::from([])).await;
         assert!(prepared.state.schedule.lock().next.is_some());
-        assert!(crate::clock::now().unwrap() > SystemTime::now() + Duration::from_secs(599));
+        assert!(runtime_clock.now().unwrap() > SystemTime::now() + Duration::from_secs(599));
         running.stop().await;
         *server.reply.lock() = Reply::Offset(1200);
         prepared.state.schedule.lock().next = Some(Instant::now());
         let same = Prepared::new(Some(server.config()), Some(&prepared));
-        let mut replacement = same.start(Arc::from([])).await;
+        let mut replacement = start(&same, &runtime_clock, Arc::from([])).await;
         drop(running);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while crate::clock::now().unwrap() < SystemTime::now() + Duration::from_secs(1199) {
+            while runtime_clock.now().unwrap() < SystemTime::now() + Duration::from_secs(1199) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -937,6 +993,7 @@ async fn ntp_non_refusal_codes_retain_samples_and_retry_after_reload() {
 
 #[tokio::test]
 async fn kiss_of_death_with_zero_timestamps_stops_polling_across_reload() {
+    let runtime_clock = Arc::new(RuntimeClock::default());
     const CHILD: &str = "BLAZECORE_NTP_KOD_CHILD";
     if std::env::var_os(CHILD).is_none() {
         blazecore_test_support::isolated::run_isolated(
@@ -950,13 +1007,13 @@ async fn kiss_of_death_with_zero_timestamps_stops_polling_across_reload() {
         let server = FakeServer::new(Reply::KissOfDeath(code)).await;
         let prepared = Prepared::new(Some(server.config()), None);
         prepared.state.clock.set_offset(600_000_000).unwrap();
-        let mut running = prepared.start(Arc::from([])).await;
+        let mut running = start(&prepared, &runtime_clock, Arc::from([])).await;
         assert!(prepared.state.schedule.lock().initialized);
         assert!(prepared.state.schedule.lock().next.is_none());
         let same = Prepared::new(Some(server.config()), Some(&prepared));
         assert!(Arc::ptr_eq(&same.state, &prepared.state));
         running.stop().await;
-        let mut replacement = same.start(Arc::from([])).await;
+        let mut replacement = start(&same, &runtime_clock, Arc::from([])).await;
         drop(running);
         let worker = replacement.task.as_ref().unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -968,7 +1025,7 @@ async fn kiss_of_death_with_zero_timestamps_stops_polling_across_reload() {
         .expect("refused worker did not stop after reload");
         assert_eq!(server.requests(), 1);
         assert!(same.state.schedule.lock().next.is_none());
-        assert!(crate::clock::now().unwrap() > SystemTime::now() + Duration::from_secs(599));
+        assert!(runtime_clock.now().unwrap() > SystemTime::now() + Duration::from_secs(599));
         replacement.stop().await;
         *server.reply.lock() = Reply::Offset(1200);
         for (index, (interval_secs, timeout_secs)) in [(61, 1), (60, 2)].into_iter().enumerate() {
@@ -979,10 +1036,10 @@ async fn kiss_of_death_with_zero_timestamps_stops_polling_across_reload() {
             };
             let changed = Prepared::new(Some(config), Some(&same));
             assert!(!Arc::ptr_eq(&changed.state, &same.state));
-            let mut restarted = changed.start(Arc::from([])).await;
+            let mut restarted = start(&changed, &runtime_clock, Arc::from([])).await;
             assert_eq!(server.requests(), index + 2);
             assert!(changed.state.schedule.lock().next.is_some());
-            assert!(crate::clock::now().unwrap() > SystemTime::now() + Duration::from_secs(1199));
+            assert!(runtime_clock.now().unwrap() > SystemTime::now() + Duration::from_secs(1199));
             restarted.stop().await;
         }
     }

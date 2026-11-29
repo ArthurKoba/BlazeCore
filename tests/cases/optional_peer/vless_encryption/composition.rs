@@ -28,30 +28,7 @@ pub(super) fn wrap_xhttp(
     };
     match kind {
         Kind::SingBox => unreachable!("sing-box does not implement XHTTP"),
-        Kind::BlazeCore => {
-            let mut protocol = blazecore_protocol_mut(&mut config, server);
-            if protocol["type"] == "tls" {
-                protocol = if !server {
-                    &mut protocol["protocol"]
-                } else if version == "reality" {
-                    &mut protocol["reality_targets"]["localhost"]["protocol"]
-                } else {
-                    &mut protocol["default_target"]["protocol"]
-                };
-            } else if protocol["type"] == "reality" {
-                protocol = &mut protocol["protocol"];
-            }
-            let inner = protocol.take();
-            let http_version = match version {
-                "plain" => "h1",
-                "h2c" => "h2",
-                "reality" => "auto",
-                other => other,
-            };
-            *protocol = json!({"type":"xhttp", "path":"/native", "host":"localhost", "mode":mode,
-                "http_version":http_version,
-                "sc_max_each_post_bytes":1024, "protocol":inner});
-        }
+        Kind::BlazeCore => configure_blazecore_xhttp(&mut config, server, version, mode),
         Kind::Xray => {
             let stream = &mut xray_endpoint_mut(&mut config, server)["streamSettings"];
             if stream.is_null() {
@@ -89,6 +66,31 @@ pub(super) fn wrap_xhttp(
     config
 }
 
+fn configure_blazecore_xhttp(config: &mut Value, server: bool, version: &str, mode: &str) {
+    let mut protocol = blazecore_protocol_mut(config, server);
+    if protocol["type"] == "tls" {
+        protocol = if !server {
+            &mut protocol["protocol"]
+        } else if version == "reality" {
+            &mut protocol["reality_targets"]["localhost"]["protocol"]
+        } else {
+            &mut protocol["default_target"]["protocol"]
+        };
+    } else if protocol["type"] == "reality" {
+        protocol = &mut protocol["protocol"];
+    }
+    let inner = protocol.take();
+    let http_version = match version {
+        "plain" => "h1",
+        "h2c" => "h2",
+        "reality" => "auto",
+        other => other,
+    };
+    *protocol = json!({"type":"xhttp", "path":"/native", "host":"localhost", "mode":mode,
+        "http_version":http_version,
+        "sc_max_each_post_bytes":1024, "protocol":inner});
+}
+
 async fn wrapped_case(
     peer: Kind,
     peer_client: bool,
@@ -111,10 +113,8 @@ async fn wrapped_case(
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
     let server_port = free_port().await;
-    let mut server_settings = server_config(server_kind, server_port, &decryption, vision);
-    if server_kind == Kind::Mihomo && !encrypted {
-        server_settings["listeners"][0]["allow-insecure"] = json!(true);
-    }
+    let server_settings =
+        wrapped_server_config(server_kind, server_port, &decryption, vision, encrypted);
     let server = start(
         server_kind,
         server_port,
@@ -149,6 +149,91 @@ async fn wrapped_case(
         ),
     )
     .await;
+    assert_wrapped_tcp(
+        client_port,
+        target,
+        cover,
+        &connector,
+        vision,
+        &client,
+        &server,
+    )
+    .await;
+    let blazecore = if peer_client { &server } else { &client };
+    assert_wrapped_handshakes(blazecore, encrypted, vision);
+    // Force UDP frames across HTTP POST and native-record boundaries.
+    let udp = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"reply")
+        .await
+        .unwrap();
+    assert_wrapped_udp(client_port, udp.local_addr().port(), &client, &server).await;
+    drop((client, server));
+    cover_task.stop().await;
+    target_task.stop().await;
+}
+
+fn wrapped_server_config(
+    kind: Kind,
+    port: u16,
+    decryption: &str,
+    vision: bool,
+    encrypted: bool,
+) -> Value {
+    let mut config = server_config(kind, port, decryption, vision);
+    if kind == Kind::Mihomo && !encrypted {
+        config["listeners"][0]["allow-insecure"] = json!(true);
+    }
+    config
+}
+
+fn assert_wrapped_handshakes(blazecore: &Peer, encrypted: bool, vision: bool) {
+    if encrypted {
+        blazecore.assert_handshakes(&["fresh", "resumed"]);
+    }
+    if vision {
+        for direction in ["READ", "WRITE"] {
+            assert_eq!(
+                blazecore
+                    .logs()
+                    .matches(&format!(
+                        "VISION {direction}: Switching to direct copy mode"
+                    ))
+                    .count(),
+                2,
+                "{}",
+                blazecore.logs()
+            );
+        }
+    }
+}
+
+async fn assert_wrapped_udp(client_port: u16, udp_port: u16, client: &Peer, server: &Peer) {
+    let destination = (std::net::Ipv4Addr::LOCALHOST, udp_port).into();
+    for _ in 0..2 {
+        let association = timeout(
+            LIMIT,
+            Socks5UdpAssociation::connect("127.0.0.1", client_port),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(client, server)))
+        .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(client, server)));
+        let payload = vec![37; 4096];
+        let reply = association
+            .send_to(destination, &payload)
+            .await
+            .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(client, server)));
+        assert_eq!(reply, [payload, b"reply".to_vec()].concat());
+    }
+}
+
+async fn assert_wrapped_tcp(
+    client_port: u16,
+    target: u16,
+    cover: u16,
+    connector: &tokio_rustls::TlsConnector,
+    vision: bool,
+    client: &Peer,
+    server: &Peer,
+) {
     let data: Vec<_> = (0..32769).map(|n| (n % 251) as u8).collect();
     for _ in 0..2 {
         if vision {
@@ -173,56 +258,14 @@ async fn wrapped_case(
             assert!(
                 matches!(result, Ok(Ok(()))),
                 "{result:?}\n{}",
-                pair_logs(&client, &server)
+                pair_logs(client, server)
             );
         } else {
             exchange(client_port, target, &data)
                 .await
-                .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)));
+                .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(client, server)));
         }
     }
-    let blazecore = if peer_client { &server } else { &client };
-    if encrypted {
-        blazecore.assert_handshakes(&["fresh", "resumed"]);
-    }
-    if vision {
-        for direction in ["READ", "WRITE"] {
-            assert_eq!(
-                blazecore
-                    .logs()
-                    .matches(&format!(
-                        "VISION {direction}: Switching to direct copy mode"
-                    ))
-                    .count(),
-                2,
-                "{}",
-                blazecore.logs()
-            );
-        }
-    }
-    // Force UDP frames across HTTP POST and native-record boundaries.
-    let udp = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"reply")
-        .await
-        .unwrap();
-    let destination = (std::net::Ipv4Addr::LOCALHOST, udp.local_addr().port()).into();
-    for _ in 0..2 {
-        let association = timeout(
-            LIMIT,
-            Socks5UdpAssociation::connect("127.0.0.1", client_port),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)))
-        .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)));
-        let payload = vec![37; 4096];
-        let reply = association
-            .send_to(destination, &payload)
-            .await
-            .unwrap_or_else(|e| panic!("{e}\n{}", pair_logs(&client, &server)));
-        assert_eq!(reply, [payload, b"reply".to_vec()].concat());
-    }
-    drop((client, server));
-    cover_task.stop().await;
-    target_task.stop().await;
 }
 
 #[tokio::test]

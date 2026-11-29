@@ -30,6 +30,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 /// and runs the session which handles all streams internally.
 #[derive(Debug)]
 pub struct AnyTlsServerHandler {
+    egress: crate::socket_util::EgressSockets,
     /// Authenticated users (password_hash -> user name)
     users: HashMap<[u8; 32], String>,
     /// 8-byte prefixes of all user password hashes for quick fallback.
@@ -42,6 +43,7 @@ pub struct AnyTlsServerHandler {
     resolver: Arc<dyn Resolver>,
     /// Proxy provider for routing decisions
     proxy_provider: Arc<ClientProxySelector>,
+    resources: Arc<crate::resources::ResourceScope>,
     /// UDP enabled for UoT support
     udp_enabled: bool,
     /// Fallback destination for failed authentication
@@ -58,6 +60,7 @@ impl AnyTlsServerHandler {
     /// * `proxy_provider` - Proxy selector for routing decisions
     /// * `udp_enabled` - Whether UDP-over-TCP is enabled
     /// * `fallback` - Optional fallback destination for failed auth
+    #[cfg(test)]
     pub fn new(
         users: Vec<(String, String)>,
         padding: Arc<PaddingFactory>,
@@ -65,6 +68,32 @@ impl AnyTlsServerHandler {
         proxy_provider: Arc<ClientProxySelector>,
         udp_enabled: bool,
         fallback: Option<NetLocation>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> Self {
+        Self::for_runtime(
+            users,
+            padding,
+            resolver,
+            proxy_provider,
+            udp_enabled,
+            fallback,
+            &crate::tcp::chain_builder::ClientTransportFactory::new(
+                resources,
+                crate::thread_util::WorkerCount::STANDALONE,
+                &Arc::default(),
+                &crate::socket_util::EgressSockets::Standalone,
+            ),
+        )
+    }
+
+    pub(crate) fn for_runtime(
+        users: Vec<(String, String)>,
+        padding: Arc<PaddingFactory>,
+        resolver: Arc<dyn Resolver>,
+        proxy_provider: Arc<ClientProxySelector>,
+        udp_enabled: bool,
+        fallback: Option<NetLocation>,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
     ) -> Self {
         // Build hash -> name map and collect prefixes
         let mut user_map = HashMap::with_capacity(users.len());
@@ -88,6 +117,8 @@ impl AnyTlsServerHandler {
             padding,
             resolver,
             proxy_provider,
+            resources: factory.resources().clone(),
+            egress: factory.egress().clone(),
             udp_enabled,
             fallback,
         }
@@ -165,9 +196,12 @@ impl TcpServerHandler for AnyTlsServerHandler {
             Arc::clone(&self.padding),
             Arc::clone(&self.resolver),
             Arc::clone(&self.proxy_provider),
-            self.udp_enabled,
-            user_name,
+            crate::anytls::anytls_server_session::ServerSessionOptions {
+                udp_enabled: self.udp_enabled,
+                user_name,
+            },
             initial_data,
+            &self.resources,
         );
 
         // Keep the session outside the handshake timeout, but owned by the caller.
@@ -200,7 +234,7 @@ impl AnyTlsServerHandler {
 
         log::debug!("AnyTLS FALLBACK: Resolved {} to {}", fallback, dest_addr);
 
-        let socket = crate::socket_util::new_tcp_socket_for(None, dest_addr)?;
+        let socket = self.egress.tcp_for(None, dest_addr)?;
         let mut dest_stream: Box<dyn AsyncStream> = Box::new(socket.connect(dest_addr).await?);
 
         log::debug!(
@@ -264,6 +298,7 @@ mod tests {
             Arc::new(ClientProxySelector::new(Vec::new())),
             false,
             fallback,
+            &crate::resources::test_support::new_scope(Default::default()),
         )
     }
 

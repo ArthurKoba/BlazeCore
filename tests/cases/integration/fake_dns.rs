@@ -6,7 +6,9 @@ use std::time::Duration;
 use blazecore_test_support::certs::generate_test_cert_files;
 use blazecore_test_support::port_helper::PortHelper;
 use blazecore_test_support::socks5::{Socks5UdpAssociation, SocksDestination, encode_udp_datagram};
-use blazecore_test_support::test_fixture::{start_blazecore_server, start_singbox_server};
+use blazecore_test_support::test_fixture::start_blazecore_server;
+#[cfg(feature = "optional-peer-tests")]
+use blazecore_test_support::test_fixture::start_singbox_server;
 use blazecore_test_support::test_servers::start_udp_echo_server_with_suffix;
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
@@ -121,52 +123,27 @@ async fn udp_case(protocol: &str) -> Result<()> {
          "dns":{"servers":"shared"}, "rules":rules}
     ]);
     let (_blazecore, _config) = start_blazecore_server(&config.to_string())?;
-    let mut client_port = ingress_port;
-    let mut client_guard = None;
-    if protocol != "native" {
+    let client_port = ingress_port;
+    #[cfg(feature = "optional-peer-tests")]
+    let (client_port, _client_guard) = if protocol == "native" {
+        (client_port, None)
+    } else {
         let (_, port) = ports.get_localhost_listener_port();
-        client_port = port;
-        let mut outbound = json!({
-            "type": if protocol.starts_with("uot") { "socks" } else if protocol == "h2mux" { "vless" } else { protocol },
-            "tag":"out", "server":"127.0.0.1", "server_port":ingress_port
-        });
-        match protocol {
-            "uot1" | "uot2" => {
-                outbound["udp_over_tcp"] =
-                    json!({"enabled":true, "version":if protocol == "uot1" {1} else {2}})
-            }
-            "vless" | "vmess" | "h2mux" => {
-                outbound["uuid"] = UUID.into();
-                if protocol == "h2mux" {
-                    outbound["multiplex"] = json!({"enabled":true, "protocol":"h2mux", "max_connections":1, "padding":true});
-                } else {
-                    outbound["packet_encoding"] = "xudp".into();
-                }
-                if protocol == "vmess" {
-                    outbound["security"] = "chacha20-poly1305".into();
-                }
-            }
-            "hysteria2" | "tuic" | "anytls" => {
-                outbound["password"] = "fake-dns-test".into();
-                outbound["tls"] = if protocol == "anytls" {
-                    json!({"enabled":true, "insecure":true, "server_name":"test.local"})
-                } else {
-                    json!({"enabled":true, "insecure":true, "alpn":["h3"]})
-                };
-                if protocol == "tuic" {
-                    outbound["uuid"] = UUID.into();
-                }
-            }
-            _ => unreachable!(),
-        }
-        let config = json!({
-            "log":{"level":"warn"},
-            "inbounds":[{"type":"socks", "listen":"0.0.0.0", "listen_port":client_port}],
-            "outbounds":[outbound], "route":{"final":"out"}
-        });
-        client_guard = Some(start_singbox_server(&config.to_string())?);
-    }
+        let config = fake_dns_client_config(protocol, ingress_port, port);
+        (port, Some(start_singbox_server(&config.to_string())?))
+    };
     ports.wait_for_all_ports().await?;
+    verify_udp_fake_dns(protocol, client_port, shared_port, first_port, &exchanges).await?;
+    Ok(())
+}
+
+async fn verify_udp_fake_dns(
+    protocol: &str,
+    client_port: u16,
+    shared_port: u16,
+    first_port: u16,
+    exchanges: &AtomicUsize,
+) -> Result<()> {
     let association = Socks5UdpAssociation::connect("127.0.0.1", client_port).await?;
     let initial = SocksDestination::Ip(SocketAddr::from(([127, 0, 0, 1], first_port)));
     assert_eq!(
@@ -174,11 +151,85 @@ async fn udp_case(protocol: &str) -> Result<()> {
         b"initial [FIRST]"
     );
     let shared = Socks5UdpAssociation::connect("127.0.0.1", shared_port).await?;
+    let fake_addresses = assert_shared_fake_dns_mappings(&association, &shared).await?;
+    let reply = send(
+        &association,
+        SocksDestination::Ip("192.0.2.1:53".parse()?),
+        &question("txt.example.", RecordType::TXT),
+    )
+    .await?;
+    assert_eq!(
+        Message::from_vec(&reply)?.metadata.response_code,
+        ResponseCode::NXDomain
+    );
+    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+    if protocol == "native" {
+        assert_native_hostname_destinations(&association, &fake_addresses[0]).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "optional-peer-tests")]
+fn fake_dns_outbound(protocol: &str, ingress_port: u16) -> serde_json::Value {
+    let mut outbound = json!({
+        "type": if protocol.starts_with("uot") { "socks" } else if protocol == "h2mux" { "vless" } else { protocol },
+        "tag":"out", "server":"127.0.0.1", "server_port":ingress_port
+    });
+    match protocol {
+        "uot1" | "uot2" => {
+            outbound["udp_over_tcp"] =
+                json!({"enabled":true, "version":if protocol == "uot1" {1} else {2}})
+        }
+        "vless" | "vmess" | "h2mux" => {
+            outbound["uuid"] = UUID.into();
+            if protocol == "h2mux" {
+                outbound["multiplex"] = json!({"enabled":true, "protocol":"h2mux", "max_connections":1, "padding":true});
+            } else {
+                outbound["packet_encoding"] = "xudp".into();
+            }
+            if protocol == "vmess" {
+                outbound["security"] = "chacha20-poly1305".into();
+            }
+        }
+        "hysteria2" | "tuic" | "anytls" => {
+            outbound["password"] = "fake-dns-test".into();
+            outbound["tls"] = if protocol == "anytls" {
+                json!({"enabled":true, "insecure":true, "server_name":"test.local"})
+            } else {
+                json!({"enabled":true, "insecure":true, "alpn":["h3"]})
+            };
+            if protocol == "tuic" {
+                outbound["uuid"] = UUID.into();
+            }
+        }
+        _ => unreachable!(),
+    }
+    outbound
+}
+
+#[cfg(feature = "optional-peer-tests")]
+fn fake_dns_client_config(
+    protocol: &str,
+    ingress_port: u16,
+    client_port: u16,
+) -> serde_json::Value {
+    let outbound = fake_dns_outbound(protocol, ingress_port);
+    json!({
+        "log":{"level":"warn"},
+        "inbounds":[{"type":"socks", "listen":"0.0.0.0", "listen_port":client_port}],
+        "outbounds":[outbound], "route":{"final":"out"}
+    })
+}
+
+async fn assert_shared_fake_dns_mappings(
+    association: &Socks5UdpAssociation,
+    shared: &Socks5UdpAssociation,
+) -> Result<Vec<SocksDestination>> {
     let mut fake_addresses = Vec::new();
     for name in ["first.example.", "second.example."] {
         let query = question(name, RecordType::A);
         let reply = send(
-            &association,
+            association,
             SocksDestination::Ip("198.18.0.1:53".parse()?),
             &query,
         )
@@ -191,7 +242,7 @@ async fn udp_case(protocol: &str) -> Result<()> {
         let fake = SocksDestination::Ip(SocketAddr::new(IpAddr::V4(address.0), 9999));
         fake_addresses.push(fake);
     }
-    for association in [&association, &shared] {
+    for association in [association, shared] {
         for _ in 0..2 {
             for (target, suffix) in fake_addresses.iter().zip([" [FIRST]", " [SECOND]"]) {
                 assert_eq!(
@@ -201,46 +252,39 @@ async fn udp_case(protocol: &str) -> Result<()> {
             }
         }
     }
+    Ok(fake_addresses)
+}
+
+async fn assert_native_hostname_destinations(
+    association: &Socks5UdpAssociation,
+    first: &SocksDestination,
+) -> Result<()> {
+    // SOCKS itself must retain a hostname DNS destination without trying native DNS first.
+    let SocksDestination::Ip(first) = first else {
+        unreachable!()
+    };
+    assert_eq!(
+        send(
+            association,
+            SocksDestination::Hostname(first.ip().to_string(), first.port()),
+            b"encoded"
+        )
+        .await?,
+        b"encoded [FIRST]"
+    );
+    let mut invalid = vec![0, 0, 0, 3, 0, 0, 53];
+    invalid.extend_from_slice(&question("first.example.", RecordType::A));
+    association
+        .socket()
+        .send_to(&invalid, association.relay_addr())
+        .await?;
     let reply = send(
-        &association,
-        SocksDestination::Ip("192.0.2.1:53".parse()?),
-        &question("txt.example.", RecordType::TXT),
+        association,
+        SocksDestination::Hostname("unresolvable.invalid".into(), 53),
+        &question("first.example.", RecordType::A),
     )
     .await?;
-    assert_eq!(
-        Message::from_vec(&reply)?.metadata.response_code,
-        ResponseCode::NXDomain
-    );
-    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-    // SOCKS itself must retain a hostname DNS destination without trying native DNS first.
-    if protocol == "native" {
-        let SocksDestination::Ip(first) = &fake_addresses[0] else {
-            unreachable!()
-        };
-        assert_eq!(
-            send(
-                &association,
-                SocksDestination::Hostname(first.ip().to_string(), first.port()),
-                b"encoded"
-            )
-            .await?,
-            b"encoded [FIRST]"
-        );
-        let mut invalid = vec![0, 0, 0, 3, 0, 0, 53];
-        invalid.extend_from_slice(&question("first.example.", RecordType::A));
-        association
-            .socket()
-            .send_to(&invalid, association.relay_addr())
-            .await?;
-        let reply = send(
-            &association,
-            SocksDestination::Hostname("unresolvable.invalid".into(), 53),
-            &question("first.example.", RecordType::A),
-        )
-        .await?;
-        assert_eq!(Message::from_vec(&reply)?.answers.len(), 1);
-    }
-    drop(client_guard);
+    assert_eq!(Message::from_vec(&reply)?.answers.len(), 1);
     Ok(())
 }
 
@@ -248,36 +292,44 @@ async fn udp_case(protocol: &str) -> Result<()> {
 async fn native_udp_fake_dns() -> Result<()> {
     udp_case("native").await
 }
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn uot_v1_fake_dns() -> Result<()> {
     udp_case("uot1").await
 }
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn uot_v2_fake_dns() -> Result<()> {
     udp_case("uot2").await
 }
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn vless_xudp_fake_dns() -> Result<()> {
     udp_case("vless").await
 }
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn vmess_xudp_fake_dns() -> Result<()> {
     udp_case("vmess").await
 }
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn hysteria2_udp_fake_dns() -> Result<()> {
     udp_case("hysteria2").await
 }
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn tuic_udp_fake_dns() -> Result<()> {
     udp_case("tuic").await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn anytls_udp_fake_dns() -> Result<()> {
     udp_case("anytls").await
 }
 
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn h2mux_udp_fake_dns() -> Result<()> {
     udp_case("h2mux").await

@@ -1,6 +1,7 @@
 use super::*;
 use crate::control::catalog::CatalogNode;
 use crate::option_util::OneOrSome;
+use indexmap::IndexMap;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -10,6 +11,15 @@ async fn publish_for_api_probes(runtime: &ControlRuntime, generation: &Arc<Gener
     runtime
         .activating
         .store(false, std::sync::atomic::Ordering::Release);
+}
+
+fn automatic_round_fixture(
+    group: &crate::control::url_test::AutomaticGroup,
+) -> AutomaticRound<'_, crate::control::url_test::AutomaticGroup> {
+    let mut rounds = AutomaticRounds::new(1);
+    let groups = [group];
+    let mut due = rounds.due(&groups, tokio::time::Instant::now().into_std());
+    due.next().expect("test group has a due round")
 }
 
 #[tokio::test]
@@ -38,20 +48,22 @@ async fn automatic_probes_use_declared_chains_not_callers_and_keep_group_setting
         .catalog
         .unwrap();
         let caller_resolver = Arc::new(PendingAnswers::default());
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let _caller = crate::tcp::chain_builder::try_build_client_proxy_chain(
             catalog.route("route").unwrap().hops,
             caller_resolver.clone(),
+            &resources,
         )
         .unwrap();
-        let generation = Arc::new(generation(
+        let generation = Arc::new(generation_with_resources(
             catalog,
             Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
         ));
         let mut service = crate::control::runtime::ControlService::new(Default::default()).unwrap();
         publish_for_api_probes(&service.runtime, &generation).await;
         let group = &generation.catalog.selection.automatic.0["auto"];
-        let now = tokio::time::Instant::now();
-        let members = group.due_members(now).unwrap();
+        let round = automatic_round_fixture(group);
         let epoch = service.runtime.probe_epoch();
         let serve = async {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -78,16 +90,7 @@ async fn automatic_probes_use_declared_chains_not_callers_and_keep_group_setting
         };
         tokio::join!(
             serve,
-            run_automatic_round(
-                AutomaticRound {
-                    group,
-                    completed: false
-                },
-                &service.runtime,
-                &generation,
-                members,
-                &epoch,
-            )
+            run_automatic_round(round, &service.runtime, &generation, &epoch)
         );
         assert_eq!(group.health("path"), "healthy");
         assert_eq!(
@@ -190,6 +193,16 @@ fn url_test_remote_authentication_failures_are_not_local_policy_denials() {
 }
 
 fn automatic_generation(id: u64, count: usize, resolver: Arc<dyn Resolver>) -> Arc<Generation> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    automatic_generation_with_resources(id, count, resolver, &resources)
+}
+
+fn automatic_generation_with_resources(
+    id: u64,
+    count: usize,
+    resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> Arc<Generation> {
     let members: Vec<_> = (0..count)
         .map(|index| json!({"chain":[{"name":format!("member-{index}"), "protocol":{"type":"direct"}}]}))
         .collect();
@@ -200,7 +213,7 @@ fn automatic_generation(id: u64, count: usize, resolver: Arc<dyn Resolver>) -> A
     .unwrap();
     let validated = crate::config::create_server_configs(configs).unwrap();
     assert!(validated.control.listeners.is_empty());
-    let mut generation = generation(validated.catalog.unwrap(), resolver);
+    let mut generation = generation_with_resources(validated.catalog.unwrap(), resolver, resources);
     generation.id = id;
     Arc::new(generation)
 }
@@ -691,18 +704,13 @@ async fn url_test_canceled_round_stops_waiting_for_admission_and_can_restart() {
     let generation = automatic_generation(1, 16, Arc::new(PendingAnswers::default()));
     publish_for_api_probes(&service.runtime, &generation).await;
     let group = &generation.catalog.selection.automatic.0["auto"];
-    let now = tokio::time::Instant::now();
-    let members = group.due_members(now).unwrap();
+    let round = automatic_round_fixture(group);
     let occupied = service.runtime.probes.acquire_many(16).await.unwrap();
     let epoch = service.runtime.probe_epoch();
     let mut round = Box::pin(run_automatic_round(
-        AutomaticRound {
-            group,
-            completed: false,
-        },
+        round,
         &service.runtime,
         &generation,
-        members,
         &epoch,
     ));
     assert!(futures::poll!(&mut round).is_pending());
@@ -744,13 +752,9 @@ async fn url_test_waiting_checks_use_current_choices_and_fence_inflight_results(
     let epoch = service.runtime.probe_epoch();
     let held = service.runtime.probes.acquire_many(16).await.unwrap();
     let mut round = Box::pin(run_automatic_round(
-        AutomaticRound {
-            group,
-            completed: false,
-        },
+        automatic_round_fixture(group),
         &service.runtime,
         &generation,
-        group.due_members(tokio::time::Instant::now()).unwrap(),
         &epoch,
     ));
     assert!(futures::poll!(&mut round).is_pending());
@@ -767,13 +771,9 @@ async fn url_test_waiting_checks_use_current_choices_and_fence_inflight_results(
     assert_eq!(group.health("manual"), "dead");
 
     let mut round = Box::pin(run_automatic_round(
-        AutomaticRound {
-            group,
-            completed: false,
-        },
+        automatic_round_fixture(group),
         &service.runtime,
         &generation,
-        group.due_members(tokio::time::Instant::now()).unwrap(),
         &epoch,
     ));
     assert!(futures::poll!(&mut round).is_pending());
@@ -888,7 +888,7 @@ async fn url_test_late_admission_has_a_full_automatic_timeout_but_a_shared_api_d
             if automatic { "dead" } else { "healthy" }
         );
         assert_eq!(
-            generation.probes.history.lock().contains_key("auto-16"),
+            generation.probes.history.lock().member("auto-16").is_some(),
             automatic
         );
         service.shutdown().await;
@@ -918,11 +918,10 @@ fn url_test_quic_budget_rejection_preserves_health_in_a_fresh_process() {
         .build()
         .unwrap();
     runtime.block_on(async {
-            crate::resources::configure(crate::config::GlobalLimits {
+            let resources = crate::resources::test_support::new_scope(crate::config::GlobalLimits {
                 quic_memory_bytes: Some(1),
                 ..Default::default()
-            })
-            .unwrap();
+            });
             let configs = serde_json::from_value(json!([
                 {"client_group":"auto", "type":"url-test", "url":"http://probe.invalid/", "client_chains":[
                     {"name":"quic", "address":"127.0.0.1:443", "transport":"quic", "quic_settings":{"verify":false}, "protocol":{"type":"socks"}}
@@ -932,7 +931,7 @@ fn url_test_quic_budget_rejection_preserves_health_in_a_fresh_process() {
                 .unwrap()
                 .catalog
                 .unwrap();
-            let generation = Arc::new(generation(catalog, Arc::new(Answers(Vec::new()))));
+            let generation = Arc::new(generation_with_resources(catalog, Arc::new(Answers(Vec::new())), &resources));
             let mut service =
                 crate::control::runtime::ControlService::new(Default::default()).unwrap();
             generation.catalog.selection.automatic.record(
@@ -1087,6 +1086,7 @@ async fn probe_wrapped_errors(h2_proxy: bool) {
                     crate::tcp::proxy_connector_impl::ProxyConnectorImpl::from_config(
                         config,
                         generation.probes.resolver.clone(),
+                        &generation.probes.resources,
                     )
                     .unwrap()
                     .unwrap(),
@@ -1233,6 +1233,119 @@ impl Resolver for TrackedAnswers {
             changed.notify_one();
             std::future::pending().await
         })
+    }
+}
+
+struct DropObservedResolver {
+    runtime: std::sync::Weak<ControlRuntime>,
+    dropped_with_available: Arc<Mutex<Vec<usize>>>,
+    started: CancellationToken,
+}
+
+impl std::fmt::Debug for DropObservedResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DropObservedResolver")
+            .finish_non_exhaustive()
+    }
+}
+
+struct PendingProbeGuard {
+    runtime: std::sync::Weak<ControlRuntime>,
+    dropped_with_available: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Drop for PendingProbeGuard {
+    fn drop(&mut self) {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .expect("probe caller retains runtime");
+        self.dropped_with_available
+            .lock()
+            .push(runtime.probes.available_permits());
+    }
+}
+
+impl Resolver for DropObservedResolver {
+    fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+        let guard = PendingProbeGuard {
+            runtime: self.runtime.clone(),
+            dropped_with_available: self.dropped_with_available.clone(),
+        };
+        let started = self.started.clone();
+        Box::pin(async move {
+            let _guard = guard;
+            started.cancel();
+            std::future::pending().await
+        })
+    }
+}
+
+async fn assert_probe_cancel_drops_operation_before_permit(shutdown: bool) {
+    let mut service = crate::control::runtime::ControlService::new(Default::default()).unwrap();
+    let runtime = &service.runtime;
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let started = CancellationToken::new();
+    let resolver = Arc::new(DropObservedResolver {
+        runtime: Arc::downgrade(runtime),
+        dropped_with_available: dropped.clone(),
+        started: started.clone(),
+    });
+    let generation = automatic_generation(1, 1, resolver);
+    let query = query();
+    generation
+        .catalog
+        .selection
+        .automatic
+        .record("member-0", query.url.as_str(), Some(5));
+    generation
+        .probes
+        .record("member-0", query.url.as_str(), 5, true);
+    let history = generation
+        .probes
+        .url_history("member-0", query.url.as_str());
+    publish_for_api_probes(runtime, &generation).await;
+    let error = {
+        let operation = probe(runtime, &generation, "member-0", &query);
+        tokio::pin!(operation);
+        tokio::select! {
+            _ = started.cancelled() => {}
+            _result = &mut operation => panic!("probe must be pending in resolver: {_result:?}"),
+        }
+        assert_eq!(runtime.probes.available_permits(), 15);
+        if shutdown {
+            runtime.shutdown.cancel();
+        } else {
+            runtime.probe_epoch().cancel();
+        }
+        operation.await.unwrap_err()
+    };
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(&*dropped.lock(), &[15]);
+    assert_eq!(runtime.probes.available_permits(), 16);
+    assert_eq!(
+        generation.catalog.selection.automatic.0["auto"].health("member-0"),
+        "healthy"
+    );
+    assert_eq!(
+        generation
+            .probes
+            .url_history("member-0", query.url.as_str()),
+        history
+    );
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn real_probe_cancellation_drops_io_before_releasing_admission_without_publication() {
+    for shutdown in [false, true] {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            assert_probe_cancel_drops_operation_before_permit(shutdown),
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -1389,7 +1502,8 @@ async fn url_test_automatic_generation_commit_removal_and_shutdown_cancel_every_
     let runtime = &service.runtime;
     let resolver = Arc::new(TrackedAnswers::default());
     let first = automatic_generation(1, 32, resolver.clone());
-    let second = automatic_generation(2, 16, resolver.clone());
+    let second =
+        automatic_generation_with_resources(2, 16, resolver.clone(), &first.probes.resources);
     runtime.publish(first.clone()).await.unwrap();
     runtime.resume().await.unwrap();
     resolver.wait(16, 16).await;
@@ -1422,7 +1536,11 @@ async fn url_test_automatic_generation_commit_removal_and_shutdown_cancel_every_
     let mut removed = crate::config::create_server_configs(Vec::new()).unwrap();
     assert!(removed.catalog.is_none());
     runtime.prepare(&mut removed).await.unwrap();
-    let mut removed = generation(removed.catalog.unwrap(), resolver.clone());
+    let mut removed = generation_with_resources(
+        removed.catalog.unwrap(),
+        resolver.clone(),
+        &second.probes.resources,
+    );
     removed.id = 3;
     let removed = Arc::new(removed);
     runtime.begin_activation(&removed).await.unwrap();
@@ -1446,7 +1564,8 @@ async fn url_test_automatic_resume_after_abandoned_activation_uses_committed_gen
     let mut service = crate::control::runtime::ControlService::new(Default::default()).unwrap();
     let resolver = Arc::new(TrackedAnswers::default());
     let first = automatic_generation(1, 16, resolver.clone());
-    let candidate = automatic_generation(2, 16, resolver.clone());
+    let candidate =
+        automatic_generation_with_resources(2, 16, resolver.clone(), &first.probes.resources);
     service.runtime.publish(first.clone()).await.unwrap();
     service.runtime.resume().await.unwrap();
     resolver.wait(16, 16).await;
@@ -1705,7 +1824,8 @@ fn query_validation_preserves_url_timeout_and_status_boundaries() {
 
 #[test]
 fn full_budget_order_is_url_scoped_bounded_and_independent_of_health() {
-    let state = ProbeState::new(Arc::new(Answers(Vec::new())), Vec::new());
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let state = ProbeState::new(Arc::new(Answers(Vec::new())), Vec::new(), &resources);
     let automatic = Default::default();
     let members = vec!["a".into(), "b".into()];
     let mut indices = vec![0, 1];
@@ -1739,21 +1859,15 @@ fn full_budget_order_is_url_scoped_bounded_and_independent_of_health() {
         probe.url = url::Url::parse(&format!("https://probe.invalid/{index}")).unwrap();
         state.record_full_budget_attempt("a", &probe, &automatic);
     }
-    let attempts = state.full_budget_attempts.lock();
-    assert!(attempts["a"].configured.is_empty());
-    assert_eq!(attempts["a"].unfiltered.len(), 8);
-    assert_eq!(attempts["a"].filtered.len(), 8);
-    assert!(
-        !attempts["a"]
-            .unfiltered
-            .contains_key("https://probe.invalid/0")
-    );
+    assert_retained_attempts(&state, "https://probe.invalid/", 1, 9, false);
+    assert_retained_attempts(&state, "https://filtered.invalid/", 1, 9, true);
     assert!(state.history.lock().is_empty());
 }
 
 #[test]
 fn configured_attempt_urls_survive_filtered_and_unfiltered_api_eviction() {
-    let state = ProbeState::new(Arc::new(Answers(Vec::new())), Vec::new());
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let state = ProbeState::new(Arc::new(Answers(Vec::new())), Vec::new(), &resources);
     let mut automatic = crate::control::url_test::AutomaticGroups::default();
     let mut probe = query();
     for index in 0..12 {
@@ -1788,15 +1902,41 @@ fn configured_attempt_urls_survive_filtered_and_unfiltered_api_eviction() {
         state.order_members(&mut indices, &["a".into(), "b".into()], &probe);
         assert_eq!(indices, [1, 0]);
     }
+    assert_retained_attempts(&state, "http://probe.invalid/", 0, 12, false);
+    assert_retained_attempts(&state, "http://other.invalid/", 4, 12, false);
+    assert_retained_attempts(&state, "http://probe.invalid/", 4, 12, true);
+}
+
+fn assert_retained_attempts(
+    state: &ProbeState,
+    prefix: &str,
+    oldest: usize,
+    end: usize,
+    filtered: bool,
+) {
     let attempts = state.full_budget_attempts.lock();
-    assert_eq!(attempts["a"].configured.len(), 12);
-    assert_eq!(attempts["a"].unfiltered.len(), 8);
-    assert_eq!(attempts["a"].filtered.len(), 8);
+    for index in 0..end {
+        let url = format!("{prefix}{index}");
+        assert_eq!(
+            attempts
+                .last(
+                    "a",
+                    ProbeKey {
+                        url: &url,
+                        filtered
+                    }
+                )
+                .is_some(),
+            index >= oldest,
+            "{url}"
+        );
+    }
 }
 
 #[test]
 fn history_bounds_samples_and_urls_without_conflating_reachability_with_status() {
-    let state = ProbeState::new(Arc::new(Answers(Vec::new())), Vec::new());
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let state = ProbeState::new(Arc::new(Answers(Vec::new())), Vec::new(), &resources);
     let mut value = json!({});
     state.decorate("proxy", &mut value);
     assert_eq!(value, json!({"alive":true, "history":[]}));
@@ -1833,8 +1973,12 @@ fn history_bounds_samples_and_urls_without_conflating_reachability_with_status()
         (4..=12).chain([0]).collect::<Vec<_>>()
     );
     assert_eq!(extra["https://probe.invalid/0"]["alive"], false);
+    assert_status_mismatch_retains_global_reachability(&state, &mut value);
+}
+
+fn assert_status_mismatch_retains_global_reachability(state: &ProbeState, value: &mut Value) {
     state.record("proxy", "https://probe.invalid/8", 50, false);
-    state.decorate("proxy", &mut value);
+    state.decorate("proxy", value);
     assert_eq!(value["alive"], true);
     assert_eq!(value["history"].as_array().unwrap().len(), 10);
     assert_eq!(
@@ -1851,7 +1995,7 @@ fn history_bounds_samples_and_urls_without_conflating_reachability_with_status()
         0
     );
     state.record("proxy", "https://probe.invalid/8", 0, false);
-    state.decorate("proxy", &mut value);
+    state.decorate("proxy", value);
     assert_eq!(value["alive"], false);
     let mut untouched = json!({});
     state.decorate("other", &mut untouched);
@@ -1897,11 +2041,20 @@ impl Resolver for Answers {
 }
 
 fn generation(catalog: Catalog, resolver: Arc<dyn Resolver>) -> Generation {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    generation_with_resources(catalog, resolver, &resources)
+}
+
+fn generation_with_resources(
+    catalog: Catalog,
+    resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> Generation {
     Generation {
         id: 1,
         catalog,
         rules: Vec::new(),
-        probes: ProbeState::new(resolver, Vec::new()),
+        probes: ProbeState::new(resolver, Vec::new(), resources),
         leaf_udp_support: HashMap::new(),
     }
 }
@@ -1999,10 +2152,11 @@ async fn group_capacity_exhaustion_does_not_record_probe_failures() {
     assert!(generation.probes.history.lock().is_empty());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "wireguard"))]
 #[tokio::test]
 async fn inactive_wireguard_member_only_fails_when_selected() {
     tokio::time::timeout(Duration::from_secs(3), async {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let proxy = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let peer = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -2016,13 +2170,14 @@ async fn inactive_wireguard_member_only_fails_when_selected() {
         let mut validated =
             crate::config::create_server_configs(serde_json::from_value(config).unwrap()).unwrap();
         assert!(validated.wireguard_endpoints.is_empty());
-        let _prepared = crate::wireguard::Prepared::new(&mut validated)
+        let _prepared = crate::wireguard::Prepared::new(&mut validated, &resources)
             .await
             .unwrap();
         assert!(validated.wireguard_endpoints.is_empty());
-        let generation = generation(
+        let generation = generation_with_resources(
             validated.catalog.take().unwrap(),
             Arc::new(Answers(Vec::new())),
+            &resources,
         );
         let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
         owner
@@ -2415,8 +2570,8 @@ async fn cached_http2_reuse_checks_each_requests_resolver() {
                 let mut tasks = tokio::task::JoinSet::new();
                 loop {
                     tokio::select! {
-                        incoming = connection.accept() => {
-                            let Some(Ok((request, mut respond))) = incoming else { break };
+                        _incoming = connection.accept() => {
+                            let Some(Ok((request, mut respond))) = _incoming else { break };
                             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             assert_eq!(request.uri().authority().unwrap(), "192.0.2.1:80");
                             let send = respond.send_response(http::Response::new(()), false).unwrap();
@@ -2465,11 +2620,13 @@ async fn guarded_direct_resolution_keeps_fallback_candidates() {
         forbidden_ranges: Vec::new(),
         denied: |_| false,
     });
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
         OneOrSome::One(crate::config::ResolvedClientHop::Single(
             crate::config::ResolvedClientConfig::default(),
         )),
         base,
+        &resources,
     )
     .unwrap();
     let mut setup = tokio::time::timeout(

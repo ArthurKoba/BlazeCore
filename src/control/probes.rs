@@ -1,50 +1,57 @@
 //! Bounded HTTP probes for controller requests and URL-test groups.
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use bytes::Bytes;
+use blazecore_application::probe_scheduler::{
+    self, AutomaticRound, AutomaticRounds, FullBudgetLedger, History, HistorySample, ProbeKey,
+    RequestOutcome, RequestRound,
+};
+use blazecore_domain::probe::Observation;
 use futures::StreamExt;
-use http_body_util::Empty;
-use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
 use crate::address::NetLocation;
 use crate::client_proxy_chain::ClientChainGroup;
 use crate::control::catalog::Catalog;
 use crate::control::runtime::{ControlRuntime, Generation};
 use crate::resolver::Resolver;
+use crate::socket_util::EgressSockets;
+use crate::tcp::chain_builder::ClientTransportFactory;
+use crate::thread_util::WorkerCount;
 
-pub(crate) const PROBE_CONCURRENCY: usize = 16;
+mod attempt;
+mod executor;
+mod scheduler;
+#[cfg(test)]
+use executor::ProbeResolver;
+use executor::{forbidden, request_with_tls_config};
 
-#[derive(Default)]
-struct History {
-    history: Vec<Value>,
-    alive: bool,
-    urls: IndexMap<String, UrlHistory>,
-}
+pub(crate) use probe_scheduler::PROBE_CONCURRENCY;
 
-struct UrlHistory {
-    alive: bool,
-    samples: Vec<Value>,
-}
+type ProbeMoment = chrono::DateTime<chrono::Utc>;
 
-#[derive(Default)]
-struct FullBudgetAttempts {
-    // API batches retain request-wide deadlines and prioritize full-budget attempts.
-    configured: IndexMap<String, tokio::time::Instant>,
-    unfiltered: IndexMap<String, tokio::time::Instant>,
-    filtered: IndexMap<String, tokio::time::Instant>,
+fn history_json(samples: &std::collections::VecDeque<HistorySample<ProbeMoment>>) -> Value {
+    Value::Array(
+        samples
+            .iter()
+            .map(|sample| json!({"time": sample.at.to_rfc3339(), "delay": sample.delay}))
+            .collect(),
+    )
 }
 
 pub struct ProbeState {
+    resources: Arc<crate::resources::ResourceScope>,
+    workers: WorkerCount,
+    clock: Arc<crate::clock::RuntimeClock>,
+    egress: EgressSockets,
     connectors: Mutex<HashMap<String, Arc<ClientChainGroup>>>,
-    history: Mutex<HashMap<String, History>>,
-    full_budget_attempts: Mutex<HashMap<String, FullBudgetAttempts>>,
+    history: Mutex<History<ProbeMoment>>,
+    full_budget_attempts: Mutex<FullBudgetLedger>,
     resolver: Arc<dyn Resolver>,
     forbidden: Vec<ipnetwork::IpNetwork>,
 }
@@ -53,17 +60,43 @@ impl ProbeState {
     pub fn url_history(&self, name: &str, url: &str) -> Value {
         self.history
             .lock()
-            .get(name)
-            .and_then(|history| history.urls.get(url))
-            .map(|history| json!(history.samples))
+            .member(name)
+            .and_then(|history| history.url(url))
+            .map(|history| history_json(&history.samples))
             .unwrap_or_else(|| json!([]))
     }
 
-    pub fn new(resolver: Arc<dyn Resolver>, forbidden: Vec<ipnetwork::IpNetwork>) -> Self {
+    #[cfg(test)]
+    pub fn new(
+        resolver: Arc<dyn Resolver>,
+        forbidden: Vec<ipnetwork::IpNetwork>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> Self {
+        Self::for_workers(
+            resolver,
+            forbidden,
+            &ClientTransportFactory::new(
+                resources,
+                WorkerCount::STANDALONE,
+                &Arc::default(),
+                &EgressSockets::Standalone,
+            ),
+        )
+    }
+
+    pub(crate) fn for_workers(
+        resolver: Arc<dyn Resolver>,
+        forbidden: Vec<ipnetwork::IpNetwork>,
+        factory: &ClientTransportFactory<'_>,
+    ) -> Self {
         Self {
+            resources: factory.resources().clone(),
+            workers: factory.workers(),
+            clock: factory.clock().clone(),
+            egress: factory.egress().clone(),
             connectors: Mutex::new(HashMap::new()),
-            history: Mutex::new(HashMap::new()),
-            full_budget_attempts: Mutex::new(HashMap::new()),
+            history: Mutex::default(),
+            full_budget_attempts: Mutex::default(),
             resolver,
             forbidden,
         }
@@ -71,72 +104,36 @@ impl ProbeState {
 
     pub fn decorate(&self, name: &str, object: &mut Value) {
         let histories = self.history.lock();
-        let Some(history) = histories.get(name) else {
+        let Some(history) = histories.member(name) else {
             object["alive"] = json!(true);
             object["history"] = json!([]);
             return;
         };
         object["alive"] = json!(history.alive);
-        object["history"] = json!(history.history);
+        object["history"] = history_json(&history.samples);
         let mut extra = serde_json::Map::new();
-        for (url, history) in &history.urls {
-            extra.insert(
-                url.clone(),
-                json!({"alive":history.alive,"history":history.samples}),
-            );
+        for (url, history) in history.urls() {
+            let mut value = json!({"alive": history.alive});
+            value["history"] = history_json(&history.samples);
+            extra.insert(url.to_owned(), value);
         }
         object["extra"] = Value::Object(extra);
     }
 
     fn record(&self, name: &str, url: &str, delay: u16, satisfied: bool) {
-        let mut histories = self.history.lock();
-        let history = histories.entry(name.into()).or_default();
-        let sample = json!({"time":chrono::Utc::now().to_rfc3339(),"delay":delay});
-        history.alive = delay != 0;
-        history.history.push(sample.clone());
-        if history.history.len() > 10 {
-            history.history.remove(0);
-        }
-        let mut samples = history
-            .urls
-            .shift_remove(url)
-            .map(|history| history.samples)
-            .unwrap_or_default();
-        if history.urls.len() >= 8 {
-            history.urls.shift_remove_index(0);
-        }
-        let mut url_sample = sample;
-        if !satisfied {
-            url_sample["delay"] = json!(0);
-        }
-        samples.push(url_sample);
-        if samples.len() > 10 {
-            samples.remove(0);
-        }
-        history.urls.insert(
-            url.into(),
-            UrlHistory {
-                alive: satisfied,
-                samples,
-            },
+        self.history.lock().record(
+            name,
+            url,
+            chrono::Utc::now(),
+            Observation { delay, satisfied },
         );
     }
 
+    #[cfg(test)]
     fn order_members(&self, indices: &mut [usize], members: &[String], query: &ProbeQuery) {
-        let attempts = self.full_budget_attempts.lock();
-        indices.sort_by_key(|&index| {
-            attempts.get(&members[index]).and_then(|attempts| {
-                let at = if query.expected.is_empty() {
-                    attempts
-                        .configured
-                        .get(query.url.as_str())
-                        .or_else(|| attempts.unfiltered.get(query.url.as_str()))
-                } else {
-                    attempts.filtered.get(query.url.as_str())
-                };
-                at.copied()
-            })
-        });
+        self.full_budget_attempts
+            .lock()
+            .order_members(indices, members, query.key());
     }
 
     fn record_full_budget_attempt(
@@ -145,26 +142,17 @@ impl ProbeState {
         query: &ProbeQuery,
         automatic: &crate::control::url_test::AutomaticGroups,
     ) {
-        let configured = query.expected.is_empty()
+        let key = query.key();
+        let configured = !key.filtered
             && automatic.0.values().any(|group| {
-                group.config.url == query.url.as_str()
-                    && group.members.iter().any(|member| member == name)
+                group.config.url == key.url && group.members.iter().any(|member| member == name)
             });
-        let mut attempts = self.full_budget_attempts.lock();
-        let attempts = attempts.entry(name.into()).or_default();
-        // Configured keys are bounded by the catalog, not arbitrary API URL eviction.
-        let urls = if configured {
-            &mut attempts.configured
-        } else if !query.expected.is_empty() {
-            &mut attempts.filtered
-        } else {
-            &mut attempts.unfiltered
-        };
-        urls.shift_remove(query.url.as_str());
-        if !configured && urls.len() >= 8 {
-            urls.shift_remove_index(0);
-        }
-        urls.insert(query.url.to_string(), tokio::time::Instant::now());
+        self.full_budget_attempts.lock().record_request(
+            name,
+            key,
+            configured,
+            tokio::time::Instant::now().into_std(),
+        );
     }
 
     fn connector(&self, catalog: &Catalog, name: &str) -> io::Result<Arc<ClientChainGroup>> {
@@ -172,10 +160,10 @@ impl ProbeState {
             return Ok(connector.clone());
         }
         let route = catalog.route(name)?;
-        let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
-            route.hops,
-            self.resolver.clone(),
-        )?;
+        let factory =
+            ClientTransportFactory::new(&self.resources, self.workers, &self.clock, &self.egress);
+        let chain =
+            factory.build_chain(route.hops, self.resolver.clone(), self.resources.limits())?;
         let connector = Arc::new(ClientChainGroup::new(vec![chain]));
         Ok(self
             .connectors
@@ -193,6 +181,13 @@ pub struct ProbeQuery {
 }
 
 impl ProbeQuery {
+    fn key(&self) -> ProbeKey<'_> {
+        ProbeKey {
+            url: self.url.as_str(),
+            filtered: !self.expected.is_empty(),
+        }
+    }
+
     pub(crate) fn validate_automatic_target(&self) -> io::Result<()> {
         let denied = match self.url.host() {
             Some(url::Host::Ipv4(ip)) => forbidden(ip.into()),
@@ -295,72 +290,41 @@ pub async fn probe_group(
     let epoch = runtime
         .with_probe_generation(generation.id, || runtime.probe_epoch())
         .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "group probes unavailable"))?;
-    let deadline = tokio::time::Instant::now() + query.timeout;
-    let mut indices: Vec<_> = (0..members.len()).collect();
-    generation
-        .probes
-        .order_members(&mut indices, members, query);
-    let mut results =
-        futures::stream::iter(indices.into_iter().enumerate().map(|(ordinal, member)| {
-            let name = members[member].clone();
-            let epoch = &epoch;
-            async move {
-                let activating = || {
-                    runtime
-                        .activating
-                        .load(std::sync::atomic::Ordering::Acquire)
-                };
-                if activating() || tokio::time::Instant::now() >= deadline {
-                    return (name, None);
-                }
-                let permit = tokio::select! {
-                    biased;
-                    _ = epoch.cancelled() => return (name, None),
-                    _ = runtime.shutdown.cancelled() => return (name, None),
-                    permit = acquire_probe(runtime, deadline) => permit,
-                };
-                let Ok((_permit, waited)) = permit else {
-                    return (name, None);
-                };
-                if activating() || tokio::time::Instant::now() >= deadline {
-                    return (name, None);
-                }
-                let result = probe_until(
-                    runtime,
-                    generation,
-                    &name,
-                    query,
-                    deadline,
-                    epoch,
-                    ProbeKind::Request {
-                        queued: waited || ordinal >= PROBE_CONCURRENCY,
-                    },
-                )
-                .await;
-                (name, Some(result))
-            }
-        }))
-        .buffer_unordered(PROBE_CONCURRENCY);
-    let mut started = false;
+    let started_at = tokio::time::Instant::now().into_std();
+    let round = RequestRound::plan(
+        started_at,
+        query.timeout,
+        members,
+        query.key(),
+        &generation.probes.full_budget_attempts.lock(),
+    );
+    let effects = scheduler::TokioRound {
+        runtime,
+        generation,
+        members,
+        query,
+        epoch: &epoch,
+        automatic: None,
+    };
     let mut successes = serde_json::Map::new();
-    while let Some((name, result)) = results.next().await {
-        let Some(result) = result else {
-            continue;
-        };
-        started = true;
-        if let Ok(delay) = result {
-            successes.insert(name, json!(delay));
+    let outcome = probe_scheduler::run_request(
+        round,
+        &scheduler::FuturesWindow,
+        &effects,
+        |index, delay| {
+            successes.insert(members[index].clone(), json!(delay));
+        },
+    )
+    .await;
+    match outcome {
+        RequestOutcome::Success => Ok(successes),
+        RequestOutcome::NoSuccessfulAttempt => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "Timeout"))
         }
-    }
-    if !successes.is_empty() {
-        Ok(successes)
-    } else if started {
-        Err(io::Error::new(io::ErrorKind::TimedOut, "Timeout"))
-    } else {
-        Err(io::Error::new(
+        RequestOutcome::Unavailable => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "group probes unavailable",
-        ))
+        )),
     }
 }
 
@@ -410,61 +374,37 @@ async fn probe_until(
     epoch: &CancellationToken,
     kind: ProbeKind<'_>,
 ) -> io::Result<u16> {
-    with_probe_epoch(runtime, generation, epoch, || {
-        if matches!(kind, ProbeKind::Request { queued: false }) {
-            generation.probes.record_full_budget_attempt(
-                name,
-                query,
-                &generation.catalog.selection.automatic,
-            );
+    let attempt_kind = match &kind {
+        ProbeKind::Request { queued } => {
+            blazecore_application::probe::AttemptKind::Request { queued: *queued }
         }
-    })?;
-    let probe_request =
-        crate::control::url_test::BACKGROUND.scope((), request(generation, name, query));
-    let tickets = match kind {
-        ProbeKind::Request { .. } => generation
-            .catalog
-            .selection
-            .automatic
-            .tickets(name, query.url.as_str()),
-        ProbeKind::Automatic(group) => vec![(group, group.revision())],
+        ProbeKind::Automatic(_) => blazecore_application::probe::AttemptKind::Automatic,
     };
-    let result = tokio::select! {
-        biased;
-        _ = runtime.shutdown.cancelled() => {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "controller stopped"));
-        }
-        _ = epoch.cancelled() => {
-            return Err(generation_changed());
-        }
-        result = tokio::time::timeout_at(deadline, probe_request) => {
-            match result {
-                Ok(result) => result,
-                // Queue time shortened this attempt's budget; expiry is not evidence of remote failure.
-                Err(_) if matches!(kind, ProbeKind::Request { queued: true }) => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Timeout"));
-                }
-                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "Timeout")),
-            }
-        }
+    let executor = executor::HttpProbe {
+        generation,
+        name,
+        query,
     };
-    let (delay, satisfied) = result.as_ref().copied().unwrap_or((0, false));
-    with_probe_epoch(runtime, generation, epoch, || {
-        if let Err(error) = &result
-            && local_failure(error)
-        {
-            return;
-        }
-        generation
-            .probes
-            .record(name, query.url.as_str(), delay, satisfied);
-        if query.expected.is_empty() {
-            for (group, revision) in tickets {
-                group.record_if_current(name, revision, (satisfied && delay != 0).then_some(delay));
-            }
-        }
-    })?;
-    result.map(|(delay, _)| delay)
+    let boundary = attempt::TokioBoundary { runtime, epoch };
+    let recorder = attempt::GenerationRecorder {
+        runtime,
+        generation,
+        name,
+        query,
+        epoch,
+        kind,
+    };
+    blazecore_application::probe::run_attempt(
+        blazecore_application::probe::AttemptRequest {
+            kind: attempt_kind,
+            deadline: deadline.into_std(),
+            statuses: blazecore_domain::probe::StatusPolicy::new(&query.expected),
+        },
+        &executor,
+        &boundary,
+        &recorder,
+    )
+    .await
 }
 
 pub(crate) fn local_failure(error: &io::Error) -> bool {
@@ -551,7 +491,7 @@ pub(crate) async fn run_automatic(
         .filter_map(|name| generation.catalog.selection.automatic.0.get(name))
         .collect();
     let mut rounds = futures::stream::FuturesUnordered::new();
-    let mut checking = vec![false; groups.len()];
+    let mut checking = AutomaticRounds::new(groups.len());
     loop {
         let Some(runtime) = runtime.upgrade() else {
             return;
@@ -560,8 +500,8 @@ pub(crate) async fn run_automatic(
             biased;
             _ = runtime.shutdown.cancelled() => return,
             _ = epoch.cancelled() => return,
-            Some(index) = rounds.next(), if !rounds.is_empty() => {
-                checking[index] = false;
+            Some(_index) = rounds.next(), if !rounds.is_empty() => {
+                checking.complete(_index);
                 continue;
             }
             _ = ticker.tick() => {}
@@ -569,84 +509,38 @@ pub(crate) async fn run_automatic(
         if runtime.with_probe_generation(generation.id, || ()).is_err() {
             return;
         }
-        let now = tokio::time::Instant::now();
-        for (index, group) in groups.iter().enumerate() {
-            if checking[index] {
-                continue;
-            }
-            let Some(members) = group.due_members(now) else {
-                continue;
-            };
-            checking[index] = true;
+        let sampled_at = tokio::time::Instant::now().into_std();
+        for round in checking.due(&groups, sampled_at) {
             let runtime = runtime.clone();
             let generation = &generation;
             let epoch = &epoch;
-            let round = AutomaticRound {
-                group,
-                completed: false,
-            };
-            rounds.push(async move {
-                run_automatic_round(round, &runtime, generation, members, epoch).await;
-                index
-            });
-        }
-    }
-}
-
-struct AutomaticRound<'a> {
-    group: &'a crate::control::url_test::AutomaticGroup,
-    completed: bool,
-}
-
-impl Drop for AutomaticRound<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.group.cancel_check();
+            rounds
+                .push(async move { run_automatic_round(round, &runtime, generation, epoch).await });
         }
     }
 }
 
 async fn run_automatic_round(
-    mut round: AutomaticRound<'_>,
+    round: AutomaticRound<'_, crate::control::url_test::AutomaticGroup>,
     runtime: &ControlRuntime,
     generation: &Generation,
-    members: std::ops::Range<usize>,
     epoch: &CancellationToken,
-) {
-    let group = round.group;
+) -> usize {
+    let group = round.group();
     let query = ProbeQuery {
         url: url::Url::parse(&group.config.url).expect("validated url-test URL"),
         timeout: Duration::from_millis(group.config.timeout),
         expected: Vec::new(),
     };
-    let mut probes = futures::stream::iter(members)
-        .map(|index| {
-            let query = &query;
-            async move {
-                let permit = tokio::select! {
-                    biased;
-                    _ = runtime.shutdown.cancelled() => return,
-                    _ = epoch.cancelled() => return,
-                    permit = runtime.probes.acquire() => permit,
-                };
-                let Ok(_permit) = permit else {
-                    return;
-                };
-                let _ = probe_until(
-                    runtime,
-                    generation,
-                    &group.members[index],
-                    query,
-                    tokio::time::Instant::now() + query.timeout,
-                    epoch,
-                    ProbeKind::Automatic(group),
-                )
-                .await;
-            }
-        })
-        .buffer_unordered(PROBE_CONCURRENCY);
-    while probes.next().await.is_some() {}
-    round.completed = with_probe_epoch(runtime, generation, epoch, || ()).is_ok();
+    let effects = scheduler::TokioRound {
+        runtime,
+        generation,
+        members: &group.members,
+        query: &query,
+        epoch,
+        automatic: Some(group),
+    };
+    probe_scheduler::run_automatic(round, query.timeout, &scheduler::FuturesWindow, &effects).await
 }
 
 pub(crate) async fn request(
@@ -654,185 +548,12 @@ pub(crate) async fn request(
     name: &str,
     query: &ProbeQuery,
 ) -> io::Result<(u16, bool)> {
-    request_with_tls_config(
-        generation,
-        name,
-        query,
-        crate::rustls_config_util::create_dns_client_config,
-    )
-    .await
-}
-
-async fn request_with_tls_config(
-    generation: &Generation,
-    name: &str,
-    query: &ProbeQuery,
-    tls_config: impl FnOnce() -> rustls::ClientConfig,
-) -> io::Result<(u16, bool)> {
-    let resolver = ProbeResolver::for_query(
-        generation.probes.resolver.clone(),
-        &generation.probes.forbidden,
-        query,
-    )?;
-    let chain = generation.probes.connector(&generation.catalog, name)?;
-    let started = Instant::now();
-    let host = query
-        .url
-        .host_str()
-        .unwrap()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let target = resolver.target.clone();
-    let resolver: Arc<dyn Resolver> = Arc::new(resolver);
-    let setup = chain.connect_tcp(target.into(), &resolver).await?;
-    if setup
-        .early_data
-        .as_ref()
-        .is_some_and(|bytes| !bytes.is_empty())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsolicited probe data",
-        ));
-    }
-    let stream: Box<dyn crate::async_stream::AsyncStream> = if query.url.scheme() == "https" {
-        let server =
-            rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-        let connection = rustls::ClientConnection::new(Arc::new(tls_config()), server)
-            .map_err(io::Error::other)?;
-        Box::new(
-            crate::crypto::CryptoTlsStream::handshake(
-                setup.client_stream,
-                crate::crypto::TlsConnection::new(connection),
-                crate::crypto::TlsReadMode::Stream,
-                &[],
-            )
-            .await?,
+    request_with_tls_config(generation, name, query, || {
+        crate::rustls_config_util::create_dns_client_config_at(
+            generation.probes.clock.time_provider(),
         )
-    } else {
-        setup.client_stream
-    };
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .map_err(io::Error::other)?;
-    let path = &query.url[url::Position::BeforePath..url::Position::AfterQuery];
-    let authority = &query.url[url::Position::BeforeHost..url::Position::AfterPort];
-    let request = hyper::Request::builder()
-        .method("HEAD")
-        .uri(if path.is_empty() { "/" } else { path })
-        .header("Host", authority)
-        .header("Connection", "close")
-        .body(Empty::<Bytes>::new())
-        .map_err(io::Error::other)?;
-    // Poll the transport inline so cancellation drops it before releasing admission.
-    let response = sender.send_request(request);
-    tokio::pin!(response);
-    let response = tokio::select! {
-        biased;
-        response = &mut response => response,
-        _ = connection => response.await,
-    }
-    .map_err(io::Error::other)?;
-    let status = response.status().as_u16();
-    let satisfied = query.expected.is_empty()
-        || query
-            .expected
-            .iter()
-            .any(|(start, end)| (*start..=*end).contains(&status));
-    Ok((
-        started.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16,
-        satisfied,
-    ))
-}
-
-#[derive(Debug, Clone)]
-struct ProbeResolver {
-    inner: Arc<dyn Resolver>,
-    target: NetLocation,
-    forbidden_ranges: Vec<ipnetwork::IpNetwork>,
-    denied: fn(IpAddr) -> bool,
-}
-
-impl ProbeResolver {
-    fn for_query(
-        inner: Arc<dyn Resolver>,
-        forbidden_ranges: &[ipnetwork::IpNetwork],
-        query: &ProbeQuery,
-    ) -> io::Result<Self> {
-        let host = query
-            .url
-            .host_str()
-            .unwrap()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let target = NetLocation::new(
-            crate::address::Address::from(host)?,
-            query.url.port_or_known_default().unwrap(),
-        );
-        let resolver = Self {
-            inner,
-            target,
-            forbidden_ranges: forbidden_ranges.to_vec(),
-            denied: forbidden,
-        };
-        if let Some(address) = resolver.target.to_socket_addr_nonblocking() {
-            resolver.check(&[address])?;
-        }
-        Ok(resolver)
-    }
-
-    fn check(&self, addresses: &[std::net::SocketAddr]) -> io::Result<()> {
-        if addresses.is_empty()
-            || addresses.iter().any(|address| {
-                (self.denied)(address.ip())
-                    || self
-                        .forbidden_ranges
-                        .iter()
-                        .any(|range| range.contains(address.ip().to_canonical()))
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                ProbePolicyDenied,
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl Resolver for ProbeResolver {
-    fn resolve_location(&self, location: &NetLocation) -> crate::resolver::ResolveFuture {
-        let resolve = self.inner.resolve_location(location);
-        if location != &self.target {
-            return resolve;
-        }
-        let policy = self.clone();
-        Box::pin(async move {
-            let addresses = resolve.await?;
-            policy.check(&addresses)?;
-            Ok(addresses)
-        })
-    }
-}
-
-fn forbidden(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_broadcast()
-                || matches!(ip.octets(), [198, 18 | 19, _, _])
-        }
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_unicast_link_local()
-        }
-    }
+    })
+    .await
 }
 
 #[cfg(test)]

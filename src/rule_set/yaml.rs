@@ -1,3 +1,6 @@
+#[cfg(test)]
+use crate::rules::Compiler;
+use blazecore_matching::budget::Charge;
 use std::cell::Cell;
 use std::io;
 
@@ -5,12 +8,12 @@ use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::TScalarStyle;
 
 use super::YAML_PARSER_SCRATCH_BYTES as PARSER_SCRATCH;
-use crate::rules::{Compiler, MAX_STRING_BYTES, invalid};
+use crate::rules::{MAX_STRING_BYTES, invalid, invalid_error};
 
 const READ_AHEAD: usize = 128 * 1024;
 
-pub(super) fn decode(bytes: &[u8], budget: &mut Compiler) -> io::Result<Vec<String>> {
-    budget.charge(PARSER_SCRATCH, 0)?;
+pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<String>> {
+    budget.charge(PARSER_SCRATCH, 0).map_err(invalid_error)?;
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 provider"))?;
     if text.chars().any(|c| {
         matches!(c, '\0'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{84}' | '\u{86}'..='\u{9f}')
@@ -76,7 +79,9 @@ pub(super) fn decode(bytes: &[u8], budget: &mut Compiler) -> io::Result<Vec<Stri
                 {
                     return Err(invalid("Mihomo payload entries must be strings"));
                 }
-                budget.charge(value.capacity().saturating_mul(4).saturating_add(256), 1)?;
+                budget
+                    .charge(value.capacity().saturating_mul(4).saturating_add(256), 1)
+                    .map_err(invalid_error)?;
                 entries.push(value);
             }
             _ => {

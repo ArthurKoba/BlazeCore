@@ -12,9 +12,11 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::clock::{Clock, Published};
+use crate::clock::{Clock, Published, RuntimeClock};
 use crate::config::NtpConfig;
-use crate::resolver::NativeResolver;
+use crate::resolver::Resolver;
+use crate::socket_util::EgressSockets;
+use crate::tcp::chain_builder::ClientTransportFactory;
 
 #[derive(Clone)]
 pub(crate) struct Prepared {
@@ -56,7 +58,20 @@ impl Prepared {
         }
     }
 
-    pub(crate) async fn start(&self, forbidden: Arc<[IpNetwork]>) -> Running {
+    pub(crate) async fn start(
+        &self,
+        transport: &ClientTransportFactory<'_>,
+        forbidden: Arc<[IpNetwork]>,
+    ) -> Running {
+        let network = NtpNetwork::new(transport, forbidden);
+        self.start_with_network(transport.clock(), network).await
+    }
+
+    async fn start_with_network(
+        &self,
+        runtime: &Arc<RuntimeClock>,
+        network: NtpNetwork,
+    ) -> Running {
         if let Some(config) = &self.config {
             let initialized = self.state.schedule.lock().initialized;
             if !initialized {
@@ -64,10 +79,10 @@ impl Prepared {
                 if let Some(previous) = &self.previous_clock {
                     self.state.clock.copy_offset_from(previous);
                 }
-                refresh(config, &self.state, forbidden.clone()).await;
+                refresh(config, &self.state, &network).await;
             }
         }
-        let publication = crate::clock::publish(self.state.clock.clone());
+        let publication = runtime.publish(self.state.clock.clone());
         let task = self.config.clone().map(|config| {
             let state = self.state.clone();
             tokio::spawn(async move {
@@ -75,7 +90,7 @@ impl Prepared {
                     let next = state.schedule.lock().next;
                     let Some(next) = next else { return };
                     sleep_until(next).await;
-                    refresh(&config, &state, forbidden.clone()).await;
+                    refresh(&config, &state, &network).await;
                 }
             })
         });
@@ -108,8 +123,25 @@ impl Drop for Running {
     }
 }
 
-async fn refresh(config: &NtpConfig, state: &State, forbidden: Arc<[IpNetwork]>) {
-    let result = query(config, forbidden).await.and_then(|offset| {
+struct NtpNetwork {
+    resolver: Arc<dyn Resolver>,
+    egress: EgressSockets,
+}
+
+impl NtpNetwork {
+    fn new(transport: &ClientTransportFactory<'_>, forbidden: Arc<[IpNetwork]>) -> Self {
+        Self {
+            resolver: crate::dns::real_only(
+                crate::dns::scoped_native_resolver(transport),
+                forbidden,
+            ),
+            egress: transport.egress().clone(),
+        }
+    }
+}
+
+async fn refresh(config: &NtpConfig, state: &State, network: &NtpNetwork) {
+    let result = query(config, network).await.and_then(|offset| {
         state.clock.set_offset(offset)?;
         Ok(offset)
     });
@@ -165,22 +197,25 @@ impl fmt::Display for QueryError {
     }
 }
 
-async fn query(config: &NtpConfig, forbidden: Arc<[IpNetwork]>) -> Result<i64, QueryError> {
+async fn query(config: &NtpConfig, network: &NtpNetwork) -> Result<i64, QueryError> {
     let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
     timeout_at(deadline, async {
-        let resolver = crate::dns::real_only(Arc::new(NativeResolver::new()), forbidden);
-        let addresses = resolver.resolve_location(&config.server).await?;
-        query_addresses(&addresses, deadline).await
+        let addresses = network.resolver.resolve_location(&config.server).await?;
+        query_addresses(&addresses, deadline, &network.egress).await
     })
     .await
     .unwrap_or_else(|_| Err(timed_out()))
 }
 
-async fn query_addresses(addresses: &[SocketAddr], deadline: Instant) -> Result<i64, QueryError> {
+async fn query_addresses(
+    addresses: &[SocketAddr],
+    deadline: Instant,
+    egress: &EgressSockets,
+) -> Result<i64, QueryError> {
     let mut last_error = io::Error::other("NTP server resolved to no usable addresses").into();
     for (index, peer) in addresses.iter().copied().enumerate() {
         if let Err(rejected) = crate::config::ntp::validate_server_ip(peer.ip())
-            .and_then(|()| crate::socket_policy::check_outbound_address(peer.ip()))
+            .and_then(|()| egress.check_outbound_address(peer.ip()))
         {
             last_error = rejected.into();
             continue;
@@ -188,7 +223,7 @@ async fn query_addresses(addresses: &[SocketAddr], deadline: Instant) -> Result<
         // Shares the remaining deadline so a blackholed family cannot starve alternatives.
         let remaining = deadline.saturating_duration_since(Instant::now());
         let budget = remaining / u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
-        let result = timeout_at(Instant::now() + budget, exchange(peer))
+        let result = timeout_at(Instant::now() + budget, exchange(peer, egress))
             .await
             .unwrap_or_else(|_| Err(timed_out()));
         match result {
@@ -204,8 +239,8 @@ fn timed_out() -> QueryError {
     io::Error::new(io::ErrorKind::TimedOut, "NTP synchronization timed out").into()
 }
 
-async fn exchange(peer: SocketAddr) -> Result<i64, QueryError> {
-    let socket = crate::socket_util::new_udp_socket_for(peer, None)?;
+async fn exchange(peer: SocketAddr, egress: &EgressSockets) -> Result<i64, QueryError> {
+    let socket = egress.udp_for(peer, None)?;
     socket.connect(peer).await?;
     let socket = Socket { socket, peer };
     let invalid = AtomicBool::new(false);

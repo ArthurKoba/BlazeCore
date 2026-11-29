@@ -2,12 +2,52 @@ use super::*;
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
 use crate::resolver::NativeResolver;
+
+#[cfg(all(target_os = "linux", feature = "ffi"))]
+#[tokio::test]
+async fn protected_dns_datagram_binds_never_fall_back() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let egress = EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "DNS socket rejected",
+        ))
+    })));
+    let clock = Arc::default();
+    let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+        &resources,
+        crate::thread_util::WorkerCount::STANDALONE,
+        &clock,
+        &egress,
+    );
+    let bootstrap = crate::dns::scoped_native_resolver(&factory);
+    let chain = Arc::new(factory.build_direct_group(bootstrap.clone()));
+    let provider = ProxyRuntimeProvider::with_egress(
+        chain,
+        bootstrap,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+        &egress,
+    );
+    let local = "127.0.0.1:0".parse().unwrap();
+    let peer = "127.0.0.1:53".parse().unwrap();
+    let udp_error = provider.bind_udp(local, peer).await.unwrap_err();
+    assert_eq!(udp_error.kind(), io::ErrorKind::PermissionDenied);
+    let quic_error = provider
+        .quic_binder()
+        .unwrap()
+        .bind_quic(local, peer)
+        .err()
+        .unwrap();
+    assert_eq!(quic_error.kind(), io::ErrorKind::PermissionDenied);
+}
 use crate::tcp::chain_builder::build_direct_chain_group;
 use crate::tcp::socket_connector::SocketConnector;
 use async_trait::async_trait;
 
 #[tokio::test]
 async fn downstream_dns_proxy_names_remain_remote_for_forwarding() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Debug)]
@@ -59,15 +99,24 @@ async fn downstream_dns_proxy_names_remain_remote_for_forwarding() {
         {"address": "second.invalid:1080", "protocol": {"type": "socks"}}
     ]))
     .unwrap();
-    let chains = Arc::new(
-        crate::tcp::chain_builder::build_client_chain_group_with_limits(
-            crate::option_util::NoneOrSome::One(chain),
-            resolver.clone(),
-            Default::default(),
-        )
-        .unwrap(),
+    let clock = Arc::default();
+    let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
+        &resources,
+        crate::thread_util::WorkerCount::STANDALONE,
+        &clock,
+        &EgressSockets::Standalone,
     );
-    let provider = ProxyRuntimeProvider::with_bootstrap(chains, resolver, Duration::from_secs(2));
+    let chains = Arc::new(
+        factory
+            .build_group(
+                crate::option_util::NoneOrSome::One(chain),
+                resolver.clone(),
+                Default::default(),
+            )
+            .unwrap(),
+    );
+    let provider =
+        ProxyRuntimeProvider::with_bootstrap(chains, resolver, Duration::from_secs(2), &resources);
     drop(
         provider
             .connect_tcp("192.0.2.53:80".parse().unwrap(), None, None)
@@ -113,10 +162,15 @@ fn build_pending_chain_group() -> ClientChainGroup {
 #[test]
 fn test_provider_is_clone() {
     // RuntimeProvider requires Clone
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_direct_chain_group(resolver.clone()));
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
+    let chain_group = Arc::new(build_direct_chain_group(resolver.clone(), &resources));
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    );
     let _cloned = provider.clone();
 }
 
@@ -128,10 +182,15 @@ fn test_spawn_handle_is_clone() {
 
 #[tokio::test]
 async fn test_bind_udp_works_directly() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_direct_chain_group(resolver.clone()));
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
+    let chain_group = Arc::new(build_direct_chain_group(resolver.clone(), &resources));
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    );
 
     let local_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let server_addr: SocketAddr = "8.8.8.8:53".parse().unwrap();
@@ -148,6 +207,7 @@ async fn test_bind_udp_works_directly() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn new_dns_sockets_follow_direct_selector_changes() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let config = r#"
 - client_group: dns-route
   type: selector
@@ -165,8 +225,9 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
     - url: udp://192.0.2.1
       client_chain: dns-route
 "#;
-    let mut validated =
-        crate::config::create_server_configs(serde_yaml::from_str(config).unwrap()).unwrap();
+    let mut validated = crate::config::compile_configs(serde_yaml::from_str(config).unwrap())
+        .await
+        .unwrap();
     let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
     owner
         .activate(validated.catalog.take().unwrap().selection)
@@ -176,11 +237,16 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
     let group = crate::tcp::chain_builder::try_build_client_chain_group(
         crate::option_util::NoneOrSome::Some(chains),
         resolver.clone(),
+        &resources,
     )
     .unwrap();
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(Arc::new(group), resolver, TEST_CONNECT_TIMEOUT)
-            .with_quic_memory(0);
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        Arc::new(group),
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    )
+    .with_quic_memory(0);
     let local = "0.0.0.0:0".parse().unwrap();
     let server = "192.0.2.1:53".parse().unwrap();
     let udp = provider.bind_udp(local, server).await.unwrap();
@@ -215,10 +281,15 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
 async fn test_connect_tcp_with_direct_chain_connects_to_target() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_direct_chain_group(resolver.clone()));
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
+    let chain_group = Arc::new(build_direct_chain_group(resolver.clone(), &resources));
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    );
 
     let result = provider.connect_tcp(server_addr, None, None).await;
     assert!(result.is_ok());
@@ -231,54 +302,53 @@ async fn test_connect_tcp_with_direct_chain_connects_to_target() {
 
 #[test]
 fn test_create_handle() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_direct_chain_group(resolver.clone()));
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
+    let chain_group = Arc::new(build_direct_chain_group(resolver.clone(), &resources));
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    );
     let _handle = provider.create_handle();
 }
 
 #[test]
 fn test_quic_binder_available() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_direct_chain_group(resolver.clone()));
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
+    let chain_group = Arc::new(build_direct_chain_group(resolver.clone(), &resources));
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    );
     assert!(provider.quic_binder().is_some());
 }
 
-fn run_quic_test_in_child(name: &str) -> bool {
-    if std::env::var("BLAZECORE_DNS_QUIC_TEST_CHILD").as_deref() == Ok(name) {
-        crate::resources::configure(crate::config::GlobalLimits {
-            quic_memory_bytes: Some(16 << 20),
-            ..Default::default()
-        })
-        .unwrap();
-        return false;
-    }
-    blazecore_test_support::isolated::run_isolated(
-        &format!("dns::proxy_runtime::tests::{name}"),
-        "BLAZECORE_DNS_QUIC_TEST_CHILD",
-        name,
-    );
-    true
+fn quic_scope() -> Arc<crate::resources::ResourceScope> {
+    crate::resources::test_support::new_scope(crate::config::GlobalLimits {
+        quic_memory_bytes: Some(16 << 20),
+        ..Default::default()
+    })
 }
 
 #[tokio::test]
 async fn quic_binder_keeps_candidate_reservation_without_publishing_limits() {
-    if run_quic_test_in_child("quic_binder_keeps_candidate_reservation_without_publishing_limits") {
-        return;
-    }
+    let resources = quic_scope();
     let resolver = Arc::new(NativeResolver::new());
     let provider = ProxyRuntimeProvider::with_bootstrap(
-        Arc::new(build_direct_chain_group(resolver.clone())),
+        Arc::new(build_direct_chain_group(resolver.clone(), &resources)),
         resolver,
         TEST_CONNECT_TIMEOUT,
+        &resources,
     )
     .with_quic_memory(1 << 20)
     .with_quic_socket_buffer(65536);
-    assert_eq!(crate::resources::limits().quic_dns_memory_bytes, 16 << 20);
-    assert_eq!(crate::resources::limits().quic_socket_buffer, 8 << 20);
+    assert_eq!(resources.limits().quic_dns_memory_bytes, 16 << 20);
+    assert_eq!(resources.limits().quic_socket_buffer, 8 << 20);
     assert_eq!(provider.quic_binder.socket_buffer, 65536);
     let binder = provider.quic_binder().unwrap();
     let bind = || {
@@ -287,11 +357,12 @@ async fn quic_binder_keeps_candidate_reservation_without_publishing_limits() {
             "127.0.0.1:443".parse().unwrap(),
         )
     };
-    crate::resources::configure(crate::config::GlobalLimits {
-        quic_memory_bytes: Some(512 << 10),
-        ..Default::default()
-    })
-    .unwrap();
+    resources
+        .configure(crate::config::GlobalLimits {
+            quic_memory_bytes: Some(512 << 10),
+            ..Default::default()
+        })
+        .unwrap();
     let error = bind().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     assert!(
@@ -299,55 +370,53 @@ async fn quic_binder_keeps_candidate_reservation_without_publishing_limits() {
             .to_string()
             .contains("requested 1048576 bytes, active 0 bytes, live cap 524288")
     );
-    crate::resources::configure(crate::config::GlobalLimits {
-        quic_memory_bytes: Some(2 << 20),
-        ..Default::default()
-    })
-    .unwrap();
+    resources
+        .configure(crate::config::GlobalLimits {
+            quic_memory_bytes: Some(2 << 20),
+            ..Default::default()
+        })
+        .unwrap();
     let socket = bind().unwrap();
-    assert_eq!(
-        crate::resources::snapshot().quic_buffer_bytes.active,
-        1 << 20
-    );
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 1 << 20);
     let second = bind().unwrap();
-    crate::resources::configure(crate::config::GlobalLimits {
-        quic_memory_bytes: Some(1 << 20),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(
-        crate::resources::snapshot().quic_buffer_bytes.active,
-        2 << 20
-    );
+    resources
+        .configure(crate::config::GlobalLimits {
+            quic_memory_bytes: Some(1 << 20),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 2 << 20);
     assert!(bind().is_err());
     drop(second);
     assert!(bind().is_err());
     drop(socket);
-    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
     assert!(bind().is_ok());
 }
 
 #[tokio::test]
 async fn quic_binder_reserves_shared_memory_until_last_socket_drop() {
-    if run_quic_test_in_child("quic_binder_reserves_shared_memory_until_last_socket_drop") {
-        return;
-    }
+    let resources = quic_scope();
     let binder = ProxyQuicBinder {
-        chain_group: Arc::new(build_direct_chain_group(Arc::new(NativeResolver::new()))),
-        memory_bytes: crate::resources::limits().quic_dns_memory_bytes,
-        socket_buffer: crate::resources::limits().quic_socket_buffer,
+        egress: EgressSockets::Standalone,
+        chain_group: Arc::new(build_direct_chain_group(
+            Arc::new(NativeResolver::new()),
+            &resources,
+        )),
+        resources: resources.clone(),
+        memory_bytes: resources.limits().quic_dns_memory_bytes,
+        socket_buffer: resources.limits().quic_socket_buffer,
     };
     let local_addr = "0.0.0.0:0".parse().unwrap();
     let server_addr = "127.0.0.1:443".parse().unwrap();
-    let memory_bytes =
-        crate::resources::configure_quic_transport(&mut quinn::TransportConfig::default());
-    assert!(crate::resources::try_quic_memory(memory_bytes).is_some());
-    let socket = binder.bind_quic(local_addr, server_addr).unwrap();
-    assert_eq!(
-        crate::resources::snapshot().quic_buffer_bytes.active,
-        16 << 20
+    let memory_bytes = crate::resources::configure_quic_transport_with_limits(
+        &mut quinn::TransportConfig::default(),
+        resources.limits(),
     );
-    assert!(crate::resources::try_quic_memory(memory_bytes).is_none());
+    assert!(resources.try_quic_memory(memory_bytes).is_some());
+    let socket = binder.bind_quic(local_addr, server_addr).unwrap();
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 16 << 20);
+    assert!(resources.try_quic_memory(memory_bytes).is_none());
     assert_eq!(
         binder
             .bind_quic(local_addr, server_addr)
@@ -357,12 +426,9 @@ async fn quic_binder_reserves_shared_memory_until_last_socket_drop() {
     );
     let clone = socket.clone();
     drop(socket);
-    assert_eq!(
-        crate::resources::snapshot().quic_buffer_bytes.active,
-        16 << 20
-    );
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 16 << 20);
     drop(clone);
-    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
 
     let occupied = std::net::UdpSocket::bind(local_addr).unwrap();
     assert!(
@@ -370,7 +436,7 @@ async fn quic_binder_reserves_shared_memory_until_last_socket_drop() {
             .bind_quic(occupied.local_addr().unwrap(), server_addr)
             .is_err()
     );
-    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
     assert!(binder.bind_quic(local_addr, server_addr).is_ok());
 }
 
@@ -384,9 +450,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     use hickory_resolver::proto::op::{Message, MessageType};
     use hickory_resolver::proto::rr::{RData, Record, rdata::A};
 
-    if run_quic_test_in_child("h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown") {
-        return;
-    }
+    let resources = quic_scope();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
@@ -420,9 +484,10 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     );
     let bootstrap = Arc::new(NativeResolver::new());
     let provider = ProxyRuntimeProvider::with_bootstrap(
-        Arc::new(build_direct_chain_group(bootstrap.clone())),
+        Arc::new(build_direct_chain_group(bootstrap.clone(), &resources)),
         bootstrap,
         Duration::from_secs(5),
+        &resources,
     );
     let tls = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
@@ -472,10 +537,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     let lookup = async {
         let result = resolver.ipv4_lookup("memory.test.").await.unwrap();
         assert_eq!(result.answers()[0].data, answer);
-        assert_eq!(
-            crate::resources::snapshot().quic_buffer_bytes.active,
-            16 << 20
-        );
+        assert_eq!(resources.snapshot().quic_buffer_bytes.active, 16 << 20);
         done_tx.send(()).unwrap();
     };
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -485,7 +547,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     .unwrap();
     drop((resolver, server));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
+        while resources.snapshot().quic_buffer_bytes.active != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -495,10 +557,15 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
 
 #[tokio::test]
 async fn test_connect_tcp_respects_timeout() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
     let chain_group = Arc::new(build_pending_chain_group());
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    );
 
     let server_addr: SocketAddr = "192.0.2.1:53".parse().unwrap();
 
@@ -528,10 +595,15 @@ async fn test_connect_tcp_respects_timeout() {
 
 #[tokio::test]
 async fn test_connect_tcp_caps_passed_timeout_by_configured_connect_timeout() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
     let chain_group = Arc::new(build_pending_chain_group());
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, Duration::from_millis(100));
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        Duration::from_millis(100),
+        &resources,
+    );
 
     let server_addr: SocketAddr = "192.0.2.1:53".parse().unwrap();
 
@@ -555,10 +627,15 @@ async fn test_connect_tcp_caps_passed_timeout_by_configured_connect_timeout() {
 
 #[tokio::test]
 async fn test_connect_tcp_uses_configured_timeout_when_none() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let resolver = Arc::new(NativeResolver::new());
     let chain_group = Arc::new(build_pending_chain_group());
-    let provider =
-        ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
+    let provider = ProxyRuntimeProvider::with_bootstrap(
+        chain_group,
+        resolver,
+        TEST_CONNECT_TIMEOUT,
+        &resources,
+    );
 
     let server_addr: SocketAddr = "192.0.2.1:53".parse().unwrap();
 

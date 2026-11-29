@@ -3,11 +3,87 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use rustls::pki_types::pem::PemObject;
+use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
 
-use crate::config::TlsKeyExchangeGroups;
+use crate::address::NetLocation;
+use crate::clock::RuntimeClock;
+use crate::config::{ResolvedTlsClientConfig, TlsKeyExchangeGroups};
 
 #[cfg(test)]
 mod hybrid_tests;
+
+/// Clock and optional trust roots supplied when composing outbound stream TLS.
+#[derive(Clone, Copy)]
+pub(crate) struct ClientTls<'a> {
+    clock: &'a Arc<RuntimeClock>,
+    roots: Option<&'a Arc<rustls::RootCertStore>>,
+}
+
+impl<'a> ClientTls<'a> {
+    pub(crate) fn new(
+        clock: &'a Arc<RuntimeClock>,
+        roots: Option<&'a Arc<rustls::RootCertStore>>,
+    ) -> Self {
+        Self { clock, roots }
+    }
+
+    pub(crate) fn clock(self) -> &'a Arc<RuntimeClock> {
+        self.clock
+    }
+
+    pub(crate) fn with_default_roots(self) -> Self {
+        Self::new(self.clock, None)
+    }
+
+    pub(crate) fn prepare(
+        self,
+        tls: &ResolvedTlsClientConfig,
+        hop: &NetLocation,
+        sni: Option<String>,
+        alpn_protocols: Vec<String>,
+    ) -> std::io::Result<PreparedClientTls> {
+        let client_key_and_cert = tls
+            .key
+            .as_deref()
+            .zip(tls.cert.as_deref())
+            .map(|(key, cert)| (key.as_bytes().to_vec(), cert.as_bytes().to_vec()));
+        let mut config = try_create_client_config_with_roots_at(
+            ClientTlsSettings {
+                verify_webpki: tls.verify,
+                server_fingerprints: tls.server_fingerprints.clone().into_vec(),
+                alpn_protocols,
+                enable_sni: sni.is_some(),
+                client_key_and_cert,
+                tls13_only: false,
+                key_exchange_groups: &tls.key_exchange_groups,
+            },
+            self.clock.time_provider(),
+            self.roots,
+        )?;
+        if let Some(fingerprint) = tls.fingerprint {
+            fingerprint.apply(&mut config);
+        }
+        Ok(PreparedClientTls {
+            config: Arc::new(config),
+            name: tls_verification_name(sni, hop)?,
+            buffer_size: tls.tls_buffer_size,
+        })
+    }
+}
+
+pub(crate) struct PreparedClientTls {
+    pub(crate) config: Arc<rustls::ClientConfig>,
+    pub(crate) name: rustls::pki_types::ServerName<'static>,
+    pub(crate) buffer_size: Option<usize>,
+}
+
+pub(crate) fn tls_verification_name(
+    sni: Option<String>,
+    hop: &NetLocation,
+) -> std::io::Result<rustls::pki_types::ServerName<'static>> {
+    let identity = sni.unwrap_or_else(|| hop.address().to_string());
+    rustls::pki_types::ServerName::try_from(identity).map_err(std::io::Error::other)
+}
 
 pub fn try_create_client_config(
     verify_webpki: bool,
@@ -18,9 +94,54 @@ pub fn try_create_client_config(
     tls13_only: bool,
     key_exchange_groups: &TlsKeyExchangeGroups,
 ) -> std::io::Result<rustls::ClientConfig> {
+    try_create_client_config_at(
+        ClientTlsSettings {
+            verify_webpki,
+            server_fingerprints,
+            alpn_protocols,
+            enable_sni,
+            client_key_and_cert,
+            tls13_only,
+            key_exchange_groups,
+        },
+        Arc::new(DefaultTimeProvider),
+    )
+}
+
+pub(crate) struct ClientTlsSettings<'a> {
+    pub(crate) verify_webpki: bool,
+    pub(crate) server_fingerprints: Vec<String>,
+    pub(crate) alpn_protocols: Vec<String>,
+    pub(crate) enable_sni: bool,
+    pub(crate) client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
+    pub(crate) tls13_only: bool,
+    pub(crate) key_exchange_groups: &'a TlsKeyExchangeGroups,
+}
+
+pub(crate) fn try_create_client_config_at(
+    settings: ClientTlsSettings<'_>,
+    time: Arc<dyn TimeProvider>,
+) -> std::io::Result<rustls::ClientConfig> {
+    try_create_client_config_with_roots_at(settings, time, None)
+}
+
+fn try_create_client_config_with_roots_at(
+    settings: ClientTlsSettings<'_>,
+    time: Arc<dyn TimeProvider>,
+    roots: Option<&Arc<rustls::RootCertStore>>,
+) -> std::io::Result<rustls::ClientConfig> {
+    let ClientTlsSettings {
+        verify_webpki,
+        server_fingerprints,
+        alpn_protocols,
+        enable_sni,
+        client_key_and_cert,
+        tls13_only,
+        key_exchange_groups,
+    } = settings;
     let builder = rustls::ClientConfig::builder_with_details(
         crypto_provider_with_groups(key_exchange_groups),
-        crate::clock::time_provider(),
+        time,
     );
     let builder = if tls13_only || key_exchange_groups.requires_hybrid() {
         builder.with_protocol_versions(&[&rustls::version::TLS13])
@@ -31,18 +152,18 @@ pub fn try_create_client_config(
 
     let builder = if verify_webpki {
         let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            get_root_cert_store(),
+            roots.cloned().unwrap_or_else(get_root_cert_store),
             get_crypto_provider(),
         )
         .build()
-        .unwrap();
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         if !server_fingerprints.is_empty() {
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(ServerFingerprintVerifier {
                     supported_algs: get_supported_algorithms(),
                     server_fingerprints: process_fingerprints(&server_fingerprints)?,
-                    webpki_verifier: Some(Arc::into_inner(webpki_verifier).unwrap()),
+                    webpki_verifier: Some(webpki_verifier),
                 }))
         } else {
             builder.with_webpki_verifier(webpki_verifier)
@@ -93,7 +214,7 @@ pub fn try_create_client_config(
 pub struct ServerFingerprintVerifier {
     supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
     server_fingerprints: BTreeSet<Vec<u8>>,
-    webpki_verifier: Option<rustls::client::WebPkiServerVerifier>,
+    webpki_verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
 }
 
 impl rustls::client::danger::ServerCertVerifier for ServerFingerprintVerifier {
@@ -265,14 +386,20 @@ pub(crate) fn with_test_roots<T>(roots: rustls::RootCertStore, build: impl FnOnc
 
 /// Creates a simple TLS ClientConfig with root CA verification.
 /// Used by hickory-resolver for DoT/DoH connections.
+#[cfg(test)]
 pub fn create_dns_client_config() -> rustls::ClientConfig {
-    rustls::ClientConfig::builder_with_details(get_crypto_provider(), crate::clock::time_provider())
+    create_dns_client_config_at(Arc::new(DefaultTimeProvider))
+}
+
+pub(crate) fn create_dns_client_config_at(time: Arc<dyn TimeProvider>) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_details(get_crypto_provider(), time)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates((*get_root_cert_store()).clone())
         .with_no_client_auth()
 }
 
+#[cfg(test)]
 pub fn try_create_server_config(
     cert_bytes: &[u8],
     key_bytes: &[u8],
@@ -301,6 +428,39 @@ pub fn try_create_server_config_with_source(
     key_exchange_groups: &TlsKeyExchangeGroups,
     source: Option<&Arc<crate::certificates::Source>>,
 ) -> std::io::Result<rustls::ServerConfig> {
+    try_create_server_config_at(
+        ServerTlsIdentity {
+            cert_bytes,
+            key_bytes,
+            source,
+        },
+        ca_cert_bytes,
+        alpn_protocols,
+        client_fingerprints,
+        key_exchange_groups,
+        Arc::new(DefaultTimeProvider),
+    )
+}
+
+pub(crate) struct ServerTlsIdentity<'a> {
+    pub(crate) cert_bytes: &'a [u8],
+    pub(crate) key_bytes: &'a [u8],
+    pub(crate) source: Option<&'a Arc<crate::certificates::Source>>,
+}
+
+pub(crate) fn try_create_server_config_at(
+    identity: ServerTlsIdentity<'_>,
+    ca_cert_bytes: Vec<Vec<u8>>,
+    alpn_protocols: &[String],
+    client_fingerprints: &[String],
+    key_exchange_groups: &TlsKeyExchangeGroups,
+    time: Arc<dyn TimeProvider>,
+) -> std::io::Result<rustls::ServerConfig> {
+    let ServerTlsIdentity {
+        cert_bytes,
+        key_bytes,
+        source,
+    } = identity;
     let webpki_verifier = if ca_cert_bytes.is_empty() {
         None
     } else {
@@ -322,7 +482,7 @@ pub fn try_create_server_config_with_source(
 
     let builder = rustls::ServerConfig::builder_with_details(
         crypto_provider_with_groups(key_exchange_groups),
-        crate::clock::time_provider(),
+        time,
     );
     let builder = if key_exchange_groups.requires_hybrid() {
         builder.with_protocol_versions(&[&rustls::version::TLS13])
@@ -433,6 +593,7 @@ mod material_tests {
             return;
         }
         use std::time::{Duration, SystemTime};
+        let clock = Arc::new(crate::clock::RuntimeClock::default());
         for seconds in [600, -600] {
             let raw = SystemTime::now();
             let corrected = if seconds > 0 {
@@ -458,13 +619,14 @@ mod material_tests {
             );
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.der().clone()).unwrap();
-            let mut client = with_test_roots(roots, create_dns_client_config);
+            let mut client =
+                with_test_roots(roots, || create_dns_client_config_at(clock.time_provider()));
             client.resumption = rustls::client::Resumption::disabled();
             let client = Arc::new(client);
             let (mut c, mut s) = connection_pair(&client, &server);
             transfer_tls(&mut c, &mut s).unwrap();
             assert!(transfer_tls(&mut s, &mut c).is_err());
-            let guard = crate::clock::test_offset(seconds * 1_000_000);
+            let guard = crate::clock::test_offset(&clock, seconds * 1_000_000);
             let (mut c, mut s) = connection_pair(&client, &server);
             finish_handshake(&mut c, &mut s);
             drop(guard);
@@ -485,6 +647,7 @@ mod material_tests {
             );
             return;
         }
+        let clock = Arc::new(crate::clock::RuntimeClock::default());
         let raw = std::time::SystemTime::now();
         let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
         params.not_before = (raw + std::time::Duration::from_secs(500)).into();
@@ -494,20 +657,34 @@ mod material_tests {
         let pem = cert.pem().into_bytes();
         let key = key.serialize_pem().into_bytes();
         let server = Arc::new(
-            try_create_server_config(&pem, &key, vec![pem.clone()], &[], &[], &Default::default())
-                .unwrap(),
+            try_create_server_config_at(
+                ServerTlsIdentity {
+                    cert_bytes: &pem,
+                    key_bytes: &key,
+                    source: None,
+                },
+                vec![pem.clone()],
+                &[],
+                &[],
+                &Default::default(),
+                clock.time_provider(),
+            )
+            .unwrap(),
         );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let mut client = with_test_roots(roots, || {
-            try_create_client_config(
-                true,
-                vec![],
-                vec![],
-                true,
-                Some((key, pem)),
-                false,
-                &Default::default(),
+            try_create_client_config_at(
+                ClientTlsSettings {
+                    verify_webpki: true,
+                    server_fingerprints: vec![],
+                    alpn_protocols: vec![],
+                    enable_sni: true,
+                    client_key_and_cert: Some((key, pem)),
+                    tls13_only: false,
+                    key_exchange_groups: &Default::default(),
+                },
+                clock.time_provider(),
             )
             .unwrap()
         });
@@ -516,7 +693,7 @@ mod material_tests {
         let (mut c, mut s) = connection_pair(&client, &server);
         transfer_tls(&mut c, &mut s).unwrap();
         assert!(transfer_tls(&mut s, &mut c).is_err());
-        let guard = crate::clock::test_offset(600_000_000);
+        let guard = crate::clock::test_offset(&clock, 600_000_000);
         let (mut c, mut s) = connection_pair(&client, &server);
         finish_handshake(&mut c, &mut s);
         assert!(s.peer_certificates().is_some());

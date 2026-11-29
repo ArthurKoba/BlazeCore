@@ -23,6 +23,15 @@ impl Case {
             vision: false,
         }
     }
+    fn native_credentials(&self) -> (String, String) {
+        match self.native {
+            Some(mode) => {
+                let (encryption, decryption, _) = credentials(mode, &["x25519"]);
+                (encryption, decryption)
+            }
+            None => ("none".into(), "none".into()),
+        }
+    }
 }
 
 fn mask_protocol(protocol: &mut Value, masks: &[Value]) {
@@ -116,13 +125,8 @@ async fn run(case: Case) {
         case.peer, case.peer_client, case.transport, case.native, case.vision
     );
     let (server_kind, client_kind) = peer_roles(case.peer, case.peer_client);
-    let (encryption, decryption) = case
-        .native
-        .map(|mode| {
-            let (enc, dec, _) = credentials(mode, &["x25519"]);
-            (enc, dec)
-        })
-        .unwrap_or_else(|| ("none".into(), "none".into()));
+    let (encryption, decryption) = case.native_credentials();
+    let native_vision = case.vision && case.native.is_some();
     let (cover, connector, mut cover_task) = tls_echo(false).await;
     let (target, _, mut echo_task) = echo().await;
     let udp = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
@@ -131,131 +135,165 @@ async fn run(case: Case) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
     let server_port = free_port().await;
-    let mut server_settings = wrap(
+    let server_settings = masked_endpoint(
         server_kind,
-        server_config(
-            server_kind,
-            server_port,
-            &decryption,
-            case.vision && case.native.is_some(),
-        ),
+        server_config(server_kind, server_port, &decryption, native_vision),
         true,
-        case.transport,
-        &cert,
-        &key,
+        &case,
+        (&cert, &key),
         cover,
     );
-    if case.vision && case.native.is_none() {
-        legacy_vision(server_kind, &mut server_settings, true, case.transport);
-    }
-    let server = start(
-        server_kind,
-        server_port,
-        masked(server_kind, server_settings, true, &case),
-    )
-    .await;
+    let server = start(server_kind, server_port, server_settings).await;
     let (tap_port, captures, downlink, mut tap_task) = tap_both(server_port).await;
     let client_port = free_port().await;
-    let mut client_settings = wrap(
+    let client_settings = masked_endpoint(
         client_kind,
         client_config(
             client_kind,
             client_port,
             tap_port,
             &encryption,
-            case.vision && case.native.is_some(),
+            native_vision,
         ),
         false,
-        case.transport,
-        &cert,
-        &key,
+        &case,
+        (&cert, &key),
         cover,
     );
-    if case.vision && case.native.is_none() {
-        legacy_vision(client_kind, &mut client_settings, false, case.transport);
-    }
-    let client = start(
-        client_kind,
-        client_port,
-        masked(client_kind, client_settings, false, &case),
+    let client = start(client_kind, client_port, client_settings).await;
+    let result = timeout(
+        Duration::from_secs(30),
+        verify_masked_transfers(
+            client_port,
+            target,
+            udp.local_addr().port(),
+            cover,
+            &connector,
+            &case,
+        ),
     )
-    .await;
-    let result = timeout(Duration::from_secs(30), async {
-        for _ in 0..3 {
-            let mut stream = socks_connect(client_port, target).await?;
-            transfer(&mut stream).await?;
-            stream.shutdown().await?;
-            if matches!(
-                case.transport,
-                Transport::Raw | Transport::Tls | Transport::Reality
-            ) {
-                assert_eq!(stream.read(&mut [0]).await?, 0);
-            }
-        }
-        let association = Socks5UdpAssociation::connect("127.0.0.1", client_port).await?;
-        for payload in [b"masked UDP".as_slice(), &[42; 4096]] {
-            let reply = association
-                .send_to(
-                    (std::net::Ipv4Addr::LOCALHOST, udp.local_addr().port()).into(),
-                    payload,
-                )
-                .await?;
-            assert_eq!(reply, payload);
-        }
-        if case.vision {
-            let stream = socks_connect(client_port, cover).await?;
-            let mut tls = connector
-                .connect("localhost".try_into().unwrap(), stream)
-                .await?;
-            for size in [64, 64, 8192] {
-                let data = vec![42; size];
-                tls.write_all(&data).await?;
-                tls.flush().await?;
-                let mut response = vec![0; size];
-                tls.read_exact(&mut response).await?;
-                assert_eq!(response, data);
-            }
-        }
-        Ok::<_, io::Error>(())
-    })
     .await;
     assert!(
         matches!(result, Ok(Ok(()))),
         "{result:?}\n{}",
         pair_logs(&client, &server)
     );
-    {
-        let all = captures.lock().unwrap();
-        assert!(all.iter().any(|c| !c.is_empty()));
-        if case.masks[0]["ascii"] == "ascii" {
-            let downlink = downlink.lock().unwrap();
-            assert!(downlink.iter().any(|bytes| !bytes.is_empty()));
-            for bytes in all.iter().chain(downlink.iter()) {
-                assert!(
-                    bytes
-                        .iter()
-                        .all(|b| *b == b'\n' || (0x20..=0x7e).contains(b)),
-                    "unmasked wire bytes"
-                );
-            }
-        }
-    }
-    if case.vision {
-        let blazecore = if server_kind == Kind::BlazeCore {
-            &server
-        } else {
-            &client
-        };
-        assert!(
-            blazecore.logs().contains("Switching to direct copy mode"),
-            "{}",
-            pair_logs(&client, &server)
-        );
-    }
+    assert_masked_wire(&captures, &downlink, case.masks[0]["ascii"] == "ascii");
+    assert_expected_vision_transition(case.vision, server_kind, &server, &client);
     drop((client, server));
     tap_task.stop().await;
     echo_task.stop().await;
     cover_task.stop().await;
+}
+
+fn assert_expected_vision_transition(
+    vision: bool,
+    server_kind: Kind,
+    server: &Peer,
+    client: &Peer,
+) {
+    if !vision {
+        return;
+    }
+    let blazecore = if server_kind == Kind::BlazeCore {
+        server
+    } else {
+        client
+    };
+    assert!(
+        blazecore.logs().contains("Switching to direct copy mode"),
+        "{}",
+        pair_logs(client, server)
+    );
+}
+
+fn masked_endpoint(
+    kind: Kind,
+    config: Value,
+    server: bool,
+    case: &Case,
+    (cert, key): (&str, &str),
+    cover: u16,
+) -> Value {
+    let mut settings = wrap(kind, config, server, case.transport, cert, key, cover);
+    if case.vision && case.native.is_none() {
+        legacy_vision(kind, &mut settings, server, case.transport);
+    }
+    masked(kind, settings, server, case)
+}
+
+async fn verify_masked_transfers(
+    client_port: u16,
+    target: u16,
+    udp_port: u16,
+    cover: u16,
+    connector: &tokio_rustls::TlsConnector,
+    case: &Case,
+) -> io::Result<()> {
+    verify_masked_tcp(client_port, target, case.transport).await?;
+    let association = Socks5UdpAssociation::connect("127.0.0.1", client_port).await?;
+    for payload in [b"masked UDP".as_slice(), &[42; 4096]] {
+        let reply = association
+            .send_to((std::net::Ipv4Addr::LOCALHOST, udp_port).into(), payload)
+            .await?;
+        assert_eq!(reply, payload);
+    }
+    if case.vision {
+        verify_masked_vision(client_port, cover, connector).await?;
+    }
+    Ok::<_, io::Error>(())
+}
+
+async fn verify_masked_tcp(client_port: u16, target: u16, transport: Transport) -> io::Result<()> {
+    for _ in 0..3 {
+        let mut stream = socks_connect(client_port, target).await?;
+        transfer(&mut stream).await?;
+        stream.shutdown().await?;
+        if matches!(
+            transport,
+            Transport::Raw | Transport::Tls | Transport::Reality
+        ) {
+            assert_eq!(stream.read(&mut [0]).await?, 0);
+        }
+    }
+    Ok(())
+}
+
+async fn verify_masked_vision(
+    client_port: u16,
+    cover: u16,
+    connector: &tokio_rustls::TlsConnector,
+) -> io::Result<()> {
+    let stream = socks_connect(client_port, cover).await?;
+    let mut tls = connector
+        .connect("localhost".try_into().unwrap(), stream)
+        .await?;
+    for size in [64, 64, 8192] {
+        let data = vec![42; size];
+        tls.write_all(&data).await?;
+        tls.flush().await?;
+        let mut response = vec![0; size];
+        tls.read_exact(&mut response).await?;
+        assert_eq!(response, data);
+    }
+    Ok(())
+}
+
+fn assert_masked_wire(captures: &Captures, downlink: &Captures, ascii: bool) {
+    let all = captures.lock().unwrap();
+    assert!(all.iter().any(|c| !c.is_empty()));
+    if ascii {
+        let downlink = downlink.lock().unwrap();
+        assert!(downlink.iter().any(|bytes| !bytes.is_empty()));
+        for bytes in all.iter().chain(downlink.iter()) {
+            assert!(
+                bytes
+                    .iter()
+                    .all(|b| *b == b'\n' || (0x20..=0x7e).contains(b)),
+                "unmasked wire bytes"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -387,6 +425,7 @@ async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
                 *protocol = json!({"type":"xhttp","http_version":"h2","mode":"stream-one",
                     "path":"/pooled", "protocol":inner});
             }
+            blazecore_protocol_mut(&mut client, false)["xmux"] = json!({"maxConnections": 1});
         } else {
             blazecore_protocol_mut(&mut client, false)["h2mux"] =
                 json!({"max_connections":1,"min_streams":8,"padding":true});

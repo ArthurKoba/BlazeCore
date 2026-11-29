@@ -321,7 +321,7 @@ fn inline_and_named_sources_share_the_same_predicate() {
         };
         assert!(Arc::ptr_eq(
             rule.criteria.compiled.as_ref().unwrap(),
-            &compiler.groups["files"]
+            compiler.groups.compiled("files").unwrap()
         ));
     }
     assert_eq!(compiler.sources.len(), 1);
@@ -531,19 +531,20 @@ fn decoding_options_and_distinct_source_limits_apply_to_inline_sources() {
     let path = dir.path().join("list.json");
     write_domains(&path, "example.com");
     let source = RuleSource::from_path(path.clone());
-    let predicate = load_source(&source, &mut Compiler::default()).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let preloaded = Arc::new(load_memory(&source, &bytes, blake3::hash(&bytes), 0).unwrap());
     let mut compiler = Compiler::default();
-    for index in 0..1024 {
-        compiler.sources.insert(
-            SourceKey {
-                path: dir.path().join(format!("unused-{index}.json")),
-                format: Format::SingboxJson,
-                behavior: None,
-                code: None,
-                attributes: vec![],
-            },
-            predicate.clone(),
-        );
+    let mut memory = MemorySources::new();
+    let paths: Vec<_> = (0..1024)
+        .map(|index| dir.path().join(format!("preloaded-{index}.json")))
+        .collect();
+    for path in &paths {
+        compiler.remote_files.insert(path.clone(), None);
+        memory.insert(path.clone(), preloaded.clone());
+    }
+    compiler.memory = Some(memory);
+    for path in &paths {
+        load_source(&RuleSource::from_path(path.clone()), &mut compiler).unwrap();
     }
     assert!(
         load_source(&source, &mut compiler)
@@ -551,13 +552,10 @@ fn decoding_options_and_distinct_source_limits_apply_to_inline_sources() {
             .to_string()
             .contains("1024 distinct")
     );
-    compiler.sources.remove(&SourceKey {
-        path: dir.path().join("unused-0.json"),
-        format: Format::SingboxJson,
-        behavior: None,
-        code: None,
-        attributes: vec![],
-    });
+    let cached = load_source(&RuleSource::from_path(paths[0].clone()), &mut compiler).unwrap();
+    assert!(Arc::ptr_eq(&cached, &preloaded.predicate));
+
+    let mut compiler = Compiler::default();
     let first = load_source(&source, &mut compiler).unwrap();
     let second = load_source(&source, &mut compiler).unwrap();
     assert!(Arc::ptr_eq(&first, &second));

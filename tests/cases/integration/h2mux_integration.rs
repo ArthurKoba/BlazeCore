@@ -14,14 +14,16 @@ use blazecore_test_support as common;
 
 use common::certs::generate_test_cert_files;
 use common::port_helper::PortHelper;
+#[cfg(feature = "optional-peer-tests")]
 use common::socks5::Socks5UdpAssociation;
-use common::test_fixture::{
-    ProcessGuard, SingBoxCapability, start_blazecore_server, start_singbox_server_with,
-};
-use common::test_servers::{
-    start_tcp_eof_echo_server, start_tcp_stream_echo_server, start_udp_echo_server,
-};
+use common::test_fixture::start_blazecore_server;
+#[cfg(feature = "optional-peer-tests")]
+use common::test_fixture::{ProcessGuard, SingBoxCapability, start_singbox_server_with};
+use common::test_servers::start_tcp_eof_echo_server;
+#[cfg(feature = "optional-peer-tests")]
+use common::test_servers::{start_tcp_stream_echo_server, start_udp_echo_server};
 
+#[cfg(feature = "optional-peer-tests")]
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -32,6 +34,7 @@ use tokio::time::{sleep, timeout};
 const TEST_UUID: &str = "a3482e88-686a-4a58-8126-99c9034e4b09";
 
 /// Helper to start a sing-box proxy server
+#[cfg(feature = "optional-peer-tests")]
 fn start_singbox_server(config: &str) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
     start_singbox_server_with(
         config,
@@ -119,6 +122,7 @@ async fn send_tcp_via_socks5(
 }
 
 /// Sends a request without relying on the peer to propagate a TCP half-close.
+#[cfg(feature = "optional-peer-tests")]
 async fn send_tcp_stream_via_socks5(
     socks_ip: &str,
     socks_port: u16,
@@ -140,6 +144,7 @@ async fn send_tcp_stream_via_socks5(
 /// Test h2mux TCP with VLESS: sing-box client -> blazecore server
 ///
 /// This tests basic TCP proxying through h2mux multiplexed connection.
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -248,6 +253,7 @@ async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 /// Test h2mux with multiple concurrent TCP connections over single mux session
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -338,6 +344,7 @@ async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Err
 /// correct half-close semantics. The upload must complete with END_STREAM instead of
 /// RST_STREAM(CANCEL), allowing the server to send the response before the
 /// stream is closed.
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -432,6 +439,7 @@ async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error:
 /// Test h2mux UDP with VLESS: sing-box client -> blazecore server
 ///
 /// This tests UDP proxying through h2mux multiplexed connection.
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -514,6 +522,7 @@ async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 /// Test h2mux UDP with multiple packets
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -593,6 +602,7 @@ async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::erro
 }
 
 /// Test h2mux UDP packet_addr with a hostname destination.
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -663,6 +673,7 @@ async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::
 }
 
 /// Test h2mux UDP to multiple destinations
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -749,6 +760,7 @@ async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::err
 // H2MUX Mixed TCP/UDP Tests
 
 /// Test h2mux with both TCP and UDP streams over same mux session
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -853,6 +865,7 @@ async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Erro
 // H2MUX Edge Cases
 
 /// Test that h2mux UDP is rejected when udp_enabled is false
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -945,9 +958,11 @@ async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error
 
 // H2MUX Shadowsocks Tests
 
+#[cfg(feature = "optional-peer-tests")]
 const TEST_SS_PASSWORD: &str = "test-shadowsocks-password";
 
 /// Test h2mux TCP with Shadowsocks: sing-box client -> blazecore server
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_shadowsocks_tcp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -1019,6 +1034,7 @@ async fn test_h2mux_shadowsocks_tcp_basic() -> Result<(), Box<dyn std::error::Er
 }
 
 /// Test h2mux UDP with Shadowsocks: sing-box client -> blazecore server
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_shadowsocks_udp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -1090,9 +1106,11 @@ async fn test_h2mux_shadowsocks_udp_basic() -> Result<(), Box<dyn std::error::Er
 
 // H2MUX Trojan Tests
 
+#[cfg(feature = "optional-peer-tests")]
 const TEST_TROJAN_PASSWORD: &str = "test-trojan-password";
 
 /// Test h2mux TCP with Trojan: sing-box client -> blazecore server
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -1182,6 +1200,7 @@ async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>>
 /// operations with random padding data.
 ///
 /// sing-box client sends padding request, blazecore server applies padding layer.
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -1282,6 +1301,7 @@ async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::E
 /// Test h2mux UDP with padding enabled
 ///
 /// sing-box client sends padding request, blazecore server applies padding layer.
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -1728,6 +1748,7 @@ async fn test_h2mux_blazecore_client_to_blazecore_server_with_padding()
 }
 
 /// Test blazecore h2mux client connecting to sing-box h2mux server (without padding)
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_blazecore_client_to_singbox_server() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
@@ -1825,6 +1846,7 @@ async fn test_h2mux_blazecore_client_to_singbox_server() -> Result<(), Box<dyn s
 }
 
 /// Test blazecore h2mux client connecting to sing-box h2mux server WITH padding
+#[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
 async fn test_h2mux_blazecore_client_to_singbox_server_with_padding()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -223,7 +223,6 @@ async fn fake_dns_sniff_case(
     kind: &str,
     pipelined: bool,
 ) -> io::Result<()> {
-    use super::plain_tcp_relay::{request_to, send_request_to};
     let exit = TcpListener::bind("0.0.0.0:0").await?;
     let exit_port = exit.local_addr()?.port();
     let real_dns = UdpSocket::bind("0.0.0.0:0").await?;
@@ -261,6 +260,40 @@ async fn fake_dns_sniff_case(
     ports.wait_for_all_ports().await?;
 
     let unknown: SocketAddrV4 = "198.18.0.250:443".parse().unwrap();
+    assert_unknown_fake_ip_rejected(port, protocol, unknown).await?;
+    let fake_target = query_fake_ip_over_tcp(port, protocol, unknown).await?;
+    let payload = match kind {
+        "http" | "supplied-hostname-http" => http_request(),
+        "http-duplicate" => {
+            b"GET / HTTP/1.1\r\nHost: sniff.invalid\r\nHost: other.invalid\r\n\r\n".to_vec()
+        }
+        "http-invalid-target" => b"GET /bad%zz HTTP/1.1\r\nHost: sniff.invalid\r\n\r\n".to_vec(),
+        "http-missing" => b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+        "http-partial" => b"GET / HTTP/1.1\r\nHost: sniff.invalid\r\n".to_vec(),
+        "tls" | "supplied-hostname" => hello(),
+        "no-sni" => hello_with_sni(false),
+        "partial" => hello()[..5].to_vec(),
+        _ => b"not TLS".to_vec(),
+    };
+    tokio::try_join!(
+        assert_restored_upstream(&exit, &payload),
+        assert_restored_client(port, protocol, kind, pipelined, fake_target, &payload),
+    )?;
+    assert!(
+        timeout(Duration::from_millis(20), real_dns.recv(&mut [0; 512]))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+async fn assert_unknown_fake_ip_rejected(
+    port: u16,
+    protocol: &str,
+    unknown: SocketAddrV4,
+) -> io::Result<()> {
+    use super::plain_tcp_relay::send_request_to;
+
     for prefix in [Vec::new(), hello(), http_request()] {
         let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
         send_request_to(&mut client, protocol, unknown, &prefix).await?;
@@ -278,6 +311,15 @@ async fn fake_dns_sniff_case(
             );
         }
     }
+    Ok(())
+}
+
+async fn query_fake_ip_over_tcp(
+    port: u16,
+    protocol: &str,
+    unknown: SocketAddrV4,
+) -> io::Result<SocketAddrV4> {
+    use super::plain_tcp_relay::request_to;
 
     // The same unknown address at port 53 must dispatch locally before restoration or rules.
     let mut dns = TcpStream::connect(("127.0.0.1", port)).await?;
@@ -296,115 +338,133 @@ async fn fake_dns_sniff_case(
     dns.write_all(&dns_query(42, true)).await?;
     let mut fake_ip = None;
     for id in [41, 42] {
-        let length = dns.read_u16().await?;
-        let mut response = vec![0; length as usize];
-        dns.read_exact(&mut response).await?;
-        let response = Message::from_vec(&response).map_err(io::Error::other)?;
-        assert_eq!(response.metadata.id, id);
-        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-        assert_eq!(response.answers.len(), 1);
-        let RData::A(ip) = &response.answers[0].data else {
-            panic!("missing synthesized A record")
-        };
-        assert_eq!(ip.0.octets()[..2], [198, 18]);
+        let ip = read_fake_dns_answer(&mut dns, id).await?;
         if let Some(previous) = fake_ip {
-            assert_eq!(previous, ip.0);
+            assert_eq!(previous, ip);
         }
-        fake_ip = Some(ip.0);
+        fake_ip = Some(ip);
     }
     dns.shutdown().await?;
-    let fake_target = SocketAddrV4::new(fake_ip.unwrap(), 443);
-    let payload = match kind {
-        "http" | "supplied-hostname-http" => http_request(),
-        "http-duplicate" => {
-            b"GET / HTTP/1.1\r\nHost: sniff.invalid\r\nHost: other.invalid\r\n\r\n".to_vec()
-        }
-        "http-invalid-target" => b"GET /bad%zz HTTP/1.1\r\nHost: sniff.invalid\r\n\r\n".to_vec(),
-        "http-missing" => b"GET / HTTP/1.1\r\n\r\n".to_vec(),
-        "http-partial" => b"GET / HTTP/1.1\r\nHost: sniff.invalid\r\n".to_vec(),
-        "tls" | "supplied-hostname" => hello(),
-        "no-sni" => hello_with_sni(false),
-        "partial" => hello()[..5].to_vec(),
-        _ => b"not TLS".to_vec(),
+    Ok(SocketAddrV4::new(fake_ip.unwrap(), 443))
+}
+
+async fn read_fake_dns_answer(dns: &mut TcpStream, id: u16) -> io::Result<std::net::Ipv4Addr> {
+    let length = dns.read_u16().await?;
+    let mut response = vec![0; length as usize];
+    dns.read_exact(&mut response).await?;
+    let response = Message::from_vec(&response).map_err(io::Error::other)?;
+    assert_eq!(response.metadata.id, id);
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+    let RData::A(ip) = &response.answers[0].data else {
+        panic!("missing synthesized A record")
     };
-    let expected = payload.clone();
-    let upstream = async {
-        let (mut socket, _) = exit.accept().await?;
-        let mut greeting = [0; 3];
-        socket.read_exact(&mut greeting).await?;
-        assert_eq!(greeting, [5, 1, 0]);
-        socket.write_all(&[5, 0]).await?;
-        let mut header = [0; 4];
-        socket.read_exact(&mut header).await?;
-        assert_eq!(header, [5, 1, 0, 3]);
-        let length = socket.read_u8().await?;
-        let mut hostname = vec![0; length as usize];
-        socket.read_exact(&mut hostname).await?;
-        assert_eq!(hostname, b"restored.invalid");
-        assert_eq!(socket.read_u16().await?, 443);
-        socket
-            .write_all(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00greeting")
-            .await?;
-        let mut received = Vec::new();
-        socket.read_to_end(&mut received).await?;
-        assert_eq!(received, expected);
-        socket.write_all(b"after half-close").await?;
-        socket.shutdown().await
-    };
-    let client = async {
-        let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
-        if kind.starts_with("supplied-hostname") {
-            if protocol == "http" {
-                client.write_all(b"CONNECT restored.invalid:443 HTTP/1.1\r\nHost: restored.invalid:443\r\n\r\n").await?;
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(client.read_u8().await?);
-                }
-                assert!(headers.starts_with(b"HTTP/1.1 200"));
-            } else {
-                client.write_all(&[5, 1, 0]).await?;
-                let mut method = [0; 2];
-                client.read_exact(&mut method).await?;
-                assert_eq!(method, [5, 0]);
-                client
-                    .write_all(b"\x05\x01\x00\x03\x10restored.invalid\x01\xbb")
-                    .await?;
-                let mut reply = [0; 10];
-                client.read_exact(&mut reply).await?;
-                assert_eq!(&reply[..4], &[5, 0, 0, 1]);
-            }
-        } else {
-            request_to(
-                &mut client,
-                protocol,
-                fake_target,
-                if pipelined { &payload } else { &[] },
+    assert_eq!(ip.0.octets()[..2], [198, 18]);
+    Ok(ip.0)
+}
+
+async fn request_supplied_hostname(client: &mut TcpStream, protocol: &str) -> io::Result<()> {
+    if protocol == "http" {
+        client
+            .write_all(
+                b"CONNECT restored.invalid:443 HTTP/1.1\r\nHost: restored.invalid:443\r\n\r\n",
             )
             .await?;
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(client.read_u8().await?);
         }
-        if !pipelined && kind != "server-first" {
-            client.write_all(&payload).await?;
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+    } else {
+        client.write_all(&[5, 1, 0]).await?;
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await?;
+        assert_eq!(method, [5, 0]);
+        client
+            .write_all(b"\x05\x01\x00\x03\x10restored.invalid\x01\xbb")
+            .await?;
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).await?;
+        assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    }
+    Ok(())
+}
+
+async fn assert_restored_upstream(exit: &TcpListener, expected: &[u8]) -> io::Result<()> {
+    let (mut socket, _) = exit.accept().await?;
+    accept_restored_socks_request(&mut socket).await?;
+    let mut received = Vec::new();
+    socket.read_to_end(&mut received).await?;
+    assert_eq!(received, expected);
+    socket.write_all(b"after half-close").await?;
+    socket.shutdown().await
+}
+
+async fn accept_restored_socks_request(socket: &mut TcpStream) -> io::Result<()> {
+    let mut greeting = [0; 3];
+    socket.read_exact(&mut greeting).await?;
+    assert_eq!(greeting, [5, 1, 0]);
+    socket.write_all(&[5, 0]).await?;
+    let mut header = [0; 4];
+    socket.read_exact(&mut header).await?;
+    assert_eq!(header, [5, 1, 0, 3]);
+    let length = socket.read_u8().await?;
+    let mut hostname = vec![0; length as usize];
+    socket.read_exact(&mut hostname).await?;
+    assert_eq!(hostname, b"restored.invalid");
+    assert_eq!(socket.read_u16().await?, 443);
+    socket
+        .write_all(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00greeting")
+        .await?;
+    Ok(())
+}
+
+async fn assert_restored_client(
+    port: u16,
+    protocol: &str,
+    kind: &str,
+    pipelined: bool,
+    fake_target: SocketAddrV4,
+    payload: &[u8],
+) -> io::Result<()> {
+    use super::plain_tcp_relay::request_to;
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
+    if kind.starts_with("supplied-hostname") {
+        request_supplied_hostname(&mut client, protocol).await?;
+    } else {
+        request_to(
+            &mut client,
+            protocol,
+            fake_target,
+            if pipelined { payload } else { &[] },
+        )
+        .await?;
+    }
+    verify_restored_client_relay(&mut client, kind, pipelined, payload).await
+}
+
+async fn verify_restored_client_relay(
+    client: &mut TcpStream,
+    kind: &str,
+    pipelined: bool,
+    payload: &[u8],
+) -> io::Result<()> {
+    if !pipelined && kind != "server-first" {
+        client.write_all(payload).await?;
+    }
+    let mut response = Vec::new();
+    if matches!(kind, "server-first" | "partial" | "http-partial") {
+        response.resize(8, 0);
+        client.read_exact(&mut response).await?;
+        assert_eq!(response, b"greeting");
+        if kind == "server-first" {
+            client.write_all(payload).await?;
         }
-        let mut response = Vec::new();
-        if matches!(kind, "server-first" | "partial" | "http-partial") {
-            response.resize(8, 0);
-            client.read_exact(&mut response).await?;
-            assert_eq!(response, b"greeting");
-            if kind == "server-first" {
-                client.write_all(&payload).await?;
-            }
-        }
-        client.shutdown().await?;
-        client.read_to_end(&mut response).await?;
-        assert_eq!(response, b"greetingafter half-close");
-        io::Result::Ok(())
-    };
-    tokio::try_join!(upstream, client)?;
-    assert!(
-        timeout(Duration::from_millis(20), real_dns.recv(&mut [0; 512]))
-            .await
-            .is_err()
-    );
+    }
+    client.shutdown().await?;
+    client.read_to_end(&mut response).await?;
+    assert_eq!(response, b"greetingafter half-close");
     Ok(())
 }
 
@@ -475,6 +535,15 @@ async fn listener_config_case(
         return Ok(());
     }
     result?;
+    assert_sniffed_tcp_relay(&mut client, &target, bytes, pipelined).await
+}
+
+async fn assert_sniffed_tcp_relay(
+    client: &mut TcpStream,
+    target: &TcpListener,
+    bytes: &[u8],
+    pipelined: bool,
+) -> io::Result<()> {
     if !pipelined {
         client.write_all(bytes).await?;
     }

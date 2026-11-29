@@ -61,6 +61,7 @@ mod request_tests {
             Some(("user".into(), "password".into())),
             Arc::new(ClientProxySelector::new(vec![])),
             Arc::new(crate::resolver::NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
         );
         (
             handler
@@ -241,6 +242,7 @@ mod request_tests {
                 Some(("user".into(), "password".into())),
                 Arc::new(ClientProxySelector::new(vec![])),
                 Arc::new(crate::resolver::NativeResolver::new()),
+                &crate::resources::test_support::new_scope(Default::default()),
             );
             let error = handler
                 .setup_server_stream(Box::new(server))
@@ -269,6 +271,7 @@ mod request_tests {
             Some(("user".into(), "password".into())),
             Arc::new(ClientProxySelector::new(vec![])),
             Arc::new(crate::resolver::NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
         );
         assert!(handler.setup_server_stream(Box::new(server)).await.is_err());
     }
@@ -281,8 +284,9 @@ fn create_http_auth_token(username: &str, password: &str) -> String {
 #[derive(Debug)]
 pub struct HttpTcpServerHandler {
     auth_token: Option<String>,
-    proxy_selector: Arc<ClientProxySelector>,
+    ingress: crate::tcp::ingress::IngressCapability,
     resolver: Arc<dyn Resolver>,
+    resources: Arc<crate::resources::ResourceScope>,
 }
 
 impl HttpTcpServerHandler {
@@ -290,13 +294,15 @@ impl HttpTcpServerHandler {
         auth_credentials: Option<(String, String)>,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
         let auth_token = auth_credentials
             .map(|(username, password)| create_http_auth_token(&username, &password));
         Self {
             auth_token,
-            proxy_selector,
+            ingress: proxy_selector.into(),
             resolver,
+            resources: resources.clone(),
         }
     }
 }
@@ -312,8 +318,9 @@ impl TcpServerHandler for HttpTcpServerHandler {
             self.auth_token.as_deref(),
             server_stream,
             stream_reader,
-            self.proxy_selector.clone(),
+            self.ingress.clone(),
             self.resolver.clone(),
+            self.resources.clone(),
         )
         .await
     }
@@ -327,18 +334,11 @@ pub async fn setup_http_server_stream_inner(
     auth_token: Option<&str>,
     mut server_stream: Box<dyn AsyncStream>,
     mut stream_reader: StreamReader,
-    proxy_selector: Arc<ClientProxySelector>,
+    ingress: crate::tcp::ingress::IngressCapability,
     resolver: Arc<dyn Resolver>,
+    resources: Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<TcpServerSetupResult> {
-    const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    let mut is_h2 = true;
-    for length in 1..=H2_PREFACE.len() {
-        if stream_reader.peek_slice(&mut server_stream, length).await? != &H2_PREFACE[..length] {
-            is_h2 = false;
-            break;
-        }
-    }
-    if is_h2 {
+    if is_http2_preface(&mut server_stream, &mut stream_reader).await? {
         let stream = Box::new(crate::prepend_stream::PrependStream::new(
             server_stream,
             stream_reader.unparsed_data_owned(),
@@ -346,7 +346,7 @@ pub async fn setup_http_server_stream_inner(
         let auth = auth_token.map(str::to_owned);
         return Ok(TcpServerSetupResult::Session(Box::pin(async move {
             if let Err(error) =
-                crate::http2::server::serve(stream, auth, proxy_selector, resolver).await
+                crate::http2::server::serve(stream, auth, ingress, resolver, &resources).await
             {
                 debug!("HTTP/2 proxy connection ended: {error}");
             }
@@ -374,192 +374,259 @@ pub async fn setup_http_server_stream_inner(
     }
 
     let http_version = line[line.len() - 8..].to_string();
-    let (remote_location, connection_success_response, initial_remote_data, need_initial_flush) =
-        if line.starts_with("CONNECT ") {
-            let address = &line[8..line.len() - 9];
-            let remote_location = NetLocation::from_authority(address, None)?;
-
-            // wait for an empty \r\n before connecting, and check for auth header line if needed.
-            let mut need_auth = auth_token.is_some();
-
-            loop {
-                let line = stream_reader.read_line(&mut server_stream).await?;
-                if line.is_empty() {
-                    break;
-                }
-                if need_auth
-                    && line.len() > PROXY_AUTH_HEADER_PREFIX.len() + 1
-                    && line.as_bytes()[0..PROXY_AUTH_HEADER_PREFIX.len()]
-                        .eq_ignore_ascii_case(PROXY_AUTH_HEADER_PREFIX.as_bytes())
-                {
-                    if !bool::from(
-                        line.as_bytes()[PROXY_AUTH_HEADER_PREFIX.len()..]
-                            .ct_eq(auth_token.unwrap().as_bytes()),
-                    ) {
-                        debug!("Received incorrect HTTP CONNECT authentication");
-                        authentication_challenge(&mut server_stream, &http_version).await?;
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "Incorrect HTTP CONNECT authentication",
-                        ));
-                    }
-                    need_auth = false;
-                    continue;
-                }
-                debug!("Ignored HTTP CONNECT request header");
-            }
-
-            if need_auth {
-                authentication_challenge(&mut server_stream, &http_version).await?;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Missing HTTP CONNECT authentication",
-                ));
-            }
-
-            // We need an initial flush for this line.
-            let connection_success_response = Some(
-                format!("{http_version} 200 Connection established\r\n\r\n")
-                    .into_bytes()
-                    .into_boxed_slice(),
-            );
-
-            (
-                remote_location,
-                connection_success_response,
-                stream_reader.unparsed_data_owned(),
-                true,
-            )
-        } else {
-            // Request looks a normal HTTP request but with protocol and address:
-            // GET http://ipinfo.io/ HTTP/1.1
-            // <headers follow..>
-            // <empty line>
-
-            let line = &line[0..line.len() - 9];
-
-            let space_index = line.find(' ').ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Unrecognized http request: {line} {http_version}"),
-                )
-            })?;
-
-            let directive = &line[0..space_index];
-            let url = &line[space_index + 1..];
-
-            if !url.starts_with("http://") {
-                // we can't handle https
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Unsupported http forward url: {url}"),
-                ));
-            }
-
-            let url = &url[7..]; // strip "http://"
-
-            let (address, location) = match url.find('/') {
-                Some(i) => (&url[0..i], &url[i..]),
-                None => (url, "/"),
-            };
-
-            let remote_location = NetLocation::from_authority(address, Some(80))?;
-
-            let mut request = format!("{directive} {location} {http_version}\r\n");
-
-            // wait for an empty \r\n before connecting, and check for auth header line if needed.
-            let mut need_auth = auth_token.is_some();
-
-            loop {
-                let line = stream_reader.read_line(&mut server_stream).await?;
-                if line.is_empty() {
-                    break;
-                }
-
-                let lowercase_line = line.to_ascii_lowercase();
-
-                // && lowercase_line[0..PROXY_AUTH_HEADER_PREFIX.len()] == PROXY_AUTH_HEADER_PREFIX
-                if line.len() > PROXY_AUTH_HEADER_PREFIX.len() + 1
-                    && lowercase_line.starts_with(PROXY_AUTH_HEADER_PREFIX)
-                {
-                    if need_auth {
-                        if !bool::from(
-                            line.as_bytes()[PROXY_AUTH_HEADER_PREFIX.len()..]
-                                .ct_eq(auth_token.unwrap().as_bytes()),
-                        ) {
-                            debug!("Received incorrect HTTP GET authentication");
-                            authentication_challenge(&mut server_stream, &http_version).await?;
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "Incorrect HTTP GET authentication",
-                            ));
-                        }
-                        need_auth = false;
-                    }
-                    // If some auth header was passed in and we don't have auth configured,
-                    // simply ignore it.
-                    continue;
-                } else if lowercase_line.starts_with(CONNECTION_HEADER_PREFIX)
-                    || lowercase_line.starts_with(PROXY_CONNECTION_HEADER_PREFIX)
-                {
-                    // We can't support 'Connection' or 'Proxy-Connection' for GET style proxy requests.
-                    // Because then we'd have to parse the remote server's response to know when it ends,
-                    // in order to handle subsequent GET requests.
-                    // So filter them out, and then we make sure to add a 'Connection: close' header to prevent
-                    // having to worry about that.
-                    continue;
-                }
-
-                request.push_str(line);
-                request.push_str("\r\n");
-
-                if request.len() > 16384 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "HTTP GET request is too long",
-                    ));
-                }
-            }
-
-            if need_auth {
-                authentication_challenge(&mut server_stream, &http_version).await?;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Missing HTTP GET authentication",
-                ));
-            }
-
-            request.push_str("Connection: close\r\n\r\n");
-
-            // We don't write "HTTP/xxx 200 Connection established\r\n\r\n" for this type of
-            // request, the server's response (eg. "HTTP/1.1 200 OK") is what the client
-            // expects as a response.
-
-            let request_bytes = request.into_bytes();
-
-            let unparsed_data = stream_reader.unparsed_data();
-
-            let mut initial_remote_data =
-                Vec::with_capacity(request_bytes.len() + unparsed_data.len());
-            initial_remote_data.extend(request_bytes.iter());
-            initial_remote_data.extend(unparsed_data.iter());
-
-            (
-                remote_location,
-                None,
-                Some(initial_remote_data.into_boxed_slice()),
-                false,
-            )
-        };
+    let draft = if line.starts_with("CONNECT ") {
+        let target = NetLocation::from_authority(&line[8..line.len() - 9], None)?;
+        read_http_connect(
+            auth_token,
+            target,
+            &http_version,
+            &mut server_stream,
+            &mut stream_reader,
+        )
+        .await?
+    } else {
+        let (target, request) = parse_http_forward_line(line, &http_version)?;
+        read_http_forward(
+            auth_token,
+            target,
+            request,
+            &http_version,
+            &mut server_stream,
+            &mut stream_reader,
+        )
+        .await?
+    };
 
     Ok(TcpServerSetupResult::TcpForward {
-        remote_location,
+        remote_location: draft.target,
         stream: server_stream,
-        need_initial_flush,
-        connection_success_response,
-        initial_remote_data,
+        need_initial_flush: draft.flush,
+        connection_success_response: draft.success,
+        initial_remote_data: draft.prefix,
         connection_failure_response: None,
-        proxy_selector,
+        ingress,
+    })
+}
+
+struct HttpForwardDraft {
+    target: NetLocation,
+    success: Option<Box<[u8]>>,
+    prefix: Option<Box<[u8]>>,
+    flush: bool,
+}
+async fn is_http2_preface(
+    stream: &mut Box<dyn AsyncStream>,
+    reader: &mut StreamReader,
+) -> std::io::Result<bool> {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    for length in 1..=PREFACE.len() {
+        if reader.peek_slice(stream, length).await? != &PREFACE[..length] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+async fn validate_http_auth_header(
+    stream: &mut Box<dyn AsyncStream>,
+    version: &str,
+    value: &[u8],
+    expected: &str,
+    message: &'static str,
+) -> std::io::Result<()> {
+    if !bool::from(value.ct_eq(expected.as_bytes())) {
+        debug!("Received incorrect HTTP proxy authentication");
+        authentication_challenge(stream, version).await?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            message,
+        ));
+    }
+    Ok(())
+}
+async fn read_http_connect(
+    auth_token: Option<&str>,
+    remote_location: NetLocation,
+    http_version: &str,
+    server_stream: &mut Box<dyn AsyncStream>,
+    stream_reader: &mut StreamReader,
+) -> std::io::Result<HttpForwardDraft> {
+    // wait for an empty \r\n before connecting, and check for auth header line if needed.
+    let mut need_auth = auth_token.is_some();
+
+    loop {
+        let line = stream_reader.read_line(server_stream).await?;
+        if line.is_empty() {
+            break;
+        }
+        if need_auth
+            && line.len() > PROXY_AUTH_HEADER_PREFIX.len() + 1
+            && line.as_bytes()[0..PROXY_AUTH_HEADER_PREFIX.len()]
+                .eq_ignore_ascii_case(PROXY_AUTH_HEADER_PREFIX.as_bytes())
+        {
+            validate_http_auth_header(
+                server_stream,
+                http_version,
+                &line.as_bytes()[PROXY_AUTH_HEADER_PREFIX.len()..],
+                auth_token.unwrap(),
+                "Incorrect HTTP CONNECT authentication",
+            )
+            .await?;
+            need_auth = false;
+            continue;
+        }
+        debug!("Ignored HTTP CONNECT request header");
+    }
+
+    if need_auth {
+        authentication_challenge(server_stream, http_version).await?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Missing HTTP CONNECT authentication",
+        ));
+    }
+
+    // We need an initial flush for this line.
+    let connection_success_response = Some(
+        format!("{http_version} 200 Connection established\r\n\r\n")
+            .into_bytes()
+            .into_boxed_slice(),
+    );
+
+    Ok(HttpForwardDraft {
+        target: remote_location,
+        success: connection_success_response,
+        prefix: stream_reader.unparsed_data_owned(),
+        flush: true,
+    })
+}
+fn parse_http_forward_line(
+    line: &str,
+    http_version: &str,
+) -> std::io::Result<(NetLocation, String)> {
+    let line = &line[0..line.len() - 9];
+
+    let space_index = line.find(' ').ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Unrecognized http request: {line} {http_version}"),
+        )
+    })?;
+
+    let directive = &line[0..space_index];
+    let url = &line[space_index + 1..];
+
+    if !url.starts_with("http://") {
+        // we can't handle https
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Unsupported http forward url: {url}"),
+        ));
+    }
+
+    let url = &url[7..]; // strip "http://"
+
+    let (address, location) = match url.find('/') {
+        Some(i) => (&url[0..i], &url[i..]),
+        None => (url, "/"),
+    };
+
+    let remote_location = NetLocation::from_authority(address, Some(80))?;
+
+    let request = format!("{directive} {location} {http_version}\r\n");
+
+    Ok((remote_location, request))
+}
+async fn read_http_forward(
+    auth_token: Option<&str>,
+    remote_location: NetLocation,
+    mut request: String,
+    http_version: &str,
+    server_stream: &mut Box<dyn AsyncStream>,
+    stream_reader: &mut StreamReader,
+) -> std::io::Result<HttpForwardDraft> {
+    // Request looks a normal HTTP request but with protocol and address:
+    // GET http://ipinfo.io/ HTTP/1.1
+    // <headers follow..>
+    // <empty line>
+
+    // wait for an empty \r\n before connecting, and check for auth header line if needed.
+    let mut need_auth = auth_token.is_some();
+
+    loop {
+        let line = stream_reader.read_line(server_stream).await?;
+        if line.is_empty() {
+            break;
+        }
+
+        let lowercase_line = line.to_ascii_lowercase();
+
+        // && lowercase_line[0..PROXY_AUTH_HEADER_PREFIX.len()] == PROXY_AUTH_HEADER_PREFIX
+        if line.len() > PROXY_AUTH_HEADER_PREFIX.len() + 1
+            && lowercase_line.starts_with(PROXY_AUTH_HEADER_PREFIX)
+        {
+            if need_auth {
+                validate_http_auth_header(
+                    server_stream,
+                    http_version,
+                    &line.as_bytes()[PROXY_AUTH_HEADER_PREFIX.len()..],
+                    auth_token.unwrap(),
+                    "Incorrect HTTP GET authentication",
+                )
+                .await?;
+                need_auth = false;
+            }
+            // If some auth header was passed in and we don't have auth configured,
+            // simply ignore it.
+            continue;
+        } else if lowercase_line.starts_with(CONNECTION_HEADER_PREFIX)
+            || lowercase_line.starts_with(PROXY_CONNECTION_HEADER_PREFIX)
+        {
+            // We can't support 'Connection' or 'Proxy-Connection' for GET style proxy requests.
+            // Because then we'd have to parse the remote server's response to know when it ends,
+            // in order to handle subsequent GET requests.
+            // So filter them out, and then we make sure to add a 'Connection: close' header to prevent
+            // having to worry about that.
+            continue;
+        }
+
+        request.push_str(line);
+        request.push_str("\r\n");
+
+        if request.len() > 16384 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP GET request is too long",
+            ));
+        }
+    }
+
+    if need_auth {
+        authentication_challenge(server_stream, http_version).await?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Missing HTTP GET authentication",
+        ));
+    }
+
+    request.push_str("Connection: close\r\n\r\n");
+
+    // We don't write "HTTP/xxx 200 Connection established\r\n\r\n" for this type of
+    // request, the server's response (eg. "HTTP/1.1 200 OK") is what the client
+    // expects as a response.
+
+    let request_bytes = request.into_bytes();
+
+    let unparsed_data = stream_reader.unparsed_data();
+
+    let mut initial_remote_data = Vec::with_capacity(request_bytes.len() + unparsed_data.len());
+    initial_remote_data.extend(request_bytes.iter());
+    initial_remote_data.extend(unparsed_data.iter());
+
+    Ok(HttpForwardDraft {
+        target: remote_location,
+        success: None,
+        prefix: Some(initial_remote_data.into_boxed_slice()),
+        flush: false,
     })
 }
 

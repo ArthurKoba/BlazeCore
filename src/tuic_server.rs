@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
 use bytes::BytesMut;
@@ -14,12 +15,22 @@ use tokio_util::sync::CancellationToken;
 
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
+#[cfg(test)]
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
+#[cfg(test)]
 use crate::resolver::Resolver;
-use crate::routing::udp_relay::UdpRelay;
+use crate::resources::ResourceScope;
+#[cfg(test)]
+use crate::routing::udp_relay::routed_association_opener;
+use crate::routing::udp_relay::{OpenUdpAssociation, UdpAssociation};
 use crate::stream_reader::StreamReader;
-use crate::tcp::ingress::PreparedTcp;
+#[cfg(test)]
+use crate::tcp::ingress::IngressCapability;
+use crate::tcp::ingress::{
+    IngressService,
+    native_quic::{self, Established, Reply},
+};
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 
@@ -49,37 +60,45 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 type UdpSessionMap = Arc<UdpState>;
 
 struct UdpState {
+    resources: Arc<ResourceScope>,
+    open_udp: OpenUdpAssociation,
     sessions: DashMap<u16, Arc<UdpSession>>,
     fragments: parking_lot::Mutex<UdpFragments<(u16, u16)>>,
     slots: Arc<crate::resources::Budget>,
 }
 
 impl UdpState {
-    fn new() -> Self {
+    fn new(resources: &Arc<ResourceScope>, open_udp: OpenUdpAssociation) -> Self {
         Self {
+            resources: resources.clone(),
+            open_udp,
             sessions: DashMap::new(),
             fragments: parking_lot::Mutex::new(UdpFragments::new()),
             slots: Arc::new(crate::resources::Budget::new(
-                crate::resources::limits().max_udp_destinations,
+                resources.limits().max_udp_destinations,
             )),
         }
     }
 }
 
 async fn process_connection(
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
-    uuid: Arc<[u8]>,
-    password: Arc<str>,
+    tcp_ingress: IngressService,
+    open_udp: OpenUdpAssociation,
+    authentication: TuicAuthentication,
     conn: quinn::Connecting,
-    zero_rtt_handshake: bool,
     pre_auth_settings: pre_auth::Settings,
+    resources: &Arc<ResourceScope>,
 ) -> std::io::Result<()> {
     // Accept the incoming connection. When 0-RTT is enabled, use into_0rtt() to
     // allow 0.5-RTT data transmission before the handshake fully completes.
     // This reduces latency at the cost of some security (0-RTT data is vulnerable
     // to replay attacks, though for incoming server connections it's 0.5-RTT which
     // is safer but still shouldn't be used for client-authenticated data).
+    let TuicAuthentication {
+        uuid,
+        password,
+        zero_rtt_handshake,
+    } = authentication;
     let connection = if zero_rtt_handshake {
         // For incoming connections, into_0rtt() always succeeds per quinn docs
         let (connection, _zero_rtt_accepted) = conn
@@ -94,7 +113,7 @@ async fn process_connection(
     // This prevents malicious clients from holding connections open without authenticating.
     let pending_commands = match timeout(
         AUTH_TIMEOUT,
-        pre_auth::authenticate(&connection, &uuid, &password, pre_auth_settings),
+        pre_auth::authenticate(&connection, &uuid, &password, pre_auth_settings, resources),
     )
     .await
     {
@@ -122,19 +141,15 @@ async fn process_connection(
     // 1. multiple threads can read different sessions concurrently
     // 2. multiple threads can modify different sessions concurrently
     // 3. the outer write lock is only needed for adding/removing sessions
-    let udp_session_map = Arc::new(UdpState::new());
+    let udp_session_map = Arc::new(UdpState::new(resources, open_udp));
 
     // Clone what we need for each loop before creating async blocks
     let heartbeat_connection = connection.clone();
     let heartbeat_cancel_token = cancel_token.clone();
 
     let bi_connection = connection.clone();
-    let bi_client_proxy_selector = client_proxy_selector.clone();
-    let bi_resolver = resolver.clone();
 
     let uni_connection = connection.clone();
-    let uni_client_proxy_selector = client_proxy_selector.clone();
-    let uni_resolver = resolver.clone();
     let uni_udp_session_map = udp_session_map.clone();
     let uni_cancel_token = cancel_token.clone();
 
@@ -145,29 +160,18 @@ async fn process_connection(
     // This reduces task count and avoids spawning separate tasks for the main loops.
     let heartbeat_loop = run_heartbeat_loop(heartbeat_connection, heartbeat_cancel_token);
 
-    let bi_loop = run_bidirectional_loop(
-        bi_connection,
-        bi_client_proxy_selector,
-        bi_resolver,
-        pending_commands.bi,
-    );
+    let bi_loop =
+        run_bidirectional_loop(bi_connection, tcp_ingress, pending_commands.bi, resources);
 
     let uni_loop = run_unidirectional_loop(
         uni_connection,
-        uni_client_proxy_selector,
-        uni_resolver,
         uni_udp_session_map,
         uni_cancel_token,
         pending_commands.uni,
     );
 
-    let datagram_loop = run_datagram_loop(
-        datagram_connection,
-        client_proxy_selector,
-        resolver,
-        udp_session_map,
-        datagram_cancel_token,
-    );
+    let datagram_loop =
+        run_datagram_loop(datagram_connection, udp_session_map, datagram_cancel_token);
 
     let result = tokio::try_join!(heartbeat_loop, bi_loop, uni_loop, datagram_loop);
 
@@ -216,9 +220,9 @@ async fn run_heartbeat_loop(
 
 async fn run_bidirectional_loop(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    tcp_ingress: IngressService,
     pending: Vec<pre_auth::BiReader>,
+    resources: &Arc<ResourceScope>,
 ) -> std::io::Result<()> {
     let mut tasks = JoinSet::new();
     let mut pending = pending.into_iter();
@@ -227,7 +231,7 @@ async fn run_bidirectional_loop(
             reader
         } else {
             let accepted = tokio::select! {
-                result = connection.accept_bi() => result,
+                _result = connection.accept_bi() => _result,
                 _ = tasks.join_next(), if !tasks.is_empty() => continue,
             };
             let (send_stream, recv_stream) = match accepted {
@@ -251,24 +255,24 @@ async fn run_bidirectional_loop(
         };
 
         let conn = connection.clone();
-        if crate::resources::limits()
+        if resources
+            .limits()
             .max_streams_per_connection
             .is_some_and(|limit| tasks.len() >= limit)
         {
             continue;
         }
-        let Some(permit) = crate::resources::try_stream() else {
+        let Some(permit) = resources.try_stream() else {
             continue;
         };
-        let client_proxy_selector = client_proxy_selector.clone();
-        let resolver = resolver.clone();
+        let tcp_ingress = tcp_ingress.clone();
         tasks.spawn(async move {
             let _permit = permit;
             let result = async {
                 let Some(stream) = reader.await? else {
                     return Ok(());
                 };
-                process_tcp_stream(client_proxy_selector, resolver, stream.into_stream()).await
+                process_tcp_stream(tcp_ingress, stream.into_stream()).await
             }
             .await;
             match result {
@@ -310,7 +314,7 @@ async fn read_address<R: tokio::io::AsyncRead + Unpin>(
             // Although this is supposed to be a hostname, some clients will pass
             // ipv4 and ipv6 addresses as well, so parse it rather than directly
             // using Address:Hostname enum.
-            Address::from(address_str)
+            crate::address::parse_address(address_str)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
         }
         0x01 => {
@@ -368,8 +372,7 @@ fn serialize_address(location: &NetLocation) -> Vec<u8> {
 }
 
 async fn process_tcp_stream(
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    tcp_ingress: IngressService,
     mut stream: Box<dyn AsyncStream>,
 ) -> std::io::Result<()> {
     let mut stream_reader = StreamReader::new_with_buffer_size(1024);
@@ -396,83 +399,32 @@ async fn process_tcp_stream(
         stream,
         remote_location,
         stream_reader.into_unparsed_data(),
-        client_proxy_selector,
-        resolver,
+        tcp_ingress,
     )
     .await
 }
 
 async fn relay_tcp_stream(
-    mut server_stream: Box<dyn AsyncStream>,
+    server_stream: Box<dyn AsyncStream>,
     remote_location: NetLocation,
     initial_data: Vec<u8>,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    tcp_ingress: IngressService,
 ) -> std::io::Result<()> {
-    let setup_client_stream_future = async {
-        let route = timeout(Duration::from_secs(60), async {
-            let prepared = PreparedTcp::new(
-                &client_proxy_selector,
-                remote_location.clone(),
-                initial_data,
-            )?
-            .with_source(server_stream.peer_addr());
-            prepared
-                .route(&mut server_stream, &client_proxy_selector, &resolver)
-                .await
-        })
-        .await?;
-        match route {
-            Ok(route) => timeout(Duration::from_secs(60), route.connect(&resolver)).await,
-            Err(error) => Ok(Err(error)),
-        }
-    };
-
-    let routed = match setup_client_stream_future.await {
-        Ok(Ok(routed)) => routed,
-        Ok(Err(e)) => {
-            crate::util::shutdown_stream(&mut server_stream).await;
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!("failed to setup client stream to {remote_location}: {e}"),
-            ));
-        }
-        Err(elapsed) => {
-            crate::util::shutdown_stream(&mut server_stream).await;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("client setup to {remote_location} timed out: {elapsed}"),
-            ));
-        }
-    };
-    drop(client_proxy_selector);
-    drop(resolver);
-    let Some(crate::tcp::tcp_handler::TcpClientSetupResult {
-        mut client_stream,
-        early_data,
-    }) = routed.setup
+    let Some(Established {
+        inbound: mut server_stream,
+        outbound: mut client_stream,
+        ..
+    }) = native_quic::setup(
+        tcp_ingress,
+        server_stream,
+        &remote_location,
+        initial_data,
+        Reply::Tuic,
+    )
+    .await?
     else {
-        crate::util::shutdown_stream(&mut server_stream).await;
         return Ok(());
     };
-
-    let flow = client_stream.flow().cloned();
-    crate::control::tracked_stream::during_flow(
-        flow.as_deref(),
-        crate::util::timeout_stream_setup(async {
-            if let Some(data) = early_data {
-                write_all(&mut server_stream, &data).await?;
-                server_stream.flush().await?;
-            }
-            if !routed.prefix.is_empty() {
-                write_all(&mut client_stream, &routed.prefix).await?;
-                client_stream.flush().await?;
-            }
-            Ok(())
-        }),
-    )
-    .await?;
-    drop(routed.prefix);
 
     // Use 32KB buffers to match reference implementations
     let copy_result = copy_bidirectional_with_sizes(
@@ -492,7 +444,7 @@ async fn relay_tcp_stream(
 }
 
 struct UdpSession {
-    send_socket: Arc<UdpRelay>,
+    send_socket: Arc<UdpAssociation>,
     // Cancellation token for this session's background task
     cancel_token: CancellationToken,
     task: Option<tokio::task::AbortHandle>,
@@ -512,7 +464,7 @@ impl UdpSession {
     fn start(
         assoc_id: u16,
         connection: quinn::Connection,
-        client_socket: Arc<UdpRelay>,
+        client_socket: Arc<UdpAssociation>,
         is_uni_stream: bool,
         parent_cancel_token: &CancellationToken,
         permit: crate::resources::BudgetPermit,
@@ -560,7 +512,7 @@ impl UdpSession {
 async fn run_udp_remote_to_local_stream_loop(
     assoc_id: u16,
     connection: quinn::Connection,
-    socket: Arc<UdpRelay>,
+    socket: Arc<UdpAssociation>,
     cancel_token: CancellationToken,
 ) -> std::io::Result<()> {
     let mut next_packet_id: u16 = 0;
@@ -569,7 +521,7 @@ async fn run_udp_remote_to_local_stream_loop(
     loop {
         let (payload, src_addr) = tokio::select! {
             _ = cancel_token.cancelled() => return Ok(()),
-            result = socket.recv() => result?,
+            _result = socket.recv() => _result?,
         };
         let payload_len = payload.len();
 
@@ -601,7 +553,7 @@ async fn run_udp_remote_to_local_stream_loop(
 async fn run_udp_remote_to_local_datagram_loop(
     assoc_id: u16,
     connection: quinn::Connection,
-    client_socket: Arc<UdpRelay>,
+    client_socket: Arc<UdpAssociation>,
     cancel_token: CancellationToken,
 ) -> std::io::Result<()> {
     use bytes::BufMut;
@@ -616,7 +568,7 @@ async fn run_udp_remote_to_local_datagram_loop(
     loop {
         let (payload, src_addr) = tokio::select! {
             _ = cancel_token.cancelled() => return Ok(()),
-            result = client_socket.recv() => result?,
+            _result = client_socket.recv() => _result?,
         };
         let payload_len = payload.len();
 
@@ -707,8 +659,6 @@ async fn run_udp_remote_to_local_datagram_loop(
 }
 async fn run_unidirectional_loop(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
     udp_session_map: UdpSessionMap,
     cancel_token: CancellationToken,
     pending_commands: Vec<pre_auth::UniReader>,
@@ -747,7 +697,7 @@ async fn run_unidirectional_loop(
             pending
         } else {
             let accepted = tokio::select! {
-                result = connection.accept_uni() => result,
+                _result = connection.accept_uni() => _result,
                 _ = tasks.join_next(), if !tasks.is_empty() => continue,
             };
             let recv_stream = match accepted {
@@ -767,18 +717,18 @@ async fn run_unidirectional_loop(
 
             pre_auth::read_uni_stream(recv_stream).boxed()
         };
-        if crate::resources::limits()
+        if udp_session_map
+            .resources
+            .limits()
             .max_streams_per_connection
             .is_some_and(|limit| tasks.len() > limit)
         {
             continue;
         }
-        let Some(permit) = crate::resources::try_stream() else {
+        let Some(permit) = udp_session_map.resources.try_stream() else {
             continue;
         };
         let connection = connection.clone();
-        let client_proxy_selector = client_proxy_selector.clone();
-        let resolver = resolver.clone();
         let udp_session_map = udp_session_map.clone();
         let cancel_token = cancel_token.clone();
         tasks.spawn(async move {
@@ -787,14 +737,7 @@ async fn run_unidirectional_loop(
             // The reference implementation (handle_stream.rs) handles one task per stream.
             match timeout(
                 Duration::from_secs(30),
-                process_uni_stream(
-                    &connection,
-                    client_proxy_selector,
-                    resolver,
-                    reader,
-                    udp_session_map,
-                    cancel_token,
-                ),
+                process_uni_stream(&connection, reader, udp_session_map, cancel_token),
             )
             .await
             .unwrap_or_else(|_| {
@@ -820,8 +763,6 @@ async fn run_unidirectional_loop(
 /// carries exactly one command (PACKET or DISSOCIATE on server side).
 async fn process_uni_stream(
     connection: &quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
     reader: pre_auth::UniReader,
     udp_session_map: UdpSessionMap,
     cancel_token: CancellationToken,
@@ -856,23 +797,12 @@ async fn process_uni_stream(
 
     let packet = parse_udp_packet(&data)?;
 
-    process_udp_packet(
-        connection,
-        &client_proxy_selector,
-        &resolver,
-        &udp_session_map,
-        packet,
-        true,
-        &cancel_token,
-    )
-    .await
+    process_udp_packet(connection, &udp_session_map, packet, true, &cancel_token).await
 }
 
 #[inline]
 async fn process_udp_packet(
     connection: &quinn::Connection,
-    client_proxy_selector: &Arc<ClientProxySelector>,
-    resolver: &Arc<dyn Resolver>,
     udp_session_map: &UdpSessionMap,
     packet: UdpPacket<'_>,
     is_uni_stream: bool,
@@ -896,7 +826,9 @@ async fn process_udp_packet(
     else {
         return Ok(());
     };
-    if crate::resources::limits()
+    if udp_session_map
+        .resources
+        .limits()
         .max_udp_destinations
         .is_some_and(|limit| udp_session_map.sessions.len() >= limit)
         && !udp_session_map.sessions.contains_key(&assoc_id)
@@ -918,16 +850,12 @@ async fn process_udp_packet(
                         "TUIC UDP session limit reached",
                     )
                 })?;
-                let client_socket = UdpRelay::new(
-                    client_proxy_selector.clone(),
-                    resolver.clone(),
-                    Some(connection.remote_address()),
-                )?;
+                let association = (udp_session_map.open_udp)(connection.remote_address())?;
 
                 let session = UdpSession::start(
                     assoc_id,
                     connection.clone(),
-                    Arc::new(client_socket),
+                    association,
                     is_uni_stream,
                     cancel_token,
                     permit,
@@ -1001,7 +929,7 @@ fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
             // Although this is supposed to be a hostname, some clients will pass
             // ipv4 and ipv6 addresses as well, so parse it rather than directly
             // using Address:Hostname enum.
-            let address = Address::from(address_str).map_err(|e| {
+            let address = crate::address::parse_address(address_str).map_err(|e| {
                 std::io::Error::other(format!("decode UDP message: invalid address: {e}"))
             })?;
             let port = u16::from_be_bytes([data[12 + address_len], data[12 + address_len + 1]]);
@@ -1056,8 +984,6 @@ fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
 
 async fn run_datagram_loop(
     connection: quinn::Connection,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
     udp_session_map: UdpSessionMap,
     cancel_token: CancellationToken,
 ) -> std::io::Result<()> {
@@ -1090,16 +1016,8 @@ async fn run_datagram_loop(
 
         let packet = parse_udp_packet(&data)?;
 
-        if let Err(e) = process_udp_packet(
-            &connection,
-            &client_proxy_selector,
-            &resolver,
-            &udp_session_map,
-            packet,
-            false,
-            &cancel_token,
-        )
-        .await
+        if let Err(e) =
+            process_udp_packet(&connection, &udp_session_map, packet, false, &cancel_token).await
         {
             error!("Failed to process datagram UDP packet: {e}");
         }
@@ -1135,43 +1053,49 @@ fn configure_transport(
     (memory_bytes, settings)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone)]
+pub struct TuicAuthentication {
+    pub uuid: Arc<[u8]>,
+    pub password: Arc<str>,
+    pub zero_rtt_handshake: bool,
+}
 pub async fn start_tuic_server(
     bind_address: SocketAddr,
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
-    uuid: Arc<[u8]>,
-    password: Arc<str>,
-    client_proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    authentication: TuicAuthentication,
+    tcp_ingress: IngressService,
+    open_udp: OpenUdpAssociation,
     num_endpoints: usize,
-    zero_rtt_handshake: bool,
+    factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
+    let resources = factory.resources();
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
     let (memory_bytes, pre_auth_settings) =
-        configure_transport(&mut server_config, crate::resources::limits());
+        configure_transport(&mut server_config, resources.limits());
 
-    for endpoint in crate::listener_tasks::QuicListener::bind_all(
+    for endpoint in crate::listener_tasks::QuicListener::bind_all_with_egress(
         bind_address,
         server_config,
         num_endpoints,
         memory_bytes,
+        resources,
+        factory.egress(),
     )? {
-        let resolver = resolver.clone();
-        let client_proxy_selector = client_proxy_selector.clone();
-        let uuid = uuid.clone();
-        let password = password.clone();
+        let tcp_ingress = tcp_ingress.clone();
+        let open_udp = open_udp.clone();
+        let authentication = authentication.clone();
+        let resources = resources.clone();
         let join_handle = tokio::spawn(async move {
             let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
             loop {
                 let conn = tokio::select! {
-                    conn = endpoint.accept() => conn,
+                    _incoming = endpoint.accept() => _incoming,
                     _ = tasks.join_next(), if !tasks.is_empty() => continue,
                 };
                 let Some(conn) = conn else { break };
-                let Some(permit) =
-                    crate::resources::try_connection(Some(conn.remote_address().ip()))
+                let Some(permit) = resources.try_connection(Some(conn.remote_address().ip()))
                 else {
                     conn.refuse();
                     continue;
@@ -1183,20 +1107,19 @@ pub async fn start_tuic_server(
                         continue;
                     }
                 };
-                let cloned_selector = client_proxy_selector.clone();
-                let cloned_resolver = resolver.clone();
-                let uuid = uuid.clone();
-                let password = password.clone();
+                let tcp_ingress = tcp_ingress.clone();
+                let open_udp = open_udp.clone();
+                let authentication = authentication.clone();
+                let resources = resources.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     if let Err(e) = process_connection(
-                        cloned_selector,
-                        cloned_resolver,
-                        uuid,
-                        password,
+                        tcp_ingress,
+                        open_udp,
+                        authentication,
                         conn,
-                        zero_rtt_handshake,
                         pre_auth_settings,
+                        &resources,
                     )
                     .await
                     {
@@ -1216,7 +1139,54 @@ mod lifecycle_tests {
     use super::*;
 
     #[tokio::test]
+    async fn refused_udp_association_releases_the_session_slot() {
+        timeout(Duration::from_secs(10), async {
+            let (server, client) = crate::quic_endpoint::test_endpoints();
+            let (peer, connection) = tokio::join!(
+                client
+                    .connect(server.local_addr().unwrap(), "localhost")
+                    .unwrap(),
+                async { server.accept().await.unwrap().await },
+            );
+            let _peer = peer.unwrap();
+            let connection = connection.unwrap();
+            let source = connection.remote_address();
+            let open_udp: OpenUdpAssociation = Arc::new(move |address| {
+                assert_eq!(address, source);
+                Err(crate::resources::exhausted())
+            });
+            let resources = crate::resources::test_support::new_scope(Default::default());
+            let map = Arc::new(UdpState::new(&resources, open_udp));
+            let cancel = CancellationToken::new();
+            for is_uni_stream in [false, true] {
+                let error = process_udp_packet(
+                    &connection,
+                    &map,
+                    UdpPacket {
+                        assoc_id: 1,
+                        packet_id: 0,
+                        frag_total: 1,
+                        frag_id: 0,
+                        remote_location: Some(NetLocation::from_str("127.0.0.1:53", None).unwrap()),
+                        payload_fragment: b"query",
+                    },
+                    is_uni_stream,
+                    &cancel,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+                assert!(map.sessions.is_empty());
+                assert_eq!(map.slots.snapshot().active, 0);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn udp_session_keeps_first_reply_mode_and_releases_real_tasks() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         timeout(Duration::from_secs(10), async {
             for initial_stream_mode in [false, true] {
                 let (server, client) = crate::quic_endpoint::test_endpoints_with_config(|config| {
@@ -1234,14 +1204,14 @@ mod lifecycle_tests {
                 let selector = Arc::new(
                     crate::tcp::tcp_client_handler_factory::create_test_selector(
                         vec![crate::config::ResolvedRuleConfig::default()],
-                        resolver.clone(),
-                    )
+                        resolver.clone(), &resources)
                     .unwrap(),
                 );
                 let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let target = socket.local_addr().unwrap();
                 let destination = NetLocation::from_ip_addr(target.ip(), target.port());
-                let map = Arc::new(UdpState::new());
+                let open_udp = routed_association_opener(selector, resolver, &resources);
+                let map = Arc::new(UdpState::new(&resources, open_udp));
                 let parent = CancellationToken::new();
                 for generation in 0..2 {
                     let first_mode = initial_stream_mode ^ (generation != 0);
@@ -1249,8 +1219,6 @@ mod lifecycle_tests {
                         let payload = [generation, index as u8, 42];
                         process_udp_packet(
                             &connection,
-                            &selector,
-                            &resolver,
                             &map,
                             UdpPacket {
                                 assoc_id: 7,
@@ -1270,8 +1238,8 @@ mod lifecycle_tests {
                         assert_eq!(&request[..length], &payload);
                         socket.send_to(&payload, source).await.unwrap();
                         let (stream_mode, wire) = tokio::select! {
-                            stream = peer.accept_uni() => (true, stream.unwrap().read_to_end(1024).await.unwrap()),
-                            data = peer.read_datagram() => (false, data.unwrap().to_vec()),
+                            _stream = peer.accept_uni() => (true, _stream.unwrap().read_to_end(1024).await.unwrap()),
+                            _data = peer.read_datagram() => (false, _data.unwrap().to_vec()),
                         };
                         assert_eq!(stream_mode, first_mode);
                         let reply = parse_udp_packet(&wire).unwrap();
@@ -1322,14 +1290,15 @@ mod lifecycle_tests {
                 FakeTcpCase::Unknown,
             ] {
                 let mut tasks = JoinSet::new();
-                let (selector, resolver, target, payload) = case.fixture(&mut tasks).await;
+                let resources = crate::resources::test_support::new_scope(Default::default());
+                let (selector, resolver, target, payload) =
+                    case.fixture(&mut tasks, &resources).await;
                 let split = payload.len().min(5);
                 let prefix = payload[..split].to_vec();
                 let (server, mut peer) = tokio::io::duplex(8192);
                 tasks.spawn(async move {
-                    let result =
-                        relay_tcp_stream(Box::new(server), target, prefix, selector, resolver)
-                            .await;
+                    let ingress = IngressCapability::from(selector).bind(resolver);
+                    let result = relay_tcp_stream(Box::new(server), target, prefix, ingress).await;
                     assert_eq!(result.is_err(), case == FakeTcpCase::Unknown);
                 });
                 peer.write_all(&payload[split..]).await.unwrap();
@@ -1351,18 +1320,53 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn outbound_timeout_keeps_the_dial_error_wording() {
+        use crate::tcp::ingress::tests::{TARGET, failure_selector_with_error};
+
+        let target = NetLocation::from_str(TARGET, None).unwrap();
+        let (server, mut peer) = tokio::io::duplex(256);
+        let error = relay_tcp_stream(
+            Box::new(server),
+            target,
+            Vec::new(),
+            IngressCapability::from(failure_selector_with_error(
+                false,
+                false,
+                std::io::ErrorKind::TimedOut,
+            ))
+            .bind(Arc::new(crate::resolver::NativeResolver::new())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            error
+                .to_string()
+                .starts_with("failed to setup client stream to ")
+        );
+
+        use tokio::io::AsyncReadExt;
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert!(response.is_empty());
+    }
+
+    #[tokio::test]
     async fn sniff_replays_header_tail_without_an_ack_frame() {
         use tokio::io::AsyncReadExt;
         timeout(Duration::from_secs(5), async {
             let mut tasks = JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
+            let resources = crate::resources::test_support::new_scope(Default::default());
             let (selector, resolver) =
-                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
+                crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks, &resources)
+                    .await;
             let target = NetLocation::from_str(crate::tcp::ingress::tests::TARGET, None).unwrap();
             let (server, mut peer) = tokio::io::duplex(8192);
             let prefix = hello[..5].to_vec();
             tasks.spawn(async move {
-                relay_tcp_stream(Box::new(server), target, prefix, selector, resolver)
+                let ingress = IngressCapability::from(selector).bind(resolver);
+                relay_tcp_stream(Box::new(server), target, prefix, ingress)
                     .await
                     .unwrap();
             });
@@ -1399,14 +1403,13 @@ mod lifecycle_tests {
 
     #[tokio::test]
     async fn map_removal_releases_reply_task() {
-        let socket = Arc::new(
-            UdpRelay::new(
-                Arc::new(ClientProxySelector::new(Vec::new())),
-                Arc::new(crate::resolver::NativeResolver::new()),
-                None,
-            )
-            .unwrap(),
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let open_udp = routed_association_opener(
+            Arc::new(ClientProxySelector::new(Vec::new())),
+            Arc::new(crate::resolver::NativeResolver::new()),
+            &resources,
         );
+        let socket = open_udp(SocketAddr::from(([127, 0, 0, 1], 12345))).unwrap();
         let weak = Arc::downgrade(&socket);
         let token = CancellationToken::new();
         let task_socket = socket.clone();
@@ -1420,7 +1423,7 @@ mod lifecycle_tests {
             task: Some(task.abort_handle()),
             _permit: None,
         });
-        let map: UdpSessionMap = Arc::new(UdpState::new());
+        let map: UdpSessionMap = Arc::new(UdpState::new(&resources, open_udp));
         map.sessions.insert(1, session);
         let snapshot = map
             .sessions
@@ -1459,14 +1462,18 @@ mod auth_tests {
         selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
     ) -> Peer {
-        connect_with_limits(selector, resolver, crate::resources::limits()).await
+        let resources =
+            crate::resources::test_support::new_scope(crate::config::GlobalLimits::default());
+        connect_with_scope(selector, resolver, resources.limits(), &resources).await
     }
 
-    async fn connect_with_limits(
+    async fn connect_with_scope(
         selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
         limits: crate::config::GlobalLimits,
+        resources: &Arc<ResourceScope>,
     ) -> Peer {
+        let resources = Arc::clone(resources);
         let mut settings = pre_auth::Settings::new(limits);
         let (server, client) = crate::quic_endpoint::test_endpoints_with_config(|config| {
             settings = configure_transport(config, limits).1;
@@ -1475,14 +1482,19 @@ mod auth_tests {
         let accepting = server.clone();
         let server_task = tokio::spawn(async move {
             let incoming = accepting.accept().await.unwrap();
+            let open_udp =
+                routed_association_opener(selector.clone(), resolver.clone(), &resources);
             process_connection(
-                selector,
-                resolver,
-                Arc::from(UUID.as_slice()),
-                PASSWORD.into(),
+                IngressCapability::from(selector).bind(resolver),
+                open_udp,
+                TuicAuthentication {
+                    uuid: Arc::from(UUID.as_slice()),
+                    password: PASSWORD.into(),
+                    zero_rtt_handshake: false,
+                },
                 incoming.accept().unwrap(),
-                false,
                 settings,
+                &resources,
             )
             .await
         });
@@ -1523,15 +1535,25 @@ mod auth_tests {
     }
 
     async fn direct_peer(limits: crate::config::GlobalLimits) -> Peer {
+        let resources =
+            crate::resources::test_support::new_scope(crate::config::GlobalLimits::default());
+        direct_peer_with_scope(limits, &resources).await
+    }
+
+    async fn direct_peer_with_scope(
+        limits: crate::config::GlobalLimits,
+        resources: &Arc<ResourceScope>,
+    ) -> Peer {
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let selector = Arc::new(
-            create_test_selector(
+            crate::tcp::tcp_client_handler_factory::create_test_selector(
                 vec![crate::config::ResolvedRuleConfig::default()],
                 resolver.clone(),
+                resources,
             )
             .unwrap(),
         );
-        connect_with_limits(selector, resolver, limits).await
+        connect_with_scope(selector, resolver, limits, resources).await
     }
 
     async fn tcp_roundtrip(peer: &Peer) {
@@ -1778,6 +1800,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn early_udp_streams_wait_for_auth_and_keep_each_destination() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         #[derive(Debug)]
         struct LocalResolver;
         impl Resolver for LocalResolver {
@@ -1796,6 +1819,7 @@ mod auth_tests {
                         create_test_selector(
                             vec![crate::config::ResolvedRuleConfig::default()],
                             resolver.clone(),
+                            &resources,
                         )
                         .unwrap(),
                     ),
@@ -1880,6 +1904,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn authenticated_clients_can_connect_after_earlier_commands() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         tokio::time::timeout(Duration::from_secs(10), async {
             let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = echo.local_addr().unwrap().port();
@@ -1892,8 +1917,12 @@ mod auth_tests {
             });
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
             let peer = connect(Arc::new(
-                create_test_selector(vec![crate::config::ResolvedRuleConfig::default()], resolver)
-                    .unwrap(),
+                create_test_selector(
+                    vec![crate::config::ResolvedRuleConfig::default()],
+                    resolver,
+                    &resources,
+                )
+                .unwrap(),
             ))
             .await;
 
@@ -1930,6 +1959,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn packet_before_auth_is_retained_without_pre_auth_dispatch() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
         tokio::time::timeout(Duration::from_secs(10), async {
             let echo = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
             let target = NetLocation::from_str(
@@ -1939,8 +1969,12 @@ mod auth_tests {
             .unwrap();
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
             let peer = connect(Arc::new(
-                create_test_selector(vec![crate::config::ResolvedRuleConfig::default()], resolver)
-                    .unwrap(),
+                create_test_selector(
+                    vec![crate::config::ResolvedRuleConfig::default()],
+                    resolver,
+                    &resources,
+                )
+                .unwrap(),
             ))
             .await;
             let mut packet = vec![5, COMMAND_TYPE_PACKET, 0, 7, 0, 9, 1, 0, 0, 5];
@@ -1998,6 +2032,204 @@ mod auth_tests {
         .unwrap();
     }
 
+    async fn unauthenticated_staging_does_not_charge_streams(resources: &Arc<ResourceScope>) {
+        let configured = resources.limits();
+        resources
+            .configure(crate::config::GlobalLimits {
+                max_streams: Some(1),
+                ..configured
+            })
+            .unwrap();
+        let unauthenticated = direct_peer_with_scope(resources.limits(), resources).await;
+        send_uni(
+            &unauthenticated.connection,
+            &[5, COMMAND_TYPE_DISSOCIATE, 0, 1],
+        )
+        .await;
+        while resources.snapshot().quic_buffer_bytes.active == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(resources.snapshot().streams.active, 0);
+        let authenticated = direct_peer_with_scope(resources.limits(), resources).await;
+        send_uni(
+            &authenticated.connection,
+            &authenticate_command(&authenticated.connection, PASSWORD),
+        )
+        .await;
+        tcp_roundtrip(&authenticated).await;
+        authenticated.connection.close(0u32.into(), b"done");
+        let _ = authenticated.server.await;
+        unauthenticated.server.abort();
+        let _ = unauthenticated.server.await;
+        assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
+        resources.configure(configured).unwrap();
+    }
+
+    async fn staging_allowance_survives_window_reload(resources: &Arc<ResourceScope>) {
+        let configured = resources.limits();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = direct_peer_with_scope(
+            crate::config::GlobalLimits {
+                quic_receive_window: 131072,
+                ..configured
+            },
+            resources,
+        )
+        .await;
+        resources
+            .configure(crate::config::GlobalLimits {
+                quic_receive_window: 65536,
+                ..configured
+            })
+            .unwrap();
+        let payload = vec![42; 40000];
+        for _ in 0..2 {
+            let mut stream = peer.connection.open_uni().await.unwrap();
+            stream
+                .write_all(&packet(socket.local_addr().unwrap(), &payload))
+                .await
+                .unwrap();
+            assert_eq!(stream.stopped().await.unwrap(), Some(0u32.into()));
+        }
+        assert_eq!(resources.snapshot().quic_buffer_bytes.active, 80034);
+        send_uni(
+            &peer.connection,
+            &authenticate_command(&peer.connection, PASSWORD),
+        )
+        .await;
+        let mut response = vec![0; 65535];
+        for _ in 0..2 {
+            let len = socket.recv(&mut response).await.unwrap();
+            assert_eq!(&response[..len], &payload);
+        }
+        peer.connection.close(0u32.into(), b"done");
+        let _ = peer.server.await;
+        assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
+        resources.configure(configured).unwrap();
+    }
+
+    async fn memory_rejection_preserves_authentication(resources: &Arc<ResourceScope>) {
+        let configured = resources.limits();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = direct_peer_with_scope(configured, resources).await;
+        let rejected = resources.snapshot().quic_buffer_bytes.rejected;
+        resources
+            .configure(crate::config::GlobalLimits {
+                quic_memory_bytes: Some(1),
+                ..configured
+            })
+            .unwrap();
+        let mut early = peer.connection.open_uni().await.unwrap();
+        early
+            .write_all(&packet(socket.local_addr().unwrap(), b"denied"))
+            .await
+            .unwrap();
+        assert_eq!(early.stopped().await.unwrap(), Some(0u32.into()));
+        assert!(resources.snapshot().quic_buffer_bytes.rejected > rejected);
+        assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
+        send_uni(
+            &peer.connection,
+            &authenticate_command(&peer.connection, PASSWORD),
+        )
+        .await;
+        tcp_roundtrip(&peer).await;
+        assert!(
+            timeout(Duration::from_millis(20), socket.recv(&mut [0; 65535]))
+                .await
+                .is_err()
+        );
+        peer.connection.close(0u32.into(), b"done");
+        let _ = peer.server.await;
+        resources.configure(configured).unwrap();
+    }
+
+    async fn stage_partial_bodies(
+        connection: &quinn::Connection,
+        resources: &ResourceScope,
+    ) -> (quinn::SendStream, quinn::SendStream, quinn::RecvStream) {
+        let mut partial = connection.open_uni().await.unwrap();
+        partial
+            .write_all(&[5, 2, 0, 1, 0, 1, 1, 0, 255, 255, 0xff])
+            .await
+            .unwrap();
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&[5, COMMAND_TYPE_CONNECT]).await.unwrap();
+        while resources.snapshot().quic_buffer_bytes.active < 65546 + 4096 {
+            tokio::task::yield_now().await;
+        }
+        (partial, send, recv)
+    }
+
+    async fn finish_pressure_case(peer: &Peer, case: &str) {
+        match case {
+            "success" | "invalid" => {
+                let password = if case == "success" { PASSWORD } else { "wrong" };
+                send_uni(
+                    &peer.connection,
+                    &authenticate_command(&peer.connection, password),
+                )
+                .await;
+            }
+            "cancel" => peer.server.abort(),
+            "truncated" => send_uni(&peer.connection, &[5]).await,
+            "peer_close" => peer.connection.close(0u32.into(), b"done"),
+            _ => {}
+        }
+    }
+
+    async fn pre_auth_cleanup_case(resources: &Arc<ResourceScope>, case: &str) {
+        let peer = direct_peer_with_scope(resources.limits(), resources).await;
+        let _stalled = stage_pre_auth_pressure(&peer.connection, resources).await;
+        let bodies = if case != "success" {
+            Some(stage_partial_bodies(&peer.connection, resources).await)
+        } else {
+            None
+        };
+        assert_eq!(resources.snapshot().streams.active, 0);
+        finish_pressure_case(&peer, case).await;
+        if case == "success" {
+            finish_successful_pressure_case(&peer, resources).await;
+        }
+        let _ = peer.server.await;
+        drop(bodies);
+        assert_eq!(resources.snapshot().streams.active, 0, "{case}");
+        assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0, "{case}");
+        assert!(resources.snapshot().streams.peak <= 3, "{case}");
+        assert!(resources.try_stream().is_some());
+    }
+
+    async fn stage_pre_auth_pressure(
+        connection: &quinn::Connection,
+        resources: &ResourceScope,
+    ) -> quinn::SendStream {
+        let mut stalled = connection.open_uni().await.unwrap();
+        stalled.write_all(&[5]).await.unwrap();
+        for id in 0..8 {
+            send_uni(connection, &[5, COMMAND_TYPE_DISSOCIATE, 0, id]).await;
+        }
+        timeout(Duration::from_secs(1), async {
+            while resources.snapshot().quic_buffer_bytes.active == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stalled
+    }
+
+    async fn finish_successful_pressure_case(peer: &Peer, resources: &Arc<ResourceScope>) {
+        tcp_roundtrip(peer).await;
+        timeout(Duration::from_secs(1), async {
+            while resources.snapshot().streams.active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!peer.server.is_finished());
+        peer.connection.close(0u32.into(), b"done");
+    }
+
     #[test]
     fn pre_auth_pressure_and_cleanup_release_stream_permits() {
         if std::env::var_os("BLAZECORE_TUIC_PRESSURE_CHILD").is_none() {
@@ -2019,114 +2251,20 @@ mod auth_tests {
             assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
             return;
         }
-        crate::resources::configure(crate::config::GlobalLimits {
+        let resources = crate::resources::test_support::new_scope(crate::config::GlobalLimits {
             max_streams: Some(3),
             max_streams_per_connection: Some(4),
             ..Default::default()
-        })
-        .unwrap();
+        });
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
                 timeout(Duration::from_secs(15), async {
-                    let configured = crate::resources::limits();
-                    crate::resources::configure(crate::config::GlobalLimits {
-                        max_streams: Some(1),
-                        ..configured
-                    })
-                    .unwrap();
-                    let unauthenticated = direct_peer(crate::resources::limits()).await;
-                    send_uni(
-                        &unauthenticated.connection,
-                        &[5, COMMAND_TYPE_DISSOCIATE, 0, 1],
-                    )
-                    .await;
-                    while crate::resources::snapshot().quic_buffer_bytes.active == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                    assert_eq!(crate::resources::snapshot().streams.active, 0);
-                    let authenticated = direct_peer(crate::resources::limits()).await;
-                    send_uni(
-                        &authenticated.connection,
-                        &authenticate_command(&authenticated.connection, PASSWORD),
-                    )
-                    .await;
-                    tcp_roundtrip(&authenticated).await;
-                    authenticated.connection.close(0u32.into(), b"done");
-                    let _ = authenticated.server.await;
-                    unauthenticated.server.abort();
-                    let _ = unauthenticated.server.await;
-                    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
-                    crate::resources::configure(configured).unwrap();
-
-                    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                    let peer = direct_peer(crate::config::GlobalLimits {
-                        quic_receive_window: 131072,
-                        ..configured
-                    })
-                    .await;
-                    crate::resources::configure(crate::config::GlobalLimits {
-                        quic_receive_window: 65536,
-                        ..configured
-                    })
-                    .unwrap();
-                    let payload = vec![42; 40000];
-                    for _ in 0..2 {
-                        let mut stream = peer.connection.open_uni().await.unwrap();
-                        stream
-                            .write_all(&packet(socket.local_addr().unwrap(), &payload))
-                            .await
-                            .unwrap();
-                        assert_eq!(stream.stopped().await.unwrap(), Some(0u32.into()));
-                    }
-                    // Existing listeners retain their staging allowance across a window reload.
-                    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 80034);
-                    send_uni(
-                        &peer.connection,
-                        &authenticate_command(&peer.connection, PASSWORD),
-                    )
-                    .await;
-                    let mut response = vec![0; 65535];
-                    for _ in 0..2 {
-                        let len = socket.recv(&mut response).await.unwrap();
-                        assert_eq!(&response[..len], &payload);
-                    }
-                    peer.connection.close(0u32.into(), b"done");
-                    let _ = peer.server.await;
-                    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
-
-                    let peer = direct_peer(configured).await;
-                    let rejected = crate::resources::snapshot().quic_buffer_bytes.rejected;
-                    crate::resources::configure(crate::config::GlobalLimits {
-                        quic_memory_bytes: Some(1),
-                        ..configured
-                    })
-                    .unwrap();
-                    let mut early = peer.connection.open_uni().await.unwrap();
-                    early
-                        .write_all(&packet(socket.local_addr().unwrap(), b"denied"))
-                        .await
-                        .unwrap();
-                    assert_eq!(early.stopped().await.unwrap(), Some(0u32.into()));
-                    assert!(crate::resources::snapshot().quic_buffer_bytes.rejected > rejected);
-                    assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
-                    send_uni(
-                        &peer.connection,
-                        &authenticate_command(&peer.connection, PASSWORD),
-                    )
-                    .await;
-                    tcp_roundtrip(&peer).await;
-                    assert!(
-                        timeout(Duration::from_millis(20), socket.recv(&mut response))
-                            .await
-                            .is_err()
-                    );
-                    peer.connection.close(0u32.into(), b"done");
-                    let _ = peer.server.await;
-                    crate::resources::configure(configured).unwrap();
-
+                    unauthenticated_staging_does_not_charge_streams(&resources).await;
+                    staging_allowance_survives_window_reload(&resources).await;
+                    memory_rejection_preserves_authentication(&resources).await;
                     for case in [
                         "success",
                         "invalid",
@@ -2135,72 +2273,7 @@ mod auth_tests {
                         "truncated",
                         "peer_close",
                     ] {
-                        let peer = direct_peer(crate::resources::limits()).await;
-                        let mut stalled = peer.connection.open_uni().await.unwrap();
-                        stalled.write_all(&[5]).await.unwrap();
-                        for id in 0..8 {
-                            send_uni(&peer.connection, &[5, COMMAND_TYPE_DISSOCIATE, 0, id]).await;
-                        }
-                        timeout(Duration::from_secs(1), async {
-                            while crate::resources::snapshot().quic_buffer_bytes.active == 0 {
-                                tokio::task::yield_now().await;
-                            }
-                        })
-                        .await
-                        .unwrap();
-                        let mut bodies = None;
-                        if case != "success" {
-                            let mut partial = peer.connection.open_uni().await.unwrap();
-                            partial
-                                .write_all(&[5, 2, 0, 1, 0, 1, 1, 0, 255, 255, 0xff])
-                                .await
-                                .unwrap();
-                            let (mut send, recv) = peer.connection.open_bi().await.unwrap();
-                            send.write_all(&[5, COMMAND_TYPE_CONNECT]).await.unwrap();
-                            while crate::resources::snapshot().quic_buffer_bytes.active
-                                < 65546 + 4096
-                            {
-                                tokio::task::yield_now().await;
-                            }
-                            bodies = Some((partial, send, recv));
-                        }
-                        assert_eq!(crate::resources::snapshot().streams.active, 0);
-                        match case {
-                            "success" | "invalid" => {
-                                let password = if case == "success" { PASSWORD } else { "wrong" };
-                                send_uni(
-                                    &peer.connection,
-                                    &authenticate_command(&peer.connection, password),
-                                )
-                                .await;
-                            }
-                            "cancel" => peer.server.abort(),
-                            "truncated" => send_uni(&peer.connection, &[5]).await,
-                            "peer_close" => peer.connection.close(0u32.into(), b"done"),
-                            _ => {}
-                        }
-                        if case == "success" {
-                            tcp_roundtrip(&peer).await;
-                            timeout(Duration::from_secs(1), async {
-                                while crate::resources::snapshot().streams.active != 0 {
-                                    tokio::task::yield_now().await;
-                                }
-                            })
-                            .await
-                            .unwrap();
-                            assert!(!peer.server.is_finished());
-                            peer.connection.close(0u32.into(), b"done");
-                        }
-                        let _ = peer.server.await;
-                        drop(bodies);
-                        assert_eq!(crate::resources::snapshot().streams.active, 0, "{case}");
-                        assert_eq!(
-                            crate::resources::snapshot().quic_buffer_bytes.active,
-                            0,
-                            "{case}"
-                        );
-                        assert!(crate::resources::snapshot().streams.peak <= 3, "{case}");
-                        assert!(crate::resources::try_stream().is_some());
+                        pre_auth_cleanup_case(&resources, case).await;
                     }
                 })
                 .await

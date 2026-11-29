@@ -4,12 +4,99 @@ mod linux;
 mod windows;
 
 #[cfg(windows)]
-pub(crate) use windows::{WindowsTunDevice, run_tun_service};
+pub(crate) use windows::run_tun_service;
 
 #[cfg(target_os = "linux")]
 pub(crate) const MANAGED_STATE_DIRECTORY: &str = "/run/blazecore";
 
 use std::io;
+#[cfg(any(target_os = "linux", windows))]
+use std::sync::Arc;
+
+#[cfg(any(target_os = "linux", windows))]
+use crate::{
+    config::ResolvedTunConfig, resolver::Resolver, tcp::chain_builder::ClientTransportFactory,
+};
+
+#[cfg(any(target_os = "linux", windows))]
+type TunTask = tokio::task::JoinHandle<io::Result<()>>;
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+type TestCapture = dyn Fn(ResolvedTunConfig, &mut Vec<TunTask>) -> io::Result<()> + Send + Sync;
+
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(test, derive(Clone))]
+enum Capture {
+    #[cfg(target_os = "linux")]
+    Linux(Arc<linux::Ingress>),
+    #[cfg(windows)]
+    Windows(windows::WindowsTunDevice),
+    #[cfg(test)]
+    Test(Arc<TestCapture>),
+}
+
+/// Retained desktop capture attached to one process generation.
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct CaptureAttachment(Capture);
+
+#[cfg(any(target_os = "linux", windows))]
+impl CaptureAttachment {
+    pub(crate) async fn start_tun(
+        &self,
+        config: ResolvedTunConfig,
+        resolver: Arc<dyn Resolver>,
+        transport: &ClientTransportFactory<'_>,
+        tasks: &mut Vec<TunTask>,
+    ) -> io::Result<()> {
+        match &self.0 {
+            #[cfg(target_os = "linux")]
+            Capture::Linux(ingress) => {
+                let admission = linux::Ingress::tcp_admission(&config);
+                ingress
+                    .start_for_workers(
+                        &config,
+                        admission,
+                        tasks,
+                        crate::tun::TunClientFactory::new(resolver, transport),
+                    )
+                    .await
+            }
+            #[cfg(windows)]
+            Capture::Windows(device) => {
+                tasks.push(
+                    device
+                        .clone()
+                        .start_for_workers(config, resolver, transport)
+                        .await?,
+                );
+                Ok(())
+            }
+            #[cfg(test)]
+            Capture::Test(start) => start(config, tasks),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        start: impl Fn(ResolvedTunConfig, &mut Vec<TunTask>) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Capture::Test(Arc::new(start)))
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn validate_topology<T: Eq>(current: Option<&T>, proposed: Option<&T>) -> io::Result<()> {
+    use blazecore_domain::runtime::{ManagedTopologyChange, check_managed_topology};
+
+    check_managed_topology(current, proposed).map_err(|change| {
+        let message = match change {
+            ManagedTopologyChange::Enable => "enabling managed TUN requires a restart",
+            ManagedTopologyChange::Change => "managed TUN topology changes require a restart",
+        };
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    })
+}
 
 #[derive(Default)]
 pub(crate) struct NetworkSession {
@@ -25,64 +112,75 @@ pub(crate) struct NetworkSession {
 }
 
 impl NetworkSession {
-    pub(crate) async fn prepare(configs: &[crate::config::Config]) -> io::Result<Self> {
+    pub(crate) async fn prepare(
+        configs: &[crate::config::Config],
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
             if let Some(spec) = linux::Spec::from_configs(configs)? {
                 return Ok(Self {
-                    session: Some(linux::Session::prepare(spec).await?),
+                    session: Some(linux::Session::prepare_scoped(spec, factory).await?),
                     #[cfg(test)]
                     test_events: None,
                 });
             }
         }
         #[cfg(windows)]
-        if let Some(session) = windows::Session::prepare(configs).await? {
+        if let Some(session) = windows::Session::prepare(configs, factory).await? {
             return Ok(Self {
                 session: Some(session),
                 #[cfg(test)]
                 test_events: None,
             });
         }
-        let _ = configs;
+        let _ = (configs, factory);
         Ok(Self::default())
+    }
+
+    pub(crate) fn egress(&self) -> crate::socket_util::EgressSockets {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.session {
+            return session.egress().clone();
+        }
+        #[cfg(windows)]
+        if let Some(session) = &self.session {
+            return session.egress();
+        }
+        crate::socket_util::EgressSockets::Standalone
     }
 
     pub(crate) fn validate(&self, configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        match &self.session {
-            Some(session) => return session.validate(configs),
-            None if linux::Spec::from_resolved_configs(configs)?.is_some() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "enabling managed TUN requires a restart",
-                ));
-            }
-            _ => {}
-        }
+        let result = match &self.session {
+            Some(session) => session.validate(configs),
+            None => validate_topology(None, linux::Spec::from_resolved_configs(configs)?.as_ref()),
+        };
         #[cfg(windows)]
-        match &self.session {
-            Some(session) => return session.validate(configs),
-            None if windows::Session::validate_config(configs)? => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "enabling managed TUN requires a restart",
-                ));
-            }
-            _ => {}
-        }
-        let _ = configs;
-        Ok(())
+        let result = windows::Session::validate(self.session.as_ref(), configs);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let result = {
+            let _ = configs;
+            Ok(())
+        };
+        result
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn ingress(&self) -> Option<std::sync::Arc<linux::Ingress>> {
-        self.session.as_ref().and_then(linux::Session::ingress)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn windows_device(&self) -> Option<WindowsTunDevice> {
-        self.session.as_ref().and_then(windows::Session::device)
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn capture_attachment(&self) -> Option<CaptureAttachment> {
+        #[cfg(target_os = "linux")]
+        let capture = self
+            .session
+            .as_ref()
+            .and_then(linux::Session::ingress)
+            .map(Capture::Linux);
+        #[cfg(windows)]
+        let capture = self
+            .session
+            .as_ref()
+            .and_then(windows::Session::device)
+            .map(Capture::Windows);
+        capture.map(CaptureAttachment)
     }
 
     pub(crate) async fn prepare_network(&mut self) -> io::Result<()> {
@@ -127,7 +225,7 @@ impl NetworkSession {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(crate) fn with_test_events(
         changes: tokio::sync::mpsc::Receiver<()>,
         reconciled: tokio::sync::mpsc::Sender<()>,
@@ -156,7 +254,7 @@ impl NetworkSession {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Ingress, cleanup};
+pub(crate) use linux::cleanup;
 
 pub(crate) fn validate_config(configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
     #[cfg(target_os = "linux")]

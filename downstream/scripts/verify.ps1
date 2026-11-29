@@ -9,6 +9,7 @@ try {
     $hostTarget = Get-HostTarget
     Assert-GitWhitespace -BaseRevision $BaseRevision -RemoteName $RemoteName
     Initialize-BlazeCoreBuildCache -TargetRoot (Get-BlazeCoreCargoTargetRoot) -Target $hostTarget -Profile debug
+    & (Join-Path $PSScriptRoot 'architecture.ps1')
     Invoke-CargoChecked @('fmt', '--all', '--', '--check')
     Invoke-CargoChecked @('check', '--workspace', '--all-targets', '--all-features', '--locked', '--target', $hostTarget)
     & (Join-Path $PSScriptRoot 'complexity.ps1')

@@ -40,8 +40,8 @@ pub(super) async fn echo() -> (u16, Tasks) {
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let (mut stream, _) = result.unwrap();
+                _result = listener.accept() => {
+                    let (mut stream, _) = _result.unwrap();
                     tasks.spawn(async move {
                         let (mut read, mut write) = stream.split();
                         let _ = tokio::io::copy(&mut read, &mut write).await;
@@ -60,7 +60,10 @@ async fn native_vision_rejects_h2mux_before_opening_a_stream() {
         client_proxy_selector::ClientProxySelector,
         h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT},
         tcp::tcp_handler::TcpServerHandler,
-        vless::{encryption::ServerEncryption, vless_server_handler::VlessTcpServerHandler},
+        vless::{
+            encryption::ServerEncryption,
+            vless_server_handler::{VlessSecurity, VlessTcpServerHandler},
+        },
     };
     use blazecore_test_support::vless::{VlessDestination, encode_vless_udp_request, parse_uuid};
 
@@ -71,10 +74,13 @@ async fn native_vision_rejects_h2mux_before_opening_a_stream() {
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(NativeResolver::new()),
         None,
-        Some(Arc::new(
-            ServerEncryption::new(&decryption, Default::default()).unwrap(),
-        )),
-        true,
+        VlessSecurity {
+            encryption: Some(Arc::new(
+                ServerEncryption::new(&decryption, Default::default()).unwrap(),
+            )),
+            vision: true,
+        },
+        &crate::resources::test_support::new_scope(Default::default()),
     )
     .unwrap();
     let (a, b) = tokio::io::duplex(8192);
@@ -161,6 +167,7 @@ async fn legacy_and_native_address_forms_and_empty_udp_responses() {
             crate::tcp::tcp_server::start_servers(
                 crate::config::ResolvedConfig::Server(config),
                 Arc::new(NativeResolver::new()),
+                &crate::resources::test_support::new_scope(Default::default()),
             )
             .await
             .unwrap(),
@@ -274,7 +281,10 @@ async fn non_vision_server_rejects_flow_with_backend_specific_guidance() {
         async_stream::AsyncStream,
         client_proxy_selector::ClientProxySelector,
         tcp::tcp_handler::TcpServerHandler,
-        vless::{encryption::ServerEncryption, vless_server_handler::VlessTcpServerHandler},
+        vless::{
+            encryption::ServerEncryption,
+            vless_server_handler::{VlessSecurity, VlessTcpServerHandler},
+        },
     };
 
     for native in [false, true] {
@@ -287,8 +297,11 @@ async fn non_vision_server_rejects_flow_with_backend_specific_guidance() {
             Arc::new(ClientProxySelector::new(Vec::new())),
             Arc::new(NativeResolver::new()),
             None,
-            server_encryption,
-            false,
+            VlessSecurity {
+                encryption: server_encryption,
+                vision: false,
+            },
+            &crate::resources::test_support::new_scope(Default::default()),
         )
         .unwrap();
         let (client, server) = tokio::io::duplex(8192);
@@ -355,6 +368,7 @@ async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
             crate::tcp::tcp_server::start_servers(
                 crate::config::ResolvedConfig::Server(config),
                 Arc::new(NativeResolver::new()),
+                &crate::resources::test_support::new_scope(Default::default()),
             )
             .await
             .unwrap(),
@@ -439,9 +453,13 @@ async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
             "encryption_limits": {"max_sessions": 100, "max_replays": 100, "max_replays_per_session": 1}},
     }));
     let mut listeners = Tasks(
-        crate::quic_server::start_quic_servers(config, Arc::new(NativeResolver::new()))
-            .await
-            .unwrap(),
+        crate::quic_server::start_quic_servers(
+            config,
+            Arc::new(NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
+        )
+        .await
+        .unwrap(),
     );
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
@@ -521,6 +539,7 @@ async fn encrypted_xudp_control_empty_and_multiple_sessions_and_udp_flow_rejecti
         crate::tcp::tcp_server::start_servers(
             crate::config::ResolvedConfig::Server(config),
             Arc::new(NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
         )
         .await
         .unwrap(),

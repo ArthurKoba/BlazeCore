@@ -328,6 +328,7 @@ async fn incompatible_hellos_and_small_targets_forward_unchanged() {
                     SocketConnectorImpl::from_config(
                         &crate::config::ResolvedClientConfig::default(),
                         None,
+                        &crate::resources::test_support::new_scope(Default::default()),
                     )
                     .unwrap(),
                 ))],
@@ -474,6 +475,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
                 SocketConnectorImpl::from_config(
                     &crate::config::ResolvedClientConfig::default(),
                     None,
+                    &crate::resources::test_support::new_scope(Default::default()),
                 )
                 .unwrap(),
             ))],
@@ -519,9 +521,10 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
     use crate::reality::CipherSuite;
     use crate::reality::tests::reality_fixtures::configs;
     use crate::tcp::socket_connector_impl::SocketConnectorImpl;
-    use crate::vless::vless_server_handler::VlessTcpServerHandler;
+    use crate::vless::vless_server_handler::{VlessSecurity, VlessTcpServerHandler};
 
     const USER_ID: &str = "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4";
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let (cc, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
     let mut client = cc.create_connection().unwrap();
     let mut hello = Vec::new();
@@ -551,8 +554,11 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
                 selector,
                 resolver.clone(),
                 None,
-                None,
-                false,
+                VlessSecurity {
+                    encryption: None,
+                    vision: false,
+                },
+                &resources,
             )
             .unwrap(),
         )),
@@ -561,6 +567,7 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
                 SocketConnectorImpl::from_config(
                     &crate::config::ResolvedClientConfig::default(),
                     None,
+                    &resources,
                 )
                 .unwrap(),
             ))],

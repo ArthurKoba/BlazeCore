@@ -291,7 +291,7 @@ jobs:
       matrix:
         include:
         - name: local protocols
-          features: integration-tests
+          features: optional-peer-tests
           target: integration
           filters: ""
           peer: sing-box
@@ -301,7 +301,7 @@ jobs:
           filters: ""
           peer: mihomo
         - name: XHTTP interoperability
-          features: integration-tests
+          features: optional-peer-tests
           target: xhttp_interop
           filters: ""
           peer: xhttp
@@ -445,8 +445,8 @@ jobs:
     - name: Run sing-box mux lifecycle tests
       if: matrix.name == 'local protocols'
       run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --lib --features integration-tests
-        h2mux::h2mux_server_session::singbox_interop_tests:: -- --test-threads=1
+        .github/require-tests.sh cargo test -p blazecore --locked --lib --features optional-peer-tests
+        h2mux::h2mux_server_session::singbox_interop_tests::sing_box_padded_goaway_replaces_and_reuses_carrier -- --exact --test-threads=1
 
     - name: Run bounded XUDP payload integrity regression
       if: matrix.name == 'local protocols'

@@ -121,8 +121,8 @@ async fn exercise_single_carrier(
             let (mut client, _) = listener.accept().await?;
             let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, blazecore_port)).await?;
             tokio::select! {
-                result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
-                    result?;
+                _result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+                    _result?;
                     Err::<(), _>(io::Error::other("mux carrier closed before the test finished"))
                 }
                 _ = listener.accept() => Err(io::Error::other("unexpected second mux carrier")),
@@ -198,7 +198,7 @@ async fn exercise_single_carrier(
         drop(association);
         tokio::select! {
             _ = tokio::time::sleep(idle) => {}
-            result = carrier.join_next() => panic!("carrier failed while idle: {result:?}"),
+            _result = carrier.join_next() => panic!("carrier failed while idle: {_result:?}"),
         }
         echo_round_trip(&mut interactive, b"surviving stream after idle").await?;
         let mut replacement = super::h2mux::connect_tcp_via_socks5(

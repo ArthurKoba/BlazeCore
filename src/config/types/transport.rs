@@ -19,6 +19,19 @@ pub enum BindLocation {
     Unspecified {},
 }
 
+impl BindLocation {
+    pub(crate) fn listener_target(
+        &self,
+    ) -> blazecore_domain::endpoint::ListenerTarget<'_, std::path::Path> {
+        use blazecore_domain::endpoint::ListenerTarget;
+        match self {
+            Self::Address(_) => ListenerTarget::Network,
+            Self::Path(path) => ListenerTarget::Unix(path),
+            Self::Unspecified {} => ListenerTarget::Absent,
+        }
+    }
+}
+
 impl std::fmt::Display for BindLocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

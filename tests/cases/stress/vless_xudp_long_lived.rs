@@ -126,26 +126,30 @@ async fn test_sustained_traffic_500_packets() -> Result<(), Box<dyn std::error::
 }
 
 #[tokio::test]
-#[ignore = "manual 1000-packet burst test"]
+#[ignore = "manual 1000-packet stress test, up to 64 packets in flight"]
 async fn test_high_volume_burst_1000_packets() -> Result<(), Box<dyn std::error::Error>> {
     const TOTAL_PACKETS: u32 = 1000;
+    const BURST_SIZE: u32 = 64;
     let mut fixture = StressFixture::start(b" [ECHO]").await?;
-    let mut expected = HashSet::with_capacity(TOTAL_PACKETS as usize);
+    let mut expected = HashSet::with_capacity(BURST_SIZE as usize);
 
-    for index in 1..=TOTAL_PACKETS {
-        let request = format!("Burst-{index:04}");
-        fixture.client.send_packet(request.as_bytes()).await?;
-        expected.insert(format!("{request} [ECHO]").into_bytes());
+    // The final hop uses kernel UDP, whose receive queue can drop a single 1,000-packet burst.
+    for first in (1..=TOTAL_PACKETS).step_by(BURST_SIZE as usize) {
+        let last = (first + BURST_SIZE - 1).min(TOTAL_PACKETS);
+        for index in first..=last {
+            let request = format!("Burst-{index:04}");
+            fixture.client.send_packet(request.as_bytes()).await?;
+            expected.insert(format!("{request} [ECHO]").into_bytes());
+        }
+        for _ in first..=last {
+            let response = fixture.client.recv_packet(Duration::from_secs(10)).await?;
+            assert!(
+                expected.remove(&response),
+                "duplicate or unexpected response"
+            );
+        }
+        assert!(expected.is_empty(), "missing {} responses", expected.len());
     }
-
-    for _ in 0..TOTAL_PACKETS {
-        let response = fixture.client.recv_packet(Duration::from_secs(10)).await?;
-        assert!(
-            expected.remove(&response),
-            "duplicate or unexpected response"
-        );
-    }
-    assert!(expected.is_empty(), "missing {} responses", expected.len());
     Ok(())
 }
 

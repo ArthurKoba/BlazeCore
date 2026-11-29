@@ -1,6 +1,7 @@
 //! H2MultiStream - H2 stream for multiplexed connections
 
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,13 +14,27 @@ use crate::async_stream::{AsyncPing, AsyncStream};
 /// H2 stream for multiplexed connections.
 /// Client streams retain the connection driver independently of the session slot.
 pub struct H2MultiStream {
-    send: Arc<parking_lot::Mutex<h2::SendStream<Bytes>>>,
+    send: Arc<parking_lot::Mutex<SendSide>>,
     recv: h2::RecvStream,
     /// Buffered received data
     recv_buf: Bytes,
-    /// Whether we've sent END_STREAM
-    shutdown_sent: bool,
+    peer: Option<SocketAddr>,
     reservation: Option<super::client::StreamReservation>,
+}
+
+struct SendSide {
+    stream: h2::SendStream<Bytes>,
+    finished: bool,
+}
+
+impl SendSide {
+    fn finish(&mut self) -> Result<(), h2::Error> {
+        if !self.finished {
+            self.stream.send_data(Bytes::new(), true)?;
+            self.finished = true;
+        }
+        Ok(())
+    }
 }
 
 impl H2MultiStream {
@@ -32,12 +47,20 @@ impl H2MultiStream {
 
     pub fn new(send: h2::SendStream<Bytes>, recv: h2::RecvStream) -> Self {
         Self {
-            send: Arc::new(parking_lot::Mutex::new(send)),
+            send: Arc::new(parking_lot::Mutex::new(SendSide {
+                stream: send,
+                finished: false,
+            })),
             recv,
             recv_buf: Bytes::new(),
-            shutdown_sent: false,
+            peer: None,
             reservation: None,
         }
+    }
+
+    pub(crate) fn with_peer_addr(mut self, peer: Option<SocketAddr>) -> Self {
+        self.peer = peer;
+        self
     }
 
     pub fn set_reservation(&mut self, reservation: super::client::StreamReservation) {
@@ -47,7 +70,13 @@ impl H2MultiStream {
     // A relay blocked on its upstream must still observe a peer reset.
     pub fn reset(&self) -> impl Future<Output = Result<h2::Reason, h2::Error>> + use<> {
         let send = self.send.clone();
-        std::future::poll_fn(move |cx| send.lock().poll_reset(cx))
+        std::future::poll_fn(move |cx| send.lock().stream.poll_reset(cx))
+    }
+
+    /// Keeps the send half alive until its caller explicitly finishes it.
+    pub(crate) fn finish_handle(&self) -> impl FnOnce() -> Result<(), h2::Error> + Send + use<> {
+        let send = self.send.clone();
+        move || send.lock().finish()
     }
 }
 
@@ -91,11 +120,12 @@ impl AsyncWrite for H2MultiStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.shutdown_sent {
+        let mut send = self.send.lock();
+        if send.finished {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        let send = &mut send.stream;
         let wanted = buf.len().min(16 * 1024);
-        let mut send = self.send.lock();
         send.reserve_capacity(wanted);
         loop {
             let capacity = send.capacity();
@@ -118,25 +148,17 @@ impl AsyncWrite for H2MultiStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.shutdown_sent {
-            let result = self.send.lock().send_data(Bytes::new(), true);
-            match result {
-                Ok(()) => self.shutdown_sent = true,
-                Err(e) => {
-                    let error = match &self.reservation {
-                        Some(reservation) => reservation
-                            .errors()
-                            .map_with("H2 send END_STREAM failed", e),
-                        None => io::Error::other(format!("H2 send END_STREAM failed: {e}")),
-                    };
-                    return Poll::Ready(Err(error));
-                }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = self.send.lock().finish();
+        // The connection driver transmits END_STREAM without waiting for peer ACK.
+        Poll::Ready(result.map_err(|error| {
+            match &self.reservation {
+                Some(reservation) => reservation
+                    .errors()
+                    .map_with("H2 send END_STREAM failed", error),
+                None => io::Error::other(format!("H2 send END_STREAM failed: {error}")),
             }
-        }
-
-        // Don't wait for peer ACK; the connection driver transmits END_STREAM reliably
-        Poll::Ready(Ok(()))
+        }))
     }
 }
 
@@ -152,7 +174,11 @@ impl AsyncPing for H2MultiStream {
 
 impl Unpin for H2MultiStream {}
 
-impl AsyncStream for H2MultiStream {}
+impl AsyncStream for H2MultiStream {
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -195,11 +221,17 @@ mod tests {
         assert_eq!(client.write(&[]).await.unwrap(), 0);
         assert_eq!(client.read(&mut []).await.unwrap(), 0);
         for _ in 0..64 {
-            server.send.lock().send_data(Bytes::new(), false).unwrap();
+            server
+                .send
+                .lock()
+                .stream
+                .send_data(Bytes::new(), false)
+                .unwrap();
         }
         server
             .send
             .lock()
+            .stream
             .send_data(Bytes::from_static(b"hello"), true)
             .unwrap();
         let mut first = [0; 1];

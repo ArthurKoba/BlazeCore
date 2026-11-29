@@ -52,6 +52,7 @@ async fn socks_inside_local_handshake_completes_over_flush_gated_transport() {
                 "0.0.0.0".parse().unwrap(),
                 Arc::new(ClientProxySelector::new(vec![])),
                 resolver.clone(),
+                &crate::resources::test_support::new_scope(Default::default()),
             )),
         );
         let client_handler = ShadowTlsClientHandler::new(

@@ -3,6 +3,7 @@
 //! A Session manages multiple Streams over a single TLS connection,
 //! handling framing, multiplexing, padding, and stream routing.
 
+mod ingress;
 use crate::address::{Address, NetLocation};
 use crate::anytls::anytls_padding::{CHECK_MARK, PaddingFactory, append_padding};
 use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
@@ -12,10 +13,12 @@ use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
+use crate::resources::ResourceScope;
+use crate::routing::ingress::fixed;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks_handler::read_location_direct;
+use crate::tcp::ingress::IngressCapability;
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream};
-use crate::vless::VlessMessageStream;
 use bytes::{Bytes, BytesMut};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use std::collections::HashMap;
@@ -45,6 +48,56 @@ async fn setup_timeout<T>(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AnyTLS stream setup timed out"))?
 }
 
+async fn shutdown_uot_relay<S, C>(
+    server_stream: &mut S,
+    client_stream: &mut C,
+    flow: Option<&crate::control::flows::FlowEntry>,
+) -> bool
+where
+    S: crate::async_stream::AsyncMessageStream + ?Sized,
+    C: crate::async_stream::AsyncMessageStream + ?Sized,
+{
+    tokio::select! {
+        biased;
+        _ = crate::control::tracked_stream::wait_cancel(flow) => true,
+        _ = async {
+            futures::join!(
+                crate::util::shutdown_message_stream(server_stream),
+                crate::util::shutdown_message_stream(client_stream),
+            );
+        } => false,
+    }
+}
+
+struct UotSetupFailure {
+    blocked: bool,
+    error: io::Error,
+}
+impl UotSetupFailure {
+    fn response(self) -> (io::Error, String) {
+        if self.blocked {
+            (
+                io::Error::new(io::ErrorKind::ConnectionRefused, "UDP blocked by rules"),
+                "UDP blocked by rules".into(),
+            )
+        } else {
+            let message = format!("UDP connect failed: {}", self.error);
+            (self.error, message)
+        }
+    }
+}
+
+type FixedUotSetup<'stream, 'session> =
+    fixed::DeferredVless<&'stream mut AnyTlsStream, AnyTlsDatagramAck<'session>>;
+
+struct AnyTlsDatagramAck<'a>(&'a AnyTlsSession);
+
+impl fixed::Acknowledge<&mut AnyTlsStream> for AnyTlsDatagramAck<'_> {
+    async fn acknowledge(&mut self, stream: &mut &mut AnyTlsStream) -> io::Result<()> {
+        self.0.send_synack(stream.id(), None).await
+    }
+}
+
 struct SessionRunGuard<'a>(&'a AnyTlsSession);
 
 impl Drop for SessionRunGuard<'_> {
@@ -53,8 +106,14 @@ impl Drop for SessionRunGuard<'_> {
     }
 }
 
+pub struct ServerSessionOptions {
+    pub udp_enabled: bool,
+    pub user_name: String,
+}
+
 /// AnyTLS Session manages multiplexed streams over a connection
 pub struct AnyTlsSession {
+    resources: Arc<ResourceScope>,
     /// Underlying connection (split into reader/writer)
     reader: Mutex<Box<dyn AsyncRead + Send + Unpin>>,
     writer: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
@@ -102,6 +161,7 @@ pub struct AnyTlsSession {
 
     /// Proxy provider for routing decisions (always required - direct connect is dangerous)
     proxy_provider: Arc<ClientProxySelector>,
+    tcp_ingress: IngressCapability,
 
     /// UDP enabled for UoT support
     udp_enabled: bool,
@@ -124,13 +184,17 @@ impl AnyTlsSession {
         padding: Arc<PaddingFactory>,
         resolver: Arc<dyn Resolver>,
         proxy_provider: Arc<ClientProxySelector>,
-        udp_enabled: bool,
-        user_name: String,
+        options: ServerSessionOptions,
         initial_data: Option<Box<[u8]>>,
+        resources: &Arc<ResourceScope>,
     ) -> Arc<Self>
     where
         IO: crate::async_stream::AsyncStream + 'static,
     {
+        let ServerSessionOptions {
+            udp_enabled,
+            user_name,
+        } = options;
         let peer = conn.peer_addr();
         let (reader, writer) = tokio::io::split(conn);
         // Use bounded channel for outgoing data to provide backpressure
@@ -138,6 +202,7 @@ impl AnyTlsSession {
         let (outgoing_tx, outgoing_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER * 4);
 
         Arc::new(Self {
+            resources: resources.clone(),
             peer,
             reader: Mutex::new(Box::new(reader)),
             writer: Mutex::new(Box::new(writer)),
@@ -159,6 +224,7 @@ impl AnyTlsSession {
             received_client_settings: AtomicBool::new(false),
             // Stream handling dependencies (always required)
             resolver,
+            tcp_ingress: proxy_provider.clone().into(),
             proxy_provider,
             udp_enabled,
             user_name,
@@ -171,7 +237,11 @@ impl AnyTlsSession {
     /// Uses stub resolver/proxy_provider that panic if stream forwarding is attempted.
     /// Use this only for testing protocol framing, not end-to-end stream handling.
     #[cfg(test)]
-    pub fn new_server_test<IO>(conn: IO, padding: Arc<PaddingFactory>) -> Arc<Self>
+    pub fn new_server_test<IO>(
+        conn: IO,
+        padding: Arc<PaddingFactory>,
+        resources: &Arc<ResourceScope>,
+    ) -> Arc<Self>
     where
         IO: crate::async_stream::AsyncStream + 'static,
     {
@@ -190,6 +260,7 @@ impl AnyTlsSession {
         )]));
 
         Arc::new(Self {
+            resources: resources.clone(),
             reader: Mutex::new(Box::new(reader)),
             writer: Mutex::new(Box::new(writer)),
             streams: RwLock::new(HashMap::new()),
@@ -208,6 +279,7 @@ impl AnyTlsSession {
             peer_version: AtomicU8::new(0),
             received_client_settings: AtomicBool::new(false),
             resolver: Arc::new(NativeResolver),
+            tcp_ingress: proxy_provider.clone().into(),
             proxy_provider,
             udp_enabled: false,
             user_name: String::new(),
@@ -263,7 +335,7 @@ impl AnyTlsSession {
     pub async fn run(self: &Arc<Self>) -> io::Result<()> {
         let _guard = SessionRunGuard(self);
         let result = tokio::select! {
-            result = self.recv_loop() => result,
+            _result = self.recv_loop() => _result,
             _ = self.process_outgoing() => Ok(()),
             _ = self.cancel.cancelled() => Ok(()),
         };
@@ -341,214 +413,22 @@ impl AnyTlsSession {
     /// Handle a received frame
     async fn handle_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
         match frame.cmd {
-            Command::Psh => {
-                // Skip zero-length PSH frames (matches reference implementation)
-                if frame.data.is_empty() {
-                    log::trace!("Ignoring zero-length PSH for stream {}", frame.stream_id);
-                    return Ok(());
-                }
+            Command::Psh => self.handle_push_frame(frame).await?,
 
-                // Data frame - forward to stream
-                // Clone sender and release lock before async send to avoid deadlock
-                let tx = {
-                    let streams = self.streams.read();
-                    streams.get(&frame.stream_id).cloned()
-                };
-                if let Some(tx) = tx {
-                    // Async send provides backpressure - blocks if stream channel is full
-                    // This matches Go's channel behavior (head-of-line blocking)
-                    if tx.send(frame.data).await.is_err() {
-                        log::trace!("Stream {} channel closed", frame.stream_id);
-                    }
-                } else {
-                    log::trace!("Data for unknown stream {}", frame.stream_id);
-                }
-            }
+            Command::Syn => self.handle_syn_frame(frame).await?,
 
-            Command::Syn => {
-                // Stream open request (server side)
-                if self.is_client {
-                    log::warn!("Received SYN on client side");
-                    return Ok(());
-                }
+            Command::SynAck => self.handle_synack_frame(frame).await?,
 
-                // Check if we've received client settings
-                if !self.received_client_settings.load(Ordering::Relaxed) {
-                    // Send alert - client must send settings first
-                    let alert_frame = Frame::with_data(
-                        Command::Alert,
-                        0,
-                        Bytes::from("client did not send its settings"),
-                    );
-                    self.write_control_frame(&alert_frame).await?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "client did not send settings",
-                    ));
-                }
-
-                let stream_id = frame.stream_id;
-                if self.streams.read().contains_key(&stream_id) {
-                    return Ok(());
-                }
-                let permit = if crate::resources::limits()
-                    .max_streams_per_connection
-                    .is_none_or(|limit| self.stream_tasks.lock().len() < limit)
-                {
-                    crate::resources::try_stream()
-                } else {
-                    None
-                };
-                let Some(permit) = permit else {
-                    self.write_control_frame(&Frame::control(Command::Fin, stream_id))
-                        .await?;
-                    return Ok(());
-                };
-                // Hold task registration until spawn is recorded, so fast completion cannot
-                // remove a missing handle and leave a completed task in the map.
-                let mut tasks = self.stream_tasks.lock();
-                if self.is_closed() || tasks.contains_key(&stream_id) {
-                    return Ok(());
-                }
-
-                // Check if stream already exists and register atomically
-                // This prevents race conditions with duplicate SYNs
-                let stream_opt = {
-                    let mut streams = self.streams.write();
-                    use std::collections::hash_map::Entry;
-                    match streams.entry(stream_id) {
-                        Entry::Occupied(_) => {
-                            log::warn!("Duplicate SYN for stream {}", stream_id);
-                            None
-                        }
-                        Entry::Vacant(entry) => {
-                            // Create new stream with bounded channel for backpressure
-                            let (data_tx, data_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER);
-                            let mut stream = AnyTlsStream::new(
-                                stream_id,
-                                data_rx,
-                                self.outgoing_tx.clone(),
-                                Arc::clone(&self.is_closed),
-                            );
-                            stream.peer = self.peer;
-                            entry.insert(data_tx);
-                            Some(stream)
-                        }
-                    }
-                };
-
-                if let Some(stream) = stream_opt {
-                    let session = Arc::clone(self);
-                    let handle = tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(e) = session.handle_new_stream(stream).await {
-                            log::debug!("AnyTLS stream {} error: {}", stream_id, e);
-                        }
-                        let mut tasks = session.stream_tasks.lock();
-                        session.streams.write().remove(&stream_id);
-                        tasks.remove(&stream_id);
-                    });
-                    tasks.insert(stream_id, handle);
-                }
-            }
-
-            Command::SynAck => {
-                // Server acknowledges stream (client side)
-                if !self.is_client {
-                    log::warn!("Received SYNACK on server side");
-                    return Ok(());
-                }
-
-                // Handle SYNACK - for now just log
-                if !frame.data.is_empty() {
-                    let error_msg = String::from_utf8_lossy(&frame.data);
-                    log::warn!(
-                        "Stream {} error from server: {}",
-                        frame.stream_id,
-                        error_msg
-                    );
-                } else {
-                    log::debug!("Stream {} acknowledged", frame.stream_id);
-                }
-            }
-
-            Command::Fin => {
-                // Stream close - remove from map first, then signal EOF
-                // This matches reference implementation and prevents races where
-                // new data arrives for a closing stream
-                let stream_tx = {
-                    let mut streams = self.streams.write();
-                    streams.remove(&frame.stream_id)
-                };
-
-                // Signal EOF to stream (empty bytes)
-                // Use async send for consistency, though FIN is typically not backpressured
-                if let Some(tx) = stream_tx {
-                    let _ = tx.send(Bytes::new()).await;
-                }
-            }
+            Command::Fin => self.handle_fin_frame(frame).await?,
 
             Command::Waste => {
                 // Padding - just discard
                 log::trace!("Received {} bytes of padding", frame.data.len());
             }
 
-            Command::Settings => {
-                // Client settings (server side)
-                if self.is_client {
-                    return Ok(());
-                }
+            Command::Settings => self.handle_settings_frame(frame).await?,
 
-                self.received_client_settings.store(true, Ordering::Relaxed);
-
-                let settings = StringMap::from_bytes(&frame.data);
-
-                // Check padding-md5
-                if settings
-                    .get("padding-md5")
-                    .is_none_or(|client_md5| client_md5 != self.padding.md5())
-                    && self.padding.raw_scheme().len() <= u16::MAX as usize
-                {
-                    // Send updated padding scheme
-                    let update_frame = Frame::with_data(
-                        Command::UpdatePaddingScheme,
-                        0,
-                        Bytes::copy_from_slice(self.padding.raw_scheme()),
-                    );
-                    self.write_control_frame(&update_frame).await?;
-                }
-
-                // Check client version
-                if let Some(v) = settings
-                    .get("v")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .filter(|&v| v >= 2)
-                {
-                    self.peer_version.store(v, Ordering::Relaxed);
-
-                    // Send server settings
-                    let mut server_settings = StringMap::new();
-                    server_settings.insert("v", "2");
-                    let settings_frame = Frame::with_data(
-                        Command::ServerSettings,
-                        0,
-                        Bytes::from(server_settings.to_bytes()),
-                    );
-                    self.write_control_frame(&settings_frame).await?;
-                }
-            }
-
-            Command::ServerSettings => {
-                // Server settings (client side)
-                if !self.is_client {
-                    return Ok(());
-                }
-
-                let settings = StringMap::from_bytes(&frame.data);
-                if let Some(v) = settings.get("v").and_then(|s| s.parse::<u8>().ok()) {
-                    self.peer_version.store(v, Ordering::Relaxed);
-                }
-            }
+            Command::ServerSettings => self.handle_server_settings_frame(frame).await?,
 
             Command::UpdatePaddingScheme => {
                 // Server updates padding scheme (client side)
@@ -576,6 +456,226 @@ impl AnyTlsSession {
                 // Heartbeat response - just acknowledge
                 log::trace!("Received heartbeat response");
             }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_push_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
+        // Skip zero-length PSH frames (matches reference implementation)
+        if frame.data.is_empty() {
+            log::trace!("Ignoring zero-length PSH for stream {}", frame.stream_id);
+            return Ok(());
+        }
+
+        // Data frame - forward to stream
+        // Clone sender and release lock before async send to avoid deadlock
+        let tx = {
+            let streams = self.streams.read();
+            streams.get(&frame.stream_id).cloned()
+        };
+        if let Some(tx) = tx {
+            // Async send provides backpressure - blocks if stream channel is full
+            // This matches Go's channel behavior (head-of-line blocking)
+            if tx.send(frame.data).await.is_err() {
+                log::trace!("Stream {} channel closed", frame.stream_id);
+            }
+        } else {
+            log::trace!("Data for unknown stream {}", frame.stream_id);
+        }
+
+        Ok(())
+    }
+
+    async fn handle_syn_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
+        // Stream open request (server side)
+        if self.is_client {
+            log::warn!("Received SYN on client side");
+            return Ok(());
+        }
+
+        // Check if we've received client settings
+        if !self.received_client_settings.load(Ordering::Relaxed) {
+            // Send alert - client must send settings first
+            let alert_frame = Frame::with_data(
+                Command::Alert,
+                0,
+                Bytes::from("client did not send its settings"),
+            );
+            self.write_control_frame(&alert_frame).await?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "client did not send settings",
+            ));
+        }
+
+        let stream_id = frame.stream_id;
+        if self.streams.read().contains_key(&stream_id) {
+            return Ok(());
+        }
+        let permit = if self
+            .resources
+            .limits()
+            .max_streams_per_connection
+            .is_none_or(|limit| self.stream_tasks.lock().len() < limit)
+        {
+            self.resources.try_stream()
+        } else {
+            None
+        };
+        let Some(permit) = permit else {
+            self.write_control_frame(&Frame::control(Command::Fin, stream_id))
+                .await?;
+            return Ok(());
+        };
+        // Hold task registration until spawn is recorded, so fast completion cannot
+        // remove a missing handle and leave a completed task in the map.
+        let mut tasks = self.stream_tasks.lock();
+        if self.is_closed() || tasks.contains_key(&stream_id) {
+            return Ok(());
+        }
+
+        // Check if stream already exists and register atomically
+        // This prevents race conditions with duplicate SYNs
+        let stream_opt = self.register_incoming_stream(stream_id);
+
+        if let Some(stream) = stream_opt {
+            let session = Arc::clone(self);
+            let handle = tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = session.handle_new_stream(stream).await {
+                    log::debug!("AnyTLS stream {} error: {}", stream_id, e);
+                }
+                let mut tasks = session.stream_tasks.lock();
+                session.streams.write().remove(&stream_id);
+                tasks.remove(&stream_id);
+            });
+            tasks.insert(stream_id, handle);
+        }
+
+        Ok(())
+    }
+
+    fn register_incoming_stream(&self, stream_id: u32) -> Option<AnyTlsStream> {
+        let mut streams = self.streams.write();
+        use std::collections::hash_map::Entry;
+        match streams.entry(stream_id) {
+            Entry::Occupied(_) => {
+                log::warn!("Duplicate SYN for stream {}", stream_id);
+                None
+            }
+            Entry::Vacant(entry) => {
+                // Create new stream with bounded channel for backpressure
+                let (data_tx, data_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER);
+                let mut stream = AnyTlsStream::new(
+                    stream_id,
+                    data_rx,
+                    self.outgoing_tx.clone(),
+                    Arc::clone(&self.is_closed),
+                );
+                stream.peer = self.peer;
+                entry.insert(data_tx);
+                Some(stream)
+            }
+        }
+    }
+
+    async fn handle_synack_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
+        // Server acknowledges stream (client side)
+        if !self.is_client {
+            log::warn!("Received SYNACK on server side");
+            return Ok(());
+        }
+
+        // Handle SYNACK - for now just log
+        if !frame.data.is_empty() {
+            let error_msg = String::from_utf8_lossy(&frame.data);
+            log::warn!(
+                "Stream {} error from server: {}",
+                frame.stream_id,
+                error_msg
+            );
+        } else {
+            log::debug!("Stream {} acknowledged", frame.stream_id);
+        }
+
+        Ok(())
+    }
+
+    async fn handle_fin_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
+        // Stream close - remove from map first, then signal EOF
+        // This matches reference implementation and prevents races where
+        // new data arrives for a closing stream
+        let stream_tx = {
+            let mut streams = self.streams.write();
+            streams.remove(&frame.stream_id)
+        };
+
+        // Signal EOF to stream (empty bytes)
+        // Use async send for consistency, though FIN is typically not backpressured
+        if let Some(tx) = stream_tx {
+            let _ = tx.send(Bytes::new()).await;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_settings_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
+        // Client settings (server side)
+        if self.is_client {
+            return Ok(());
+        }
+
+        self.received_client_settings.store(true, Ordering::Relaxed);
+
+        let settings = StringMap::from_bytes(&frame.data);
+
+        // Check padding-md5
+        if settings
+            .get("padding-md5")
+            .is_none_or(|client_md5| client_md5 != self.padding.md5())
+            && self.padding.raw_scheme().len() <= u16::MAX as usize
+        {
+            // Send updated padding scheme
+            let update_frame = Frame::with_data(
+                Command::UpdatePaddingScheme,
+                0,
+                Bytes::copy_from_slice(self.padding.raw_scheme()),
+            );
+            self.write_control_frame(&update_frame).await?;
+        }
+
+        // Check client version
+        if let Some(v) = settings
+            .get("v")
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|&v| v >= 2)
+        {
+            self.peer_version.store(v, Ordering::Relaxed);
+
+            // Send server settings
+            let mut server_settings = StringMap::new();
+            server_settings.insert("v", "2");
+            let settings_frame = Frame::with_data(
+                Command::ServerSettings,
+                0,
+                Bytes::from(server_settings.to_bytes()),
+            );
+            self.write_control_frame(&settings_frame).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_server_settings_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
+        // Server settings (client side)
+        if !self.is_client {
+            return Ok(());
+        }
+
+        let settings = StringMap::from_bytes(&frame.data);
+        if let Some(v) = settings.get("v").and_then(|s| s.parse::<u8>().ok()) {
+            self.peer_version.store(v, Ordering::Relaxed);
         }
 
         Ok(())
@@ -733,144 +833,36 @@ impl AnyTlsSession {
     /// Handle regular TCP forwarding with ClientProxySelector routing
     async fn handle_tcp_forward(
         &self,
-        mut stream: AnyTlsStream,
+        stream: AnyTlsStream,
         destination: NetLocation,
     ) -> io::Result<()> {
         let stream_id = stream.id();
-
-        let prepared = match crate::tcp::ingress::PreparedTcp::new(
-            &self.proxy_provider,
-            destination.clone(),
-            Vec::new(),
-        ) {
-            Ok(prepared) => prepared.with_source(self.peer),
-            Err(error) => {
-                let message = format!("connect failed: {error}");
-                let _ = self.send_synack(stream_id, Some(&message)).await;
-                let _ = tokio::time::timeout(CONTROL_FRAME_TIMEOUT, stream.shutdown()).await;
-                return Err(error);
-            }
+        let service = self.tcp_ingress.clone().bind(self.resolver.clone());
+        let (mut stream, setup) = ingress::setup(self, stream, destination, &service).await?;
+        drop(service);
+        let mut client_stream = setup.client_stream;
+        let flow = client_stream.flow().cloned();
+        log::debug!("AnyTLS stream {} connected to destination", stream_id);
+        let result = copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
+        let cancelled = tokio::select! {
+            biased;
+            _ = crate::control::tracked_stream::wait_cancel(flow.as_deref()) => true,
+            _ = tokio::time::timeout(CONTROL_FRAME_TIMEOUT, async {
+                let _ = stream.shutdown().await;
+                let _ = client_stream.shutdown().await;
+            }) => false,
         };
-        let optimistic = prepared.needs_sniff_read();
-        if optimistic {
-            self.send_synack(stream_id, None).await?;
+        if cancelled {
+            drop(client_stream);
+            stream.close_read();
+            cancelled_fin(&mut stream).await;
         }
-        let setup = async {
-            let route =
-                setup_timeout(prepared.route(&mut stream, &self.proxy_provider, &self.resolver))
-                    .await?;
-            setup_timeout(route.connect(&self.resolver)).await
-        };
-        let routed = match setup.await {
-            Ok(result) => result,
-            Err(error) => {
-                if !optimistic {
-                    let message = format!("connect failed: {error}");
-                    let _ = self.send_synack(stream_id, Some(&message)).await;
-                }
-                let _ = tokio::time::timeout(CONTROL_FRAME_TIMEOUT, stream.shutdown()).await;
-                return Err(error);
-            }
-        };
-
-        match routed.setup {
-            Some(client_result) => {
-                let mut client_stream = client_result.client_stream;
-                let flow = client_stream.flow().cloned();
-
-                if !optimistic {
-                    let synack = self.send_synack(stream_id, None);
-                    tokio::pin!(synack);
-                    tokio::select! {
-                        result = &mut synack => result?,
-                        _ = crate::control::tracked_stream::wait_cancel(flow.as_deref()) => {
-                            drop(client_stream);
-                            stream.close_read();
-                            // Finish the bounded control write; truncating a shared frame corrupts siblings.
-                            let _ = synack.await;
-                            cancelled_fin(&mut stream).await;
-                            return Err(crate::control::tracked_stream::cancelled());
-                        }
-                    }
-                }
-                if let Some(data) = client_result.early_data
-                    && let Err(error) = crate::control::tracked_stream::during_flow(
-                        flow.as_deref(),
-                        setup_timeout(async {
-                            stream.write_all(&data).await?;
-                            stream.flush().await
-                        }),
-                    )
-                    .await
-                {
-                    drop(client_stream);
-                    stream.close_read();
-                    if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
-                        cancelled_fin(&mut stream).await;
-                    }
-                    return Err(error);
-                }
-                if !routed.prefix.is_empty()
-                    && let Err(error) = crate::control::tracked_stream::during_flow(
-                        flow.as_deref(),
-                        setup_timeout(async {
-                            client_stream.write_all(&routed.prefix).await?;
-                            client_stream.flush().await
-                        }),
-                    )
-                    .await
-                {
-                    drop(client_stream);
-                    stream.close_read();
-                    if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
-                        cancelled_fin(&mut stream).await;
-                    }
-                    return Err(error);
-                }
-
-                drop(routed.prefix);
-                log::debug!("AnyTLS stream {} connected to destination", stream_id);
-
-                // Bidirectional copy
-                let result =
-                    copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
-
-                let cancelled = tokio::select! {
-                    biased;
-                    _ = crate::control::tracked_stream::wait_cancel(flow.as_deref()) => true,
-                    _ = tokio::time::timeout(CONTROL_FRAME_TIMEOUT, async {
-                        let _ = stream.shutdown().await;
-                        let _ = client_stream.shutdown().await;
-                    }) => false,
-                };
-                if cancelled {
-                    drop(client_stream);
-                    stream.close_read();
-                    cancelled_fin(&mut stream).await;
-                }
-
-                if let Err(e) = &result {
-                    log::debug!("AnyTLS stream {} ended: {}", stream_id, e);
-                } else {
-                    log::debug!("AnyTLS stream {} completed", stream_id);
-                }
-
-                result
-            }
-            None => {
-                if !optimistic {
-                    let error_msg = format!("blocked by rules: {}", destination);
-                    let _ = self.send_synack(stream_id, Some(&error_msg)).await;
-                }
-
-                log::debug!("AnyTLS stream {} blocked by rules", stream_id);
-                let _ = tokio::time::timeout(CONTROL_FRAME_TIMEOUT, stream.shutdown()).await;
-                Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("Connection to {} blocked by rules", destination),
-                ))
-            }
+        if let Err(error) = &result {
+            log::debug!("AnyTLS stream {} ended: {}", stream_id, error);
+        } else {
+            log::debug!("AnyTLS stream {} completed", stream_id);
         }
+        result
     }
 
     /// Handle UoT V2 stream (sp.v2.udp-over-tcp.arpa)
@@ -944,54 +936,17 @@ impl AnyTlsSession {
     ) -> io::Result<()> {
         let stream_id = stream.id();
 
-        let prepared =
-            match crate::routing::ingress::PreparedUdp::new(&self.proxy_provider, destination) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.fail_udp(&mut stream, false, &format!("UDP connect failed: {error}"))
-                        .await;
-                    return Err(error);
-                }
-            };
-        let optimistic = prepared.needs_sniff(&self.proxy_provider);
-        if optimistic {
-            self.send_synack(stream_id, None).await?;
-        }
-        let mut server_stream =
-            crate::routing::ingress::PeekMessageStream::new(VlessMessageStream::new(&mut stream));
-        // Only routing permission errors are policy blocks; dial errors retain their kind.
-        let setup = match setup_timeout(prepared.route(
-            &mut server_stream,
-            &self.proxy_provider,
-            &self.resolver,
-        ))
-        .await
-        {
-            Ok(route) => setup_timeout(route.with_source(self.peer).connect(&self.resolver)).await,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                drop(server_stream);
-                self.fail_udp(&mut stream, optimistic, "UDP blocked by rules")
-                    .await;
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "UDP blocked by rules",
-                ));
-            }
-            Err(error) => Err(error),
-        };
-        let setup = match setup {
+        let mut inbound = fixed::DeferredVless::new(&mut stream, AnyTlsDatagramAck(self));
+        let setup = match self.setup_fixed_uot(&mut inbound, destination).await {
             Ok(setup) => setup,
-            Err(error) => {
-                drop(server_stream);
-                self.fail_udp(
-                    &mut stream,
-                    optimistic,
-                    &format!("UDP connect failed: {error}"),
-                )
-                .await;
-                return Err(error);
+            Err(failure) => {
+                drop(inbound);
+                return Err(self.fail_fixed_uot(&mut stream, failure).await);
             }
         };
+        let mut server_stream = inbound.into_framed();
+        let optimistic = !setup.reply.may_fail();
+        let setup = setup.outbound;
         let flow = setup.stream.flow().cloned();
         let synack = async {
             if !optimistic {
@@ -1002,7 +957,7 @@ impl AnyTlsSession {
         };
         tokio::pin!(synack);
         tokio::select! {
-            result = &mut synack => result?,
+            _result = &mut synack => _result?,
             _ = crate::control::tracked_stream::wait_cancel(flow.as_deref()) => {
                 drop(setup.stream);
                 drop(server_stream);
@@ -1019,16 +974,8 @@ impl AnyTlsSession {
             copy_bidirectional_message(&mut server_stream, &mut client_stream, false, false),
         )
         .await;
-        let cancelled = tokio::select! {
-            biased;
-            _ = crate::control::tracked_stream::wait_cancel(flow.as_deref()) => true,
-            _ = async {
-                futures::join!(
-                    crate::util::shutdown_message_stream(&mut server_stream),
-                    crate::util::shutdown_message_stream(&mut client_stream),
-                );
-            } => false,
-        };
+        let cancelled =
+            shutdown_uot_relay(&mut server_stream, &mut client_stream, flow.as_deref()).await;
         drop(server_stream);
         if cancelled {
             drop(client_stream);
@@ -1036,6 +983,48 @@ impl AnyTlsSession {
             cancelled_fin(&mut stream).await;
         }
         result
+    }
+
+    async fn setup_fixed_uot(
+        &self,
+        inbound: &mut FixedUotSetup<'_, '_>,
+        destination: NetLocation,
+    ) -> Result<fixed::FixedSetup, fixed::FixedError> {
+        use fixed::{DeadlineProfile, EarlyAction, FixedRequest, SetupTimeout};
+
+        fixed::setup_fixed(
+            inbound,
+            &self.proxy_provider,
+            &self.resolver,
+            SetupTimeout::new(STREAM_SETUP_TIMEOUT, "AnyTLS stream setup timed out"),
+            FixedRequest {
+                destination,
+                source: self.peer,
+                early_action: EarlyAction::Acknowledge,
+                deadlines: DeadlineProfile::RouteAndAcquire,
+            },
+        )
+        .await
+    }
+
+    async fn fail_fixed_uot(
+        &self,
+        stream: &mut AnyTlsStream,
+        failure: fixed::FixedError,
+    ) -> io::Error {
+        use blazecore_application::datagram_setup::Stage;
+
+        if failure.stage == Stage::EarlyAction {
+            return fixed::into_io_error(failure);
+        }
+        let optimistic = !failure.reply.may_fail();
+        let failure = UotSetupFailure {
+            blocked: fixed::route_permission_denial(&failure),
+            error: fixed::into_io_error(failure),
+        };
+        let (error, message) = failure.response();
+        self.fail_udp(stream, optimistic, &message).await;
+        error
     }
 
     async fn fail_udp(&self, stream: &mut AnyTlsStream, optimistic: bool, message: &str) {
@@ -1077,6 +1066,7 @@ impl AnyTlsSession {
             self.proxy_provider.clone(),
             self.resolver.clone(),
             false, // no initial flush needed
+            &self.resources,
         )
         .await;
 

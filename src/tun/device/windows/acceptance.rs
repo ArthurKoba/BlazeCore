@@ -38,6 +38,7 @@ fn loads_the_packaged_wintun_driver() {
 #[tokio::test]
 #[ignore = "requires an elevated Windows terminal to create an isolated Wintun adapter"]
 async fn windows_tun_relays_tcp_and_udp_and_removes_its_adapter() -> anyhow::Result<()> {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let name = format!("BlazeCore-Test-{}", std::process::id());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
@@ -51,7 +52,7 @@ async fn windows_tun_relays_tcp_and_udp_and_removes_its_adapter() -> anyhow::Res
     let stack_config = StackConfig::from(&config);
     let stack = TcpStackDirect::with_device(device, stack_config.clone(), None)?;
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let selector = proxy_selector(&config, resolver.clone())?;
+    let selector = proxy_selector(&config, resolver.clone(), &resources)?;
     let (stop, shutdown) = oneshot::channel();
     let (ready, started) = oneshot::channel();
     let relay = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -62,6 +63,7 @@ async fn windows_tun_relays_tcp_and_udp_and_removes_its_adapter() -> anyhow::Res
             resolver,
             shutdown,
             &mut Some(ready),
+            &resources,
         )
         .await
     }));
