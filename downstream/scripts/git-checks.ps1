@@ -29,7 +29,7 @@ function Get-PendingCommits {
             $fields = $line -split ' ', 4
             if ($fields.Count -ne 4) { throw 'Invalid pre-push ref input.' }
             if ($fields[1] -match '^0+$') { continue }
-            $revisionArguments = if ($fields[3] -match '^0+$') { @($fields[1], '--not', "--remotes=$RemoteName") } else { @("$($fields[3])..$($fields[1])") }
+            [string[]]$revisionArguments = if ($fields[3] -match '^0+$') { @($fields[1], '--not', "--remotes=$RemoteName") } else { @("$($fields[3])..$($fields[1])") }
             $commits += & git rev-list @revisionArguments
             if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate pushed commits.' }
         }

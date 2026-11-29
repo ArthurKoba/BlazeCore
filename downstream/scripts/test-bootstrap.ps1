@@ -3,6 +3,7 @@
 param()
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'complexity-support.ps1')
+. (Join-Path $PSScriptRoot 'git-checks.ps1')
 
 function Assert-Throws {
     param([scriptblock]$Action, [string]$Case)
@@ -25,6 +26,22 @@ function Invoke-FixtureClippy {
             ForEach-Object { $_.ToString() } | Set-Content -LiteralPath $LogPath -Encoding utf8NoBOM
         if ($LASTEXITCODE -ne 0) { throw 'The isolated Clippy fixture did not compile.' }
     } finally { Pop-Location }
+}
+
+$consoleInput = [Console]::In
+Push-Location $script:RepositoryRoot
+try {
+    $tip, $base = & git rev-list --first-parent --max-count=2 HEAD
+    if ($LASTEXITCODE -ne 0 -or !$base) { throw 'The pre-push fixture requires an existing Git commit range.' }
+    $expected = @(& git rev-list "$base..$tip" | Sort-Object -Unique)
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate the expected pre-push commit range.' }
+    [Console]::SetIn([IO.StringReader]::new("refs/heads/fixture $tip refs/heads/fixture $base"))
+    $pending = @(Get-PendingCommits -RemoteName origin)
+    if (($pending -join ' ') -cne ($expected -join ' ')) { throw 'The existing-ref push must enumerate the complete commit range.' }
+    Write-Output 'PASS: existing-ref pre-push input preserved the full revision argument.'
+} finally {
+    [Console]::SetIn($consoleInput)
+    Pop-Location
 }
 
 $fixture = Join-Path (Get-ArtifactDirectory) ('bootstrap-fixture-' + [guid]::NewGuid().ToString('N'))
