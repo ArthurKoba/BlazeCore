@@ -1,46 +1,77 @@
-name: Build Binaries
+name: BlazeCore releases
 
 on:
   push:
-    branches: [ master ]
-    tags: [ 'v*' ]
-  pull_request:
-    branches: [ master ]
+    branches: [master]
+    tags: ['v*.*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: binaries-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: 1
-  CROSS_VERSION: 0.2.5
-  BLAZECORE_BUILD_REVISION: ${{ github.sha }}
-  BLAZECORE_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  group: blazecore-release-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  version:
-    if: github.repository == 'cfal/shoes'
-    name: Validate release version
+  prepare:
+    if: github.repository == 'ArthurKoba/BlazeCore'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      stable: ${{ steps.version.outputs.stable }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Check manifest, lockfile, and tag
+      - name: Resolve release version and tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat RELEASE-VERSION)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          stable=false
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
+            tag="$GITHUB_REF_NAME"
+            stable=true
+          else
+            test "$GITHUB_REF" = refs/heads/master
+            gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq '.[] | select(.tag_name == "v0.1" and (.draft == false and .prerelease == false)) | .tag_name' \
+              > "$RUNNER_TEMP/first-stable"
+            if ! grep -Fxq v0.1 "$RUNNER_TEMP/first-stable"; then
+              echo 'Nightly publication starts after the first Stable release.'
+              exit 0
+            fi
+            pattern=${version/./[.]}
+            start=$(git log --first-parent --diff-merges=first-parent --no-patch -1 --format=%H \
+              --pickaxe-regex "-S^$pattern\$" "$GITHUB_SHA" -- RELEASE-VERSION)
+            [[ "$start" =~ ^[0-9a-f]{40}$ ]]
+            commits=$(git rev-list --first-parent --count "$start..$GITHUB_SHA")
+            version="$version.$((commits + 1))"
+            tag="nightly-$version"
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "stable=$stable"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the Cargo package version and smoke harness
+        if: steps.version.outputs.tag != ''
         run: |
           python3 - <<'PY'
-          import os
           import tomllib
           from pathlib import Path
 
@@ -48,234 +79,108 @@ jobs:
           packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
           locked = [p["version"] for p in packages if p["name"] == manifest["name"] and "source" not in p]
           assert locked == [manifest["version"]], "Manifest and lockfile versions differ"
-          if os.environ["GITHUB_REF_TYPE"] == "tag":
-              assert os.environ["GITHUB_REF_NAME"] == f'v{manifest["version"]}', "Tag does not match package version"
           PY
-
-      - name: Test release smoke checks
-        run: python3 scripts/test-smoke-release.py
+          python3 scripts/test-smoke-release.py
 
   build:
-    if: github.repository == 'cfal/shoes'
     name: Build ${{ matrix.target }}
-    needs: version
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            binary: blazecore.exe
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            use_cross: false
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-            use_cross: true
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04
-            use_cross: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04
-            use_cross: true
-          - target: armv7-unknown-linux-gnueabihf
-            os: ubuntu-24.04
-            use_cross: true
-          - target: armv7-unknown-linux-musleabihf
-            os: ubuntu-24.04
-            use_cross: true
-          - target: mips-unknown-linux-musl
-            os: ubuntu-24.04
-            use_cross: false
-            build_std: true
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            use_cross: false
-          - target: aarch64-apple-darwin
-            os: macos-15
-            use_cross: false
+            binary: blazecore
     env:
       TARGET: ${{ matrix.target }}
-
+      BINARY: ${{ matrix.binary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: 1.99.1
-          targets: ${{ !matrix.build_std && matrix.target || '' }}
-          components: ${{ matrix.build_std && 'rust-src' || '' }}
+          targets: ${{ matrix.target }}
 
-      - name: Install pinned MIPS toolchain and QEMU
-        if: matrix.build_std
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes qemu-user-static zstd
-          sdk=openwrt-toolchain-24.10.4-ath79-generic_gcc-13.3.0_musl.Linux-x86_64
-          curl --fail --location --retry 3 \
-            "https://downloads.openwrt.org/releases/24.10.4/targets/ath79/generic/$sdk.tar.zst" \
-            --output "$RUNNER_TEMP/mips-toolchain.tar.zst"
-          echo "19b9063d4f9807b5ebcba824e1d134559eff5fc4efdc483a933eb0ac78f62c09  $RUNNER_TEMP/mips-toolchain.tar.zst" | sha256sum --check --strict
-          tar --zstd -xf "$RUNNER_TEMP/mips-toolchain.tar.zst" -C "$RUNNER_TEMP"
-          staging="$RUNNER_TEMP/$sdk/toolchain-mips_24kc_gcc-13.3.0_musl"
-          mkdir -p "$RUNNER_TEMP/mips-native"
-          # Rust's musl std requests libunwind; this SDK supplies GCC's unwinder.
-          printf 'GROUP(-lgcc_eh -lgcc)\n' > "$RUNNER_TEMP/mips-native/libunwind.a"
-          echo "$staging/bin" >> "$GITHUB_PATH"
-          {
-            echo "STAGING_DIR=$staging"
-            echo "CC_mips_unknown_linux_musl=mips-openwrt-linux-musl-gcc"
-            echo "CXX_mips_unknown_linux_musl=mips-openwrt-linux-musl-g++"
-            echo "AR_mips_unknown_linux_musl=mips-openwrt-linux-musl-ar"
-            echo "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER=mips-openwrt-linux-musl-gcc"
-            echo "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=no -L native=$RUNNER_TEMP/mips-native -C link-arg=-lgcc"
-          } >> "$GITHUB_ENV"
-
-      - name: Test build metadata
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: python3 scripts/test-build-version.py
-
-      - name: Install pinned cross binary
-        if: matrix.use_cross
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "v${CROSS_VERSION}" --repo cross-rs/cross \
-            --pattern cross-x86_64-unknown-linux-gnu.tar.gz \
-            --output "$RUNNER_TEMP/cross.tar.gz"
-          echo "642375d1bcf3bd88272c32ba90e999f3d983050adf45e66bd2d3887e8e838bad  $RUNNER_TEMP/cross.tar.gz" | sha256sum --check --strict
-          tar -xzf "$RUNNER_TEMP/cross.tar.gz" -C "$HOME/.cargo/bin" cross
-
-      - name: Setup cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          key: distribution-${{ matrix.target }}
 
-      - name: Build binary (cross)
-        if: matrix.use_cross
-        run: cross build --release --locked --target "$TARGET" --bin blazecore
-
-      - name: Build binary (native)
-        if: ${{ !matrix.use_cross && !matrix.build_std }}
-        run: cargo build --release --locked --target "$TARGET" --bin blazecore
-
-      - name: Build binary (MIPS Tier 3)
-        if: matrix.build_std
-        run: RUSTC_BOOTSTRAP=1 cargo build -Z build-std --release --locked --target "$TARGET" --bin blazecore
-
-      - name: Verify lockfile unchanged
-        run: git diff --exit-code -- Cargo.lock
-
-      # Cargo's release profile strips with the target toolchain before packaging.
-      - name: Package binary and notices
+      - name: Build and verify packaged CLI
+        env:
+          BLAZECORE_DISTRIBUTION_VERSION: ${{ needs.prepare.outputs.version }}
+          BLAZECORE_BUILD_REVISION: ${{ github.sha }}
+          BLAZECORE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          test -x "target/$TARGET/release/blazecore"
-          file "target/$TARGET/release/blazecore"
-          case "$TARGET" in
-            *musl*) file "target/$TARGET/release/blazecore" | grep -E 'static.*linked' ;;
-          esac
-          mkdir -p package artifacts smoke
-          cp "target/$TARGET/release/blazecore" LICENSE THIRD_PARTY_NOTICES.md package/
-          cp -R licenses package/
-          tar -czf "artifacts/blazecore-$TARGET.tar.gz" -C package blazecore LICENSE THIRD_PARTY_NOTICES.md licenses
-          python3 scripts/check-release-notices.py "artifacts/blazecore-$TARGET.tar.gz"
-          tar -xzf "artifacts/blazecore-$TARGET.tar.gz" -C smoke
-
-      - name: Verify MIPS ABI and smoke-test packaged binary
-        if: matrix.build_std
-        timeout-minutes: 5
-        run: |
-          file smoke/blazecore | grep -F 'ELF 32-bit MSB executable, MIPS, MIPS32 rel2'
-          readelf -h smoke/blazecore | grep -E 'Flags:.*o32, mips32r2'
-          readelf -A smoke/blazecore | grep -F 'Tag_GNU_MIPS_ABI_FP: Soft float'
-          readelf -l -d smoke/blazecore > "$RUNNER_TEMP/mips-elf.txt"
-          if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/mips-elf.txt"; then
-            echo "MIPS executable must be fully static" >&2
-            exit 1
-          fi
-          python3 scripts/smoke-release.py qemu-mips-static -cpu 24Kc ./smoke/blazecore
-
-      - name: Smoke-test packaged binary (cross/QEMU)
-        if: matrix.use_cross
-        timeout-minutes: 5
-        run: |
-          image="$(python3 -c 'import sys, tomllib; print(tomllib.load(open("Cross.toml", "rb"))["target"][sys.argv[1]]["image"])' "$TARGET")"
-          runner=/linux-runner
-          case "$TARGET" in
-            *musl*) runner=/qemu-runner ;;
-          esac
-          python3 scripts/smoke-release.py docker run --rm \
-            --volume "$PWD:/work:ro" --workdir /work \
-            "$image" "$runner" "${TARGET%%-*}" ./smoke/blazecore
-
-      - name: Smoke-test packaged binary (native)
-        if: ${{ !matrix.use_cross && !matrix.build_std }}
-        timeout-minutes: 5
-        run: python3 scripts/smoke-release.py ./smoke/blazecore
+          cargo build --release --locked --target "$TARGET" --bin blazecore
+          git diff --exit-code -- Cargo.lock
+          python_command=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
+          archive="artifacts/blazecore-$TARGET.tar.gz"
+          mkdir -p artifacts smoke
+          "$python_command" scripts/package-release.py "target/$TARGET/release/$BINARY" "$archive"
+          tar -xzf "$archive" -C smoke
+          "$python_command" scripts/smoke-release.py "./smoke/$BINARY"
 
       - name: Upload verified archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: blazecore-${{ matrix.target }}
           path: artifacts/blazecore-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
 
   release:
-    name: Create Draft Release
-    needs: build
-    if: github.repository == 'cfal/shoes' && (startsWith(github.ref, 'refs/tags/'))
+    name: Publish ${{ needs.prepare.outputs.tag }}
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
       attestations: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      STABLE_RELEASE: ${{ needs.prepare.outputs.stable }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Verify tag still targets this commit and release is unpublished
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME"
-          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-            --jq '.[] | {tag_name, draft}' > "$RUNNER_TEMP/releases.jsonl"
-          jq --slurp --exit-status --arg tag "$GITHUB_REF_NAME" \
-            '[.[] | select(.tag_name == $tag)] | all(.draft)' "$RUNNER_TEMP/releases.jsonl"
-
       - name: Download verified archives
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: blazecore-*
           path: release-artifacts
           merge-multiple: true
 
       - name: Verify notices and checksum final archives
+        working-directory: release-artifacts
         run: |
-          archives=(release-artifacts/blazecore-*.tar.gz)
-          test "${#archives[@]}" -eq 9
+          archives=(blazecore-x86_64-pc-windows-msvc.tar.gz blazecore-x86_64-unknown-linux-gnu.tar.gz)
           for archive in "${archives[@]}"; do
-            python3 scripts/check-release-notices.py "$archive"
+            python3 ../scripts/check-release-notices.py "$archive"
           done
-          cd release-artifacts
-          sha256sum blazecore-*.tar.gz > SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
+          sha256sum "${archives[@]}" > SHA256SUMS
 
-      - name: Attest final release artifacts
+      - name: Attest release artifacts
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release-artifacts/*
 
-      - name: Create Draft Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          files: release-artifacts/*
-          fail_on_unmatched_files: true
-          draft: true
-          generate_release_notes: true
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh

@@ -25,3 +25,18 @@ Build не добавляет binary в PATH. Пример проверки ло
     .\downstream\artifacts\x86_64-pc-windows-msvc\debug\blazecore.exe check examples/quickstart_socks.yaml
 
 После успешной валидации тот же binary запускается с examples/quickstart_socks.yaml без подкоманды check; для других targets используется соответствующий путь artifacts. Запуск proxy не доказывает VPN Connected и не настраивает системный туннель. Фактическая готовность платформы указана в [platforms](../docs/platforms.md).
+
+## Релизы GitHub
+
+Публичная версия ядра хранится в [RELEASE-VERSION](../RELEASE-VERSION).
+Для Stable пометьте коммит из `master` тегом `vX.Y`, где версия
+совпадает с файлом. Первый выпуск — `v0.1`. После него каждый
+push в `master` собирает Nightly с тегом `nightly-X.Y.N`.
+Счётчик N начинается с 1 для новой версии X.Y и считает коммиты основной
+линии. SHA исходного коммита записывается в метаданные выпуска. Первый
+Nightly для коммита Stable можно запустить вручную через workflow
+BlazeCore releases. Повторный запуск сохраняет уже опубликованный выпуск.
+
+Выпуски содержат CLI для Windows x86_64 и Linux x86_64, лицензии и
+`SHA256SUMS`. Blazer может закрепить точный тег и SHA-256 архива
+`blazecore-x86_64-pc-windows-msvc.tar.gz`.

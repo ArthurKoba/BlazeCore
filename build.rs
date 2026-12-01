@@ -61,6 +61,21 @@ fn input(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+fn distribution_tag(version: &str) -> Option<String> {
+    let parts = version.split('.');
+    if !parts.clone().all(|part| {
+        part.parse::<u32>()
+            .is_ok_and(|number| number.to_string() == part)
+    }) {
+        return None;
+    }
+    match parts.count() {
+        2 => Some(format!("v{version}")),
+        3 if !version.ends_with(".0") => Some(format!("nightly-{version}")),
+        _ => None,
+    }
+}
+
 fn main() {
     env::set_current_dir(env::var_os("CARGO_MANIFEST_DIR").unwrap()).unwrap();
     println!("cargo:rerun-if-changed=build.rs");
@@ -80,7 +95,19 @@ fn main() {
         .flatten()
         .any(|revision| revision.ends_with(".dirty"));
     let package_version = env::var("CARGO_PKG_VERSION").unwrap();
-    let version = if let Some(tag) = release_tag {
+    let version = if let Some(version) = input("BLAZECORE_DISTRIBUTION_VERSION") {
+        let tag = distribution_tag(&version).expect("Invalid BlazeCore distribution version");
+        assert_eq!(
+            release_tag.as_deref(),
+            Some(tag.as_str()),
+            "Unexpected distribution tag"
+        );
+        assert!(
+            !dirty && revision.is_some(),
+            "Official builds require a clean revision"
+        );
+        version
+    } else if let Some(tag) = release_tag {
         assert_eq!(
             tag,
             format!("v{package_version}"),

@@ -34,6 +34,7 @@ class BuildVersionTests(unittest.TestCase):
         self.env = dict(os.environ, CARGO_MANIFEST_DIR=str(self.repo), CARGO_PKG_VERSION="1.2.3",
                         TARGET="aarch64-unknown-linux-musl", RUSTC=shutil.which("rustc"),
                         BLAZECORE_RELEASE_TAG="", BLAZECORE_BUILD_REVISION="", CARGO_BUILD_JOBS="1",
+                        BLAZECORE_DISTRIBUTION_VERSION="",
                         CARGO_TERM_COLOR="never",
                         CARGO_TARGET_DIR=str(Path(self.directory.name) / "target"))
         self.env.pop("CARGO_ENCODED_RUSTFLAGS", None)
@@ -70,6 +71,13 @@ class BuildVersionTests(unittest.TestCase):
             self.assertEqual(self.metadata(BLAZECORE_BUILD_REVISION=revision)["BLAZECORE_VERSION"],
                              f"1.2.3+g{revision[:12]}{suffix}")
         self.assertEqual(self.metadata(BLAZECORE_RELEASE_TAG="v1.2.3")["BLAZECORE_VERSION"], "1.2.3")
+
+    def test_distribution_versions(self):
+        revision = self.initialize()
+        for version, tag in [("0.1", "v0.1"), ("0.1.1", "nightly-0.1.1")]:
+            metadata = self.metadata(BLAZECORE_DISTRIBUTION_VERSION=version,
+                                     BLAZECORE_BUILD_REVISION=revision, BLAZECORE_RELEASE_TAG=tag)
+            self.assertEqual(metadata["BLAZECORE_VERSION"], version)
 
     def test_tagged_checkout_is_not_automatically_official(self):
         revision = self.initialize()
