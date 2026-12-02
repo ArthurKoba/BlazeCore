@@ -74,7 +74,7 @@ class BuildVersionTests(unittest.TestCase):
 
     def test_distribution_versions(self):
         revision = self.initialize()
-        for version, tag in [("0.1", "v0.1"), ("0.1.1", "nightly-0.1.1")]:
+        for version, tag in [("0.1.1", "stable-0.1.1"), ("0.1.1", "nightly-0.1.1")]:
             metadata = self.metadata(BLAZECORE_DISTRIBUTION_VERSION=version,
                                      BLAZECORE_BUILD_REVISION=revision, BLAZECORE_RELEASE_TAG=tag)
             self.assertEqual(metadata["BLAZECORE_VERSION"], version)

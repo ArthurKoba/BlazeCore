@@ -16,10 +16,8 @@ def check_version(command):
     revision = os.environ.get("BLAZECORE_BUILD_REVISION", "")
     expected = re.escape(f"BlazeCore {distribution or version}")
     if distribution:
-        base = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-        stable = re.fullmatch(base, distribution)
-        nightly = re.fullmatch(base + r"\.[1-9][0-9]*", distribution)
-        if not (stable or nightly) or release_tag != f'{"v" if stable else "nightly-"}{distribution}':
+        numbered = re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.[1-9][0-9]*", distribution)
+        if not numbered or release_tag not in (f"stable-{distribution}", f"nightly-{distribution}"):
             raise ValueError("Invalid BlazeCore distribution version or tag")
     elif release_tag:
         if release_tag != f"v{version}":

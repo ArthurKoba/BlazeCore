@@ -2,8 +2,7 @@ name: BlazeCore releases
 
 on:
   push:
-    branches: [master]
-    tags: ['v*.*']
+    branches: [master, stable]
   workflow_dispatch:
 
 permissions:
@@ -19,7 +18,7 @@ defaults:
 
 jobs:
   prepare:
-    if: github.repository == 'ArthurKoba/BlazeCore'
+    if: github.repository == 'ArthurKoba/BlazeCore' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/stable')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -34,34 +33,23 @@ jobs:
 
       - name: Resolve release version and tag
         id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cat RELEASE-VERSION)
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          channel=nightly
           stable=false
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            test "$GITHUB_REF_NAME" = "v$version"
-            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
-            tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF" == refs/heads/stable ]]; then
+            git rev-list --first-parent refs/remotes/origin/master | grep -Fx "$GITHUB_SHA" > /dev/null
+            channel=stable
             stable=true
-          else
-            test "$GITHUB_REF" = refs/heads/master
-            gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-              --jq '.[] | select(.tag_name == "v0.1" and (.draft == false and .prerelease == false)) | .tag_name' \
-              > "$RUNNER_TEMP/first-stable"
-            if ! grep -Fxq v0.1 "$RUNNER_TEMP/first-stable"; then
-              echo 'Nightly publication starts after the first Stable release.'
-              exit 0
-            fi
-            pattern=${version/./[.]}
-            start=$(git log --first-parent --diff-merges=first-parent --no-patch -1 --format=%H \
-              --pickaxe-regex "-S^$pattern\$" "$GITHUB_SHA" -- RELEASE-VERSION)
-            [[ "$start" =~ ^[0-9a-f]{40}$ ]]
-            commits=$(git rev-list --first-parent --count "$start..$GITHUB_SHA")
-            version="$version.$((commits + 1))"
-            tag="nightly-$version"
           fi
+          pattern=${version/./[.]}
+          start=$(git log --first-parent --diff-merges=first-parent --no-patch -1 --format=%H \
+            --pickaxe-regex "-S^$pattern\$" "$GITHUB_SHA" -- RELEASE-VERSION)
+          [[ "$start" =~ ^[0-9a-f]{40}$ ]]
+          commits=$(git rev-list --first-parent --count "$start..$GITHUB_SHA")
+          version="$version.$((commits + 1))"
+          tag="$channel-$version"
           {
             echo "version=$version"
             echo "tag=$tag"
@@ -144,6 +132,9 @@ jobs:
   release:
     name: Publish ${{ needs.prepare.outputs.tag }}
     needs: [prepare, build]
+    concurrency:
+      group: blazecore-publish-${{ needs.prepare.outputs.stable == 'true' && 'stable' || github.sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

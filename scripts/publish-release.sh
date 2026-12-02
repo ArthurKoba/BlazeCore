@@ -11,8 +11,16 @@ tag_commit() {
     fi
 }
 
+if [[ "$STABLE_RELEASE" == true ]]; then
+    stable_head=$(git ls-remote origin refs/heads/stable | cut -f1)
+    if [[ "$stable_head" != "$GITHUB_SHA" ]]; then
+        echo 'Stable skipped because the stable branch has moved.'
+        exit 0
+    fi
+fi
+
 tagged_commit=$(tag_commit)
-if [[ "$STABLE_RELEASE" == true || -n "$tagged_commit" ]]; then
+if [[ -n "$tagged_commit" ]]; then
     test "$tagged_commit" = "$GITHUB_SHA"
 fi
 
@@ -24,11 +32,11 @@ if [[ -n "$release" && "$(jq -r '.draft' <<< "$release")" == false ]]; then
     exit 0
 fi
 
+flags=(--target "$GITHUB_SHA")
 if [[ "$STABLE_RELEASE" == true ]]; then
-    flags=(--verify-tag)
-    title="BlazeCore $RELEASE_VERSION"
+    title="BlazeCore Stable $RELEASE_VERSION"
 else
-    flags=(--target "$GITHUB_SHA" --prerelease --latest=false)
+    flags+=(--prerelease --latest=false)
     title="BlazeCore Nightly $RELEASE_VERSION"
 fi
 
@@ -52,8 +60,8 @@ for file in "${files[@]}"; do
 done
 
 if [[ "$STABLE_RELEASE" == true ]]; then
-    gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest
+    gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --draft=false --prerelease=false --latest
 else
-    gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+    gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --draft=false --prerelease --latest=false
 fi
 test "$(tag_commit)" = "$GITHUB_SHA"
