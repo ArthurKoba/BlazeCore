@@ -38,6 +38,9 @@
 // This module tree backs both the blazecore binary, through `cli`, and FFI/mobile
 // integration.
 mod address;
+mod anti_dpi;
+/// Manual comparison of two configured loopback SOCKS5 routes.
+pub mod anti_dpi_probe;
 mod anytls;
 mod async_stream;
 mod atomic;
@@ -64,6 +67,9 @@ mod mixed_handler;
 mod naiveproxy;
 mod ntp;
 mod option_util;
+/// Static outbound capabilities for this build.
+pub mod outbound_capabilities;
+mod outbound_selection;
 mod port_forward_handler;
 mod prepend_stream;
 mod process;
@@ -132,7 +138,7 @@ pub(crate) mod ip_stack;
 #[cfg(any(unix, windows))]
 pub(crate) mod wireguard;
 
-/// FFI bindings for mobile platforms.
+/// FFI bindings for embedded clients.
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
 pub mod ffi;
 mod xhttp;

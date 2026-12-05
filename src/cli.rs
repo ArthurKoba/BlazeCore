@@ -10,6 +10,8 @@ use crate::shadowsocks::ShadowsocksCipher;
 use crate::thread_util::WorkerCount;
 use crate::{logging, process, uuid_util};
 
+mod anti_dpi_probe;
+mod outbound_capabilities;
 mod tendns_generator;
 
 fn print_usage_and_exit(arg0: String) -> ! {
@@ -42,6 +44,25 @@ fn print_usage_and_exit(arg0: String) -> ! {
     eprintln!("COMMANDS:");
     eprintln!("    check <config.yaml>                            Validate configuration and exit");
     eprintln!("    version                                        Print version information");
+    eprintln!("    outbound-capabilities                          Print outbound support as JSON");
+    eprintln!(
+        "    probe-anti-dpi [--http2 | --http3] [--get [--expect-body-prefix <text>] [--range <start>-<end>]] [--timeout-ms <ms>] <https-url> <baseline-socks> <strategy-socks> [ca-pem]"
+    );
+    eprintln!(
+        "    probe-anti-dpi [--timeout-ms <ms>] --discord-discovery <ip:port> <ssrc> <baseline-socks> <strategy-socks>"
+    );
+    eprintln!(
+        "    probe-anti-dpi --single [--http2 | --http3] [--get [--expect-body-prefix <text>] [--range <start>-<end>]] [--timeout-ms <ms>] <https-url> <socks> [ca-pem]"
+    );
+    eprintln!(
+        "    probe-anti-dpi --single [--timeout-ms <ms>] --discord-discovery <ip:port> <ssrc> <socks>"
+    );
+    eprintln!(
+        "    probe-anti-dpi --discord-gateway [--timeout-ms <ms>] <wss-url> <baseline-socks> <strategy-socks> [ca-pem]"
+    );
+    eprintln!(
+        "    probe-anti-dpi --discord-gateway --single [--timeout-ms <ms>] <wss-url> <socks> [ca-pem]"
+    );
     #[cfg(windows)]
     eprintln!(
         "    windows-tun-service <operator SID>              Run the Windows TUN service under SCM"
@@ -142,9 +163,11 @@ struct Options {
     inherited_tun_fds: Vec<std::os::fd::RawFd>,
 }
 
-fn parse_options(#[cfg(unix)] standalone: bool) -> Option<Options> {
-    let mut args: Vec<String> = std::env::args().collect();
-    let arg0 = args.remove(0);
+fn parse_options(
+    arg0: String,
+    mut args: Vec<String>,
+    #[cfg(unix)] standalone: bool,
+) -> Option<Options> {
     if args.first().is_some_and(|arg| arg == "check") {
         args[0] = "--dry-run".into();
     } else if args.first().is_some_and(|arg| arg == "version") {
@@ -422,7 +445,15 @@ fn print_shadowsocks_ciphers() {
 }
 
 fn run(#[cfg(unix)] standalone: bool) -> i32 {
+    let mut argv = std::env::args();
+    let arg0 = argv.next().unwrap();
+    let args: Vec<_> = argv.collect();
+    if let Some(status) = outbound_capabilities::command(&args) {
+        return status;
+    }
     let Some(options) = parse_options(
+        arg0,
+        args,
         #[cfg(unix)]
         standalone,
     ) else {
@@ -441,6 +472,9 @@ fn run(#[cfg(unix)] standalone: bool) -> i32 {
     let Ok(_file_logs) = initialize_logging(&options.log_files) else {
         return 1;
     };
+    if let Some(status) = anti_dpi_probe::command(&options.args, options.dry_run) {
+        return status;
+    }
     if let Some(status) = run_generator(&options.args, &options.arg0) {
         return status;
     }

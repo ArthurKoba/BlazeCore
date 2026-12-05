@@ -31,15 +31,18 @@ use lru::LruCache;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use tokio::io::ReadBuf;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tokio_util::time::{DelayQueue, delay_queue};
 
 use super::ingress::DatagramCapability;
+use super::quic_startup;
 use crate::address::NetLocation;
 use crate::async_stream::{
     AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncReadSessionMessage,
     AsyncReadTargetedMessage, AsyncSessionMessageStream, AsyncShutdownMessage,
     AsyncShutdownMessageExt, AsyncTargetedMessageStream, AsyncWriteMessage,
     AsyncWriteSessionMessage, AsyncWriteSourcedMessage, MessageSessionId,
+    is_terminal_datagram_write,
 };
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::resolver::Resolver;
@@ -316,6 +319,7 @@ struct PendingResponse {
     len: usize,
     source: NetLocation,
     session_id: MessageSessionId,
+    cancellation: Option<CancellationToken>,
 }
 
 /// Server stream variants - unified via enum
@@ -452,6 +456,7 @@ struct PendingSessionCreate {
     destination: NetLocation,
     session_id: MessageSessionId,
     packets: Vec<StartupPacket>,
+    quic: Option<quic_startup::PendingQuic>,
     future: SessionCreateFuture,
 }
 
@@ -672,8 +677,9 @@ impl<'a> UdpRouter<'a> {
 
             match key_state {
                 Some(KeyState::Active(id)) => {
+                    let id = *id;
                     let multiple_sessions = self.sessions.len() > 1;
-                    let Some(session) = self.sessions.get_mut(id) else {
+                    let Some(session) = self.sessions.get_mut(&id) else {
                         // session is gone, skip message
                         continue;
                     };
@@ -695,20 +701,16 @@ impl<'a> UdpRouter<'a> {
                             remote_writes_progress = true;
 
                             session.last_write = Instant::now();
-                            session.reset_expiry(
-                                &mut self.expiry_queue,
-                                *id,
-                                self.expiry_iteration,
-                            );
+                            session.reset_expiry(&mut self.expiry_queue, id, self.expiry_iteration);
                             if !session.in_remote_flush_queue {
                                 session.in_remote_flush_queue = true;
-                                self.remote_flush_queue.push_back(*id);
+                                self.remote_flush_queue.push_back(id);
                             }
                         }
                         Poll::Pending => {
                             session.in_remote_write_queue += 1;
                             self.remote_write_queue.push_back(PendingWrite {
-                                id: *id,
+                                id,
                                 buf: PendingWriteBuffer::Pooled(buf),
                                 len,
                             });
@@ -718,11 +720,7 @@ impl<'a> UdpRouter<'a> {
                             buf = new_buf;
                         }
                         Poll::Ready(Err(e)) => {
-                            warn!("remote write error: {}", e);
-                            session.remote_directions.close_write();
-                            if session.should_remove() {
-                                self.sessions_to_remove.insert(*id);
-                            }
+                            self.remote_write_failed(id, &e);
                         }
                     }
                 }
@@ -794,8 +792,12 @@ impl<'a> UdpRouter<'a> {
         match datagram_association::retain_pending(retained, data.len(), &mut self.startup_budget())
         {
             Ok(reservation) => {
-                let packet = self.copy_startup_packet(data, reservation);
-                self.pending_creates[index].packets.push(packet);
+                let saved = self.copy_startup_packet(data, reservation);
+                let pending = &mut self.pending_creates[index];
+                pending.packets.push(saved);
+                if pending.destination == packet.destination {
+                    quic_startup::observe(&mut pending.quic, data, pending.packets.len());
+                }
             }
             Err(StartupPressure::AssociationQueueFull) => self.startup_queue_drops += 1,
             Err(_) => {}
@@ -809,7 +811,9 @@ impl<'a> UdpRouter<'a> {
         let mut blocked = HashSet::new();
 
         for _ in 0..queue_len {
-            let PendingWrite { id, buf, len } = self.remote_write_queue.pop_front().unwrap();
+            let Some(PendingWrite { id, buf, len }) = self.remote_write_queue.pop_front() else {
+                break;
+            };
             if blocked.contains(&id) {
                 self.remote_write_queue
                     .push_back(PendingWrite { id, buf, len });
@@ -854,18 +858,26 @@ impl<'a> UdpRouter<'a> {
                         .push_back(PendingWrite { id, buf, len });
                 }
                 Poll::Ready(Err(e)) => {
-                    warn!("remote write error: {}", e);
                     session.in_remote_write_queue -= 1;
                     buf.release(&mut self.remote_write_pool);
-                    session.remote_directions.close_write();
-                    if session.should_remove() {
-                        self.sessions_to_remove.insert(id);
-                    }
+                    self.remote_write_failed(id, &e);
                 }
             }
         }
 
         self.remote_write_queue.len() < queue_len
+    }
+
+    fn remote_write_failed(&mut self, id: SessionKey, error: &io::Error) {
+        warn!("remote write error: {error}");
+        if is_terminal_datagram_write(error) {
+            drop(self.take_session(id));
+        } else if let Some(session) = self.sessions.get_mut(&id) {
+            session.remote_directions.close_write();
+            if session.should_remove() {
+                self.sessions_to_remove.insert(id);
+            }
+        }
     }
 
     /// Drain pending flushes
@@ -894,6 +906,9 @@ impl<'a> UdpRouter<'a> {
                 }
                 Poll::Pending => {
                     self.remote_flush_queue.push_back(id);
+                }
+                Poll::Ready(Err(error)) if is_terminal_datagram_write(&error) => {
+                    self.remote_write_failed(id, &error);
                 }
                 Poll::Ready(Err(_)) => {
                     session.in_remote_flush_queue = false;
@@ -986,6 +1001,10 @@ impl<'a> UdpRouter<'a> {
                                     len,
                                     source: session.reply_identity.clone(),
                                     session_id: session.session_id,
+                                    cancellation: session
+                                        .remote
+                                        .flow()
+                                        .map(|flow| flow.cancel.clone()),
                                 });
 
                                 match self.server_write_pool.acquire() {
@@ -1038,44 +1057,37 @@ impl<'a> UdpRouter<'a> {
         let mut server_write_progress = false;
 
         while let Some(pending) = self.server_write_queue.pop_front() {
-            let PendingResponse {
-                id,
-                buf,
-                len,
-                source,
-                session_id,
-            } = pending;
-
-            match self
-                .server
-                .poll_write_message(cx, &buf[..len], &source, session_id)
+            // A response can outlive successful retirement of its routing entry.
+            // Only explicit cancellation abandons this unaccepted datagram.
+            if pending
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
             {
+                self.release_server_response(pending);
+                continue;
+            }
+
+            match self.server.poll_write_message(
+                cx,
+                &pending.buf[..pending.len],
+                &pending.source,
+                pending.session_id,
+            ) {
                 Poll::Ready(Ok(())) => {
-                    if let Some(session) = self.sessions.get_mut(&id) {
-                        session.in_server_write_queue -= 1;
-                        if session.should_remove() {
-                            self.sessions_to_remove.insert(id);
-                        }
-                    }
+                    self.release_server_response(pending);
                     server_write_progress = true;
-                    self.server_write_pool.release(buf);
                 }
                 Poll::Pending => {
-                    self.server_write_queue.push_front(PendingResponse {
-                        id,
-                        buf,
-                        len,
-                        source,
-                        session_id,
-                    });
+                    self.server_write_queue.push_front(pending);
                     break;
                 }
                 Poll::Ready(Err(e)) => {
                     warn!("server write error: {}", e);
-                    if let Some(session) = self.sessions.get_mut(&id) {
+                    if let Some(session) = self.sessions.get_mut(&pending.id) {
                         session.in_server_write_queue -= 1;
                     }
-                    self.server_write_pool.release(buf); // release current buffer
+                    self.server_write_pool.release(pending.buf);
                     self.set_server_write_eof(); // clears remaining queue
                     break;
                 }
@@ -1083,6 +1095,16 @@ impl<'a> UdpRouter<'a> {
         }
 
         server_write_progress
+    }
+
+    fn release_server_response(&mut self, pending: PendingResponse) {
+        if let Some(session) = self.sessions.get_mut(&pending.id) {
+            session.in_server_write_queue -= 1;
+            if session.should_remove() {
+                self.sessions_to_remove.insert(pending.id);
+            }
+        }
+        self.server_write_pool.release(pending.buf);
     }
 
     /// Poll pending session creates
@@ -1100,7 +1122,10 @@ impl<'a> UdpRouter<'a> {
 
     #[inline]
     fn poll_pending_create(&mut self, cx: &mut Context<'_>, i: usize) -> bool {
-        let result = match self.pending_creates[i].future.as_mut().poll(cx) {
+        let pending = &mut self.pending_creates[i];
+        let result = pending.future.as_mut().poll(cx);
+        quic_startup::discard_closed(&mut pending.quic);
+        let result = match result {
             Poll::Ready(result) => result,
             Poll::Pending => {
                 return false;
@@ -1114,6 +1139,7 @@ impl<'a> UdpRouter<'a> {
             destination,
             session_id,
             packets,
+            quic: _,
             future: _,
             route,
         } = pending;
@@ -1220,7 +1246,7 @@ impl<'a> UdpRouter<'a> {
     #[inline]
     fn start_session_creation(&mut self, cx: &mut Context<'_>, packet: InboundPacket, data: &[u8]) {
         let datagrams = DatagramCapability::new(&self.selector, &self.resolver);
-        let prepared = match datagrams.prepare(packet.destination.clone(), data) {
+        let mut prepared = match datagrams.prepare_association(packet.destination.clone(), data) {
             Ok(target) => target,
             Err(error) => {
                 debug!(
@@ -1274,7 +1300,11 @@ impl<'a> UdpRouter<'a> {
             !selector.fake_dns_enabled() || !self.server.supports_hostname_source();
 
         let source = self.server.peer_addr();
+        let (quic, hostname) = quic_startup::start(&mut prepared).unzip();
         let future: SessionCreateFuture = Box::pin(async move {
+            if let Some(hostname) = hostname {
+                quic_startup::apply_hostname(&mut prepared, hostname).await;
+            }
             let setup = DatagramCapability::new(&selector, &resolver)
                 .connect(prepared, require_ip_reply, source)
                 .await?;
@@ -1299,6 +1329,7 @@ impl<'a> UdpRouter<'a> {
             destination,
             session_id,
             packets: vec![packet_data],
+            quic,
             future,
         });
         let _ = self.poll_pending_create(cx, index);

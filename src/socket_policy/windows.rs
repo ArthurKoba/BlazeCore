@@ -79,6 +79,11 @@ impl WindowsSocketPolicy {
         validate_upstreams(defaults, &self.bootstrap_endpoints)
     }
 
+    pub(crate) fn has_defaults(&self, defaults: [Option<NonZeroU32>; 2]) -> io::Result<bool> {
+        let state = self.interfaces.read();
+        Ok(state.as_ref().ok_or_else(retired)?.defaults == defaults)
+    }
+
     pub(crate) fn retire(&self) {
         self.interfaces.write().take();
     }

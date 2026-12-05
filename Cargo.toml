@@ -51,6 +51,8 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [[bin]]
 name = "blazecore"
 path = "src/main.rs"
+# The CLI is exercised by the process_contract integration suite.
+test = false
 
 [features]
 default = ["wireguard", "amneziawg"]
@@ -211,6 +213,7 @@ tokio = { version = "*", features = [
     "time",
 ] }
 tokio-util = { version = "*", features = ["time", "io", "rt"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 tracing = { version = "0.1", default-features = false, features = ["release_max_level_info"] }
 tun = { version = "*", features = ["async"] }
 url = "*"
@@ -243,6 +246,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Services",
@@ -251,6 +255,13 @@ windows-sys = { version = "0.61.2", features = [
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { version = "1", features = ["fallback"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = "0.24"

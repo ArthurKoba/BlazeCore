@@ -21,6 +21,96 @@ fn handoff_requires_empty_open_buffers_without_flush_or_ping_debt() {
     assert!(!buffer.can_handoff());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn final_write_pause_hands_idle_tcp_copy_to_splice() {
+    use crate::anti_dpi::{PreparedSplits, wrap_tcp};
+    use blazecore_domain::anti_dpi::{
+        AbsoluteWritePlan, Strategy, StreamStrategy, WriteBoundaries,
+    };
+    use std::{num::NonZeroU16, time::Duration};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        time::{self, Instant},
+    };
+    use tokio_util::task::AbortOnDropHandle;
+
+    const PREFIX: &[u8; 4] = b"lead";
+    const DELAY_MS: u16 = 40;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, inbound) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let _client = client.unwrap();
+    let (mut inbound, _) = inbound.unwrap();
+    let (outbound, origin) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let outbound = outbound.unwrap();
+    let (mut origin, _) = origin.unwrap();
+    outbound.writable().await.unwrap();
+
+    let boundaries = WriteBoundaries::new(NonZeroU16::new(PREFIX.len() as u16).unwrap(), &[]);
+    let plan = AbsoluteWritePlan::new(boundaries.unwrap(), DELAY_MS).unwrap();
+    let mut outbound = wrap_tcp(
+        Box::new(outbound),
+        Strategy::Stream(StreamStrategy::TcpWriteSplit(plan)),
+        PreparedSplits::default(),
+        None,
+    );
+    time::pause();
+    outbound.write_all(PREFIX).await.unwrap();
+    assert!(outbound.plain_tcp().is_none());
+    let boundary_time = Instant::now();
+
+    // Keep the copy on its own task so that advancing time or polling the
+    // watchdog cannot give it a wake that its own timer failed to register.
+    let (first_poll, polled) = oneshot::channel();
+    let copy = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut copy = CopyBidirectional::new(
+            &mut inbound,
+            &mut *outbound,
+            false,
+            false,
+            DEFAULT_BUF_SIZE,
+            DEFAULT_BUF_SIZE,
+        );
+        copy.allow_splice = true;
+        let mut first_poll = Some(first_poll);
+        let outcome = std::future::poll_fn(|cx| {
+            let result = Pin::new(&mut copy).poll(cx);
+            if let Some(first_poll) = first_poll.take() {
+                assert!(result.is_pending());
+                first_poll.send(()).unwrap();
+            }
+            result
+        })
+        .await
+        .unwrap();
+        (outcome, Instant::now(), outbound)
+    }));
+    polled.await.unwrap();
+
+    let delay = Duration::from_millis(u64::from(DELAY_MS));
+    let tick = Duration::from_millis(1);
+    time::advance(delay - tick).await;
+    assert!(!copy.is_finished());
+    time::advance(tick).await;
+    let watchdog = Duration::from_secs(1);
+    let (outcome, handoff_time, _outbound) = time::timeout(watchdog, copy)
+        .await
+        .expect("an idle relay must wake when the final write pause elapses")
+        .unwrap();
+    assert!(matches!(outcome, CopyOutcome::Splice));
+    assert!((delay..delay + watchdog).contains(&(handoff_time - boundary_time)));
+
+    time::resume();
+    let mut received = [0; PREFIX.len()];
+    time::timeout(watchdog, origin.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&received, PREFIX);
+}
+
 #[derive(Default)]
 pub(crate) struct Capture {
     pub(crate) data: Vec<u8>,
@@ -131,6 +221,84 @@ pub(crate) fn quota_test_payload() -> Vec<u8> {
     payload
 }
 
+async fn check_initial_flush_pressure<W: AsyncStream>(
+    buffer: &mut CopyBuffer,
+    reader: &mut MemoryStream,
+    writer: &mut W,
+    capture: &Mutex<Capture>,
+    wakes: &WakeCount,
+    waker: &std::task::Waker,
+) {
+    // Models an outer TLS handshake flush before any response body is available.
+    let (initial_release, blocked_initial_flush) = tokio::sync::oneshot::channel();
+    capture.lock().unwrap().flush_release = Some(blocked_initial_flush);
+    for _ in 0..2 {
+        assert!(
+            buffer
+                .poll_copy(
+                    &mut Context::from_waker(waker),
+                    Pin::new(&mut *reader),
+                    Pin::new(&mut *writer)
+                )
+                .is_pending()
+        );
+        assert!(capture.lock().unwrap().data.is_empty());
+    }
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    initial_release.send(()).unwrap();
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(
+        buffer
+            .poll_copy(
+                &mut Context::from_waker(waker),
+                Pin::new(&mut *reader),
+                Pin::new(&mut *writer)
+            )
+            .is_pending()
+    );
+    assert!(!buffer.need_flush);
+    for _ in 0..2 {
+        writer.flush().await.unwrap();
+        assert!(capture.lock().unwrap().data.is_empty());
+    }
+}
+
+fn check_response_flush_pressure<W: AsyncStream>(
+    buffer: &mut CopyBuffer,
+    reader: &mut MemoryStream,
+    writer: &mut W,
+    capture: &Mutex<Capture>,
+    wakes: &WakeCount,
+    cx: &mut Context<'_>,
+    write_release: tokio::sync::oneshot::Sender<()>,
+) {
+    assert!(
+        buffer
+            .poll_copy(cx, Pin::new(&mut *reader), Pin::new(&mut *writer))
+            .is_pending()
+    );
+    assert_eq!(capture.lock().unwrap().data.len(), 7);
+    assert!(buffer.need_flush);
+    let position = reader.input.position();
+
+    let (flush_release, blocked_flush) = tokio::sync::oneshot::channel();
+    capture.lock().unwrap().flush_release = Some(blocked_flush);
+    write_release.send(()).unwrap();
+    for _ in 0..2 {
+        assert!(
+            buffer
+                .poll_copy(cx, Pin::new(&mut *reader), Pin::new(&mut *writer))
+                .is_pending()
+        );
+        assert_eq!(reader.input.position(), position);
+        assert!(buffer.need_flush);
+    }
+    // Only poll_flush can register this wake; the write gate is already open.
+    wakes.0.store(0, Ordering::Relaxed);
+    flush_release.send(()).unwrap();
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+}
+
 pub(crate) async fn copy_response_with_flush_pressure<W, F>(
     make_writer: impl FnOnce(Box<dyn AsyncStream>) -> F,
     payload: &[u8],
@@ -156,60 +324,29 @@ where
     let waker = std::task::Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
 
-    // Models an outer TLS handshake flush before any response body is available.
-    let (initial_release, blocked_initial_flush) = tokio::sync::oneshot::channel();
-    capture.lock().unwrap().flush_release = Some(blocked_initial_flush);
-    for _ in 0..2 {
-        assert!(
-            buffer
-                .poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(&mut writer))
-                .is_pending()
-        );
-        assert!(capture.lock().unwrap().data.is_empty());
-    }
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
-    initial_release.send(()).unwrap();
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    assert!(
-        buffer
-            .poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(&mut writer))
-            .is_pending()
-    );
-    assert!(!buffer.need_flush);
-    for _ in 0..2 {
-        writer.flush().await.unwrap();
-        assert!(capture.lock().unwrap().data.is_empty());
-    }
+    check_initial_flush_pressure(
+        &mut buffer,
+        &mut reader,
+        &mut writer,
+        &capture,
+        &wakes,
+        &waker,
+    )
+    .await;
 
     reader.input = std::io::Cursor::new(payload.to_vec());
-    if !payload.is_empty() {
-        assert!(
-            buffer
-                .poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(&mut writer))
-                .is_pending()
-        );
-        assert_eq!(capture.lock().unwrap().data.len(), 7);
-        assert!(buffer.need_flush);
-        let position = reader.input.position();
-
-        let (flush_release, blocked_flush) = tokio::sync::oneshot::channel();
-        capture.lock().unwrap().flush_release = Some(blocked_flush);
+    if payload.is_empty() {
         write_release.send(()).unwrap();
-        for _ in 0..2 {
-            assert!(
-                buffer
-                    .poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(&mut writer))
-                    .is_pending()
-            );
-            assert_eq!(reader.input.position(), position);
-            assert!(buffer.need_flush);
-        }
-        // Only poll_flush can register this wake; the write gate is already open.
-        wakes.0.store(0, Ordering::Relaxed);
-        flush_release.send(()).unwrap();
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     } else {
-        write_release.send(()).unwrap();
+        check_response_flush_pressure(
+            &mut buffer,
+            &mut reader,
+            &mut writer,
+            &capture,
+            &wakes,
+            &mut cx,
+            write_release,
+        );
     }
     let mut quota_yields = 0;
     tokio::time::timeout(

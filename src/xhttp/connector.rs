@@ -694,7 +694,7 @@ fn install_profile(
             ResolvedClientProxyConfig::Tls(tls) => &mut tls.protocol,
             ResolvedClientProxyConfig::Reality { protocol, .. } => protocol,
             ResolvedClientProxyConfig::Xhttp(_)
-            | ResolvedClientProxyConfig::Direct
+            | ResolvedClientProxyConfig::Direct { .. }
             | ResolvedClientProxyConfig::PortForward => {
                 *layer = ResolvedClientProxyConfig::Xhttp(Box::new(profile));
                 return Ok(result);

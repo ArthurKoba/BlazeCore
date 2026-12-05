@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ApiState, Body, auth, dto, error, full, no_content, probes, streams};
 use crate::config::{ClashApiConfig, GroupType};
-use crate::control::{catalog::CatalogNode, runtime::Generation};
+use crate::control::{catalog::CatalogNode, rules::RulesSnapshot, runtime::Generation};
 
 pub async fn serve(
     mut request: Request<Incoming>,
@@ -257,6 +257,9 @@ async fn route(
             StatusCode::OK,
             &json!({"version":concat!("blazecore ",env!("CARGO_PKG_VERSION")),"meta":false}),
         ),
+        (&Method::GET, ["outbound-capabilities"]) => {
+            super::json(StatusCode::OK, &crate::outbound_capabilities::snapshot())
+        }
         (&Method::GET, ["configs"]) => super::json(
             StatusCode::OK,
             &json!({"mode":"rule","mode-list":["rule"],"log-level":crate::control::logs::level_name(crate::logging::default_level())}),
@@ -314,9 +317,10 @@ async fn route(
         (&Method::GET, [kind, name, "delay"]) if *kind == "proxies" || *kind == "group" => {
             probe_delay(state, &generation, *kind == "group", name, query).await
         }
-        (&Method::GET, ["rules"]) => {
-            super::json(StatusCode::OK, &json!({"rules":generation.rules}))
-        }
+        (&Method::GET, ["rules"]) => super::json(
+            StatusCode::OK,
+            &RulesSnapshot::new(&generation.rules, generation.id),
+        ),
         (&Method::GET, ["providers", "proxies" | "rules"]) => {
             super::json(StatusCode::OK, &json!({"providers":{}}))
         }

@@ -19,8 +19,8 @@ use crate::async_stream::{
 };
 use crate::socks_handler::{ADDR_TYPE_DOMAIN_NAME, ADDR_TYPE_IPV4, ADDR_TYPE_IPV6};
 
-/// Minimum SOCKS5 UDP header size: RSV(2) + FRAG(1) + ATYP(1) + min_addr(4 for IPv4) + PORT(2) = 10
-const MIN_HEADER_SIZE: usize = 10;
+/// Common SOCKS5 UDP header prefix: RSV(2) + FRAG(1) + ATYP(1).
+const HEADER_PREFIX_SIZE: usize = 4;
 
 /// Maximum UDP packet size
 const MAX_UDP_SIZE: usize = 65535;
@@ -36,7 +36,7 @@ const MAX_UDP_SIZE: usize = 65535;
 /// +------+------+------+----------+----------+----------+
 /// ```
 pub fn parse_socks5_udp_packet(data: &[u8]) -> std::io::Result<(NetLocation, &[u8])> {
-    if data.len() < MIN_HEADER_SIZE {
+    if data.len() < HEADER_PREFIX_SIZE {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("SOCKS5 UDP packet too short: {} bytes", data.len()),
@@ -97,13 +97,13 @@ pub fn parse_socks5_udp_packet(data: &[u8]) -> std::io::Result<(NetLocation, &[u
         }
         ADDR_TYPE_DOMAIN_NAME => {
             // 1 byte length + domain + 2 bytes port
-            if data.len() < 5 {
+            let Some(&domain_len) = data.get(4).filter(|&&length| length != 0) else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "SOCKS5 UDP packet too short for domain length",
+                    "SOCKS5 UDP packet has a missing or empty domain name",
                 ));
-            }
-            let domain_len = data[4] as usize;
+            };
+            let domain_len = usize::from(domain_len);
             let header_len = 4 + 1 + domain_len + 2;
             if data.len() < header_len {
                 return Err(std::io::Error::new(
@@ -187,7 +187,8 @@ pub fn encode_socks5_udp_packet(source: &NetLocation, payload: &[u8], packet: &m
 ///   and sends it to the client.
 pub struct Socks5UdpRelayStream {
     socket: Arc<UdpSocket>,
-    /// The client's UDP address, learned from the first valid, non-empty packet.
+    expected_client_host: SocketAddr,
+    /// The client's UDP address, learned from the first valid packet from the control peer.
     client_addr: Option<SocketAddr>,
     /// Receiver for incoming packets from the socket reader task.
     receiver: mpsc::Receiver<(Box<[u8]>, SocketAddr)>,
@@ -201,7 +202,10 @@ impl Socks5UdpRelayStream {
     ///
     /// # Arguments
     /// * `socket` - The bound UDP socket for the relay
-    pub fn new(socket: UdpSocket) -> Self {
+    /// * `control_peer` - The TCP control connection's peer address
+    pub fn new(socket: UdpSocket, control_peer: SocketAddr) -> Self {
+        let mut expected_client_host = canonical_client_addr(control_peer);
+        expected_client_host.set_port(0);
         let socket = Arc::new(socket);
         let local_addr = socket.local_addr().ok();
         log::debug!(
@@ -233,15 +237,37 @@ impl Socks5UdpRelayStream {
 
         Self {
             socket,
+            expected_client_host,
             client_addr: None,
             receiver: rx,
             reader_task: Some(reader_task),
             write_buf: Vec::new(),
         }
     }
+
+    fn accepts_client(&self, source: SocketAddr) -> bool {
+        let mut source = canonical_client_addr(source);
+        if let Some(client) = self.client_addr {
+            return source == canonical_client_addr(client);
+        }
+        source.set_port(0);
+        source == self.expected_client_host
+    }
+}
+
+fn canonical_client_addr(mut address: SocketAddr) -> SocketAddr {
+    address.set_ip(address.ip().to_canonical());
+    if let SocketAddr::V6(address) = &mut address {
+        address.set_flowinfo(0);
+    }
+    address
 }
 
 impl AsyncReadTargetedMessage for Socks5UdpRelayStream {
+    fn targeted_eof_on_empty(&self) -> bool {
+        false
+    }
+
     fn poll_read_targeted_message(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -251,15 +277,8 @@ impl AsyncReadTargetedMessage for Socks5UdpRelayStream {
 
         match Pin::new(&mut this.receiver).poll_recv(cx) {
             Poll::Ready(Some((packet, from_addr))) => {
-                if let Some(expected) = this.client_addr
-                    && from_addr != expected
-                {
-                    // Packet from unexpected source, ignore
-                    log::debug!(
-                        "SOCKS5 UDP relay: ignoring packet from {} (expected {})",
-                        from_addr,
-                        expected
-                    );
+                if !this.accepts_client(from_addr) {
+                    log::debug!("SOCKS5 UDP relay: ignoring packet from {}", from_addr);
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -271,12 +290,6 @@ impl AsyncReadTargetedMessage for Socks5UdpRelayStream {
                             target,
                             payload.len()
                         );
-                        // Skip empty payloads - the copy loop interprets 0-byte reads as EOF
-                        if payload.is_empty() {
-                            log::debug!("SOCKS5 UDP relay: skipping empty payload");
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
-                        }
                         if payload.len() > buf.remaining() {
                             return Poll::Ready(Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -405,20 +418,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_a_valid_nonempty_packet_can_claim_an_association() {
-        for invalid in [vec![0; 2], vec![0, 0, 0, 1, 127, 0, 0, 1, 0, 53]] {
+    async fn only_a_valid_packet_can_claim_an_association() {
+        for invalid in [vec![0; 2], vec![0, 0, 1, 1, 127, 0, 0, 1, 0, 53]] {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut relay = Socks5UdpRelayStream::new(socket);
+            let control_peer = "[::ffff:127.0.0.1]:4321".parse().unwrap();
+            let mut relay = Socks5UdpRelayStream::new(socket, control_peer);
+            assert!(!relay.targeted_eof_on_empty());
             let (tx, rx) = mpsc::channel(8);
             relay.receiver = rx;
             let client: SocketAddr = "127.0.0.1:1234".parse().unwrap();
             let foreign: SocketAddr = "127.0.0.2:5678".parse().unwrap();
             let target = NetLocation::from_str("127.0.0.1:53", None).unwrap();
             let mut packet = Vec::new();
-            encode_socks5_udp_packet(&target, b"valid", &mut packet);
-            tx.send((invalid.into_boxed_slice(), foreign))
+            encode_socks5_udp_packet(&target, b"", &mut packet);
+            tx.send((packet.clone().into_boxed_slice(), foreign))
                 .await
                 .unwrap();
+            tx.send((invalid.into_boxed_slice(), client)).await.unwrap();
             tx.send((packet.clone().into_boxed_slice(), client))
                 .await
                 .unwrap();
@@ -430,9 +446,10 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(read_target, target);
-            assert_eq!(output.filled(), b"valid");
+            assert!(output.filled().is_empty());
             assert_eq!(relay.client_addr, Some(client));
-            tx.send((packet.clone().into_boxed_slice(), foreign))
+            let other_port = "127.0.0.1:5678".parse().unwrap();
+            tx.send((packet.clone().into_boxed_slice(), other_port))
                 .await
                 .unwrap();
             let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -442,7 +459,35 @@ mod tests {
                     .is_pending()
             );
             assert_eq!(relay.client_addr, Some(client));
+
+            encode_socks5_udp_packet(&target, b"valid", &mut packet);
+            tx.send((packet.into_boxed_slice(), client)).await.unwrap();
+            let read_target = std::future::poll_fn(|cx| {
+                Pin::new(&mut relay).poll_read_targeted_message(cx, &mut output)
+            })
+            .await
+            .unwrap();
+            assert_eq!(read_target, target);
+            assert_eq!(output.filled(), b"valid");
+
+            drop(tx);
+            assert!(matches!(
+                Pin::new(&mut relay).poll_read_targeted_message(&mut cx, &mut output),
+                Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+            ));
         }
+    }
+
+    #[tokio::test]
+    async fn relay_matches_ipv6_scope_without_using_the_control_port_or_flowinfo() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = "fe80::1".parse::<Ipv6Addr>().unwrap();
+        let scoped = |port, flowinfo, scope| {
+            std::net::SocketAddrV6::new(address, port, flowinfo, scope).into()
+        };
+        let relay = Socks5UdpRelayStream::new(socket, scoped(4321, 0, 3));
+        assert!(relay.accepts_client(scoped(1234, 1, 3)));
+        assert!(!relay.accepts_client(scoped(1234, 0, 4)));
     }
 
     #[test]
@@ -464,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_quiet_relay_releases_reader_and_socket() {
         let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let relay = Socks5UdpRelayStream::new(socket);
+        let relay = Socks5UdpRelayStream::new(socket, "127.0.0.1:1234".parse().unwrap());
         let socket = Arc::downgrade(&relay.socket);
         let reader = relay.reader_task.as_ref().unwrap().abort_handle();
         tokio::task::yield_now().await;
@@ -568,6 +613,23 @@ mod tests {
         assert_eq!(parsed_loc.address(), location.address());
         assert_eq!(parsed_loc.port(), location.port());
         assert_eq!(payload, original_payload);
+    }
+
+    #[test]
+    fn short_domain_headers_allow_empty_payloads_and_require_a_complete_address() {
+        let mut packet = Vec::new();
+        for hostname in ["a", "ab"] {
+            let target = NetLocation::new(Address::Hostname(hostname.into()), 443);
+            encode_socks5_udp_packet(&target, b"", &mut packet);
+            assert_eq!(packet.len(), 7 + hostname.len());
+            let (decoded, payload) = parse_socks5_udp_packet(&packet).unwrap();
+            assert_eq!(decoded, target);
+            assert!(payload.is_empty());
+            assert!(parse_socks5_udp_packet(&packet[..packet.len() - 1]).is_err());
+        }
+        let zero_length = [0, 0, 0, ADDR_TYPE_DOMAIN_NAME, 0, 1, 0xbb, 1, 2, 3];
+        assert!(parse_socks5_udp_packet(&zero_length[..7]).is_err());
+        assert!(parse_socks5_udp_packet(&zero_length).is_err());
     }
 
     #[test]

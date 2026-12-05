@@ -116,7 +116,7 @@ pub(crate) fn create_with_hop_context(
                 "WireGuard is a network connector and is only supported at hop 0",
             ));
         }
-        ResolvedClientProxyConfig::Direct => {
+        ResolvedClientProxyConfig::Direct { .. } => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "direct cannot be used as an inner proxy protocol",
@@ -528,13 +528,34 @@ pub(crate) fn create_tcp_client_proxy_selector_for_workers(
                     override_address,
                     client_chains,
                 } => {
+                    let profiles = criteria
+                        .anti_dpi
+                        .as_deref()
+                        .map(crate::config::AntiDpiProfileRef::strategies)
+                        .transpose()?
+                        .cloned();
+                    let auto = criteria
+                        .anti_dpi_auto
+                        .as_deref()
+                        .map(|settings| {
+                            settings.plan().map(|plan| {
+                                crate::outbound_selection::AutoProfile::new(
+                                    plan,
+                                    factory.resources().clone(),
+                                    factory.egress().clone(),
+                                )
+                            })
+                        })
+                        .transpose()?;
                     let chain_group = factory
                         .build_group(
                             client_chains,
                             resolver.clone(),
                             factory.resources().limits(),
                         )?
-                        .with_description(criteria.description.clone());
+                        .with_description(criteria.description.clone())
+                        .with_anti_dpi(profiles)
+                        .with_anti_dpi_auto(auto);
                     ConnectAction::new_allow(override_address, chain_group)
                 }
                 ResolvedRuleActionConfig::Block => ConnectAction::new_block(),

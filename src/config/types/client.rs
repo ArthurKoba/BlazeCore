@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use blazecore_domain::endpoint::TcpUserTimeout;
 use serde::{Deserialize, Serialize};
 
 use crate::address::NetLocation;
@@ -716,12 +717,83 @@ pub struct WebsocketClientRecord<P> {
 
 pub type WebsocketClientConfig = WebsocketClientRecord<ClientProxyConfig>;
 
+pub(crate) mod direct_ip_family_codec {
+    use blazecore_domain::endpoint::DirectIpFamily;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        family: &Option<DirectIpFamily>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        family.map(DirectIpFamily::as_str).serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DirectIpFamily>, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        DirectIpFamily::VALUES
+            .into_iter()
+            .find(|family| family.as_str() == value)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("ip_family must be ipv4_only or ipv6_only"))
+    }
+}
+
+fn serialize_ipv4_option_padding<S: serde::Serializer>(
+    padding: &Option<blazecore_domain::endpoint::Ipv4OptionPadding>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    padding
+        .map(blazecore_domain::endpoint::Ipv4OptionPadding::as_bytes)
+        .serialize(serializer)
+}
+
+fn serialize_tcp_user_timeout<S: serde::Serializer>(
+    timeout: &Option<TcpUserTimeout>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    timeout.map(TcpUserTimeout::as_millis).serialize(serializer)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedClientProxyConfig>),
-    Direct,
+    Direct {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_segment_size: Option<std::num::NonZeroU16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        receive_window_clamp: Option<std::num::NonZeroU16>,
+        #[serde(skip_serializing_if = "is_false")]
+        udp_dont_fragment: bool,
+        #[serde(skip_serializing_if = "is_false")]
+        udp_allow_ipv4_fragmentation: bool,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_ipv4_option_padding"
+        )]
+        udp_ipv4_option_padding_bytes: Option<blazecore_domain::endpoint::Ipv4OptionPadding>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        udp_hop_limit: Option<std::num::NonZeroU8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        udp_hop_limit_datagrams: Option<std::num::NonZeroU16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tcp_hop_limit: Option<std::num::NonZeroU8>,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_tcp_user_timeout"
+        )]
+        tcp_user_timeout_ms: Option<TcpUserTimeout>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tcp_notsent_lowat_bytes: Option<std::num::NonZeroU32>,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "direct_ip_family_codec::serialize"
+        )]
+        ip_family: Option<blazecore_domain::endpoint::DirectIpFamily>,
+    },
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     Tuic(super::quic_client::TuicClientConfig),
@@ -832,7 +904,7 @@ impl ResolvedClientProxyConfig {
     /// UDP support of a validated leaf, independent of its position or runtime resources.
     pub(crate) fn supports_udp(&self) -> bool {
         match self {
-            Self::Direct | Self::Wireguard(_) => true,
+            Self::Direct { .. } | Self::Wireguard(_) => true,
             Self::Http { .. }
             | Self::Socks { .. }
             | Self::Naiveproxy { .. }
@@ -884,14 +956,116 @@ impl ResolvedClientProxyConfig {
     }
 
     pub fn is_direct(&self) -> bool {
-        matches!(self, ResolvedClientProxyConfig::Direct)
+        matches!(self, ResolvedClientProxyConfig::Direct { .. })
+    }
+
+    pub(crate) fn max_segment_size(&self) -> Option<std::num::NonZeroU16> {
+        match self {
+            Self::Direct {
+                max_segment_size, ..
+            } => *max_segment_size,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn receive_window_clamp(&self) -> Option<std::num::NonZeroU16> {
+        match self {
+            Self::Direct {
+                receive_window_clamp,
+                ..
+            } => *receive_window_clamp,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn udp_dont_fragment(&self) -> bool {
+        matches!(
+            self,
+            Self::Direct {
+                udp_dont_fragment: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn udp_hop_limit(&self) -> Option<std::num::NonZeroU8> {
+        match self {
+            Self::Direct { udp_hop_limit, .. } => *udp_hop_limit,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn udp_hop_limit_datagrams(&self) -> Option<std::num::NonZeroU16> {
+        match self {
+            Self::Direct {
+                udp_hop_limit_datagrams,
+                ..
+            } => *udp_hop_limit_datagrams,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn udp_allow_ipv4_fragmentation(&self) -> bool {
+        matches!(
+            self,
+            Self::Direct {
+                udp_allow_ipv4_fragmentation: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn udp_ipv4_option_padding_bytes(
+        &self,
+    ) -> Option<blazecore_domain::endpoint::Ipv4OptionPadding> {
+        match self {
+            Self::Direct {
+                udp_ipv4_option_padding_bytes,
+                ..
+            } => *udp_ipv4_option_padding_bytes,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tcp_hop_limit(&self) -> Option<std::num::NonZeroU8> {
+        match self {
+            Self::Direct { tcp_hop_limit, .. } => *tcp_hop_limit,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tcp_user_timeout_ms(&self) -> Option<TcpUserTimeout> {
+        match self {
+            Self::Direct {
+                tcp_user_timeout_ms,
+                ..
+            } => *tcp_user_timeout_ms,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tcp_notsent_lowat_bytes(&self) -> Option<std::num::NonZeroU32> {
+        match self {
+            Self::Direct {
+                tcp_notsent_lowat_bytes,
+                ..
+            } => *tcp_notsent_lowat_bytes,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn direct_ip_family(&self) -> Option<blazecore_domain::endpoint::DirectIpFamily> {
+        match self {
+            Self::Direct { ip_family, .. } => *ip_family,
+            _ => None,
+        }
     }
 
     /// Returns the protocol name for display/error messages
     pub fn protocol_name(&self) -> &str {
         match self {
             ResolvedClientProxyConfig::SudokuMask(_) => "Sudoku mask",
-            ResolvedClientProxyConfig::Direct => "Direct",
+            ResolvedClientProxyConfig::Direct { .. } => "Direct",
             ResolvedClientProxyConfig::Wireguard(_) => "WireGuard",
             ResolvedClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ResolvedClientProxyConfig::Tuic(_) => "TUIC",

@@ -64,7 +64,26 @@ fn protocol(
 }
 
 pub(crate) fn compile(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
-    visit(configs, &mut |rule| rule.compile(compiler), &mut |_| Ok(()))
+    let profiles = configs
+        .iter()
+        .find_map(|config| match config {
+            Config::GlobalSettings(settings) => Some(settings.anti_dpi_profiles.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    visit(
+        configs,
+        &mut |rule| {
+            if let Some(profile) = &mut rule.criteria.anti_dpi {
+                profile.bind(&profiles)?;
+            }
+            if let Some(auto) = &mut rule.criteria.anti_dpi_auto {
+                auto.bind_profiles(&profiles)?;
+            }
+            rule.compile(compiler)
+        },
+        &mut |_| Ok(()),
+    )
 }
 
 pub(crate) fn visit(

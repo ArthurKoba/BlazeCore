@@ -4,6 +4,77 @@
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+/// Address family restriction for a named Direct outbound.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum DirectIpFamily {
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl DirectIpFamily {
+    pub const VALUES: [Self; 2] = [Self::Ipv4Only, Self::Ipv6Only];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipv4Only => "ipv4_only",
+            Self::Ipv6Only => "ipv6_only",
+        }
+    }
+
+    pub fn allows(self, address: IpAddr) -> bool {
+        matches!(
+            (self, address.to_canonical()),
+            (Self::Ipv4Only, IpAddr::V4(_)) | (Self::Ipv6Only, IpAddr::V6(_))
+        )
+    }
+}
+
+/// Byte length of the optional NOP area in a Direct UDP IPv4 header.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Ipv4OptionPadding(u8);
+
+impl Ipv4OptionPadding {
+    pub const STEP_BYTES: u8 = 4;
+    pub const MIN_BYTES: u8 = Self::STEP_BYTES;
+    pub const MAX_BYTES: u8 = 40;
+
+    pub const fn from_bytes(bytes: u8) -> Option<Self> {
+        if bytes >= Self::MIN_BYTES
+            && bytes <= Self::MAX_BYTES
+            && bytes.is_multiple_of(Self::STEP_BYTES)
+        {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_bytes(self) -> u8 {
+        self.0
+    }
+}
+
+/// Maximum time for unacknowledged or unsent data on a Direct TCP socket.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct TcpUserTimeout(u32);
+
+impl TcpUserTimeout {
+    pub const MIN_MS: u32 = 1;
+    pub const MAX_MS: u32 = i32::MAX as u32;
+
+    pub const fn from_millis(milliseconds: u32) -> Option<Self> {
+        if milliseconds >= Self::MIN_MS && milliseconds <= Self::MAX_MS {
+            Some(Self(milliseconds))
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_millis(self) -> u32 {
+        self.0
+    }
+}
+
 /// An already-parsed listener destination. The Unix path remains adapter-owned.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ListenerTarget<'a, P: ?Sized> {

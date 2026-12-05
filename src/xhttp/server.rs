@@ -279,15 +279,23 @@ impl XhttpServer {
         bind_ip: Option<IpAddr>,
         factory: &ClientTransportFactory<'_>,
         security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
+        unix_udp_control: bool,
     ) -> io::Result<Self> {
+        use crate::tcp::tcp_server_handler_factory::{
+            HandlerServices, create_tcp_server_handler_shared,
+        };
+
         config.validate()?;
-        let inner = crate::tcp::tcp_server_handler_factory::create_tcp_server_handler_for_workers(
+        let mut services = HandlerServices::for_workers(factory, security);
+        if unix_udp_control {
+            services = services.with_unix_udp_control();
+        }
+        let inner = create_tcp_server_handler_shared(
             *config.protocol.clone(),
             selector,
             resolver,
             bind_ip,
-            factory,
-            security,
+            &mut services,
         )?
         .into();
         let state = Arc::new(State {

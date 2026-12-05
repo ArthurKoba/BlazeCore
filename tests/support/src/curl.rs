@@ -554,8 +554,8 @@ mod tests {
             let pid: libc::pid_t = runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     tokio::select! {
-                        result = &mut request => panic!("curl exited before cancellation: {result:?}"),
-                        pid = async {
+                        _result = &mut request => panic!("curl exited before cancellation: {_result:?}"),
+                        _pid = async {
                             loop {
                                 if let Ok(value) = std::fs::read_to_string(&pid_file)
                                     && let Some(value) = value.strip_suffix('\n')
@@ -564,7 +564,7 @@ mod tests {
                                 }
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
-                        } => pid,
+                        } => _pid,
                     }
                 }).await.unwrap()
             });

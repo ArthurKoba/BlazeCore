@@ -16,10 +16,8 @@ use std::sync::Arc;
 #[cfg(any(target_os = "linux", windows))]
 use crate::{
     config::ResolvedTunConfig, resolver::Resolver, tcp::chain_builder::ClientTransportFactory,
+    tun::TunTask,
 };
-
-#[cfg(any(target_os = "linux", windows))]
-type TunTask = tokio::task::JoinHandle<io::Result<()>>;
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
 type TestCapture = dyn Fn(ResolvedTunConfig, &mut Vec<TunTask>) -> io::Result<()> + Send + Sync;
@@ -104,6 +102,10 @@ pub(crate) struct NetworkSession {
     session: Option<linux::Session>,
     #[cfg(windows)]
     session: Option<windows::Session>,
+    #[cfg(target_os = "linux")]
+    _standalone_events: Option<linux::NetworkEvents>,
+    #[cfg(windows)]
+    _standalone_events: Option<windows::NetworkEvents>,
     #[cfg(test)]
     test_events: Option<(
         tokio::sync::mpsc::Receiver<()>,
@@ -121,8 +123,7 @@ impl NetworkSession {
             if let Some(spec) = linux::Spec::from_configs(configs)? {
                 return Ok(Self {
                     session: Some(linux::Session::prepare_scoped(spec, factory).await?),
-                    #[cfg(test)]
-                    test_events: None,
+                    ..Self::default()
                 });
             }
         }
@@ -130,12 +131,33 @@ impl NetworkSession {
         if let Some(session) = windows::Session::prepare(configs, factory).await? {
             return Ok(Self {
                 session: Some(session),
-                #[cfg(test)]
-                test_events: None,
+                ..Self::default()
             });
         }
-        let _ = (configs, factory);
-        Ok(Self::default())
+        #[cfg(target_os = "linux")]
+        let observation = linux::NetworkEvents::new(factory.resources().network_revision().clone());
+        #[cfg(windows)]
+        let observation =
+            windows::NetworkEvents::new(factory.resources().network_revision().clone(), false);
+        #[cfg(any(target_os = "linux", windows))]
+        let session = Self {
+            _standalone_events: match observation {
+                Ok(events) => Some(events),
+                Err(error) => {
+                    log::warn!(
+                        "Outbound network observation unavailable: {error}; automatic profiles will probe without reusing cached decisions"
+                    );
+                    None
+                }
+            },
+            ..Self::default()
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let session = {
+            let _ = (configs, factory);
+            Self::default()
+        };
+        Ok(session)
     }
 
     pub(crate) fn egress(&self) -> crate::socket_util::EgressSockets {

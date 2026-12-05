@@ -128,6 +128,195 @@ async fn protocol_blocks_are_not_destination_cached_and_active_flows_stay_pinned
 }
 
 #[tokio::test]
+async fn udp_block_without_sni_does_not_hide_a_later_quic_auto_route() {
+    use blazecore_domain::anti_dpi::{DatagramStrategy, Strategy};
+
+    use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use crate::outbound_selection::{AutoProfile, NamedProfile, ProbePlan, ProbeTransport};
+    use crate::routing::ingress::is_policy_block;
+    use crate::rules::{Compiler, Expression, Network};
+    use crate::sniff::QuicVersion;
+    use crate::socket_util::EgressSockets;
+
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+    let destination = NetLocation::from_str("127.0.0.1:443", None).unwrap();
+    let plan = ProbePlan::new(
+        "https://127.0.0.1/probe".parse().unwrap(),
+        destination.clone(),
+        crate::anti_dpi_probe::probe_tls_config(None).unwrap(),
+        vec![NamedProfile {
+            name: "repeat".into(),
+            strategy: Strategy::Datagram(DatagramStrategy::QuicInitialRepeat(Default::default())),
+        }],
+        None,
+        ProbeTransport::Http3,
+        QuicVersion::V2,
+    );
+    let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources)
+        .with_anti_dpi_auto(Some(AutoProfile::new(
+            Arc::new(plan),
+            Arc::clone(&resources),
+            EgressSockets::Standalone,
+        )));
+    let mut compiler = Compiler::default();
+    let auto_rule = compiler
+        .compile(Expression::All(vec![
+            Expression::Network(vec![Network::Udp]),
+            Expression::Domain(vec!["example.com".into()]),
+            Expression::DestinationPort(vec![443]),
+        ]))
+        .unwrap();
+    let block_rule = compiler.compile(Expression::AnyDestination(true)).unwrap();
+    let selector = Arc::new(
+        ClientProxySelector::new(vec![
+            ConnectRule::compiled(auto_rule, false, ConnectAction::new_allow(None, group)),
+            ConnectRule::compiled(block_rule, false, ConnectAction::Block),
+        ])
+        .with_sniff(true),
+    );
+    assert!(!selector.has_protocol_rules());
+
+    let ordinary = b"ordinary";
+    let datagrams = DatagramCapability::new(&selector, &resolver);
+    let target = datagrams
+        .prepare_association(destination.clone(), ordinary)
+        .unwrap();
+    assert!(
+        matches!(datagrams.connect(target, true, None).await, Err(error) if is_policy_block(&error))
+    );
+    let initial = blazecore_test_support::quic::rfc9369_v2_client_initial();
+    let mut target = datagrams
+        .prepare_association(destination.clone(), &initial)
+        .unwrap();
+    let hint = target.hint_mut().unwrap();
+    assert_eq!(hint.hostname.as_deref(), Some("example.com"));
+    assert!(hint.auto_initial_verified(&destination, QuicVersion::V2));
+
+    let mut server = ServerStream::Targeted(Box::new(PacketSource::default()));
+    let mut router = router_fixture(&mut server, selector, resolver, false);
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    let packet = || InboundPacket {
+        destination: destination.clone(),
+        session_id: 0,
+    };
+    router.start_session_creation(&mut cx, packet(), ordinary);
+    router.poll_pending_creates(&mut cx);
+    assert!(router.pending_creates.is_empty());
+    assert!(router.sessions.is_empty());
+
+    // Admission must allow the next packet to reach selection, without dialing the peer here.
+    router.start_session_creation(&mut cx, packet(), &initial);
+    assert_eq!(router.pending_creates.len(), 1);
+    assert!(router.blocked.peek(&destination).is_none());
+}
+
+#[tokio::test]
+async fn buffered_udp_rejection_skips_egress_dns_and_keeps_the_destination_pinned() {
+    use crate::address::NetLocationMask;
+    use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use crate::control::catalog::RuleDescription;
+    use crate::control::flows::{FlowContext, FlowRegistry};
+    use blazecore_domain::anti_dpi::{ProfileStrategies, UdpProtocolProfiles, UnmatchedProtocol};
+
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolver: Arc<dyn Resolver> = Arc::new(CountingFailingResolver {
+        calls: Arc::clone(&calls),
+    });
+    let registry = Arc::new(FlowRegistry::default());
+    let protocols =
+        UdpProtocolProfiles::new(Some(Default::default()), None, UnmatchedProtocol::Reject)
+            .unwrap();
+    let strict = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources)
+        .with_anti_dpi(ProfileStrategies::udp_by_protocol(None, protocols))
+        .with_description(Some(Arc::new(RuleDescription {
+            payload: "strict".into(),
+            proxy: "DIRECT".into(),
+            context: Some(Arc::new(FlowContext {
+                registry: registry.clone(),
+                generation: 1,
+                inbound: "test".into(),
+                scope: "root".into(),
+                protocol: "Socks5".into(),
+            })),
+        })));
+    let origin = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let ordinary =
+        crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), &resources);
+    let selector = Arc::new(ClientProxySelector::new(vec![
+        ConnectRule::new(
+            vec![NetLocationMask::from("strict.test").unwrap()],
+            ConnectAction::new_allow(None, strict),
+        ),
+        ConnectRule::new(
+            vec![NetLocationMask::from("healthy.test").unwrap()],
+            ConnectAction::new_allow(
+                Some(NetLocation::from_ip_addr(
+                    origin_addr.ip(),
+                    origin_addr.port(),
+                )),
+                ordinary,
+            ),
+        ),
+    ]));
+    let source = PacketSource::default();
+    let mut server = ServerStream::Targeted(Box::new(source.clone()));
+    let mut router = UdpRouter::new(&mut server, selector, resolver, false, &resources);
+    let strict_target = NetLocation::from_str("strict.test:443", None).unwrap();
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    for packet in [b"unmatched".as_slice(), b"next"] {
+        source
+            .packets
+            .lock()
+            .unwrap()
+            .push_back((strict_target.clone(), packet.to_vec()));
+        assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let SessionLookup::ByDestination(lookup) = &router.session_lookup else {
+            unreachable!()
+        };
+        assert!(matches!(
+            lookup.get(&strict_target),
+            Some(KeyState::Active(0))
+        ));
+        assert_eq!(router.sessions.len(), 1);
+        assert!(router.sessions[&0].remote.flow().is_none());
+        assert!(router.pending_creates.is_empty());
+        let snapshot = serde_json::to_value(registry.snapshot(0)).unwrap();
+        assert_eq!(snapshot["connections"], serde_json::json!([]));
+        assert_eq!(
+            snapshot["blazecoreAntiDpiRejects"],
+            serde_json::json!({"tcpFlows": 0, "udpDestinations": 1})
+        );
+    }
+
+    let healthy_target = NetLocation::from_str("healthy.test:443", None).unwrap();
+    source
+        .packets
+        .lock()
+        .unwrap()
+        .push_back((healthy_target, b"healthy".to_vec()));
+    let mut storage = [0; 32];
+    let mut buffer = ReadBuf::new(&mut storage);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        futures::future::poll_fn(|cx| {
+            assert!(Pin::new(&mut router).poll(cx).is_pending());
+            origin.poll_recv_from(cx, &mut buffer)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(buffer.filled(), b"healthy");
+    assert_eq!(router.sessions.len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn oversized_xudp_packets_do_not_disable_the_router_destination() {
     use tokio::io::AsyncReadExt;
 
@@ -361,6 +550,7 @@ async fn eof_drains_accepted_setup_but_not_forever() {
         destination,
         session_id: 0,
         packets: vec![packet],
+        quic: None,
         future: Box::pin(async move {
             Ok(SessionCreateResult {
                 permit,
@@ -480,6 +670,7 @@ async fn new_session_cancellation_wakes_behind_a_blocked_sibling_response() {
             len: 5,
             source: sibling,
             session_id: 0,
+            cancellation: None,
         });
 
         let destination = NetLocation::from_str("192.0.2.1:53", None).unwrap();
@@ -561,6 +752,133 @@ async fn new_session_cancellation_wakes_behind_a_blocked_sibling_response() {
         assert_eq!(&router.server_write_queue[0].buf[..5], b"reply");
         assert_eq!(router.server_write_queue[0].id, 0);
         assert_eq!(tokio::time::Instant::now(), started);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_udp_reply_is_not_repolled_after_server_backpressure() {
+    use crate::control::flows::{FlowContext, FlowRegistry};
+    use crate::control::tracked_stream::TrackedMessageStream;
+
+    let destination = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+    let sibling = NetLocation::from_str("127.0.0.1:54", None).unwrap();
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    for (retire_first, cancel) in [(false, true), (true, true), (true, false)] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let source = PacketSource {
+            recorded_responses: Some(Arc::clone(&writes)),
+            ..Default::default()
+        };
+        let mut server = ServerStream::Targeted(Box::new(source.clone()));
+        let mut router = test_router(&mut server);
+        let registry = Arc::new(FlowRegistry::default());
+        let guard = FlowContext {
+            registry: Arc::clone(&registry),
+            generation: 1,
+            inbound: "test".into(),
+            scope: "root".into(),
+            protocol: "Socks5".into(),
+        }
+        .register(
+            "udp",
+            &destination.clone().into(),
+            vec!["DIRECT".into()],
+            "all",
+            Default::default(),
+        );
+        let id = guard.entry.id.clone();
+        let state = Arc::new(RemoteState::default());
+        *state.reply.lock().unwrap() = Some(b"accepted first".to_vec());
+        let remote = TrackedMessageStream::new(
+            Box::new(RecordingRemote {
+                state: Arc::clone(&state),
+            }),
+            guard,
+        );
+        seed_pending(
+            &mut router,
+            LookupKey::Destination(destination.clone()),
+            b"first",
+        );
+        finish_setup_with_remote(&mut router, Box::new(remote));
+        assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+        assert!(router.server_write_queue.is_empty());
+
+        source.block_writes.store(true, Ordering::SeqCst);
+        *state.reply.lock().unwrap() = Some(b"queued".to_vec());
+        assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+        assert_eq!(router.server_write_queue.len(), 1);
+        assert_eq!(router.server_write_queue[0].id, 0);
+        let polls_before_cancel = writes.lock().unwrap().len();
+
+        let sibling_state = Arc::new(RemoteState::default());
+        *sibling_state.reply.lock().unwrap() = Some(b"sibling reply".to_vec());
+        seed_pending(
+            &mut router,
+            LookupKey::Destination(sibling.clone()),
+            b"sibling",
+        );
+        finish_setup(&mut router, Arc::clone(&sibling_state));
+        if retire_first {
+            // A normally retired transport can still drain a queued reply unless cancelled.
+            router.retire_session(0, SessionEnd::TransportClosed);
+            assert_eq!(router.pending_shutdowns.len(), 1);
+        }
+        assert_eq!(router.resources.snapshot().streams.active, 2);
+        assert_eq!(router.server_write_queue.len(), 1);
+        if cancel {
+            registry.cancel(&id);
+        }
+        assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+        assert_eq!(
+            router.resources.snapshot().streams.active,
+            if cancel { 1 } else { 2 }
+        );
+        assert_eq!(router.pending_shutdowns.len(), usize::from(!cancel));
+        assert_eq!(state.drops.load(Ordering::SeqCst), usize::from(cancel));
+        assert_eq!(sibling_state.drops.load(Ordering::SeqCst), 0);
+        assert!(!router.sessions.contains_key(&0));
+        let SessionLookup::ByDestination(lookup) = &router.session_lookup else {
+            unreachable!()
+        };
+        assert!(!lookup.contains_key(&destination));
+        assert!(matches!(lookup.get(&sibling), Some(KeyState::Active(1))));
+        assert_eq!(router.server_write_queue.len(), 1);
+        assert_eq!(router.server_write_queue[0].id, if cancel { 1 } else { 0 });
+        assert_eq!(
+            router.server_write_pool.created_count - router.server_write_pool.buffers.len(),
+            1
+        );
+
+        source.block_writes.store(false, Ordering::SeqCst);
+        assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+        assert!(router.server_write_queue.is_empty());
+        assert_eq!(
+            router.server_write_pool.buffers.len(),
+            router.server_write_pool.created_count
+        );
+        assert_eq!(router.sessions[&1].in_server_write_queue, 0);
+
+        let writes = writes.lock().unwrap();
+        if cancel {
+            assert!(
+                writes[polls_before_cancel..]
+                    .iter()
+                    .all(|write| write.source != destination)
+            );
+        }
+        let completed: Vec<_> = writes
+            .iter()
+            .filter(|write| write.accepted)
+            .map(|write| (&write.source, write.payload.as_slice()))
+            .collect();
+        let mut expected = vec![(&destination, b"accepted first".as_slice())];
+        if !cancel {
+            expected.push((&destination, b"queued"));
+        }
+        expected.push((&sibling, b"sibling reply"));
+        assert_eq!(completed, expected);
     }
 }
 
@@ -667,8 +985,10 @@ impl Resolver for CountingFailingResolver {
 struct RemoteState {
     writes: Mutex<Vec<Vec<u8>>>,
     pending_write: Mutex<Option<Vec<u8>>>,
+    reply: Mutex<Option<Vec<u8>>>,
     blocked: AtomicBool,
     fail_write: AtomicBool,
+    write_polls: AtomicUsize,
     shutdown_polls: AtomicUsize,
     drops: AtomicUsize,
 }
@@ -687,9 +1007,13 @@ impl AsyncReadMessage for RecordingRemote {
     fn poll_read_message(
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
-        _buf: &mut ReadBuf<'_>,
+        buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Poll::Pending
+        let Some(reply) = self.state.reply.lock().unwrap().take() else {
+            return Poll::Pending;
+        };
+        buf.put_slice(&reply);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -699,6 +1023,7 @@ impl AsyncWriteMessage for RecordingRemote {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<()>> {
+        self.state.write_polls.fetch_add(1, Ordering::SeqCst);
         if self.state.fail_write.load(Ordering::SeqCst) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -746,11 +1071,18 @@ impl AsyncMessageStream for RecordingRemote {}
 
 type PacketQueue = Arc<Mutex<VecDeque<(NetLocation, Vec<u8>)>>>;
 
+struct ResponseWrite {
+    source: NetLocation,
+    payload: Vec<u8>,
+    accepted: bool,
+}
+
 #[derive(Clone, Default)]
 struct PacketSource {
     packets: PacketQueue,
     closed: Arc<Mutex<VecDeque<MessageSessionId>>>,
     block_writes: Arc<AtomicBool>,
+    recorded_responses: Option<Arc<Mutex<Vec<ResponseWrite>>>>,
 }
 
 impl AsyncReadTargetedMessage for PacketSource {
@@ -788,10 +1120,18 @@ impl AsyncWriteSourcedMessage for PacketSource {
     fn poll_write_sourced_message(
         self: Pin<&mut Self>,
         _: &mut Context<'_>,
-        _: &[u8],
-        _: &NetLocation,
+        payload: &[u8],
+        source: &NetLocation,
     ) -> Poll<io::Result<()>> {
-        if self.block_writes.load(Ordering::SeqCst) {
+        let blocked = self.block_writes.load(Ordering::SeqCst);
+        if let Some(responses) = &self.recorded_responses {
+            responses.lock().unwrap().push(ResponseWrite {
+                source: source.clone(),
+                payload: payload.to_vec(),
+                accepted: !blocked,
+            });
+        }
+        if blocked {
             return Poll::Pending;
         }
         Poll::Ready(Ok(()))
@@ -839,7 +1179,10 @@ fn test_router(server: &mut ServerStream) -> UdpRouter<'_> {
 }
 
 fn seed_pending(router: &mut UdpRouter<'_>, key: LookupKey, data: &[u8]) {
-    let destination = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+    let destination = match &key {
+        LookupKey::Destination(destination) => destination.clone(),
+        LookupKey::SessionId(_) => NetLocation::from_str("127.0.0.1:53", None).unwrap(),
+    };
     let packet = router.retain_startup_packet(data).unwrap();
     match (&mut router.session_lookup, &key) {
         (SessionLookup::ByDestination(map), LookupKey::Destination(destination)) => {
@@ -856,22 +1199,145 @@ fn seed_pending(router: &mut UdpRouter<'_>, key: LookupKey, data: &[u8]) {
         destination,
         session_id: 1,
         packets: vec![packet],
+        quic: None,
         future: Box::pin(std::future::pending()),
     });
 }
 
 fn finish_setup(router: &mut UdpRouter<'_>, state: Arc<RemoteState>) {
+    finish_setup_with_remote(router, Box::new(RecordingRemote { state }));
+}
+
+fn finish_setup_with_remote(router: &mut UdpRouter<'_>, remote: Box<dyn AsyncMessageStream>) {
     let permit = router.resources.try_stream().unwrap();
+    let reply_identity = router.pending_creates[0].destination.clone();
     router.pending_creates[0].future = Box::pin(async move {
         Ok(SessionCreateResult {
             permit,
-            remote: Box::new(RecordingRemote { state }),
-            reply_identity: NetLocation::from_str("127.0.0.1:53", None).unwrap(),
+            remote,
+            reply_identity,
         })
     });
     assert!(
         router.poll_pending_create(&mut Context::from_waker(futures::task::noop_waker_ref()), 0)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_udp_write_retires_route_despite_blocked_sibling_reply() {
+    use blazecore_domain::anti_dpi::{
+        ProtocolBranch, QuicRepeatBudget, UdpProfiles, UdpProtocolProfiles, UnmatchedProtocol,
+    };
+
+    let profiles = UdpProtocolProfiles::with_branches(
+        Some(ProtocolBranch::Profile(QuicRepeatBudget::default())),
+        Some(ProtocolBranch::Reject),
+        UnmatchedProtocol::Pass,
+    )
+    .unwrap();
+    let sibling = NetLocation::from_str("127.0.0.1:54", None).unwrap();
+    let destination = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    for queued in [true, false] {
+        let source = PacketSource::default();
+        source.block_writes.store(true, Ordering::SeqCst);
+        let mut server = ServerStream::Targeted(Box::new(source.clone()));
+        let mut router = test_router(&mut server);
+        let sibling_state = Arc::new(RemoteState::default());
+        *sibling_state.reply.lock().unwrap() = Some(b"sibling reply".to_vec());
+        seed_pending(
+            &mut router,
+            LookupKey::Destination(sibling.clone()),
+            b"sibling",
+        );
+        finish_setup(&mut router, Arc::clone(&sibling_state));
+        assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+        assert_eq!(router.server_write_queue.len(), 1);
+
+        let failed_state = Arc::new(RemoteState::default());
+        failed_state.fail_write.store(true, Ordering::SeqCst);
+        let remote = crate::anti_dpi::wrap_udp(
+            Box::new(RecordingRemote {
+                state: Arc::clone(&failed_state),
+            }),
+            Some(UdpProfiles::ByProtocol(profiles)),
+            None,
+        );
+        seed_pending(
+            &mut router,
+            LookupKey::Destination(destination.clone()),
+            b"first",
+        );
+        if queued {
+            let next = router.retain_startup_packet(b"retained").unwrap();
+            router.pending_creates[0].packets.push(next);
+        } else {
+            router.pending_creates[0].packets.clear();
+            source
+                .packets
+                .lock()
+                .unwrap()
+                .push_back((destination.clone(), b"first".to_vec()));
+        }
+        finish_setup_with_remote(&mut router, remote);
+        assert_eq!(router.resources.snapshot().streams.active, 2);
+
+        assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+        assert_eq!(
+            router.resources.snapshot().streams.active,
+            1,
+            "queued={queued}"
+        );
+        let SessionLookup::ByDestination(lookup) = &router.session_lookup else {
+            unreachable!()
+        };
+        assert!(!lookup.contains_key(&destination), "queued={queued}");
+        assert!(matches!(lookup.get(&sibling), Some(KeyState::Active(0))));
+        assert_eq!(router.expiry_queue.len(), 1);
+        assert!(router.pending_shutdowns.is_empty());
+        assert!(router.remote_write_queue.is_empty());
+        assert_eq!(router.startup_slots.snapshot().active, 0);
+        assert_eq!(router.startup_bytes.snapshot().active, 0);
+        assert_eq!(failed_state.write_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(failed_state.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling_state.drops.load(Ordering::SeqCst), 0);
+        assert_eq!(router.server_write_queue.len(), 1);
+        let reply = &router.server_write_queue[0];
+        assert_eq!(reply.id, 0);
+        assert_eq!(reply.source, sibling);
+        assert_eq!(&reply.buf[..reply.len], b"sibling reply");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_udp_write_error_keeps_read_side_available() {
+    let source = PacketSource::default();
+    source.block_writes.store(true, Ordering::SeqCst);
+    let mut server = ServerStream::Targeted(Box::new(source.clone()));
+    let mut router = test_router(&mut server);
+    let destination = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+    let state = Arc::new(RemoteState::default());
+    state.fail_write.store(true, Ordering::SeqCst);
+    *state.reply.lock().unwrap() = Some(b"still readable".to_vec());
+    seed_pending(&mut router, LookupKey::Destination(destination), b"first");
+    finish_setup(&mut router, Arc::clone(&state));
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+    let directions = router.sessions[&0].remote_directions;
+    assert!(directions.write_closed());
+    assert!(!directions.read_closed());
+    assert_eq!(router.server_write_queue.len(), 1);
+    let reply = &router.server_write_queue[0];
+    assert_eq!(&reply.buf[..reply.len], b"still readable");
+
+    source.block_writes.store(false, Ordering::SeqCst);
+    assert!(Pin::new(&mut router).poll(&mut cx).is_pending());
+    assert!(router.server_write_queue.is_empty());
+    assert_eq!(router.resources.snapshot().streams.active, 1);
+    assert_eq!(state.drops.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1286,6 +1752,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
             ),
             session_id: 10_000 + index as u64,
             packets: Vec::new(),
+            quic: None,
             future: Box::pin(std::future::pending()),
         });
     }

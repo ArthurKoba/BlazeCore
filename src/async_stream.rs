@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::net::SocketAddr;
+use std::num::NonZeroU8;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::{fmt, io};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
@@ -37,6 +39,32 @@ pub trait AsyncWriteMessage {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<()>>;
+}
+
+/// A datagram write error after which neither direction can make progress.
+#[derive(Debug)]
+struct TerminalDatagramWrite(io::Error);
+
+impl fmt::Display for TerminalDatagramWrite {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, out)
+    }
+}
+
+impl std::error::Error for TerminalDatagramWrite {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub(crate) fn terminal_datagram_write(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), TerminalDatagramWrite(error))
+}
+
+pub(crate) fn is_terminal_datagram_write(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<TerminalDatagramWrite>())
 }
 
 pub trait AsyncFlushMessage {
@@ -111,6 +139,8 @@ pub trait AsyncWriteSourcedMessage {
         true
     }
 
+    /// `Poll::Pending` leaves this datagram unaccepted. The writer may finish
+    /// sending datagrams accepted by an earlier call.
     fn poll_write_sourced_message(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -138,6 +168,8 @@ pub trait AsyncReadSessionMessage {
 /// Session-based message writing trait. Used by protocols like XUDP that have session IDs.
 /// Writes data for a specific session ID to a target address.
 pub trait AsyncWriteSessionMessage {
+    /// `Poll::Pending` leaves this datagram unaccepted. The writer may finish
+    /// sending datagrams accepted by an earlier call.
     fn poll_write_session_message(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -225,9 +257,31 @@ pub trait AsyncMessageStream:
     + Unpin
     + Send
 {
+    /// Attempt one optional UDP copy with a per-datagram hop limit.
+    /// Pending means the copy was not accepted and the caller will discard it.
+    fn poll_udp_copy_with_hop_limit(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _bytes: &[u8],
+        _hop_limit: NonZeroU8,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "per-datagram hop limit requires a supported Direct UDP socket",
+        )))
+    }
+
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         None
     }
+
+    /// An accepted datagram is waiting for the next one or the flush deadline.
+    fn waiting_for_next_datagram(&self) -> bool {
+        false
+    }
+
+    /// Observes an independently requested diagnostic's committed UDP profile action.
+    fn record_udp_profile_effect(&self) {}
 }
 
 /// Server stream trait connected to proxy clients, where received messages have a target address,
@@ -591,13 +645,39 @@ impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for &mut T {
 }
 
 impl<T: ?Sized + AsyncMessageStream + Unpin> AsyncMessageStream for Box<T> {
+    fn poll_udp_copy_with_hop_limit(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+        hop_limit: NonZeroU8,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut **self).poll_udp_copy_with_hop_limit(cx, bytes, hop_limit)
+    }
+
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         (**self).flow()
     }
+
+    fn waiting_for_next_datagram(&self) -> bool {
+        (**self).waiting_for_next_datagram()
+    }
 }
 impl<T: ?Sized + AsyncMessageStream + Unpin> AsyncMessageStream for &mut T {
+    fn poll_udp_copy_with_hop_limit(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+        hop_limit: NonZeroU8,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut **self).poll_udp_copy_with_hop_limit(cx, bytes, hop_limit)
+    }
+
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         (**self).flow()
+    }
+
+    fn waiting_for_next_datagram(&self) -> bool {
+        (**self).waiting_for_next_datagram()
     }
 }
 

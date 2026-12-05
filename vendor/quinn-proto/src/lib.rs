@@ -167,6 +167,17 @@ pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = &[
     0xff00_0022,
 ];
 
+/// QUIC version 2 as defined by RFC 9369. Enable it on a separate endpoint.
+pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+
+/// Compatible and incompatible version switching are not implemented for v2.
+fn supports_endpoint_version(versions: &[u32], version: u32) -> bool {
+    if version == QUIC_VERSION_2 {
+        return versions == [QUIC_VERSION_2];
+    }
+    versions.contains(&version)
+}
+
 /// Whether an endpoint was the initiator of a connection
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]

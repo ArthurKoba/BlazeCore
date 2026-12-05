@@ -93,13 +93,10 @@ protocol:
 ```
 
 <a id="clienthello-profiles-over-tcp"></a>
-### TCP 上的 ClientHello 配置档
+### TCP 上的 ClientHello 配置
 
-`fingerprint: chrome` 选择 Xray v26.11.9 的默认配置档 Chrome 155。
-使用 `hellochrome_155` 或 `chrome-155` 可固定版本。预设还包含不同版本的 Firefox、Safari、iOS、Android、Edge、360 和 QQ。
-`firefox` 选择 `hellofirefox_148`，`firefox-120` 选择 `hellofirefox_120`。
-`random` 在进程启动后选定一个现代预设。`randomized` 和 `randomizednoalpn` 分别生成含 ALPN 和不含 ALPN 的 TLS 1.3 握手格式，每个进程各生成一次。`hellorandomized*` 系列为每条连接生成新的格式。显式提供空指纹会选择 Xray 默认配置档。省略该字段会使用 Rustls 的原生设置。
+`fingerprint: chrome` 选择 Xray v26.11.9 默认使用的 Chrome 155 配置。要固定到该版本，可用 `hellochrome_155` 或 `chrome-155`。预设列表还包含多个版本的 Firefox、Safari、iOS、Android、Edge、360 和 QQ。`firefox` 选择 `hellofirefox_148`，`firefox-120` 选择 `hellofirefox_120`。`random` 在每个进程中随机选择一次现代预设。`randomized` 和 `randomizednoalpn` 分别生成带 ALPN 和不带 ALPN 的 TLS 1.3 ClientHello 格式，每个进程只生成一次。`hellorandomized*` 系列预设为每条连接生成新的格式。将指纹显式设为空字符串会选择 Xray 的默认配置。省略该字段时使用 Rustls 的原生设置。
 
-这些配置档使用采集自 Xray 的 ClientHello 布局，并为每条连接生成真实的密钥份额、随机数和 GREASE 值。即使历史 ClientHello 宣告了旧选项，协商可用的算法仍由 Rustls 提供程序决定。证书按现有的 TLS 设置验证。四个 Chrome PSK 配置档需要缓存的 TLS 1.3 会话票据，初次建立连接时会报空 PSK 错误，与 Xray v26.11.9 一致。配置档禁用早期数据。当预设包含 ALPN 时，显式配置会覆盖其默认 ALPN。[TCP 上的 REALITY](/zh-cn/protocols/reality/#client)要求配置档在初始 TLS 1.3 握手中提供可用的、基于 X25519 的密钥份额。
+这些配置采用从 Xray 抓取的 ClientHello 布局，并为当前连接实际生成密钥份额、随机值和 GREASE 值。协商仍需要 Rustls 加密提供者实现相应算法，即使旧版 ClientHello 声明支持某个旧选项。证书按现有的 TLS 设置验证。四种 Chrome PSK 预设需要缓存的 TLS 1.3 会话票据。没有缓存票据的首次连接会报告 PSK 为空的错误，与 Xray v26.11.9 的行为一致。这些配置会禁用早期数据。如果预设包含 ALPN，显式设置的 ALPN 会覆盖其默认值。[TCP 上的 REALITY](/zh-cn/protocols/reality/#client) 要求所选配置在第一次 ClientHello 中提供可用的、基于 X25519 的 TLS 1.3 密钥份额。
 
-`fingerprint: 360` 为该出站启用旧版 ECDHE AES-CBC 套件。若要让 TCP TLS 入站接受这些套件，请在 TLS 目标中设置 `allow_legacy_tls12_cbc: true`。入站默认使用现代套件。此选项需要 TLS 1.2，且与 Vision 或仅允许混合密钥交换的设置互斥。
+`fingerprint: 360` 为该出站启用旧版 ECDHE AES-CBC 密码套件。对于 TCP TLS 入站，可在 TLS 目标中设置 `allow_legacy_tls12_cbc: true` 以接受这些套件。入站默认使用现代密码套件。此选项需要 TLS 1.2，且与 Vision 或仅限混合密钥交换的配置互斥。

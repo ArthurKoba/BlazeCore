@@ -883,6 +883,7 @@ mod tests {
                 outbound: UdpSetup {
                     stream: Box::new(VlessMessageStream::new(outbound)),
                     reply_identity: request.destination,
+                    disposition: blazecore_application::datagram_setup::Disposition::Forwarding,
                 },
                 reply: Default::default(),
                 initial_flush_done: false,

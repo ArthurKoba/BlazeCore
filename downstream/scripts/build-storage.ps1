@@ -46,11 +46,9 @@ function Initialize-BlazeCoreBuildCache {
         (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $fingerprint) { return }
 
     if (Test-Path -LiteralPath $profileRoot -PathType Container) {
-        $cargoProfile = if ($Profile -eq 'debug') { 'dev' } else { 'release' }
         Write-Output "Reclaiming obsolete Cargo files for $Target/$Profile."
-        # With an explicit architecture directory Cargo cleans only its selected
-        # profile, leaving the host cache and the other architectures alone.
-        Invoke-CargoChecked @('clean', '--locked', '--target-dir', $platformRoot, '--profile', $cargoProfile)
+        # Cargo's target-scoped clean also removes the shared host profile.
+        Remove-Item -LiteralPath $profileRoot -Recurse -Force -ErrorAction Stop
     }
     [void](New-Item -ItemType Directory -Path $profileRoot -Force)
     Set-Content -LiteralPath $stamp -Value $fingerprint -Encoding utf8NoBOM

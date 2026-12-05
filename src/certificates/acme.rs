@@ -268,10 +268,13 @@ impl instant_acme::HttpClient for HttpClient {
                     crate::address::parse_address(host)?,
                     url.port_or_known_default().unwrap(),
                 );
-                let addresses = client.runtime.resolve_location(&location).await?;
+                let mut addresses = client.runtime.resolve_location(&location).await?;
+                addresses.truncate(8);
+                let egress = client.runtime.egress();
+                egress.retain_tcp_candidates(&mut addresses)?;
                 let mut stream = None;
-                for address in addresses.into_iter().take(8) {
-                    let socket = client.runtime.egress().tcp_for(None, address)?;
+                for address in addresses {
+                    let socket = egress.tcp_for(None, address)?;
                     if let Ok(Ok(connected)) =
                         tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await
                     {

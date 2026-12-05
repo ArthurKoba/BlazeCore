@@ -800,8 +800,7 @@ mod tests {
             );
             return;
         }
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = blazecore_test_support::isolated::private_temp_dir().unwrap();
         let path = dir.path().join("rules.json");
         std::fs::write(&path, b"old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();

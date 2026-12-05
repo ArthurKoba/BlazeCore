@@ -9,6 +9,7 @@
 pub(crate) mod packet_tcp;
 #[cfg(any(unix, windows))]
 pub(crate) mod packet_udp;
+mod quic_startup;
 pub(crate) mod udp_relay;
 mod udp_router;
 

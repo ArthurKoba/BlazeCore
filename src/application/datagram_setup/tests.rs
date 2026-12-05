@@ -17,6 +17,7 @@ enum Event {
     Peek,
     Classify(usize),
     Select(Option<usize>),
+    RejectBuffered,
     ResolveLocal(Endpoint),
     ResolveForward(Endpoint),
     OpenLocal,
@@ -28,6 +29,7 @@ struct Fixture<'a> {
     target: Endpoint,
     local: bool,
     blocked: bool,
+    reject_buffered: bool,
     peek: Option<(Vec<u8>, bool)>,
     pin: Option<SocketAddr>,
 }
@@ -39,6 +41,7 @@ impl<'a> Fixture<'a> {
             target: hostname("effective.example", 5353),
             local: false,
             blocked: false,
+            reject_buffered: false,
             peek: None,
             pin: None,
         }
@@ -114,6 +117,15 @@ impl Context for Fixture<'_> {
             ),
             route: (),
         }))
+    }
+
+    fn reject_buffered(&mut self, _: &Self::Route) -> Option<Self::Connected> {
+        if self.reject_buffered {
+            self.record(Event::RejectBuffered);
+            Some(false)
+        } else {
+            None
+        }
     }
 
     async fn resolve_local_reply(&mut self, wire: &Endpoint) -> Result<SocketAddr, Error> {
@@ -319,6 +331,48 @@ fn buffered_packet_is_borrowed_and_block_skips_reply_resolution_and_acquisition(
             Event::ReadyForRoute,
             Event::Classify(2),
             Event::Select(Some(2))
+        ]
+    );
+}
+
+#[test]
+fn buffered_rejection_runs_after_selection_before_reply_identity_for_either_format() {
+    for format in [ReplyFormat::Ip, ReplyFormat::Wire] {
+        let trace = Mutex::default();
+        let mut context = Fixture::new(&trace);
+        context.reject_buffered = true;
+        let wire = hostname("wire.example", 53);
+        let buffered = prepare_buffered(&mut context, wire.clone(), &[1, 2]).unwrap();
+        let completed = ready(setup_buffered(&mut context, buffered, format)).unwrap();
+        assert!(!completed.outbound);
+        assert_eq!(completed.reply_identity, wire);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [
+                Event::Prepare,
+                Event::Classify(2),
+                Event::Select(Some(2)),
+                Event::RejectBuffered
+            ]
+        );
+    }
+
+    let trace = Mutex::default();
+    let mut context = Fixture::new(&trace);
+    context.reject_buffered = true;
+    let mut raw = request(DeadlineProfile::Caller, EarlyAction::None);
+    raw.first_datagram = FirstDatagram::Buffered(&[1, 2]);
+    let completed = ready(setup(&mut context, &BudgetDriver(&trace), raw)).unwrap();
+    assert!(completed.outbound);
+    assert_eq!(
+        *trace.lock().unwrap(),
+        [
+            Event::Prepare,
+            Event::ReadyForRoute,
+            Event::Classify(2),
+            Event::Select(Some(2)),
+            Event::ResolveForward(hostname("effective.example", 5353)),
+            Event::Acquire("192.0.2.20:5353".parse().unwrap()),
         ]
     );
 }

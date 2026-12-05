@@ -19,6 +19,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use blazecore_domain::endpoint::DirectIpFamily;
 
 use crate::address::ResolvedLocation;
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
@@ -36,6 +37,11 @@ use crate::resolver::Resolver;
 pub trait SocketConnector: Send + Sync + Debug {
     /// Propagate new forwarding demand into a shared carrier without redialing it.
     fn record_demand(&self) {}
+
+    /// Returns the address family configured on a named Direct connector.
+    fn direct_ip_family(&self) -> Option<DirectIpFamily> {
+        None
+    }
 
     async fn connect_quic(
         &self,
@@ -72,6 +78,20 @@ pub trait SocketConnector: Send + Sync + Debug {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>>;
+
+    /// Prepare Direct UDP with replies restricted to the selected peer.
+    /// When deferred, socket creation is performed by the first write.
+    async fn connect_udp_peer_only(
+        &self,
+        _resolver: &Arc<dyn Resolver>,
+        _target: ResolvedLocation,
+        _deferred: bool,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the selected socket connector cannot pin a UDP peer",
+        ))
+    }
 
     /// Returns the bind interface configured for this socket connector, if any.
     fn bind_interface(&self) -> Option<&str>;

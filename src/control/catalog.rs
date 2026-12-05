@@ -250,6 +250,14 @@ impl CatalogDraft {
                         },
                     );
                 }
+                Config::DirectOutbound(outbound) => {
+                    claim(&outbound.client_group)?;
+                    if let ConfigSelection::Config(client) = &outbound.client_chain
+                        && let Some(name) = &client.name
+                    {
+                        claim(name)?;
+                    }
+                }
                 Config::Server(server) => {
                     let name = server
                         .name

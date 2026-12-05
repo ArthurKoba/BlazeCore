@@ -16,6 +16,9 @@ use crate::client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRu
 use crate::routing::ingress::fixed::FixedUdpIngress;
 use crate::tcp::socket_connector::SocketConnector;
 
+#[path = "lifetime_tests/outbound_network.rs"]
+mod outbound_network;
+
 #[tokio::test]
 async fn ephemeral_tcp_activation_does_not_cache_automatic_ports() {
     let mut sockets = TcpListeners::default();

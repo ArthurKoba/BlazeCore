@@ -273,8 +273,8 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                 let mut count = 0;
                 loop {
                     tokio::select! {
-                        incoming = listener.accept() => {
-                            let (mut client, _) = incoming?;
+                        _incoming = listener.accept() => {
+                            let (mut client, _) = _incoming?;
                             let mut upstream = TcpStream::connect(("127.0.0.1", prefix_port)).await?;
                             count += 1;
                             connected.send_replace(count);
@@ -282,13 +282,13 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                             });
                         }
-                        reset = resets.recv() => {
-                            let Some(reset) = reset else { return Ok(()); };
+                        _reset = resets.recv() => {
+                            let Some(reset) = _reset else { return Ok(()); };
                             connections.shutdown().await;
                             let _ = reset.send(count);
                         }
-                        result = connections.join_next(), if !connections.is_empty() => {
-                            result.unwrap().unwrap();
+                        _result = connections.join_next(), if !connections.is_empty() => {
+                            _result.unwrap().unwrap();
                         }
                     }
                 }
@@ -301,8 +301,8 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                 let mut connections = JoinSet::new();
                 loop {
                     tokio::select! {
-                        incoming = listener.accept() => {
-                            let (stream, _) = incoming?;
+                        _incoming = listener.accept() => {
+                            let (stream, _) = _incoming?;
                             let observed = observed.clone();
                             connections.spawn(async move {
                                 let _ = http1::Builder::new().keep_alive(false).serve_connection(
@@ -316,8 +316,8 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                                 ).await;
                             });
                         }
-                        result = connections.join_next(), if !connections.is_empty() => {
-                            result.unwrap().unwrap();
+                        _result = connections.join_next(), if !connections.is_empty() => {
+                            _result.unwrap().unwrap();
                         }
                     }
                 }
@@ -415,8 +415,8 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
             };
             tokio::select! {
                 biased;
-                result = fixtures.join_next() => return Err(io::Error::other(format!("WireGuard fixture stopped: {result:?}"))),
-                result = scenario => result?,
+                _result = fixtures.join_next() => return Err(io::Error::other(format!("WireGuard fixture stopped: {_result:?}"))),
+                _result = scenario => _result?,
             }
         }
         Ok(())
@@ -455,8 +455,8 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
             let mut client = None;
             loop {
                 tokio::select! {
-                    packet = front.recv_from(&mut outbound) => {
-                        let (len, source) = packet?;
+                    _packet = front.recv_from(&mut outbound) => {
+                        let (len, source) = _packet?;
                         client = Some(source);
                         if let Ok(WgKind::Data(packet)) = Packet::copy_from(&outbound[..len]).try_into_wg() {
                             observed.lock().unwrap().insert(packet.header.receiver_idx.get());
@@ -467,9 +467,9 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
                             return Err(error);
                         }
                     }
-                    packet = back.recv(&mut inbound) => {
+                    _packet = back.recv(&mut inbound) => {
                         // The first handshake can precede the peer's UDP bind.
-                        let len = match packet {
+                        let len = match _packet {
                             Ok(len) => len,
                             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
                             Err(error) => return Err(error),
@@ -509,9 +509,9 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
         let mut target = echoes.tcp();
         target.set_ip("198.18.0.1".parse().unwrap());
         let mut stream = tokio::select! {
-            result = blazecore_test_support::wireguard::connect(entry, target) => result?,
-            result = tasks.join_next() => {
-                return Err(io::Error::other(format!("WireGuard observer stopped before connection: {result:?}")));
+            _result = blazecore_test_support::wireguard::connect(entry, target) => _result?,
+            _result = tasks.join_next() => {
+                return Err(io::Error::other(format!("WireGuard observer stopped before connection: {_result:?}")));
             }
         };
         let udp = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry).await?;

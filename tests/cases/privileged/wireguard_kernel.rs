@@ -350,6 +350,118 @@ async fn run_case(
     let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
     let blazecore_port = reservation.local_addr()?.port();
     let kernel = KernelPeer::start(blazecore_server, mtu, psk, blazecore_port)?;
+    let mut endpoint = kernel_endpoint_config(&kernel, blazecore_server, mtu, psk, blazecore_port)?;
+    let kernel_server_ip: IpAddr = if ipv6 { "fd77::1" } else { "10.77.0.1" }.parse().unwrap();
+    // Only the VLESS server can translate this unroutable destination to the echo target.
+    let chained_target_ip: IpAddr = if ipv6 { "2001:db8::77" } else { "192.0.2.77" }
+        .parse()
+        .unwrap();
+    let vless_protocol = vless_protocol();
+    // The SOCKS listener also provides readiness for inbound-only exchanges.
+    let mut socks = config::socks(socks_port);
+    if blazecore_server {
+        socks["rules"] = json!("allow-all-direct");
+    }
+    if chain {
+        let proxy_ip = if blazecore_server {
+            echo.tcp().ip()
+        } else {
+            kernel_server_ip
+        };
+        let hop = json!({
+            "address": SocketAddr::new(proxy_ip, vless_port).to_string(),
+            "protocol": vless_protocol,
+        });
+        configure_inner_vless_hop(
+            &mut endpoint,
+            &mut socks,
+            blazecore_server,
+            hop,
+            chained_target_ip,
+        );
+    }
+    let prefix_length = if ipv6 { 128 } else { 32 };
+    let vless_server = json!({
+        "address": format!("[::]:{vless_port}"),
+        "protocol": vless_protocol,
+        "rules": [{
+            "masks": [format!("{chained_target_ip}/{prefix_length}")],
+            "action": "allow",
+            "override_address": SocketAddr::new(echo.tcp().ip(), 0).to_string(),
+        }],
+    });
+    let mut blazecore_config = vec![endpoint, socks, vless_server];
+    if detour {
+        let outer_servers = configure_kernel_outer_chain(
+            &mut blazecore_config[0],
+            &mut ports,
+            &kernel,
+            blazecore_server,
+            ipv6,
+            &vless_protocol,
+            prefix_length,
+        )?;
+        blazecore_config.extend(outer_servers);
+    }
+    drop(reservation);
+    let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore_config).unwrap())?;
+    ports.wait_for_all_ports().await?;
+    if detour {
+        // Inbound tests need the initiated association before the kernel sends its first flow.
+        kernel.wait_for_handshake().await?;
+    }
+
+    let target_ip = kernel_transfer_target(
+        blazecore_server,
+        ipv6,
+        chain,
+        chained_target_ip,
+        kernel_server_ip,
+    );
+    check_kernel_tcp_transfer(
+        &kernel,
+        SocketAddr::new(target_ip, echo.tcp().port()),
+        socks_port,
+        blazecore_server,
+        ipv6,
+    )
+    .await?;
+    check_kernel_udp_transfer(
+        &kernel,
+        SocketAddr::new(target_ip, echo.udp().port()),
+        socks_port,
+        blazecore_server,
+        ipv6,
+        mtu,
+        chain,
+    )
+    .await
+}
+
+fn kernel_transfer_target(
+    blazecore_server: bool,
+    ipv6: bool,
+    chain: bool,
+    chained_target_ip: IpAddr,
+    kernel_server_ip: IpAddr,
+) -> IpAddr {
+    let inbound_target_ip = if ipv6 { "fd88::1" } else { "10.88.0.1" }.parse().unwrap();
+    if blazecore_server {
+        inbound_target_ip
+    } else if chain {
+        chained_target_ip
+    } else {
+        kernel_server_ip
+    }
+}
+
+fn kernel_endpoint_config(
+    kernel: &KernelPeer,
+    blazecore_server: bool,
+    mtu: u16,
+    psk: bool,
+    blazecore_port: u16,
+) -> io::Result<Value> {
     let mut endpoint = if blazecore_server {
         config::server(blazecore_port)
     } else {
@@ -372,101 +484,78 @@ async fn run_case(
                 .remove("pre_shared_key");
         }
     }
-    let kernel_server_ip: IpAddr = if ipv6 { "fd77::1" } else { "10.77.0.1" }.parse().unwrap();
-    // Only the VLESS server can translate this unroutable destination to the echo target.
-    let chained_target_ip: IpAddr = if ipv6 { "2001:db8::77" } else { "192.0.2.77" }
-        .parse()
-        .unwrap();
-    let vless_protocol = vless_protocol();
-    // The SOCKS listener also provides readiness for inbound-only exchanges.
-    let mut socks = config::socks(socks_port);
-    if blazecore_server {
-        socks["rules"] = json!("allow-all-direct");
-    }
-    if chain {
-        let proxy_ip = if blazecore_server {
-            echo.tcp().ip()
-        } else {
-            kernel_server_ip
-        };
-        let hop = json!({
-            "address": SocketAddr::new(proxy_ip, vless_port).to_string(),
-            "protocol": vless_protocol,
-        });
-        if blazecore_server {
-            for rule in endpoint["rules"].as_array_mut().unwrap() {
-                rule["client_chain"] = json!([hop]);
-                rule["override_address"] = json!(SocketAddr::new(chained_target_ip, 0).to_string());
-            }
-        } else {
-            socks["rules"][0]["client_chain"]
-                .as_array_mut()
-                .unwrap()
-                .push(hop);
-        }
-    }
-    let prefix_length = if ipv6 { 128 } else { 32 };
-    let vless_server = json!({
-        "address": format!("[::]:{vless_port}"),
-        "protocol": vless_protocol,
-        "rules": [{
-            "masks": [format!("{chained_target_ip}/{prefix_length}")],
-            "action": "allow",
-            "override_address": SocketAddr::new(echo.tcp().ip(), 0).to_string(),
-        }],
-    });
-    let mut outer_servers = Vec::new();
-    if detour {
-        let (_, outer_socks_port) = ports.get_localhost_listener_port();
-        let (_, outer_vless_port) = ports.get_localhost_listener_port();
-        // The isolated namespace has no route to this address. Only the proxy rewrites it.
-        let outer_ip = if ipv6 { "2001:db8::200" } else { "192.0.2.200" };
-        let family = if ipv6 { "-6" } else { "-4" };
-        assert!(run("ip", &[family, "route", "get", outer_ip]).is_err());
-        let peer_address = SocketAddr::new(outer_ip.parse().unwrap(), kernel.port()?).to_string();
-        let protocol = if blazecore_server {
-            endpoint.as_object_mut().unwrap().remove("address");
-            endpoint["protocol"]["peers"][0]["endpoint"] = json!(peer_address);
-            endpoint["protocol"]["peers"][0]["persistent_keepalive"] = json!(1);
-            &mut endpoint["protocol"]
-        } else {
-            endpoint["client_chains"][0]["address"] = json!(peer_address);
-            endpoint["client_chains"][0]["protocol"]["persistent_keepalive"] = json!(1);
-            &mut endpoint["client_chains"][0]["protocol"]
-        };
-        protocol["peer_client_chain"] = json!([
-            {"address": format!("127.0.0.1:{outer_socks_port}"), "protocol": {"type": "socks"}},
-            {"address": format!("127.0.0.1:{outer_vless_port}"), "protocol": vless_protocol},
-        ]);
-        outer_servers.push(json!({
-            "address": format!("0.0.0.0:{outer_socks_port}"), "protocol": {"type": "socks"},
-            "rules": [{"masks": "127.0.0.1/32", "action": "allow"}],
-        }));
-        let outer_override = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" };
-        outer_servers.push(json!({
-            "address": format!("0.0.0.0:{outer_vless_port}"), "protocol": vless_protocol,
-            "rules": [{"masks": format!("{outer_ip}/{prefix_length}"), "action": "allow", "override_address": outer_override}],
-        }));
-    }
-    let mut blazecore_config = vec![endpoint, socks, vless_server];
-    blazecore_config.extend(outer_servers);
-    drop(reservation);
-    let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore_config).unwrap())?;
-    ports.wait_for_all_ports().await?;
-    if detour {
-        // Inbound tests need the initiated association before the kernel sends its first flow.
-        kernel.wait_for_handshake().await?;
-    }
+    Ok(endpoint)
+}
 
-    let inbound_target_ip: IpAddr = if ipv6 { "fd88::1" } else { "10.88.0.1" }.parse().unwrap();
-    let target_ip = if blazecore_server {
-        inbound_target_ip
-    } else if chain {
-        chained_target_ip
+fn configure_inner_vless_hop(
+    endpoint: &mut Value,
+    socks: &mut Value,
+    blazecore_server: bool,
+    hop: Value,
+    chained_target_ip: IpAddr,
+) {
+    if blazecore_server {
+        for rule in endpoint["rules"].as_array_mut().unwrap() {
+            rule["client_chain"] = json!([hop]);
+            rule["override_address"] = json!(SocketAddr::new(chained_target_ip, 0).to_string());
+        }
     } else {
-        kernel_server_ip
+        socks["rules"][0]["client_chain"]
+            .as_array_mut()
+            .unwrap()
+            .push(hop);
+    }
+}
+
+fn configure_kernel_outer_chain(
+    endpoint: &mut Value,
+    ports: &mut PortHelper,
+    kernel: &KernelPeer,
+    blazecore_server: bool,
+    ipv6: bool,
+    vless_protocol: &Value,
+    prefix_length: u8,
+) -> io::Result<[Value; 2]> {
+    let (_, outer_socks_port) = ports.get_localhost_listener_port();
+    let (_, outer_vless_port) = ports.get_localhost_listener_port();
+    // The isolated namespace has no route to this address. Only the proxy rewrites it.
+    let outer_ip = if ipv6 { "2001:db8::200" } else { "192.0.2.200" };
+    let family = if ipv6 { "-6" } else { "-4" };
+    assert!(run("ip", &[family, "route", "get", outer_ip]).is_err());
+    let peer_address = SocketAddr::new(outer_ip.parse().unwrap(), kernel.port()?).to_string();
+    let protocol = if blazecore_server {
+        endpoint.as_object_mut().unwrap().remove("address");
+        endpoint["protocol"]["peers"][0]["endpoint"] = json!(peer_address);
+        endpoint["protocol"]["peers"][0]["persistent_keepalive"] = json!(1);
+        &mut endpoint["protocol"]
+    } else {
+        endpoint["client_chains"][0]["address"] = json!(peer_address);
+        endpoint["client_chains"][0]["protocol"]["persistent_keepalive"] = json!(1);
+        &mut endpoint["client_chains"][0]["protocol"]
     };
-    let tcp_target = SocketAddr::new(target_ip, echo.tcp().port());
+    protocol["peer_client_chain"] = json!([
+        {"address": format!("127.0.0.1:{outer_socks_port}"), "protocol": {"type": "socks"}},
+        {"address": format!("127.0.0.1:{outer_vless_port}"), "protocol": vless_protocol},
+    ]);
+    let socks = json!({
+        "address": format!("0.0.0.0:{outer_socks_port}"), "protocol": {"type": "socks"},
+        "rules": [{"masks": "127.0.0.1/32", "action": "allow"}],
+    });
+    let outer_override = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" };
+    let vless = json!({
+        "address": format!("0.0.0.0:{outer_vless_port}"), "protocol": vless_protocol,
+        "rules": [{"masks": format!("{outer_ip}/{prefix_length}"), "action": "allow", "override_address": outer_override}],
+    });
+    Ok([socks, vless])
+}
+
+async fn check_kernel_tcp_transfer(
+    kernel: &KernelPeer,
+    tcp_target: SocketAddr,
+    socks_port: u16,
+    blazecore_server: bool,
+    ipv6: bool,
+) -> io::Result<()> {
     let before = kernel.counters()?;
     let stream = if blazecore_server {
         let socket = if ipv6 {
@@ -479,9 +568,18 @@ async fn run_case(
         connect(socks_port, tcp_target).await?
     };
     bulk_echo(stream).await?;
-    kernel.assert_transfer(before, TCP_BYTES)?;
+    kernel.assert_transfer(before, TCP_BYTES)
+}
 
-    let udp_target = SocketAddr::new(target_ip, echo.udp().port());
+async fn check_kernel_udp_transfer(
+    kernel: &KernelPeer,
+    udp_target: SocketAddr,
+    socks_port: u16,
+    blazecore_server: bool,
+    ipv6: bool,
+    mtu: u16,
+    chain: bool,
+) -> io::Result<()> {
     let before = kernel.counters()?;
     let mut udp_bytes = 0;
     let socket = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" }).await?;
@@ -495,30 +593,64 @@ async fn run_case(
     for sequence in 0..12 {
         let payload_len = payload_sizes[sequence % payload_sizes.len()];
         let payload = vec![sequence as u8; payload_len];
-        if let Some(association) = &association {
-            if !chain && sequence == 1 {
-                let error = association
-                    .send_to_with_timeout(
-                        blazecore_test_support::socks5::SocksDestination::Ip(udp_target),
-                        &vec![0xff; usize::from(mtu)],
-                        Duration::from_millis(100),
-                    )
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            }
-            assert_eq!(association.send_to(udp_target, &payload).await?, payload);
-        } else {
-            assert_eq!(socket.send_to(&payload, udp_target).await?, payload.len());
-            let mut response = vec![0; payload_len + 1];
-            let (received_len, source) =
-                timeout(Duration::from_secs(5), socket.recv_from(&mut response)).await??;
-            assert_eq!(source, udp_target);
-            assert_eq!(&response[..received_len], payload);
-        }
+        check_kernel_udp_payload(
+            &socket,
+            association.as_ref(),
+            udp_target,
+            &payload,
+            (!chain && sequence == 1).then_some(mtu),
+        )
+        .await?;
         udp_bytes += payload_len;
     }
     kernel.assert_transfer(before, udp_bytes)
+}
+
+async fn check_kernel_udp_payload(
+    socket: &UdpSocket,
+    association: Option<&Socks5UdpAssociation>,
+    target: SocketAddr,
+    payload: &[u8],
+    oversized_mtu: Option<u16>,
+) -> io::Result<()> {
+    let Some(association) = association else {
+        return check_direct_kernel_udp(socket, target, payload).await;
+    };
+    if let Some(mtu) = oversized_mtu {
+        check_oversized_kernel_udp(association, target, mtu).await;
+    }
+    assert_eq!(association.send_to(target, payload).await?, payload);
+    Ok(())
+}
+
+async fn check_direct_kernel_udp(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    payload: &[u8],
+) -> io::Result<()> {
+    assert_eq!(socket.send_to(payload, target).await?, payload.len());
+    let mut response = vec![0; payload.len() + 1];
+    let (received_len, source) =
+        timeout(Duration::from_secs(5), socket.recv_from(&mut response)).await??;
+    assert_eq!(source, target);
+    assert_eq!(&response[..received_len], payload);
+    Ok(())
+}
+
+async fn check_oversized_kernel_udp(
+    association: &Socks5UdpAssociation,
+    target: SocketAddr,
+    mtu: u16,
+) {
+    let error = association
+        .send_to_with_timeout(
+            blazecore_test_support::socks5::SocksDestination::Ip(target),
+            &vec![0xff; usize::from(mtu)],
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]
@@ -672,16 +804,7 @@ async fn run_recovery_case() -> io::Result<()> {
         b"before outage"
     );
     drop(outer);
-    for _ in 0..8 {
-        assert!(
-            timeout(
-                Duration::from_millis(750),
-                udp.send_to(udp_target, b"no direct fallback")
-            )
-            .await
-            .is_err()
-        );
-    }
+    check_kernel_carrier_outage(&udp, udp_target).await;
     let _outer = start_blazecore_server(&outer_config)?;
     let before = kernel.counters()?;
     // TCP retransmission and a fresh outer association recover the existing inner flow.
@@ -692,6 +815,19 @@ async fn run_recovery_case() -> io::Result<()> {
         b"after recovery"
     );
     Ok(())
+}
+
+async fn check_kernel_carrier_outage(udp: &Socks5UdpAssociation, udp_target: SocketAddr) {
+    for _ in 0..8 {
+        assert!(
+            timeout(
+                Duration::from_millis(750),
+                udp.send_to(udp_target, b"no direct fallback")
+            )
+            .await
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -855,30 +991,7 @@ async fn run_multi_peer_case() -> io::Result<()> {
         })
         .await??;
 
-        // Distinct keys must not allow one peer to impersonate another peer's inner source.
-        let protected = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" }).await?;
-        let source = if ipv6 { "[fd77::3]:0" } else { "10.77.0.3:0" };
-        let forged = UdpSocket::bind(source).await?;
-        let target = SocketAddr::new(first_target, protected.local_addr()?.port());
-        let before = first.counters()?;
-        forged.send_to(b"wrong peer source", target).await?;
-        let mut response = [0; 64];
-        assert!(
-            timeout(
-                Duration::from_millis(750),
-                protected.recv_from(&mut response)
-            )
-            .await
-            .is_err(),
-            "forwarded an authenticated packet with another peer's source address"
-        );
-        assert!(first.counters()?[1] > before[1]);
-        let source = if ipv6 { "[fd77::2]:0" } else { "10.77.0.2:0" };
-        let allowed = UdpSocket::bind(source).await?;
-        allowed.send_to(b"allowed source", target).await?;
-        let (len, _) =
-            timeout(Duration::from_secs(5), protected.recv_from(&mut response)).await??;
-        assert_eq!(&response[..len], b"allowed source");
+        check_kernel_peer_source_isolation(&first, first_target, ipv6).await?;
     }
     run("ip", &["link", "set", "wg1", "down"])?;
     let echo = EchoTargets::new(false).await?;
@@ -887,6 +1000,37 @@ async fn run_multi_peer_case() -> io::Result<()> {
         inbound_exchange(&first, "10.88.0.1".parse().unwrap(), &echo, 45),
     )
     .await??;
+    Ok(())
+}
+
+async fn check_kernel_peer_source_isolation(
+    peer: &KernelPeer,
+    target_ip: IpAddr,
+    ipv6: bool,
+) -> io::Result<()> {
+    // Distinct keys must not allow one peer to impersonate another peer's inner source.
+    let protected = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" }).await?;
+    let source = if ipv6 { "[fd77::3]:0" } else { "10.77.0.3:0" };
+    let forged = UdpSocket::bind(source).await?;
+    let target = SocketAddr::new(target_ip, protected.local_addr()?.port());
+    let before = peer.counters()?;
+    forged.send_to(b"wrong peer source", target).await?;
+    let mut response = [0; 64];
+    assert!(
+        timeout(
+            Duration::from_millis(750),
+            protected.recv_from(&mut response)
+        )
+        .await
+        .is_err(),
+        "forwarded an authenticated packet with another peer's source address"
+    );
+    assert!(peer.counters()?[1] > before[1]);
+    let source = if ipv6 { "[fd77::2]:0" } else { "10.77.0.2:0" };
+    let allowed = UdpSocket::bind(source).await?;
+    allowed.send_to(b"allowed source", target).await?;
+    let (len, _) = timeout(Duration::from_secs(5), protected.recv_from(&mut response)).await??;
+    assert_eq!(&response[..len], b"allowed source");
     Ok(())
 }
 

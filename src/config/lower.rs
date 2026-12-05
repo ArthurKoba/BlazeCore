@@ -35,7 +35,19 @@ fn client_protocol(
                 protocol: Box::new(client_protocol(*config.protocol, None)),
             })
         }
-        ClientProxyConfig::Direct => ResolvedClientProxyConfig::Direct,
+        ClientProxyConfig::Direct => ResolvedClientProxyConfig::Direct {
+            max_segment_size: None,
+            receive_window_clamp: None,
+            udp_dont_fragment: false,
+            udp_allow_ipv4_fragmentation: false,
+            udp_ipv4_option_padding_bytes: None,
+            udp_hop_limit: None,
+            udp_hop_limit_datagrams: None,
+            tcp_hop_limit: None,
+            tcp_user_timeout_ms: None,
+            tcp_notsent_lowat_bytes: None,
+            ip_family: None,
+        },
         ClientProxyConfig::Hysteria2(config) => ResolvedClientProxyConfig::Hysteria2(config),
         ClientProxyConfig::Tuic(config) => ResolvedClientProxyConfig::Tuic(config),
         ClientProxyConfig::Wireguard(config) => {

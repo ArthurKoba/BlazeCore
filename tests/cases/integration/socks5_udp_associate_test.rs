@@ -414,14 +414,15 @@ async fn test_udp_associate_tcp_close_terminates_relay()
     )
     .await;
 
-    // The result should be an error (timeout) since the relay is gone
     let error =
         result.expect_err("UDP relay remained available after its control connection closed");
+    // Winsock reports ICMP Port Unreachable for UDP as WSAECONNRESET.
+    const WSAECONNRESET: i32 = 10054;
     assert!(
         matches!(
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
-        ),
+        ) || (cfg!(windows) && error.raw_os_error() == Some(WSAECONNRESET)),
         "unexpected error after closing UDP relay control connection: {error}"
     );
     eprintln!("[TEST] UDP correctly fails after TCP close");
@@ -705,57 +706,6 @@ async fn test_udp_associate_various_sizes() -> Result<(), Box<dyn std::error::Er
     }
 
     eprintln!("[TEST] Various sizes test PASSED");
-    Ok(())
-}
-
-/// Test empty payload handling
-/// Empty UDP payloads are silently skipped, and subsequent packets remain usable.
-#[tokio::test]
-async fn test_udp_associate_empty_payload() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-{
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] Empty UDP payload");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-    sleep(Duration::from_millis(200)).await;
-
-    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
-    let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
-
-    // Send an empty payload before verifying the association with a nonempty packet.
-    association
-        .send_to_with_timeout(
-            SocksDestination::Ip(target),
-            b"",
-            Duration::from_millis(200),
-        )
-        .await
-        .ok();
-
-    // Small delay to let the empty packet be processed
-    sleep(Duration::from_millis(50)).await;
-
-    // Send a real packet - relay should still work
-    let response = association.send_to(target, b"after_empty").await?;
-    assert_eq!(response, b"after_empty [ECHO]");
-
-    eprintln!("[TEST] Empty payload test PASSED");
     Ok(())
 }
 

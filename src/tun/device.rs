@@ -1,7 +1,7 @@
 #[cfg(any(
     target_os = "ios",
     all(target_os = "macos", feature = "ffi"),
-    all(test, unix, feature = "ffi")
+    all(test, any(unix, windows), feature = "ffi")
 ))]
 pub(super) mod packet_flow;
 #[cfg(unix)]

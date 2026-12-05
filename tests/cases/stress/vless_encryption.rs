@@ -1,5 +1,6 @@
 use std::{
     io,
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -138,22 +139,7 @@ async fn run() {
             .spawn()
             .unwrap();
         let mut process = ProcessGuard::new(child, format!("vless-stress-{mode}"));
-        timeout(LIMIT, async {
-            let mut delay = interval(Duration::from_millis(10));
-            loop {
-                assert!(
-                    process.try_wait().unwrap().is_none(),
-                    "{}",
-                    std::fs::read_to_string(&log_path).unwrap()
-                );
-                if probe(proxy, target).await.is_ok() {
-                    break;
-                }
-                delay.tick().await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_vless_readiness(&mut process, proxy, target, &log_path).await;
         #[cfg(target_os = "linux")]
         let initial_memory = high_water_kib(process.id());
 
@@ -164,15 +150,7 @@ async fn run() {
         );
 
         verify_slow_duplex_under_cancellation(proxy, target).await;
-        // New handshakes must remain available after all cancelled and slow connections.
-        if timeout(LIMIT, probe(proxy, target)).await.unwrap().is_err() {
-            timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap();
-        }
-        assert!(
-            std::fs::read_to_string(log_path)
-                .unwrap()
-                .contains("VLESS encryption cache capacity reached")
-        );
+        assert_vless_recovers_after_pressure(proxy, target, &log_path).await;
         #[cfg(target_os = "linux")]
         {
             let peak = high_water_kib(process.id());
@@ -186,6 +164,42 @@ async fn run() {
         }
         tasks.shutdown().await;
     }
+}
+
+async fn assert_vless_recovers_after_pressure(proxy: u16, target: u16, log_path: &Path) {
+    // New handshakes must remain available after all cancelled and slow connections.
+    if timeout(LIMIT, probe(proxy, target)).await.unwrap().is_err() {
+        timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(log_path)
+            .unwrap()
+            .contains("VLESS encryption cache capacity reached")
+    );
+}
+
+async fn wait_for_vless_readiness(
+    process: &mut ProcessGuard,
+    proxy: u16,
+    target: u16,
+    log_path: &Path,
+) {
+    timeout(LIMIT, async {
+        let mut delay = interval(Duration::from_millis(10));
+        loop {
+            assert!(
+                process.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(log_path).unwrap()
+            );
+            if probe(proxy, target).await.is_ok() {
+                break;
+            }
+            delay.tick().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn echo_until_stopped(listener: TcpListener) {

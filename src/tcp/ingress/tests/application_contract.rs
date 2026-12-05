@@ -78,6 +78,65 @@ async fn raw_sniff_and_dns_share_one_route_deadline() {
     assert_eq!(started.elapsed(), Duration::from_millis(60));
     writer.await.unwrap();
 }
+
+#[tokio::test]
+async fn raw_explicit_http_reject_precedes_egress_resolution_and_dial() {
+    use blazecore_domain::anti_dpi::{
+        ProfileStrategies, ProtocolBranch, Strategy, StreamStrategy, TlsRecordPlan,
+        UnmatchedProtocol,
+    };
+
+    let tls = Strategy::Stream(StreamStrategy::TlsRecordSplit(
+        TlsRecordPlan::new(None, &[]).unwrap(),
+    ));
+    let profiles = ProfileStrategies::tcp_by_protocol_branches(
+        Some(ProtocolBranch::Profile(tls)),
+        Some(ProtocolBranch::Reject),
+        None,
+        UnmatchedProtocol::Pass,
+    );
+    let group = ClientChainGroup::new(vec![ClientProxyChain::new(
+        vec![InitialHopEntry::Direct(Arc::new(FailedConnector(
+            io::ErrorKind::ConnectionRefused,
+        )))],
+        Vec::new(),
+    )])
+    .with_anti_dpi(Some(profiles.unwrap()));
+    let predicate = crate::rules::Compiler::default()
+        .compile(crate::rules::Expression::Protocol(vec![
+            crate::rules::Protocol::Tls,
+            crate::rules::Protocol::Http,
+        ]))
+        .unwrap();
+    let selector = ClientProxySelector::new(vec![ConnectRule::compiled(
+        predicate,
+        false,
+        ConnectAction::new_allow(
+            Some(NetLocation::from_str("unresolved.test:443", None).unwrap()),
+            group,
+        ),
+    )])
+    .with_sniff(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service =
+        IngressCapability::from(Arc::new(selector)).bind(Arc::new(SlowResolver(calls.clone())));
+    let (stream, _peer) = tokio::io::duplex(128);
+    let mut request = request(
+        NetLocation::from_str("127.0.0.1:443", None).unwrap(),
+        Duration::from_secs(1),
+    );
+    request.prefix = b"GET / HTTP/1.1\r\nHost: local.test\r\n\r\n".to_vec();
+
+    let result = super::super::raw::setup(&service, Box::new(stream), request).await;
+    let error = result.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        error.to_string(),
+        "failed to setup client stream to 127.0.0.1:443: HTTP rejected by the explicit TCP branch of the selected anti_dpi binding"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test]
 async fn native_quic_releases_route_services_before_a_stalled_success_reply() {
     use super::super::native_quic::{self, Reply};

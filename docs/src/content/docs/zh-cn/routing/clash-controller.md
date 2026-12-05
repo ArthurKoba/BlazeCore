@@ -85,13 +85,40 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 
 所有输入文件中只允许有一个 `cache_file_path`。它的缺失会导致持久性失效；相对路径根据进程工作目录进行解析。该文件是 blazecore 特定版本的 JSON，而不是 sing-box/Mihomo 数据库。父目录必须存在，并且 Unix 缓存/锁定文件必须是私有的。显式 API 选择优先于 `default`，然后是第一个成员。启动/重新加载从不保存默认值或重写 YAML。每个接受的选择 PUT 都会在发布新选择之前保存。失败的保存使路由保持不变。原子替换后的错误可能会在磁盘上留下未确认的选择；日志报告了这种持久性的不确定性。已删除组的已保存条目将被保留。读取和写入均限制为 1 MiB；仅当 blazecore 停止时删除过时的条目。
 
-## API行为
+<a id="api-behavior"></a>
+## API 行为
 
-支持的端点：`/version`、只读 `/configs`、`/proxies`、`/group`、选择器 PUT、节点/组 `/delay`、只读 `/rules`、`/connections` 快照和 DELETE 取消，以及 WebSocket/NDJSON `/traffic`、`/memory` 和 `/logs`。提供者集合返回`{"providers":{}}`。流量计数器测量出站应用程序负载，而不是标头、填充或重传。排除探针、内部DNS/承载层流量以及未经身份验证的伪装/后备转发；合成假 DNS 答案和 ICMP 不表示为连接。连接速度由仪表板从连续的字节计数器得出。过程/GeoIP 数据不是捏造的。
+[本地管理 API](/zh-cn/operations/management-api/) 支持管理已启用的入站，并可在明确启用此功能的 Unix 监听器上请求重载。
+
+支持的端点包括 `/version`、只读 `/outbound-capabilities` 和 `/configs`、`/proxies`、`/group`、选择器 PUT、节点或组的 `/delay`、只读 `/rules`、`/connections` 快照和 DELETE 取消，以及通过 WebSocket 或 NDJSON 提供的 `/traffic`、`/memory` 和 `/logs`。提供者集合返回 `{"providers":{}}`。TCP 上传计数器统计被跟踪的出站流从中继接收的字节数。这些字节中的 TLS 记录头计入上传量，包括准备初始前缀时添加的记录头。流式 TLS 记录适配器会在计数之后添加额外的记录头。UDP 计数器统计数据报的载荷字节数，包括出站 Anti-DPI 副本。网络标头、承载层填充和传输层重传不计入统计。排除探测、内部 DNS/承载层流量以及未经身份验证的伪装或回退转发；合成的假 DNS 应答和 ICMP 不显示为连接。仪表板根据连续采样的字节计数计算连接速率。进程和 GeoIP 数据仅在有实际数据时显示。
+
+经过身份验证的 `GET /outbound-capabilities` 返回当前构建的版本 1 能力快照，与 CLI、Rust 和 C 接口共用。快照列出支持的配置档、协议映射键和显式操作、Direct 套接字选项，以及手动探测支持的传输方式。转发流量前即可获取此响应，无需配置 Anti-DPI 配置档。参见[出站能力](/zh-cn/operations/cli/#outbound-capabilities)。
+
+在 `/connections` 中，`blazecoreUdpRepeats` 用 `datagrams` 和 `payloadBytes` 报告成功提交发送的 Anti-DPI UDP 副本。每个活动连接报告各自的计数。顶层计数包含活动和已关闭的流，并随连接注册表重置。某一层级首次成功提交副本后才显示该字段。副本载荷字节已计入 `upload` 和 `uploadTotal`。计数以套接字接受发送请求为准。
+
+在 `/connections` 中，`blazecoreTcpWriteBoundaries` 用 `reached` 和 `skipped` 报告计划中的 Anti-DPI TCP 写入边界。出站套接字接受的写入覆盖该位置时，即视为到达该边界。成功半关闭写入端时，剩余边界计入跳过数。无需启用连接注释即可查看这些计数。各活动连接报告自己的计数，顶层总计包含连接注册表存续期间的活动和已关闭流。两个计数均为零时省略此对象。这些计数描述写入边界，与 TCP 分段及 TLS 记录边界无关。
+
+顶层字段 `blazecoreAntiDpiRejects` 用 `tcpFlows` 和 `udpDestinations` 报告被 Anti-DPI 协议映射拒绝的 TCP 流和 UDP 目的地，包括显式的 `{action: reject}` 分支和 `unmatched: reject`。每个 TCP 流及每个活动 UDP 目的地条目最多计一次拒绝。字段在首次拒绝后出现，并随连接注册表重置。首次 TCP 拒绝后，`tcpReasons` 将 TCP 拒绝总数细分为 `explicitTls`、`explicitHttp` 和 `unmatched`。前两项统计已识别协议被显式分支拒绝的次数。`unmatched` 统计按照映射的回退策略拒绝的次数。
+
+`GET /rules` 返回同一活动配置的 `rules` 数组和 `blazecoreGeneration`。将此 ID 与 `/connections` 单条记录中的 `blazecoreGeneration` 比较，可识别重新加载后仍沿用旧配置的存量流。
+
+当允许规则解析为单跳 Direct 路由时，`blazecore.direct` 列出已配置的套接字选项，包括 `ip_family`、`max_segment_size`、`receive_window_clamp`、`udp_hop_limit`、`udp_hop_limit_datagrams`、`tcp_hop_limit`、`tcp_user_timeout_ms`、`tcp_notsent_lowat_bytes`、`udp_dont_fragment`、`udp_allow_ipv4_fragmentation` 和 `udp_ipv4_option_padding_bytes`。例如，`{"ip_family":"ipv4_only","udp_allow_ipv4_fragmentation":true}` 表示允许内核对 UDP 数据报分片的 IPv4 直连路由。使用默认值的选项会省略。没有选项、有多个路由备选项或包含多跳的规则会省略整个对象。这些元数据描述编译后的路由策略。实际套接字行为和数据包需要另行观测。
+
+在 `/rules` 中，Anti-DPI 允许规则包含 `blazecore.anti_dpi`，其中列出各适用传输方式配置的策略类型。例如，`{"tcp":"tls_record_split","udp":"discord_discovery_repeat"}` 表示规则同时配置了两种传输方式的配置档。TCP 和 UDP 协议映射分别在 `tcp_protocols` 和 `udp_protocols` 下列出已配置的分支。命名配置档显示为策略类型字符串。分支的显式操作显示为 `{"action":"pass"}` 或 `{"action":"reject"}`，例如 `"tcp_protocols":{"tls":"tls_record_split","http":{"action":"pass"},"unmatched":"reject"}`。UDP 映射使用 `quic`、`discord`、`stun`、`wireguard` 和 `dtls` 作为分支名称。两种映射使用默认 `pass` 策略时均省略 `unmatched` 字段。其他规则省略 `anti_dpi`。规则视图用策略类型展示配置方案，省略配置档名称。对于命名的 Direct 出站，`/rules` 在显式配置 `tcp_inspection_timeout_ms` 和 `tcp_inspection_max_bytes` 时显示相应字段。这些限制适用于只有选中配置档才需要检查前缀的情形。`/rules` 仅在启用 `tcp_reject_before_dial` 时显示该字段。SOCKS 应答和检查的顺序见[直连路由规则](/zh-cn/routing/rules/#anti-dpi-for-direct-routes)。
+
+规则启用 UDP 重复发送时，`udp_repeats` 在 `quic`、`discord`、`stun`、`wireguard` 或 `dtls` 下列出实际生效的设置。协议映射的分支只有在指定重复发送策略时才会显示。每项包含 `repeat_copies`、`repeat_delay_ms`、`repeat_window_ms` 和 `max_repeat_payload_bytes`。立即重复发送时，延迟为 `null`；没有截止时间时，发送窗口为 `null`；没有字节上限时，载荷预算为 `null`。如果配置档为 Linux 或 Windows 上的可选副本显式配置了跳数限制，则该项还包含 `repeat_hop_limit`。QUIC 条目以及支持分片 ClientHello 的 DTLS 条目包含 `max_initial_datagrams`。选定配置档会在 HelloVerifyRequest 后继续处理时，DTLS 条目包含 `repeat_after_cookie`。对于 `quic_initial_reorder`，`quic_reorder_hold_ms` 和 `quic_reorder_max_initial_datagrams` 报告对这批握手数据报实际生效的等待时限和数量上限。显式配置时还会显示 `quic_reorder_initial_order` 和 `quic_reorder_inter_send_delay_ms`。命名协议映射可同时报告这些限制及其其他协议的重复发送预算。
+
+`udp_initial_repeat` 策略同时列出 QUIC 和 Discord。Discord 条目沿用副本数量、发送延迟和已配置的副本跳数限制。按节奏发送时，实际窗口为 300 毫秒；立即重复发送时，窗口为 `null`。Discord 的载荷预算为 `null`。为 QUIC 重复发送窗口显式配置 `max_repeat_payload_bytes` 时，仍会显示原有的顶层字段。可通过 `/connections` 中可选的连接注释了解实际流的处理情况。
+
+通过 `anti_dpi_auto` 建立的活动连接会在 HTTP 和 WebSocket 的 `/connections` 快照中报告 `blazecoreAutoSelection`。其中 `profile` 是配置档名称。探测成功时 `outcome` 为 `verified`，采用已配置的回退配置档时为 `fallback`。无论是否启用 `connection_notes`，该字段均可用。
 
 Clash API 条目（`clash_api_address` 或 `clash_api_path`）上的可选 `connection_notes: true` 通过 HTTP 和 WebSocket 将设置注释添加到活动 `/connections` 对象。默认为 false；更改它需要重新启动。如果任何控制器启用它，所有控制器都会公开注释。在 zashboard 中，打开连接的详细信息并选择 **Raw** 以检查 `notes`（`elapsedUs`、`phase`、`text`）及其现有的生成、目标、选定的链和规则元数据。
 
 注释描述了准备、路由选择、入站解析器调用和出站设置。它们是尽力而为的：拒绝/失败的设置和关闭的连接没有保留的历史记录或单独的调试端点。仪表板可能会保留以前采样的连接，但可能会错过短暂的连接。 DNS 注释涵盖现有路由/拨号呼叫边界，而不是解析器缓存/上游内部结构或远程 DNS。未观察到初始 UDP 预检查和本地 DNS 处理。注释包含主机名和地址，而不包含有效负载、凭据或错误消息；错误仅使用其类型。它们可能会泄露 API 未公开的出站代理服务器主机名和 IP 地址。
+
+选中的 Anti-DPI 出站会添加 `setup` 注释，记录策略类型和事件，例如 `anti_dpi strategy=tcp_pipeline event=prepared write_boundaries=1`。`selected` 表示出站连接已建立。`prepared` 报告检测到的 TLS 记录拆分、已缓冲输入的变更或计划中的 TCP 写入边界。`write_boundary` 表示已被接受的写入字节到达了计划中的边界，TCP 分段仍由操作系统及网络决定。`write_skipped reason=stream_ended` 统计出站写入端成功半关闭时尚未到达的计划边界数。`remaining_boundaries` 给出该数量，之前的 `write_boundary` 事件仍然有效。`repeat_sent` 表示套接字接受了额外发送的 QUIC Initial、Discord IP Discovery、STUN Binding Request、WireGuard 握手发起或 DTLS ClientHello 数据报。`initial_pair_reordered` 表示出站套接字以反序接受两个原始 QUIC Initial 数据报。`initial_flight_reordered` 报告一批倒序发送的三或四个数据报中，被接受发送的原始数据报数量。对于 `udp_initial_repeat`，`classified protocol=quic` 或 `classified protocol=discord` 记录为首个成功发送的数据报选择的处理方式。`skipped`、`repeat_skipped` 和 `repeat_failed` 分别表示输入不适用、跳过副本或额外写入失败。`repeat_skipped` 的原因为 `socket_busy`、`deadline` 或 `payload_budget`。Anti-DPI 注释不包含配置档名称、主机名、载荷或系统错误消息。
+
+如果按节奏发送的副本最早可发送的时间达到或超过截止时间，则会在其进入队列前记录 `repeat_skipped reason=deadline`。
 
 最多 256 个连接（包括挂起的设置）同时收集注释。每个缓冲区保存 32 个事件，每个事件最多包含 128 个 UTF-8 字节文本，以及读取时的溢出摘要。当所有插槽都被占用时，新连接会跳过音符。每个缓冲区最多保留 8 KiB，总计 2 MiB，不包括分配器/RSS 开销和快照副本/JSON。当最后一个读取器完成时，关闭或放弃连接会释放其缓冲区。预算在重新加载之间共享。禁用注释后，不会分配任何注释缓冲区或解析器包装器。启用后，注释会添加设置工作和快照复制/序列化：即使没有订阅者，控制器也会每秒采样； HTTP 请求和自定义间隔 WebSocket 订阅可以请求其他快照。
 

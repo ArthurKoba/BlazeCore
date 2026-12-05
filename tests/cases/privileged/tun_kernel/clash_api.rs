@@ -61,16 +61,16 @@ async fn whole_path_selector_pins_kernel_tcp_and_udp_flows() {
                 let mut connections = JoinSet::new();
                 loop {
                     tokio::select! {
-                        accepted = listener.accept() => {
-                            let (mut client, _) = accepted.unwrap();
+                        _accepted = listener.accept() => {
+                            let (mut client, _) = _accepted.unwrap();
                             observed.fetch_add(1, Ordering::SeqCst);
                             connections.spawn(async move {
                                 let mut upstream = TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
                                 tokio::io::copy_bidirectional(&mut client, &mut upstream).await
                             });
                         }
-                        result = connections.join_next(), if !connections.is_empty() => {
-                            result.expect("prefix connection task missing")
+                        _result = connections.join_next(), if !connections.is_empty() => {
+                            _result.expect("prefix connection task missing")
                                 .expect("prefix connection task panicked")
                                 .expect("prefix forwarding failed");
                         }

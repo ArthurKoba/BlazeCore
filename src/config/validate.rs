@@ -114,6 +114,8 @@ pub(super) fn create_server_configs_with_memory(
     super::rule_visit::compile(&mut all_configs, &mut compiler)?;
     let mut global_limits = None;
     let mut global_default_dns = None;
+    let mut anti_dpi_profiles = Default::default();
+    let mut profiled_direct = Vec::new();
     let mut ntp = None;
     // First pass: collect raw groups with unresolved references
     let mut raw_client_groups: HashMap<
@@ -184,6 +186,7 @@ pub(super) fn create_server_configs_with_memory(
                 }
                 ntp = settings.ntp;
                 global_default_dns = settings.default_dns;
+                anti_dpi_profiles = settings.anti_dpi_profiles;
             }
             Config::ClientConfigGroup(group) => {
                 if raw_client_groups
@@ -199,6 +202,7 @@ pub(super) fn create_server_configs_with_memory(
                     ));
                 }
             }
+            Config::DirectOutbound(outbound) => profiled_direct.push(*outbound),
             Config::RuleConfigGroup(group) => {
                 if rule_groups
                     .insert(group.rule_group.clone(), group.rules.into_vec())
@@ -246,6 +250,13 @@ pub(super) fn create_server_configs_with_memory(
 
     let mut client_groups =
         compiler::compile_groups(raw_client_groups, &named_pems, global_limits, browser)?;
+    client_groups.profiled_direct = super::profiled_direct::Outbounds::compile(
+        profiled_direct,
+        &anti_dpi_profiles,
+        &client_groups,
+        &named_pems,
+        global_limits,
+    )?;
     client_groups.validate_browser_probes(!control.listeners.is_empty())?;
 
     // Extract inline DNS configs from server/tun configs into dns_groups.
@@ -518,6 +529,9 @@ pub(crate) fn validate_rule_bootstrap_with_browser(
                 dns_names.insert(group.dns_group.as_str());
             }
             Config::ClientConfigGroup(group) if group.client_group == "direct" => {
+                return Err(invalid("client group already exists: direct"));
+            }
+            Config::DirectOutbound(outbound) if outbound.client_group == "direct" => {
                 return Err(invalid("client group already exists: direct"));
             }
             _ => {}
@@ -2831,9 +2845,21 @@ pub(super) fn resolve_rule_config(
                     "client_chains cannot be empty; omit the field for default direct connection",
                 ));
             }
-            let client_chains = plan_ops::map_some(client_chains, &mut |chain| {
-                compiler::compile_chain(chain.hops, client_groups, named_pems, global_limits)
-            })?;
+            let client_chains = match client_groups
+                .profiled_direct
+                .bind_rule(&client_chains, &mut rule.criteria)?
+            {
+                Some(chains) => chains,
+                None => plan_ops::map_some(client_chains, &mut |chain| {
+                    compiler::compile_chain(chain.hops, client_groups, named_pems, global_limits)
+                })?,
+            };
+            resolve_rule_profiles(
+                &mut rule.criteria,
+                &client_chains,
+                named_pems,
+                override_address.as_ref(),
+            )?;
             ResolvedRuleActionConfig::Allow {
                 override_address,
                 client_chains,
@@ -2844,6 +2870,30 @@ pub(super) fn resolve_rule_config(
         criteria: rule.criteria,
         action,
     })
+}
+
+fn resolve_rule_profiles(
+    criteria: &mut super::types::rules::RuleCriteria,
+    chains: &NoneOrSome<super::ResolvedClientChain>,
+    named_pems: &HashMap<String, String>,
+    override_address: Option<&NetLocation>,
+) -> std::io::Result<()> {
+    let predicate = criteria
+        .compiled
+        .as_deref()
+        .expect("rule predicate was compiled");
+    if let Some(auto) = &mut criteria.anti_dpi_auto {
+        if override_address.is_some() || criteria.anti_dpi.is_some() {
+            return Err(super::composition::invalid(
+                "anti_dpi_auto cannot be combined with anti_dpi or override_address",
+            ));
+        }
+        auto.resolve(chains, named_pems, predicate)?;
+    } else if let Some(profile) = &criteria.anti_dpi {
+        profile.validate_chains(chains)?;
+        profile.validate_transport(predicate)?;
+    }
+    Ok(())
 }
 
 pub(super) fn resolve_rules(

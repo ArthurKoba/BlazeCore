@@ -178,7 +178,13 @@ async fn serve_request(
     // CONNECT is authenticated per HTTP/2 stream. The carrier may also carry
     // streams owned by other subjects or stateless HTTP fallback requests.
     let access = prepared.access.take();
-    let tunnel = serve_connect(request.into_body(), respond, prepared, config);
+    // Keep the tunnel state out of the request and access-control futures.
+    let tunnel = Box::pin(serve_connect(
+        request.into_body(),
+        respond,
+        prepared,
+        config,
+    ));
     match access {
         Some(access) => access.run(tunnel).await,
         None => tunnel.await,

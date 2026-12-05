@@ -67,6 +67,7 @@ pub(crate) struct HandlerServices {
     resources: Arc<crate::resources::ResourceScope>,
     workers: WorkerCount,
     egress: EgressSockets,
+    unix_udp_control: bool,
     xhttp: std::collections::HashMap<Vec<String>, crate::xhttp::XhttpServer>,
     vless: std::collections::HashMap<Vec<String>, Arc<crate::vless::encryption::ServerEncryption>>,
 }
@@ -93,9 +94,26 @@ impl HandlerServices {
             resources: factory.resources().clone(),
             workers: factory.workers(),
             egress: factory.egress().clone(),
+            unix_udp_control: false,
             xhttp: Default::default(),
             vless: Default::default(),
         }
+    }
+
+    pub(crate) fn with_unix_udp_control(mut self) -> Self {
+        self.unix_udp_control = true;
+        self
+    }
+
+    fn socks_routing(&self, selector: &Arc<ClientProxySelector>) -> SocksRouting {
+        SocksRouting::new(
+            selector.clone(),
+            FixedUdpIngress::new(selector.clone()),
+            TargetedUdpIngress::new(selector.clone()),
+            &self.resources,
+            &self.egress,
+        )
+        .with_unix_udp_control(self.unix_udp_control)
     }
 }
 
@@ -189,6 +207,7 @@ pub fn create_tcp_server_handler(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn create_tcp_server_handler_for_workers(
     server_proxy_config: ResolvedServerProxyConfig,
     client_proxy_selector: &Arc<ClientProxySelector>,
@@ -266,6 +285,7 @@ fn create_handler(
                         None,
                         &factory,
                         &scope.services.security,
+                        scope.services.unix_udp_control,
                     )?)
                 }
             };
@@ -290,13 +310,7 @@ fn create_handler(
                 create_auth_credentials(username, password),
                 udp_enabled,
                 ip,
-                SocksRouting::new(
-                    client_proxy_selector.clone(),
-                    fixed_udp(),
-                    addressed_udp(),
-                    &resources,
-                    &scope.services.egress,
-                ),
+                scope.services.socks_routing(client_proxy_selector),
                 resolver.clone(),
             ))
         }
@@ -311,13 +325,7 @@ fn create_handler(
                 create_auth_credentials(username, password),
                 udp_enabled,
                 ip,
-                SocksRouting::new(
-                    client_proxy_selector.clone(),
-                    fixed_udp(),
-                    addressed_udp(),
-                    &resources,
-                    &scope.services.egress,
-                ),
+                scope.services.socks_routing(client_proxy_selector),
                 resolver.clone(),
             ))
         }

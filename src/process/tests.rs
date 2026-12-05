@@ -70,30 +70,54 @@ async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
 async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
     use blazecore_application::runtime;
     use blazecore_domain::runtime::Replacement;
-    use std::{collections::VecDeque, sync::Mutex};
+    use std::{
+        collections::VecDeque,
+        sync::{Mutex, Weak},
+    };
     use tokio::sync::oneshot::{self, error::TryRecvError};
-    use tokio_util::task::AbortOnDropHandle;
+
+    use crate::tun::TunTask;
 
     const REDIRECT_ERROR: &str = "injected managed REDIRECT startup failure";
 
-    type Worker = AbortOnDropHandle<io::Result<()>>;
     struct CaptureProbe {
         starts: usize,
-        workers: VecDeque<Worker>,
+        workers: VecDeque<TunTask>,
         retired: oneshot::Receiver<()>,
         rejected: oneshot::Receiver<()>,
     }
 
-    async fn ready_worker() -> (Worker, oneshot::Receiver<()>) {
+    struct WorkerStop {
+        requested: oneshot::Receiver<()>,
+        finish: oneshot::Sender<()>,
+    }
+
+    async fn ready_worker() -> (TunTask, WorkerStop, oneshot::Receiver<()>) {
         let (entered, ready) = oneshot::channel();
-        let (lifetime, stopped) = oneshot::channel();
-        let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let _lifetime = lifetime;
+        let (shutdown, stop) = oneshot::channel();
+        let (acknowledge, requested) = oneshot::channel();
+        let (finish, allow_exit) = oneshot::channel();
+        let (completed, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
             entered.send(()).unwrap();
-            std::future::pending().await
-        }));
+            stop.await.unwrap();
+            acknowledge.send(()).unwrap();
+            allow_exit.await.unwrap();
+            completed.send(()).unwrap();
+            Ok(())
+        });
         ready.await.unwrap();
-        (task, stopped)
+        (
+            TunTask::cooperative(shutdown, task),
+            WorkerStop { requested, finish },
+            stopped,
+        )
+    }
+
+    async fn finish_worker(stop: WorkerStop, probe: &Weak<Mutex<CaptureProbe>>, starts: usize) {
+        stop.requested.await.unwrap();
+        assert_eq!(probe.upgrade().unwrap().lock().unwrap().starts, starts);
+        stop.finish.send(()).unwrap();
     }
 
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -117,9 +141,9 @@ async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
         candidate.validated.configs = vec![ResolvedConfig::TunServer(tun)];
 
         // The fake supplies already-ready workers. Real driver readiness is exercised separately.
-        let (initial, retired) = ready_worker().await;
-        let (partial, rejected) = ready_worker().await;
-        let (restored, mut restored_stopped) = ready_worker().await;
+        let (initial, initial_stop, retired) = ready_worker().await;
+        let (partial, partial_stop, rejected) = ready_worker().await;
+        let (restored, restored_stop, mut restored_stopped) = ready_worker().await;
         let probe = Arc::new(Mutex::new(CaptureProbe {
             starts: 0,
             workers: VecDeque::from([initial, partial, restored]),
@@ -135,13 +159,13 @@ async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
             assert_eq!(tun.sniff, is_candidate);
             assert!(tasks.is_empty());
             if is_candidate {
-                assert_eq!(probe.retired.try_recv(), Err(TryRecvError::Closed));
+                assert_eq!(probe.retired.try_recv(), Ok(()));
             }
             if attempt == 2 {
-                assert_eq!(probe.rejected.try_recv(), Err(TryRecvError::Closed));
+                assert_eq!(probe.rejected.try_recv(), Ok(()));
             }
 
-            tasks.push(probe.workers.pop_front().expect("unexpected TUN start").detach());
+            tasks.push(probe.workers.pop_front().expect("unexpected TUN start"));
             probe.starts += 1;
             if is_candidate {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, REDIRECT_ERROR));
@@ -159,8 +183,14 @@ async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
         runtime::reserve(&mut effects, &mut previous, &mut candidate, &mut running)
             .await
             .unwrap();
-        let Replacement::Restored(error) =
-            runtime::replace(&mut effects, &mut previous, &mut candidate, &mut running).await
+        let (replacement, ()) = tokio::join!(
+            runtime::replace(&mut effects, &mut previous, &mut candidate, &mut running),
+            async {
+                finish_worker(initial_stop, &retained, 1).await;
+                finish_worker(partial_stop, &retained, 2).await;
+            },
+        );
+        let Replacement::Restored(error) = replacement
         else {
             panic!("partially started capture candidate must restore the previous generation");
         };
@@ -170,8 +200,13 @@ async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
         assert_eq!(running.tun.len(), 1);
         assert_eq!(restored_stopped.try_recv(), Err(TryRecvError::Empty));
 
-        running.shutdown(&[&previous, &candidate]).await.unwrap();
-        assert_eq!(restored_stopped.try_recv(), Err(TryRecvError::Closed));
+        let configurations = [&previous, &candidate];
+        let (shutdown, ()) = tokio::join!(
+            running.shutdown(&configurations),
+            finish_worker(restored_stop, &retained, 3),
+        );
+        shutdown.unwrap();
+        assert_eq!(restored_stopped.try_recv(), Ok(()));
         assert!(retained.upgrade().is_some());
         drop(candidate);
         assert!(retained.upgrade().is_some());

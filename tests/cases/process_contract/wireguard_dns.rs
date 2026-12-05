@@ -66,16 +66,16 @@ impl DnsPeer {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted.unwrap();
+                    _accepted = listener.accept() => {
+                        let (stream, _) = _accepted.unwrap();
                         connections.spawn(serve_dns_connection(
                             stream,
                             query_tx.clone(),
                             closed_tx.clone(),
                         ));
                     }
-                    result = connections.join_next(), if !connections.is_empty() => {
-                        result.unwrap().unwrap();
+                    _result = connections.join_next(), if !connections.is_empty() => {
+                        _result.unwrap().unwrap();
                     }
                 }
             }
@@ -195,7 +195,7 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
         );
         let mut bytes = [0; 2048];
         tokio::select! {
-            reply = denied => assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::TimedOut),
+            _reply = denied => assert_eq!(_reply.unwrap_err().kind(), io::ErrorKind::TimedOut),
             _ = forbidden_tcp.accept() => panic!("DNS connected directly instead of using WireGuard"),
             _ = forbidden_udp.recv_from(&mut bytes) => panic!("DNS fell back to direct UDP"),
         }

@@ -459,6 +459,7 @@ fn start_xhttp_h3(
         None,
         services.factory,
         services.security,
+        false,
     )?);
     let mut endpoints = Vec::new();
     for address in bind_addresses {

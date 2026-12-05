@@ -53,7 +53,7 @@ pub async fn during_flow<T>(
     tokio::select! {
         biased;
         _ = wait_cancel(flow) => Err(cancelled()),
-        result = future => result,
+        _result = future => _result,
     }
 }
 
@@ -88,7 +88,7 @@ pub async fn during_flows<T>(
     }
     // Unlike setup writes, relay completion and cancellation retain unbiased tie-breaking.
     tokio::select! {
-        result = future => result,
+        _result = future => _result,
         _ = wait_cancel(a) => Err(cancelled()),
         _ = wait_cancel(b) => Err(cancelled()),
     }
@@ -249,6 +249,20 @@ impl AsyncPing for TrackedMessageStream {
 }
 
 impl AsyncMessageStream for TrackedMessageStream {
+    fn poll_udp_copy_with_hop_limit(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+        hop_limit: std::num::NonZeroU8,
+    ) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        let result = Pin::new(&mut *self.inner).poll_udp_copy_with_hop_limit(cx, bytes, hop_limit);
+        if let Poll::Ready(Ok(())) = result {
+            self.guard.entry.counters.upload(bytes.len());
+        }
+        result
+    }
+
     fn flow(&self) -> Option<&Arc<FlowEntry>> {
         Some(&self.guard.entry)
     }

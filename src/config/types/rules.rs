@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::address::{NetLocation, NetLocationMask};
+use crate::config::AntiDpiProfileRef;
 use crate::option_util::{NoneOrSome, OneOrSome};
 use crate::rules::Expression;
 
@@ -22,6 +23,8 @@ pub struct RuleCriteria {
     pub description: Option<std::sync::Arc<crate::control::catalog::RuleDescription>>,
     pub expression: Expression,
     pub no_resolve: bool,
+    pub anti_dpi: Option<Box<AntiDpiProfileRef>>,
+    pub anti_dpi_auto: Option<Box<crate::config::AutoProfileConfig>>,
     pub compiled: Option<std::sync::Arc<crate::rules::Predicate>>,
 }
 
@@ -31,6 +34,8 @@ impl Default for RuleCriteria {
             description: None,
             expression: Expression::Legacy(OneOrSome::One(NetLocationMask::ANY)),
             no_resolve: false,
+            anti_dpi: None,
+            anti_dpi_auto: None,
             compiled: None,
         }
     }
@@ -38,6 +43,16 @@ impl Default for RuleCriteria {
 
 impl<C> RuleRecord<C> {
     pub(crate) fn compile(&mut self, compiler: &mut crate::rules::Compiler) -> std::io::Result<()> {
+        if self.criteria.anti_dpi.is_some() && matches!(self.action, RuleActionRecord::Block) {
+            return Err(crate::config::composition::invalid(
+                "anti_dpi requires an allow rule",
+            ));
+        }
+        if self.criteria.anti_dpi_auto.is_some() && matches!(self.action, RuleActionRecord::Block) {
+            return Err(crate::config::composition::invalid(
+                "anti_dpi_auto requires an allow rule",
+            ));
+        }
         if self.criteria.compiled.is_some() {
             return Ok(());
         }
@@ -268,6 +283,8 @@ impl<'de> Deserialize<'de> for RuleConfig {
             conditions: serde_json::Value,
             #[serde(default)]
             no_resolve: bool,
+            anti_dpi: Option<String>,
+            anti_dpi_auto: Option<Box<crate::config::AutoProfileConfig>>,
             // Action fields (from RuleActionConfig)
             #[serde(default)]
             action: Option<String>,
@@ -327,6 +344,10 @@ impl<'de> Deserialize<'de> for RuleConfig {
             description: None,
             expression,
             no_resolve: temp.no_resolve,
+            anti_dpi: temp
+                .anti_dpi
+                .map(|name| Box::new(AntiDpiProfileRef::named(name))),
+            anti_dpi_auto: temp.anti_dpi_auto,
             compiled: None,
         };
 
@@ -399,7 +420,11 @@ impl<C: Serialize> Serialize for RuleRecord<C> {
         };
 
         let mut map = serializer.serialize_map(Some(
-            action_field_count + 1 + usize::from(self.criteria.no_resolve),
+            action_field_count
+                + 1
+                + usize::from(self.criteria.no_resolve)
+                + usize::from(self.criteria.anti_dpi.is_some())
+                + usize::from(self.criteria.anti_dpi_auto.is_some()),
         ))?;
 
         match &self.criteria.expression {
@@ -414,6 +439,12 @@ impl<C: Serialize> Serialize for RuleRecord<C> {
         }
         if self.criteria.no_resolve {
             map.serialize_entry("no_resolve", &true)?;
+        }
+        if let Some(profile) = &self.criteria.anti_dpi {
+            map.serialize_entry("anti_dpi", profile)?;
+        }
+        if let Some(auto) = &self.criteria.anti_dpi_auto {
+            map.serialize_entry("anti_dpi_auto", auto)?;
         }
 
         // Serialize action fields (flattened)

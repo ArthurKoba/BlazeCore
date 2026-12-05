@@ -1,5 +1,9 @@
+mod network_revision;
 mod packet;
 mod scope;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use network_revision::NetworkObserver;
+pub(crate) use network_revision::{NetworkCheckpoint, NetworkRevision};
 #[cfg(test)]
 pub(crate) mod test_support;
 pub use scope::ResourceScope;

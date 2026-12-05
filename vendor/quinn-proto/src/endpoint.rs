@@ -199,7 +199,9 @@ impl Endpoint {
                     _ => 0x0a1a_2a3a,
                 });
                 for &version in &self.config.supported_versions {
-                    buf.write(version);
+                    if crate::supports_endpoint_version(&self.config.supported_versions, version) {
+                        buf.write(version);
+                    }
                 }
                 return Some(DatagramEvent::Response(Transmit {
                     destination: remote,
@@ -351,7 +353,7 @@ impl Endpoint {
         if remote.port() == 0 || remote.ip().is_unspecified() {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
-        if !self.config.supported_versions.contains(&config.version) {
+        if !crate::supports_endpoint_version(&self.config.supported_versions, config.version) {
             return Err(ConnectError::UnsupportedVersion);
         }
 
@@ -394,7 +396,11 @@ impl Endpoint {
             tls,
             config.transport,
             SideArgs::Client {
-                token_store: config.token_store,
+                token_store: if config.version == crate::QUIC_VERSION_2 {
+                    Arc::new(crate::NoneTokenStore)
+                } else {
+                    config.token_store
+                },
                 server_name: server_name.into(),
                 chrome_profile,
             },
@@ -757,6 +763,12 @@ impl Endpoint {
         if !incoming.may_retry() {
             return Err(RetryError(Box::new(incoming)));
         }
+        let loc_cid = self.local_cid_generator.generate_cid();
+        if incoming.packet.header.version == crate::QUIC_VERSION_2
+            && loc_cid == incoming.packet.header.dst_cid
+        {
+            return Err(RetryError(Box::new(incoming)));
+        }
 
         let server_config = self.incoming_buffers[incoming.incoming_idx]
             .server_config
@@ -770,14 +782,13 @@ impl Endpoint {
         // with established connections. In the unlikely event that a collision occurs
         // between two connections in the initial phase, both will fail fast and may be
         // retried by the application layer.
-        let loc_cid = self.local_cid_generator.generate_cid();
-
         let payload = TokenPayload::Retry {
             address: incoming.addresses.remote,
             orig_dst_cid: incoming.packet.header.dst_cid,
             issued: server_config.time_source.now(),
         };
-        let token = Token::new(payload, &mut self.rng).encode(&*server_config.token_key);
+        let token = Token::new(payload, &mut self.rng)
+            .encode_for_version(&*server_config.token_key, incoming.packet.header.version);
 
         let header = Header::Retry {
             src_cid: loc_cid,

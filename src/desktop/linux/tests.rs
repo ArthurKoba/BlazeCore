@@ -1,7 +1,9 @@
 use super::*;
+use crate::tun::TunTask;
 use serde_json::json;
 
 mod fallback;
+mod outbound_profile;
 
 const KERNEL_TEST_ARGS: [&str; 5] = [
     "--exact",
@@ -10,6 +12,15 @@ const KERNEL_TEST_ARGS: [&str; 5] = [
     "--nocapture",
     "--test-threads=1",
 ];
+
+async fn stop_fixture_tasks(tasks: &mut Vec<TunTask>) {
+    for task in tasks.iter_mut() {
+        task.request_stop();
+    }
+    for task in tasks.drain(..) {
+        let _ = task.wait().await;
+    }
+}
 
 fn configuration(redirect: bool) -> crate::config::TunConfig {
     serde_json::from_value(json!({
@@ -468,6 +479,8 @@ fn run(program: &str, arguments: &[&str]) -> io::Result<String> {
 fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
     const PARENT: &str = "BLAZECORE_MANAGED_PARENT_NETNS";
     const MOUNT: &str = "BLAZECORE_MANAGED_PARENT_MOUNTNS";
+    const AUTO_H3: &str = "BLAZECORE_MANAGED_AUTO_H3";
+    let auto_h3 = std::env::var(AUTO_H3).as_deref() == Ok("1");
     let namespace = std::fs::read_link("/proc/self/ns/net")?;
     if std::env::var_os("BLAZECORE_ORPHAN_HELPER").is_some() {
         assert_ne!(namespace.as_os_str(), std::env::var_os(PARENT).unwrap());
@@ -594,6 +607,12 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
             args.extend(arguments);
             run("ip", &args)?;
         }
+        if auto_h3 {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(outbound_profile::automatic_http3());
+        }
         let disabled = std::env::var("BLAZECORE_MANAGED_IPV6_DEFAULT_DISABLED").unwrap();
         std::fs::write("/proc/sys/net/ipv6/conf/default/disable_ipv6", disabled)?;
         let loopback_disabled = std::env::var("BLAZECORE_MANAGED_IPV6_LOOPBACK_DISABLED").unwrap();
@@ -689,6 +708,7 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
                 "{MOUNT}={}",
                 std::fs::read_link("/proc/self/ns/mnt")?.display()
             ))
+            .args(auto_h3.then(|| format!("{AUTO_H3}=1")))
             .args(
                 std::env::var("BLAZECORE_RESOLVED_ROOT")
                     .ok()
@@ -704,6 +724,11 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
+        if auto_h3 {
+            print!("{stdout}");
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -761,6 +786,24 @@ async fn owned_tun_ipv6_setting() -> io::Result<()> {
     Ok(())
 }
 
+async fn prepared_session(
+    spec: Spec,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<Session> {
+    let mut session = Session::prepare(spec, resources).await?;
+    session.prepare_network().await?;
+    Ok(session)
+}
+
+async fn active_session(
+    spec: Spec,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<Session> {
+    let mut session = prepared_session(spec, resources).await?;
+    session.activate().await?;
+    Ok(session)
+}
+
 async fn redirect_loopback_changes() -> io::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
     const LOOPBACK: &str = "/proc/sys/net/ipv6/conf/lo/disable_ipv6";
@@ -780,92 +823,10 @@ async fn redirect_loopback_changes() -> io::Result<()> {
         ("remove4", false),
         ("remove4", true),
     ] {
-        run("ip", &["link", "set", "lo", "up"])?;
-        std::fs::write(LOOPBACK, "0")?;
-        run(
-            "ip",
-            &["-6", "addr", "replace", "::1/128", "dev", "lo", "nodad"],
-        )?;
-        let mut session = Session::prepare(spec(true), &resources).await?;
-        session.prepare_network().await?;
-        assert!(session.redirect_ports.iter().all(Option::is_some));
-        if active {
-            session.activate().await?;
-        }
-        match change {
-            "disable" => std::fs::write(LOOPBACK, "1")?,
-            "remove" => {
-                run("ip", &["-6", "addr", "del", "::1/128", "dev", "lo"])?;
-            }
-            "down" => {
-                run("ip", &["link", "set", "lo", "down"])?;
-            }
-            "remove4" => {
-                run("ip", &["addr", "del", "127.0.0.1/8", "dev", "lo"])?;
-                drop(tokio::net::TcpListener::bind("127.0.0.1:0").await?);
-            }
-            _ => unreachable!(),
-        }
-        let error = if active {
-            session.reconcile().await.unwrap_err()
-        } else {
-            session.activate().await.unwrap_err()
-        };
-        assert!(
-            error.to_string().contains("loopback is unavailable"),
-            "{error}"
-        );
-        if change == "remove4" {
-            assert!(error.to_string().starts_with("IPv4 loopback"), "{error}");
-        }
-        session.close().await?;
-        assert!(session.journal.load()?.is_none());
-        assert_no_owned_firewall()?;
-        if change == "remove4" {
-            drop(session);
-            let mut fallback = Session::prepare(spec(true), &resources).await?;
-            fallback.prepare_network().await?;
-            assert!(fallback.redirect_ports[0].is_none() && fallback.redirect_ports[1].is_some());
-            fallback.activate().await?;
-            fallback.reconcile().await?;
-            let counters = redirect_counts(&fallback).await?;
-            assert!(counters[0].is_none() && counters[1].is_some());
-            fallback.close().await?;
-            run("ip", &["addr", "add", "127.0.0.1/8", "dev", "lo"])?;
-        }
+        check_redirect_loopback_change(LOOPBACK, change, active, &resources).await?;
     }
-    run("ip", &["link", "set", "lo", "up"])?;
-    std::fs::write(LOOPBACK, "1")?;
-    std::fs::write(NONLOCAL, "1")?;
-    drop(tokio::net::TcpListener::bind("[::1]:0").await?);
-    let mut session = Session::prepare(spec(true), &resources).await?;
-    session.prepare_network().await?;
-    let ports = session.redirect_ports;
-    assert!(ports[0].is_some() && ports[1].is_none());
-    std::fs::write(LOOPBACK, "0")?;
-    session.activate().await?;
-    session.reconcile().await?;
-    assert_eq!(
-        session.redirect_ports, ports,
-        "fallback remains fixed until restart"
-    );
-    session.close().await?;
-    drop(session);
-    std::fs::write(NONLOCAL, "0")?;
-
-    run("ip", &["-6", "addr", "del", "::1/128", "dev", "lo"])?;
-    let error = tokio::net::TcpListener::bind("[::1]:0").await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
-    let mut session = Session::prepare(spec(true), &resources).await?;
-    session.prepare_network().await?;
-    assert!(session.redirect_ports[0].is_some() && session.redirect_ports[1].is_none());
-    session.activate().await?;
-    session.reconcile().await?;
-    session.close().await?;
-    run(
-        "ip",
-        &["-6", "addr", "add", "::1/128", "dev", "lo", "nodad"],
-    )?;
+    verify_ipv6_loopback_fallback(LOOPBACK, NONLOCAL, &resources).await?;
+    let _session = verify_missing_ipv6_loopback(&resources).await?;
     std::fs::write(NONLOCAL, nonlocal)?;
     assert_eq!(std::fs::read_to_string(NONLOCAL4)?.trim(), "1");
     std::fs::write(NONLOCAL4, nonlocal4)?;
@@ -874,9 +835,147 @@ async fn redirect_loopback_changes() -> io::Result<()> {
     Ok(())
 }
 
+async fn check_redirect_loopback_change(
+    loopback: &str,
+    change: &str,
+    active: bool,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    run("ip", &["link", "set", "lo", "up"])?;
+    std::fs::write(loopback, "0")?;
+    run(
+        "ip",
+        &["-6", "addr", "replace", "::1/128", "dev", "lo", "nodad"],
+    )?;
+    let mut session = prepared_session(spec(true), resources).await?;
+    assert!(session.redirect_ports.iter().all(Option::is_some));
+    if active {
+        session.activate().await?;
+    }
+    apply_loopback_change(loopback, change).await?;
+    assert_redirect_loopback_error(&mut session, change, active).await;
+    session.close().await?;
+    assert!(session.journal.load()?.is_none());
+    assert_no_owned_firewall()?;
+    if change == "remove4" {
+        drop(session);
+        verify_ipv4_loopback_fallback(resources).await?;
+    }
+    Ok(())
+}
+
+async fn assert_redirect_loopback_error(session: &mut Session, change: &str, active: bool) {
+    let error = if active {
+        session.reconcile().await.unwrap_err()
+    } else {
+        session.activate().await.unwrap_err()
+    };
+    assert!(
+        error.to_string().contains("loopback is unavailable"),
+        "{error}"
+    );
+    if change == "remove4" {
+        assert!(error.to_string().starts_with("IPv4 loopback"), "{error}");
+    }
+}
+
+async fn apply_loopback_change(loopback: &str, change: &str) -> io::Result<()> {
+    match change {
+        "disable" => std::fs::write(loopback, "1")?,
+        "remove" => {
+            run("ip", &["-6", "addr", "del", "::1/128", "dev", "lo"])?;
+        }
+        "down" => {
+            run("ip", &["link", "set", "lo", "down"])?;
+        }
+        "remove4" => {
+            run("ip", &["addr", "del", "127.0.0.1/8", "dev", "lo"])?;
+            drop(tokio::net::TcpListener::bind("127.0.0.1:0").await?);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn verify_ipv4_loopback_fallback(
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    let mut fallback = prepared_session(spec(true), resources).await?;
+    assert!(fallback.redirect_ports[0].is_none() && fallback.redirect_ports[1].is_some());
+    fallback.activate().await?;
+    fallback.reconcile().await?;
+    let counters = redirect_counts(&fallback).await?;
+    assert!(counters[0].is_none() && counters[1].is_some());
+    fallback.close().await?;
+    run("ip", &["addr", "add", "127.0.0.1/8", "dev", "lo"])?;
+    Ok(())
+}
+
+async fn verify_ipv6_loopback_fallback(
+    loopback: &str,
+    nonlocal: &str,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    run("ip", &["link", "set", "lo", "up"])?;
+    std::fs::write(loopback, "1")?;
+    std::fs::write(nonlocal, "1")?;
+    drop(tokio::net::TcpListener::bind("[::1]:0").await?);
+    let mut session = prepared_session(spec(true), resources).await?;
+    let ports = session.redirect_ports;
+    assert!(ports[0].is_some() && ports[1].is_none());
+    std::fs::write(loopback, "0")?;
+    session.activate().await?;
+    session.reconcile().await?;
+    assert_eq!(
+        session.redirect_ports, ports,
+        "fallback remains fixed until restart"
+    );
+    session.close().await?;
+    drop(session);
+    std::fs::write(nonlocal, "0")?;
+    Ok(())
+}
+
+async fn verify_missing_ipv6_loopback(
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<Session> {
+    run("ip", &["-6", "addr", "del", "::1/128", "dev", "lo"])?;
+    let error = tokio::net::TcpListener::bind("[::1]:0").await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+    let mut session = prepared_session(spec(true), resources).await?;
+    assert!(session.redirect_ports[0].is_some() && session.redirect_ports[1].is_none());
+    session.activate().await?;
+    session.reconcile().await?;
+    session.close().await?;
+    run(
+        "ip",
+        &["-6", "addr", "add", "::1/128", "dev", "lo", "nodad"],
+    )?;
+    Ok(session)
+}
+
 async fn kernel_capture() -> io::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    install_strict_rpf()?;
+    let (port, tcp_echo, udp_echo) = start_kernel_echo().await?;
+    fallback::proxy_delivery().await?;
+    for redirect in [false, true] {
+        check_kernel_capture_mode(redirect, port, &resources).await?;
+    }
+    check_managed_delivery_matrix(port).await?;
+    orphan_helper_recovery().await?;
+    preflight_failures().await?;
+    ownership_failures().await?;
+    route_ownership_failures().await?;
+    interception_validation().await?;
+    if std::env::var_os("BLAZECORE_RESOLVED_ROOT").is_some() {
+        check_resolved_matrix().await?;
+    }
+    drop((tcp_echo, udp_echo));
+    Ok(())
+}
+
+fn install_strict_rpf() -> io::Result<()> {
     run("nft", &["add", "table", "inet", "strict_rpf"])?;
     run(
         "nft",
@@ -912,6 +1011,10 @@ async fn kernel_capture() -> io::Result<()> {
             "drop",
         ],
     )?;
+    Ok(())
+}
+
+async fn start_kernel_echo() -> io::Result<(u16, AbortOnDropHandle<()>, AbortOnDropHandle<()>)> {
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = tcp.local_addr()?.port();
     let udp = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
@@ -932,206 +1035,300 @@ async fn kernel_capture() -> io::Result<()> {
             udp.send_to(&packet[..length], peer).await.unwrap();
         }
     }));
-    fallback::proxy_delivery().await?;
-    for redirect in [false, true] {
-        let mut native_dns = native_dns_connections().await?;
-        if !redirect {
-            run("nft", &["add", "table", "inet", "native_tracker"])?;
-            run(
-                "nft",
-                &[
-                    "add",
-                    "chain",
-                    "inet",
-                    "native_tracker",
-                    "output",
-                    "{ type filter hook output priority -200; }",
-                ],
-            )?;
-            run(
-                "nft",
-                &[
-                    "add",
-                    "rule",
-                    "inet",
-                    "native_tracker",
-                    "output",
-                    "ct",
-                    "state",
-                    "established",
-                    "counter",
-                ],
-            )?;
-        }
-        native_dns.extend(native_dns_connections().await?);
-        let unreplied = native_unreplied_udp().await?;
-        let mut config = serde_json::to_value(configuration(redirect))?;
-        config["dns_hijack"] = json!(true);
-        config["rules"] = json!([
-            {"masks":["10.233.0.0/30", "fd73::/126"], "action":"allow"},
-            {"masks":["0.0.0.0/0", "::/0"], "action":"allow", "override_address":format!("127.0.0.1:{port}")}
-        ]);
-        let (config, spec) = validated_configuration(serde_json::from_value(config)?)?;
-        let mut session = Session::prepare(spec, &resources).await?;
-        session.prepare_network().await?;
-        assert_eq!(session.redirect_ports[0].is_some(), redirect);
-        assert_eq!(
-            session.redirect_ports[1].is_some(),
-            redirect
-                && std::env::var("BLAZECORE_MANAGED_IPV6_LOOPBACK_MISSING").unwrap() != "1"
-                && std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6")?.trim()
-                    == "0",
-        );
-        let ingress = session.ingress().unwrap();
-        let resolver: Arc<dyn crate::resolver::Resolver> =
-            Arc::new(crate::resolver::NativeResolver::new());
-        if !redirect {
-            let uncompiled = uncompiled_redirect_configuration();
-            assert!(
-                ingress
-                    .start_redirects(&uncompiled, resolver.clone(), None, &resources)?
-                    .is_empty()
-            );
-        }
-        let admission = Ingress::tcp_admission(&config);
-        let mut tasks = Vec::new();
-        ingress
-            .start(&config, resolver.clone(), admission, &mut tasks, &resources)
-            .await?;
-        quiescent_capture_rejected(&session).await?;
-        if let Err(error) = session.activate().await {
-            eprintln!("rules: {}", run("ip", &["-j", "rule", "show"])?);
-            eprintln!("firewall: {}", run("nft", &["-j", "list", "ruleset"])?);
-            return Err(error);
-        }
-        dns_ready(&session.record).await?;
-        invalid_tcp_rejected()?;
-        native_services(&session)
-            .await
-            .map_err(|error| io::Error::other(format!("native services: {error}")))?;
-        for (client, peer) in &unreplied {
-            client.send(b"still-native").await?;
-            let mut bytes = [0; 128];
-            let length =
-                tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut bytes)).await??;
-            assert_eq!(&bytes[..length], b"still-native");
-        }
-        device_bound_connections(&session).await.map_err(|error| {
-            io::Error::other(format!("device-bound TCP (redirect={redirect}): {error}"))
-        })?;
-        for (client, server) in &mut native_dns {
-            exchange_native_dns(client, server)
-                .await
-                .map_err(|error| io::Error::other(format!("established DNS: {error}")))?;
-        }
-        tun_subnet_rejected(&session).await?;
-        for (ipv6, port) in session.redirect_ports.iter().enumerate() {
-            if let Some(port) = port {
-                let address = std::net::SocketAddr::new(
-                    if ipv6 == 0 { "127.0.0.1" } else { "::1" }.parse().unwrap(),
-                    *port,
-                );
-                assert!(!matches!(
-                    tokio::time::timeout(
-                        Duration::from_millis(100),
-                        tokio::net::TcpStream::connect(address)
-                    )
-                    .await,
-                    Ok(Ok(_))
-                ));
-            }
-        }
-        for (source, destination) in [("192.0.2.1", "198.51.100.2"), ("fd00:1::1", "fd00:2::2")] {
-            let source: std::net::IpAddr = source.parse().unwrap();
-            let target = std::net::SocketAddr::new(destination.parse().unwrap(), port);
-            for bound in [false, true] {
-                let bind = std::net::SocketAddr::new(
-                    if bound {
-                        source
-                    } else if source.is_ipv4() {
-                        "0.0.0.0".parse().unwrap()
-                    } else {
-                        "::".parse().unwrap()
-                    },
-                    0,
-                );
-                let socket = tokio::net::UdpSocket::bind(bind).await?;
-                socket.send_to(b"captured-udp", target).await?;
-                let mut bytes = [0; 128];
-                let (length, peer) =
-                    tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut bytes))
-                        .await??;
-                assert_eq!(peer, target);
-                assert_eq!(&bytes[..length], b"captured-udp");
-                let socket = if source.is_ipv4() {
-                    tokio::net::TcpSocket::new_v4()?
-                } else {
-                    tokio::net::TcpSocket::new_v6()?
-                };
-                if bound {
-                    socket.bind(bind)?;
-                }
-                let mut stream =
-                    tokio::time::timeout(Duration::from_secs(3), socket.connect(target)).await??;
-                stream.write_all(b"captured-tcp").await?;
-                let mut answer = [0; 12];
-                tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut answer))
-                    .await??;
-                assert_eq!(&answer, b"captured-tcp");
-            }
-        }
-        session.reconcile().await?;
-        let index = session.record.ifindex;
-        session.validate(&[crate::config::ResolvedConfig::TunServer(config.clone())])?;
-        let mut changed = config.clone();
-        changed.mtu += 1;
+    Ok((port, tcp_echo, udp_echo))
+}
+
+async fn check_kernel_capture_mode(
+    redirect: bool,
+    port: u16,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    let mut native_dns = native_dns_connections().await?;
+    if !redirect {
+        install_native_tracker()?;
+    }
+    native_dns.extend(native_dns_connections().await?);
+    let unreplied = native_unreplied_udp().await?;
+    let (config, spec) = capture_configuration(redirect, port)?;
+    let mut session = prepared_session(spec, resources).await?;
+    let (ingress, resolver, mut tasks) =
+        start_kernel_capture(&mut session, &config, redirect, resources).await?;
+    check_existing_capture_flows(&session, redirect, &unreplied, &mut native_dns).await?;
+    check_loopback_redirect_ports(&session).await?;
+    check_captured_echo_flows(port).await?;
+    restart_limited_capture(
+        &mut session,
+        &config,
+        &ingress,
+        resolver,
+        &mut tasks,
+        resources,
+        port,
+    )
+    .await?;
+    close_kernel_capture(&mut session, &mut tasks).await?;
+    drop(ingress);
+    drop(session);
+    assert_kernel_capture_removed().await
+}
+
+fn install_native_tracker() -> io::Result<()> {
+    run("nft", &["add", "table", "inet", "native_tracker"])?;
+    run(
+        "nft",
+        &[
+            "add",
+            "chain",
+            "inet",
+            "native_tracker",
+            "output",
+            "{ type filter hook output priority -200; }",
+        ],
+    )?;
+    run(
+        "nft",
+        &[
+            "add",
+            "rule",
+            "inet",
+            "native_tracker",
+            "output",
+            "ct",
+            "state",
+            "established",
+            "counter",
+        ],
+    )?;
+    Ok(())
+}
+
+fn capture_configuration(
+    redirect: bool,
+    port: u16,
+) -> io::Result<(crate::config::ResolvedTunConfig, Spec)> {
+    let mut config = serde_json::to_value(configuration(redirect))?;
+    config["dns_hijack"] = json!(true);
+    config["rules"] = json!([
+        {"masks":["10.233.0.0/30", "fd73::/126"], "action":"allow"},
+        {"masks":["0.0.0.0/0", "::/0"], "action":"allow", "override_address":format!("127.0.0.1:{port}")}
+    ]);
+    validated_configuration(serde_json::from_value(config)?)
+}
+
+async fn start_kernel_capture(
+    session: &mut Session,
+    config: &crate::config::ResolvedTunConfig,
+    redirect: bool,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<(
+    Arc<Ingress>,
+    Arc<dyn crate::resolver::Resolver>,
+    Vec<TunTask>,
+)> {
+    assert_eq!(session.redirect_ports[0].is_some(), redirect);
+    assert_eq!(
+        session.redirect_ports[1].is_some(),
+        redirect
+            && std::env::var("BLAZECORE_MANAGED_IPV6_LOOPBACK_MISSING").unwrap() != "1"
+            && std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6")?.trim() == "0",
+    );
+    let ingress = session.ingress().unwrap();
+    let resolver: Arc<dyn crate::resolver::Resolver> =
+        Arc::new(crate::resolver::NativeResolver::new());
+    if !redirect {
+        let uncompiled = uncompiled_redirect_configuration();
         assert!(
-            session
-                .validate(&[crate::config::ResolvedConfig::TunServer(changed)])
-                .is_err()
+            ingress
+                .start_redirects(&uncompiled, resolver.clone(), None, resources)?
+                .is_empty()
         );
-        for task in tasks.drain(..) {
-            task.abort();
-            let _ = task.await;
-        }
-        assert_eq!(session.record.ifindex, index);
-        let mut limited = config.clone();
-        limited.resource_limits.max_tcp_connections = Some(1);
-        let admission = Ingress::tcp_admission(&limited);
-        ingress
-            .start(
-                &limited,
-                resolver,
-                admission.clone(),
-                &mut tasks,
-                &resources,
-            )
-            .await?;
-        if redirect {
-            redirect_dual_stack_limit(port, &session, admission.as_ref().unwrap()).await?;
-        }
-        session.reconcile().await?;
-        session.deactivate().await?;
-        for task in tasks {
-            task.abort();
-            let _ = task.await;
-        }
-        session.close().await?;
-        assert_no_owned_firewall()?;
-        drop(ingress);
-        drop(session);
-        let (connection, handle, _) = rtnetlink::new_connection().map_err(io::Error::other)?;
-        let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
-        assert!(routes::link(&handle, "blazecore0").await?.is_none());
-        for ipv6 in [false, true] {
-            assert!(!routes::rules(&handle, ipv6).await?.iter().any(|rule| {
-                rule.attributes
-                    .contains(&rtnetlink::packet_route::rule::RuleAttribute::Priority(
-                        12000,
-                    ))
-            }));
+    }
+    let admission = Ingress::tcp_admission(config);
+    let mut tasks = Vec::new();
+    ingress
+        .start(config, resolver.clone(), admission, &mut tasks, resources)
+        .await?;
+    quiescent_capture_rejected(session).await?;
+    if let Err(error) = session.activate().await {
+        eprintln!("rules: {}", run("ip", &["-j", "rule", "show"])?);
+        eprintln!("firewall: {}", run("nft", &["-j", "list", "ruleset"])?);
+        return Err(error);
+    }
+    Ok((ingress, resolver, tasks))
+}
+
+async fn check_existing_capture_flows(
+    session: &Session,
+    redirect: bool,
+    unreplied: &[(tokio::net::UdpSocket, tokio::net::UdpSocket)],
+    native_dns: &mut [(tokio::net::TcpStream, tokio::net::TcpStream)],
+) -> io::Result<()> {
+    dns_ready(&session.record).await?;
+    invalid_tcp_rejected()?;
+    native_services(session)
+        .await
+        .map_err(|error| io::Error::other(format!("native services: {error}")))?;
+    for (client, peer) in unreplied {
+        client.send(b"still-native").await?;
+        let mut bytes = [0; 128];
+        let length = tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut bytes)).await??;
+        assert_eq!(&bytes[..length], b"still-native");
+    }
+    device_bound_connections(session).await.map_err(|error| {
+        io::Error::other(format!("device-bound TCP (redirect={redirect}): {error}"))
+    })?;
+    for (client, server) in native_dns {
+        exchange_native_dns(client, server)
+            .await
+            .map_err(|error| io::Error::other(format!("established DNS: {error}")))?;
+    }
+    tun_subnet_rejected(session).await?;
+    Ok(())
+}
+
+async fn check_loopback_redirect_ports(session: &Session) -> io::Result<()> {
+    for (ipv6, port) in session.redirect_ports.iter().enumerate() {
+        if let Some(port) = port {
+            let address = std::net::SocketAddr::new(
+                if ipv6 == 0 { "127.0.0.1" } else { "::1" }.parse().unwrap(),
+                *port,
+            );
+            assert!(!matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    tokio::net::TcpStream::connect(address)
+                )
+                .await,
+                Ok(Ok(_))
+            ));
         }
     }
+    Ok(())
+}
+
+async fn check_captured_echo_flows(port: u16) -> io::Result<()> {
+    for (source, destination) in [("192.0.2.1", "198.51.100.2"), ("fd00:1::1", "fd00:2::2")] {
+        let source: std::net::IpAddr = source.parse().unwrap();
+        let target = std::net::SocketAddr::new(destination.parse().unwrap(), port);
+        for bound in [false, true] {
+            check_captured_echo(source, target, bound).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn check_captured_echo(
+    source: std::net::IpAddr,
+    target: std::net::SocketAddr,
+    bound: bool,
+) -> io::Result<()> {
+    let bind = std::net::SocketAddr::new(
+        if bound {
+            source
+        } else if source.is_ipv4() {
+            "0.0.0.0".parse().unwrap()
+        } else {
+            "::".parse().unwrap()
+        },
+        0,
+    );
+    let _udp = check_captured_udp_echo(bind, target).await?;
+    check_captured_tcp_echo(bind, target, bound).await
+}
+
+async fn check_captured_udp_echo(
+    bind: std::net::SocketAddr,
+    target: std::net::SocketAddr,
+) -> io::Result<tokio::net::UdpSocket> {
+    let socket = tokio::net::UdpSocket::bind(bind).await?;
+    socket.send_to(b"captured-udp", target).await?;
+    let mut bytes = [0; 128];
+    let (length, peer) =
+        tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut bytes)).await??;
+    assert_eq!(peer, target);
+    assert_eq!(&bytes[..length], b"captured-udp");
+    Ok(socket)
+}
+
+async fn check_captured_tcp_echo(
+    bind: std::net::SocketAddr,
+    target: std::net::SocketAddr,
+    bound: bool,
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = if bind.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    if bound {
+        socket.bind(bind)?;
+    }
+    let mut stream = tokio::time::timeout(Duration::from_secs(3), socket.connect(target)).await??;
+    stream.write_all(b"captured-tcp").await?;
+    let mut answer = [0; 12];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut answer)).await??;
+    assert_eq!(&answer, b"captured-tcp");
+    Ok(())
+}
+
+async fn restart_limited_capture(
+    session: &mut Session,
+    config: &crate::config::ResolvedTunConfig,
+    ingress: &Ingress,
+    resolver: Arc<dyn crate::resolver::Resolver>,
+    tasks: &mut Vec<TunTask>,
+    resources: &Arc<crate::resources::ResourceScope>,
+    port: u16,
+) -> io::Result<()> {
+    session.reconcile().await?;
+    let index = session.record.ifindex;
+    session.validate(&[crate::config::ResolvedConfig::TunServer(config.clone())])?;
+    let mut changed = config.clone();
+    changed.mtu += 1;
+    assert!(
+        session
+            .validate(&[crate::config::ResolvedConfig::TunServer(changed)])
+            .is_err()
+    );
+    stop_fixture_tasks(tasks).await;
+    assert_eq!(session.record.ifindex, index);
+    let mut limited = config.clone();
+    limited.resource_limits.max_tcp_connections = Some(1);
+    let admission = Ingress::tcp_admission(&limited);
+    ingress
+        .start(&limited, resolver, admission.clone(), tasks, resources)
+        .await?;
+    if session.record.spec.redirect {
+        redirect_dual_stack_limit(port, session, admission.as_ref().unwrap()).await?;
+    }
+    session.reconcile().await?;
+    Ok(())
+}
+
+async fn close_kernel_capture(session: &mut Session, tasks: &mut Vec<TunTask>) -> io::Result<()> {
+    session.deactivate().await?;
+    stop_fixture_tasks(tasks).await;
+    session.close().await?;
+    assert_no_owned_firewall()
+}
+
+async fn assert_kernel_capture_removed() -> io::Result<()> {
+    let (connection, handle, _) = rtnetlink::new_connection().map_err(io::Error::other)?;
+    let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
+    assert!(routes::link(&handle, "blazecore0").await?.is_none());
+    for ipv6 in [false, true] {
+        assert!(!routes::rules(&handle, ipv6).await?.iter().any(|rule| {
+            rule.attributes
+                .contains(&rtnetlink::packet_route::rule::RuleAttribute::Priority(
+                    12000,
+                ))
+        }));
+    }
+    Ok(())
+}
+
+async fn check_managed_delivery_matrix(port: u16) -> io::Result<()> {
     for redirect in [false, true] {
         for ipv6 in [false, true] {
             managed_dns_egress(redirect, ipv6).await.map_err(|error| {
@@ -1146,22 +1343,18 @@ async fn kernel_capture() -> io::Result<()> {
             ))
         })?;
     }
-    orphan_helper_recovery().await?;
-    preflight_failures().await?;
-    ownership_failures().await?;
-    route_ownership_failures().await?;
-    interception_validation().await?;
-    if std::env::var_os("BLAZECORE_RESOLVED_ROOT").is_some() {
-        for redirect in [false, true] {
-            for limit in [1, 2] {
-                resolved_integration(limit, redirect).await?;
-            }
+    Ok(())
+}
+
+async fn check_resolved_matrix() -> io::Result<()> {
+    for redirect in [false, true] {
+        for limit in [1, 2] {
+            resolved_integration(limit, redirect).await?;
         }
-        resolved_foreign_namespace().await?;
-        resolved_failures().await?;
-        resolved_service_loss().await?;
     }
-    drop((tcp_echo, udp_echo));
+    resolved_foreign_namespace().await?;
+    resolved_failures().await?;
+    resolved_service_loss().await?;
     Ok(())
 }
 
@@ -1371,45 +1564,59 @@ async fn resolved_failures() -> io::Result<()> {
         ("RevertLink", false),
         ("RevertLink", true),
     ] {
-        reload_resolved_bus_policy(Some(denied))?;
-        let mut spec = spec(true);
-        spec.auto_dns = true;
-        let mut session = Session::prepare(spec, &resources).await?;
-        assert!(session.resolved.is_some());
-        session.prepare_network().await?;
-        session.activate().await?;
-        assert!(session.active);
-        assert!(session.record.dns_pending);
-        let index = session.record.ifindex.unwrap();
-        let settings = resolved_link_settings(index)?;
-        assert!(!settings["DNS"]["data"].as_array().unwrap().is_empty());
-        if denied == "SetLinkDomains" {
-            assert_eq!(settings["Domains"]["data"], json!([]));
-        }
-        session.reconcile().await?;
-        let retained = session.ingress().unwrap();
-        if orphan {
-            drop(session);
-            cleanup().await?;
-        } else {
-            session.close().await?;
-            assert!(routes::link(&session.handle, "blazecore0").await?.is_none());
-            assert!(session.journal.load()?.is_none());
-            drop(session);
-        }
-        assert!(Journal::lock()?.load()?.is_none());
-        assert_no_owned_firewall()?;
-        let links: serde_json::Value = serde_json::from_str(&run("ip", &["-j", "link", "show"])?)?;
-        assert!(
-            !links
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|link| link["ifname"] == "blazecore0")
-        );
-        drop(retained);
+        check_resolved_failure(denied, orphan, &resources).await?;
     }
     reload_resolved_bus_policy(None)
+}
+
+async fn check_resolved_failure(
+    denied: &str,
+    orphan: bool,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    reload_resolved_bus_policy(Some(denied))?;
+    let mut spec = spec(true);
+    spec.auto_dns = true;
+    let mut session = Session::prepare(spec, resources).await?;
+    assert!(session.resolved.is_some());
+    session.prepare_network().await?;
+    session.activate().await?;
+    assert!(session.active);
+    assert!(session.record.dns_pending);
+    let index = session.record.ifindex.unwrap();
+    let settings = resolved_link_settings(index)?;
+    assert!(!settings["DNS"]["data"].as_array().unwrap().is_empty());
+    if denied == "SetLinkDomains" {
+        assert_eq!(settings["Domains"]["data"], json!([]));
+    }
+    session.reconcile().await?;
+    let retained = session.ingress().unwrap();
+    close_resolved_failure(session, orphan).await?;
+    drop(retained);
+    Ok(())
+}
+
+async fn close_resolved_failure(mut session: Session, orphan: bool) -> io::Result<()> {
+    if orphan {
+        drop(session);
+        cleanup().await?;
+    } else {
+        session.close().await?;
+        assert!(routes::link(&session.handle, "blazecore0").await?.is_none());
+        assert!(session.journal.load()?.is_none());
+        drop(session);
+    }
+    assert!(Journal::lock()?.load()?.is_none());
+    assert_no_owned_firewall()?;
+    let links: serde_json::Value = serde_json::from_str(&run("ip", &["-j", "link", "show"])?)?;
+    assert!(
+        !links
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|link| link["ifname"] == "blazecore0")
+    );
+    Ok(())
 }
 
 fn resolved_link_settings(index: u32) -> io::Result<serde_json::Value> {
@@ -1454,6 +1661,21 @@ async fn resolved_service_loss() -> io::Result<()> {
     assert!(session.resolved.is_some());
     session.prepare_network().await?;
     session.activate().await?;
+    stop_resolved_service(&session).await?;
+    session.reconcile().await?;
+    session.close().await?;
+    assert!(session.journal.load()?.is_none());
+    drop(session);
+    let mut session = Session::prepare(spec, &resources).await?;
+    assert!(session.resolved.is_none());
+    session.prepare_network().await?;
+    session.activate().await?;
+    session.close().await?;
+    assert!(session.journal.load()?.is_none());
+    Ok(())
+}
+
+async fn stop_resolved_service(session: &Session) -> io::Result<()> {
     let credentials: serde_json::Value = serde_json::from_str(&run(
         "busctl",
         &[
@@ -1477,16 +1699,6 @@ async fn resolved_service_loss() -> io::Result<()> {
         }
     })
     .await?;
-    session.reconcile().await?;
-    session.close().await?;
-    assert!(session.journal.load()?.is_none());
-    drop(session);
-    let mut session = Session::prepare(spec, &resources).await?;
-    assert!(session.resolved.is_none());
-    session.prepare_network().await?;
-    session.activate().await?;
-    session.close().await?;
-    assert!(session.journal.load()?.is_none());
     Ok(())
 }
 
@@ -1532,14 +1744,10 @@ async fn resolved_foreign_namespace() -> io::Result<()> {
     Ok(())
 }
 
+type DnsTranscript = Arc<parking_lot::Mutex<Vec<(String, bool)>>>;
+
 async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    use hickory_resolver::proto::{
-        op::{Message, Query},
-        rr::{Name, RData, Record, RecordType, rdata},
-    };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let remote: std::net::IpAddr = if ipv6 { "fd00:2::2" } else { "198.51.100.2" }
         .parse()
         .unwrap();
@@ -1549,6 +1757,29 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
     let dns_target: std::net::IpAddr = if ipv6 { "fd00:2::53" } else { "198.51.100.53" }
         .parse()
         .unwrap();
+    let (port, observed, _dns, _echo) = start_managed_dns_peer(remote).await?;
+    let hostname = format!("bootstrap-{redirect}-{ipv6}.test");
+    let (config, spec) = managed_dns_configuration(redirect, remote, target, &hostname, port)?;
+    let mut session = prepared_session(spec, &resources).await?;
+    let (_registry, mut tasks) = start_managed_dns_capture(&session, &config, &resources).await?;
+    session.activate().await?;
+    check_managed_bootstrap(target, port, &hostname, &observed).await?;
+    check_managed_dns_modes(&session, redirect, ipv6, dns_target, &observed).await?;
+    session.deactivate().await?;
+    stop_fixture_tasks(&mut tasks).await;
+    session.close().await?;
+    Ok(())
+}
+
+async fn start_managed_dns_peer(
+    remote: std::net::IpAddr,
+) -> io::Result<(
+    u16,
+    DnsTranscript,
+    AbortOnDropHandle<()>,
+    AbortOnDropHandle<()>,
+)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (udp, tcp, echo) = in_peer(move || {
         let udp = std::net::UdpSocket::bind((remote, 53))?;
         let tcp = std::net::TcpListener::bind((remote, 53))?;
@@ -1563,83 +1794,122 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
     let echo = tokio::net::TcpListener::from_std(echo)?;
     let port = echo.local_addr()?.port();
     let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let transcript = observed.clone();
-    let answer = Arc::new(move |bytes: &[u8], tcp: bool| -> io::Result<Vec<u8>> {
-        let mut reply = Message::from_vec(bytes)
-            .map_err(io::Error::other)?
-            .into_response();
-        let query = reply.queries[0].clone();
-        let name = query.name().to_ascii();
-        transcript.lock().push((name.clone(), tcp));
-        if !tcp && !name.starts_with("udp-only-") {
-            reply.metadata.truncation = true;
-        } else {
-            let data = match (query.query_type(), remote) {
-                (RecordType::A, std::net::IpAddr::V4(address)) => Some(RData::A(rdata::A(address))),
-                (RecordType::AAAA, std::net::IpAddr::V6(address)) => {
-                    Some(RData::AAAA(rdata::AAAA(address)))
-                }
-                (RecordType::TXT, _) => Some(RData::TXT(rdata::TXT::new(vec![
-                    if tcp { "tcp-only" } else { "udp-only" }.into(),
-                ]))),
-                _ => None,
-            };
-            if let Some(data) = data {
-                reply.add_answer(Record::from_rdata(query.name().clone(), 0, data));
-            }
-        }
-        reply.to_vec().map_err(io::Error::other)
-    });
-    let _dns = AbortOnDropHandle::new(tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        let mut bytes = [0; 4096];
-        loop {
-            tokio::select! {
-                packet = udp.recv_from(&mut bytes) => {
-                    let (length, peer) = packet.unwrap();
-                    udp.send_to(&answer(&bytes[..length], false).unwrap(), peer).await.unwrap();
-                }
-                connection = tcp.accept() => {
-                    let (mut stream, _) = connection.unwrap();
-                    let answer = answer.clone();
-                    connections.spawn(async move {
-                        while let Ok(length) = stream.read_u16().await {
-                            let mut request = vec![0; usize::from(length)];
-                            stream.read_exact(&mut request).await.unwrap();
-                            let response = answer(&request, true).unwrap();
-                            stream.write_u16(response.len() as u16).await.unwrap();
-                            stream.write_all(&response).await.unwrap();
-                        }
-                    });
-                }
-                result = connections.join_next(), if !connections.is_empty() => {
-                    result.unwrap().unwrap();
-                }
-            }
-        }
-    }));
-    let _echo = AbortOnDropHandle::new(tokio::spawn(async move {
+    let dns = spawn_managed_dns_peer(udp, tcp, remote, observed.clone());
+    let echo = AbortOnDropHandle::new(tokio::spawn(async move {
         let (mut stream, _) = echo.accept().await.unwrap();
         let mut bytes = [0; 9];
         stream.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"bootstrap");
         stream.write_all(&bytes).await.unwrap();
     }));
-    let hostname = format!("bootstrap-{redirect}-{ipv6}.test");
+    Ok((port, observed, dns, echo))
+}
+
+fn managed_dns_reply(
+    bytes: &[u8],
+    tcp: bool,
+    remote: std::net::IpAddr,
+    transcript: &DnsTranscript,
+) -> io::Result<Vec<u8>> {
+    use hickory_resolver::proto::{
+        op::Message,
+        rr::{RData, Record, RecordType, rdata},
+    };
+    let mut reply = Message::from_vec(bytes)
+        .map_err(io::Error::other)?
+        .into_response();
+    let query = reply.queries[0].clone();
+    let name = query.name().to_ascii();
+    transcript.lock().push((name.clone(), tcp));
+    if !tcp && !name.starts_with("udp-only-") {
+        reply.metadata.truncation = true;
+    } else {
+        let data = match (query.query_type(), remote) {
+            (RecordType::A, std::net::IpAddr::V4(address)) => Some(RData::A(rdata::A(address))),
+            (RecordType::AAAA, std::net::IpAddr::V6(address)) => {
+                Some(RData::AAAA(rdata::AAAA(address)))
+            }
+            (RecordType::TXT, _) => Some(RData::TXT(rdata::TXT::new(vec![
+                if tcp { "tcp-only" } else { "udp-only" }.into(),
+            ]))),
+            _ => None,
+        };
+        if let Some(data) = data {
+            reply.add_answer(Record::from_rdata(query.name().clone(), 0, data));
+        }
+    }
+    reply.to_vec().map_err(io::Error::other)
+}
+
+fn spawn_managed_dns_peer(
+    udp: tokio::net::UdpSocket,
+    tcp: tokio::net::TcpListener,
+    remote: std::net::IpAddr,
+    observed: DnsTranscript,
+) -> AbortOnDropHandle<()> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        let mut bytes = [0; 4096];
+        loop {
+            tokio::select! {
+                _packet = udp.recv_from(&mut bytes) => {
+                    let (length, peer) = _packet.unwrap();
+                    let answer = managed_dns_reply(&bytes[..length], false, remote, &observed).unwrap();
+                    udp.send_to(&answer, peer).await.unwrap();
+                }
+                _connection = tcp.accept() => {
+                    let (stream, _) = _connection.unwrap();
+                    connections.spawn(serve_managed_dns_tcp(stream, remote, observed.clone()));
+                }
+                _result = connections.join_next(), if !connections.is_empty() => {
+                    _result.unwrap().unwrap();
+                }
+            }
+        }
+    }))
+}
+
+async fn serve_managed_dns_tcp(
+    mut stream: tokio::net::TcpStream,
+    remote: std::net::IpAddr,
+    observed: DnsTranscript,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    while let Ok(length) = stream.read_u16().await {
+        let mut request = vec![0; usize::from(length)];
+        stream.read_exact(&mut request).await.unwrap();
+        let response = managed_dns_reply(&request, true, remote, &observed).unwrap();
+        stream.write_u16(response.len() as u16).await.unwrap();
+        stream.write_all(&response).await.unwrap();
+    }
+}
+
+fn managed_dns_configuration(
+    redirect: bool,
+    remote: std::net::IpAddr,
+    target: std::net::IpAddr,
+    hostname: &str,
+    port: u16,
+) -> io::Result<(crate::config::ResolvedTunConfig, Spec)> {
     let mut config = serde_json::to_value(configuration(redirect))?;
     config["dns_hijack"] = json!(true);
     config["bootstrap_dns"] = json!([std::net::SocketAddr::new(remote, 53).to_string()]);
     config["rules"] = json!([
-        {"masks": [format!("{target}/{}", if ipv6 { 128 } else { 32 })], "action": "allow",
+        {"masks": [format!("{target}/{}", if target.is_ipv6() { 128 } else { 32 })], "action": "allow",
          "override_address": format!("{hostname}:{port}")},
         {"masks": ["0.0.0.0/0", "::/0"], "action": "allow"}
     ]);
-    let (config, spec) = validated_configuration(serde_json::from_value(config)?)?;
-    let mut session = Session::prepare(spec, &resources).await?;
-    session.prepare_network().await?;
+    validated_configuration(serde_json::from_value(config)?)
+}
+
+async fn start_managed_dns_capture(
+    session: &Session,
+    config: &crate::config::ResolvedTunConfig,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<(crate::dns::DnsRegistry, Vec<TunTask>)> {
     let clock = Arc::default();
     let factory = crate::tcp::chain_builder::ClientTransportFactory::new(
-        &resources,
+        resources,
         crate::thread_util::WorkerCount::STANDALONE,
         &clock,
         session.egress(),
@@ -1660,14 +1930,23 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
         .ingress()
         .unwrap()
         .start(
-            &config,
+            config,
             registry.get_or_create_default(),
-            Ingress::tcp_admission(&config),
+            Ingress::tcp_admission(config),
             &mut tasks,
-            &resources,
+            resources,
         )
         .await?;
-    session.activate().await?;
+    Ok((registry, tasks))
+}
+
+async fn check_managed_bootstrap(
+    target: std::net::IpAddr,
+    port: u16,
+    hostname: &str,
+    observed: &DnsTranscript,
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut stream = tokio::net::TcpStream::connect((target, port)).await?;
         stream.write_all(b"bootstrap").await?;
@@ -1685,6 +1964,20 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
             observed
         );
     }
+    Ok(())
+}
+
+async fn check_managed_dns_modes(
+    session: &Session,
+    redirect: bool,
+    ipv6: bool,
+    dns_target: std::net::IpAddr,
+    observed: &DnsTranscript,
+) -> io::Result<()> {
+    use hickory_resolver::proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType, rdata},
+    };
     for (label, tcp_client, answer, transports) in [
         ("udp-only", false, "udp-only", vec![false]),
         ("fallback-udp", false, "tcp-only", vec![false, true]),
@@ -1699,27 +1992,8 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
             RecordType::TXT,
         ));
         let request = query.to_vec().map_err(io::Error::other)?;
-        let counts = redirect_counts(&session).await?;
-        let response = tokio::time::timeout(Duration::from_secs(5), async {
-            if tcp_client {
-                let mut stream = tokio::net::TcpStream::connect((dns_target, 53)).await?;
-                stream.write_u16(request.len() as u16).await?;
-                stream.write_all(&request).await?;
-                let length = stream.read_u16().await?;
-                let mut response = vec![0; usize::from(length)];
-                stream.read_exact(&mut response).await?;
-                Ok::<_, io::Error>(response)
-            } else {
-                let socket =
-                    tokio::net::UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" }).await?;
-                socket.send_to(&request, (dns_target, 53)).await?;
-                let mut bytes = [0; 4096];
-                let (length, source) = socket.recv_from(&mut bytes).await?;
-                assert_eq!(source, std::net::SocketAddr::new(dns_target, 53));
-                Ok(bytes[..length].to_vec())
-            }
-        })
-        .await??;
+        let counts = redirect_counts(session).await?;
+        let response = read_managed_dns_response(dns_target, tcp_client, &request).await?;
         let reply = Message::from_vec(&response).map_err(io::Error::other)?;
         assert_eq!(reply.metadata.id, query.metadata.id);
         assert_eq!(reply.queries, query.queries);
@@ -1737,34 +2011,75 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
             .collect();
         assert_eq!(seen, transports);
         if tcp_client {
-            let family = usize::from(ipv6);
-            let after = redirect_counts(&session).await?;
-            if session.redirect_ports[family].is_some() {
-                assert!(after[family].unwrap() > counts[family].unwrap());
-            } else {
-                assert_eq!(
-                    after[family], None,
-                    "DNS fallback must have no REDIRECT rule"
-                );
-            }
+            check_managed_dns_redirect(session, ipv6, counts).await?;
         }
     }
-    session.deactivate().await?;
-    for task in tasks {
-        task.abort();
-        let _ = task.await;
+    Ok(())
+}
+
+async fn read_managed_dns_response(
+    dns_target: std::net::IpAddr,
+    tcp_client: bool,
+    request: &[u8],
+) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        if tcp_client {
+            read_dns_tcp((dns_target, 53), request).await
+        } else {
+            let socket = tokio::net::UdpSocket::bind(if dns_target.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            })
+            .await?;
+            socket.send_to(request, (dns_target, 53)).await?;
+            let mut bytes = [0; 4096];
+            let (length, source) = socket.recv_from(&mut bytes).await?;
+            assert_eq!(source, std::net::SocketAddr::new(dns_target, 53));
+            Ok(bytes[..length].to_vec())
+        }
+    })
+    .await?
+}
+
+async fn read_dns_tcp(
+    target: impl tokio::net::ToSocketAddrs,
+    request: &[u8],
+) -> io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(target).await?;
+    stream.write_u16(request.len() as u16).await?;
+    stream.write_all(request).await?;
+    let length = stream.read_u16().await?;
+    let mut response = vec![0; usize::from(length)];
+    stream.read_exact(&mut response).await?;
+    Ok::<_, io::Error>(response)
+}
+
+async fn check_managed_dns_redirect(
+    session: &Session,
+    ipv6: bool,
+    counts: [Option<u64>; 2],
+) -> io::Result<()> {
+    let family = usize::from(ipv6);
+    let after = redirect_counts(session).await?;
+    if session.redirect_ports[family].is_some() {
+        assert!(after[family].unwrap() > counts[family].unwrap());
+    } else {
+        assert_eq!(
+            after[family], None,
+            "DNS fallback must have no REDIRECT rule"
+        );
     }
-    session.close().await?;
     Ok(())
 }
 
 async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
     use hickory_resolver::proto::{
-        op::{Message, Query},
-        rr::{Name, RData, Record, RecordType, rdata},
+        op::Message,
+        rr::{RData, Record, rdata},
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[derive(Debug)]
     struct Answer;
     impl crate::resolver::Resolver for Answer {
@@ -1812,6 +2127,23 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
         .start(&config, Arc::new(Answer), admission, &mut tasks, &resources)
         .await?;
     session.activate().await?;
+    let _response_socket = check_resolved_replies(udp_limit, redirect).await?;
+    check_external_resolved_domain(&mut session).await?;
+    session.deactivate().await?;
+    stop_fixture_tasks(&mut tasks).await;
+    session.close().await?;
+    assert_no_owned_firewall()?;
+    Ok(())
+}
+
+async fn check_resolved_replies(
+    udp_limit: usize,
+    redirect: bool,
+) -> io::Result<tokio::net::UdpSocket> {
+    use hickory_resolver::proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType, rdata},
+    };
     let mut query = Message::query();
     query.metadata.recursion_desired = true;
     query.add_query(Query::query(
@@ -1836,24 +2168,37 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
             Name::from_ascii(format!("tcp{udp_limit}-{redirect}.example.")).unwrap(),
             RecordType::TXT,
         );
-        let query = query.to_vec().map_err(io::Error::other)?;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tcp = tokio::net::TcpStream::connect("127.0.0.53:53").await?;
-            tcp.write_u16(query.len() as u16).await?;
-            tcp.write_all(&query).await?;
-            let length = tcp.read_u16().await? as usize;
-            let mut bytes = vec![0; length];
-            tcp.read_exact(&mut bytes).await?;
-            let reply = Message::from_vec(&bytes).map_err(io::Error::other)?;
-            assert_eq!(reply.answers.len(), 1, "{reply:?}");
-            assert_eq!(
-                reply.answers[0].data,
-                RData::TXT(rdata::TXT::new(vec!["x".repeat(255); 8]))
-            );
-            Ok::<_, io::Error>(())
-        })
-        .await??;
+        check_resolved_tcp_reply(query).await?;
     }
+    Ok(socket)
+}
+
+async fn check_resolved_tcp_reply(query: hickory_resolver::proto::op::Message) -> io::Result<()> {
+    use hickory_resolver::proto::{
+        op::Message,
+        rr::{RData, rdata},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let query = query.to_vec().map_err(io::Error::other)?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tcp = tokio::net::TcpStream::connect("127.0.0.53:53").await?;
+        tcp.write_u16(query.len() as u16).await?;
+        tcp.write_all(&query).await?;
+        let length = tcp.read_u16().await? as usize;
+        let mut bytes = vec![0; length];
+        tcp.read_exact(&mut bytes).await?;
+        let reply = Message::from_vec(&bytes).map_err(io::Error::other)?;
+        assert_eq!(reply.answers.len(), 1, "{reply:?}");
+        assert_eq!(
+            reply.answers[0].data,
+            RData::TXT(rdata::TXT::new(vec!["x".repeat(255); 8]))
+        );
+        Ok::<_, io::Error>(())
+    })
+    .await?
+}
+
+async fn check_external_resolved_domain(session: &mut Session) -> io::Result<()> {
     let index = session.record.ifindex.unwrap();
     run(
         "busctl",
@@ -1878,13 +2223,6 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
     );
     session.reconcile().await?;
     assert_eq!(resolved_link_settings(index)?, changed);
-    session.deactivate().await?;
-    for task in tasks {
-        task.abort();
-        let _ = task.await;
-    }
-    session.close().await?;
-    assert_no_owned_firewall()?;
     Ok(())
 }
 
@@ -1993,51 +2331,11 @@ async fn quiescent_capture_rejected(session: &Session) -> io::Result<()> {
 }
 
 async fn tun_subnet_rejected(session: &Session) -> io::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let descriptors = || std::fs::read_dir("/proc/self/fd").map(|entries| entries.count());
     let before = descriptors()?;
     for ip in session.record.spec.dns_addresses()? {
-        let udp =
-            tokio::net::UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
-        for _ in 0..8 {
-            udp.send_to(b"no-recursion", (ip, 9)).await?;
-        }
-        let connection = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::TcpStream::connect((ip, 80)),
-        )
-        .await?;
-        match connection {
-            Ok(mut stream) => {
-                let _ = stream.write_all(b"no-recursion").await;
-                let mut bytes = [0; 32];
-                assert!(
-                    !matches!(tokio::time::timeout(Duration::from_secs(2), stream.read(&mut bytes)).await?, Ok(n) if n > 0)
-                );
-            }
-            Err(error) => assert!(matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
-            )),
-        }
-        let protected = session.egress().udp(ip.is_ipv6(), None)?;
-        for port in [9, 53] {
-            let _ = protected.send_to(b"guard", (ip, port)).await;
-        }
-        let protected = session
-            .egress()
-            .tcp_for(None, std::net::SocketAddr::new(ip, 53))?;
-        assert!(
-            !matches!(
-                tokio::time::timeout(
-                    Duration::from_millis(100),
-                    protected.connect((ip, 53).into()),
-                )
-                .await,
-                Ok(Ok(_))
-            ),
-            "bypass-marked TCP reached the virtual DNS peer",
-        );
+        let _udp = check_virtual_subnet_connections(ip).await?;
+        check_protected_virtual_subnet(session, ip).await?;
     }
     assert!(
         descriptors()? <= before + 8,
@@ -2061,6 +2359,65 @@ async fn tun_subnet_rejected(session: &Session) -> io::Result<()> {
             .unwrap()
             .iter()
             .any(|expr| expr["counter"]["packets"].as_u64().is_some_and(|n| n >= 6))
+    );
+    Ok(())
+}
+
+async fn check_virtual_subnet_connections(
+    ip: std::net::IpAddr,
+) -> io::Result<tokio::net::UdpSocket> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let udp =
+        tokio::net::UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    for _ in 0..8 {
+        udp.send_to(b"no-recursion", (ip, 9)).await?;
+    }
+    let connection = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect((ip, 80)),
+    )
+    .await?;
+    match connection {
+        Ok(mut stream) => {
+            let _ = stream.write_all(b"no-recursion").await;
+            let mut bytes = [0; 32];
+            assert!(
+                !matches!(tokio::time::timeout(Duration::from_secs(2), stream.read(&mut bytes)).await?, Ok(n) if n > 0)
+            );
+        }
+        Err(error) => assert!(matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+        )),
+    }
+    Ok(udp)
+}
+
+async fn check_protected_virtual_subnet(session: &Session, ip: std::net::IpAddr) -> io::Result<()> {
+    let protected = session.egress().udp(ip.is_ipv6(), None)?;
+    for port in [9, 53] {
+        let _ = protected.send_to(b"guard", (ip, port)).await;
+    }
+    let dns_peer = std::net::SocketAddr::new(ip, 53);
+    let Err(error) = session.egress().tcp_for(None, dns_peer) else {
+        panic!("the egress policy accepted the virtual DNS peer");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+    let protected = if ip.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    session
+        .egress()
+        .apply_mark(socket2::SockRef::from(&protected), None)?;
+    assert!(
+        !matches!(
+            tokio::time::timeout(Duration::from_millis(100), protected.connect(dns_peer)).await,
+            Ok(Ok(_))
+        ),
+        "bypass-marked TCP reached the virtual DNS peer",
     );
     Ok(())
 }
@@ -2179,11 +2536,25 @@ async fn redirect_dual_stack_limit(
         .is_err(),
         "TUN admitted TCP while REDIRECT held the only permit",
     );
+    verify_ipv6_tcp_waits_for_redirect(port, session, &mut bytes).await?;
+    first.write_all(b"one").await?;
+    tokio::time::timeout(Duration::from_secs(3), first.read_exact(&mut bytes)).await??;
+    verify_redirect_counters(session, before).await?;
+    close_limited_tcp(first, admission).await?;
+    verify_redirect_waits_for_tun(port, admission, &mut bytes).await
+}
+
+async fn verify_ipv6_tcp_waits_for_redirect(
+    port: u16,
+    session: &Session,
+    bytes: &mut [u8; 3],
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if session.redirect_ports[1].is_some() {
         let mut second = tokio::net::TcpStream::connect(("fd00:2::2", port)).await?;
         let _ = second.write_all(b"two").await;
         assert!(
-            !matches!(tokio::time::timeout(Duration::from_secs(2), second.read(&mut bytes)).await?, Ok(n) if n > 0),
+            !matches!(tokio::time::timeout(Duration::from_secs(2), second.read(bytes)).await?, Ok(n) if n > 0),
             "{}",
             run(
                 "nft",
@@ -2201,8 +2572,10 @@ async fn redirect_dual_stack_limit(
             "IPv6 TUN admitted TCP while IPv4 REDIRECT held the only permit"
         );
     }
-    first.write_all(b"one").await?;
-    tokio::time::timeout(Duration::from_secs(3), first.read_exact(&mut bytes)).await??;
+    Ok(())
+}
+
+async fn verify_redirect_counters(session: &Session, before: [Option<u64>; 2]) -> io::Result<()> {
     let after = redirect_counts(session).await?;
     for family in 0..2 {
         if session.redirect_ports[family].is_some() {
@@ -2214,13 +2587,25 @@ async fn redirect_dual_stack_limit(
             assert_eq!(after[family], None, "fallback must have no REDIRECT rule");
         }
     }
-    socket2::SockRef::from(&first).set_linger(Some(Duration::ZERO))?;
-    drop(first);
+    Ok(())
+}
+
+async fn close_limited_tcp(
+    stream: tokio::net::TcpStream,
+    admission: &tokio::sync::Semaphore,
+) -> io::Result<()> {
+    socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO))?;
+    drop(stream);
     drop(
         tokio::time::timeout(Duration::from_secs(3), admission.acquire())
             .await?
             .unwrap(),
     );
+    Ok(())
+}
+
+async fn open_checked_tun_dns() -> io::Result<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut dns = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::TcpStream::connect(("fd73::2", 53)),
@@ -2240,21 +2625,24 @@ async fn redirect_dual_stack_limit(
             .response_code,
         hickory_resolver::proto::op::ResponseCode::FormErr,
     );
+    Ok(dns)
+}
+
+async fn verify_redirect_waits_for_tun(
+    port: u16,
+    admission: &tokio::sync::Semaphore,
+    bytes: &mut [u8; 3],
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dns = open_checked_tun_dns().await?;
     assert_eq!(admission.available_permits(), 0);
     let mut redirected = tokio::net::TcpStream::connect(("198.51.100.2", port)).await?;
     let _ = redirected.write_all(b"two").await;
     assert!(
-        !matches!(tokio::time::timeout(Duration::from_secs(2), redirected.read(&mut bytes)).await?, Ok(n) if n > 0),
+        !matches!(tokio::time::timeout(Duration::from_secs(2), redirected.read(bytes)).await?, Ok(n) if n > 0),
         "REDIRECT admitted TCP while TUN held the only permit",
     );
-    socket2::SockRef::from(&dns).set_linger(Some(Duration::ZERO))?;
-    drop(dns);
-    drop(
-        tokio::time::timeout(Duration::from_secs(3), admission.acquire())
-            .await?
-            .unwrap(),
-    );
-    Ok(())
+    close_limited_tcp(dns, admission).await
 }
 
 async fn firewall_listing(session: &Session) -> io::Result<serde_json::Value> {
@@ -2420,77 +2808,42 @@ fn loopback_listeners(path: &str, address: &str) -> io::Result<Vec<u16>> {
         .collect())
 }
 
-async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-    fn signal(child: &tokio::process::Child, signal: libc::c_int) {
-        assert_eq!(unsafe { libc::kill(child.id().unwrap() as i32, signal) }, 0);
-    }
+const PROCESS_TEST_CONFIG: &str = "/run/process-test.yaml";
 
+async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
     let mut config = serde_json::to_value(configuration(redirect))?;
     if std::env::var_os("BLAZECORE_RESOLVED_ROOT").is_some() {
         config["auto_dns"] = json!(true);
         config["dns_hijack"] = json!(true);
     }
     config["rules"] = json!([{"masks":["0.0.0.0/0", "::/0"], "action":"allow", "override_address":format!("127.0.0.1:{port}")}]);
-    let path = "/run/process-test.yaml";
-    let write = |config: &serde_json::Value| -> io::Result<()> {
-        std::fs::write(
-            path,
-            serde_yaml::to_string(&vec![config]).map_err(io::Error::other)?,
+    let (marker_address, _marker_tcp, _marker_udp) = start_process_recovery_marker().await?;
+    let (connection, handle, _) = rtnetlink::new_connection().map_err(io::Error::other)?;
+    let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
+    for shutdown_signal in [libc::SIGTERM, libc::SIGKILL] {
+        check_process_recovery(
+            &config,
+            marker_address,
+            &handle,
+            port,
+            redirect,
+            shutdown_signal,
         )
-    };
-    async fn line(
-        reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-        expected: &str,
-    ) -> io::Result<()> {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).await? == 0 {
-                    return Err(io::Error::other(format!(
-                        "process exited before {expected}"
-                    )));
-                }
-                if line.contains(expected) {
-                    return Ok(());
-                }
-            }
-        })
-        .await?
+        .await?;
     }
-    fn identity() -> io::Result<serde_json::Value> {
-        let links: serde_json::Value =
-            serde_json::from_str(&run("ip", &["-j", "link", "show", "blazecore0"])?)?;
-        let tables: serde_json::Value =
-            serde_json::from_str(&run("nft", &["-j", "list", "tables"])?)?;
-        let tables: Vec<_> = tables["nftables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|entry| entry["table"]["name"].as_str())
-            .filter(|name| name.starts_with("blazecore_"))
-            .collect();
-        assert_eq!(tables.len(), 1);
-        let firewall: serde_json::Value =
-            serde_json::from_str(&run("nft", &["-j", "list", "table", "inet", tables[0]])?)?;
-        let ports: Vec<_> = firewall["nftables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|entry| entry["rule"]["expr"].as_array())
-            .flatten()
-            .filter_map(|expr| expr["redirect"]["port"].as_u64())
-            .collect();
-        Ok(
-            json!({"ifindex": links[0]["ifindex"], "alias": links[0]["ifalias"],
-            "table": tables[0], "ports": ports}),
-        )
-    }
+    Ok(())
+}
+
+async fn start_process_recovery_marker() -> io::Result<(
+    std::net::SocketAddr,
+    AbortOnDropHandle<()>,
+    AbortOnDropHandle<()>,
+)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let marker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let marker_address = marker.local_addr()?;
     let marker_udp = tokio::net::UdpSocket::bind(marker_address).await?;
-    let _marker_tcp = AbortOnDropHandle::new(tokio::spawn(async move {
+    let marker_tcp = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             let (mut stream, _) = marker.accept().await.unwrap();
             let mut bytes = [0; 7];
@@ -2498,19 +2851,127 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
             stream.write_all(b"changed").await.unwrap();
         }
     }));
-    let _marker_udp = AbortOnDropHandle::new(tokio::spawn(async move {
+    let marker_udp = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut bytes = [0; 128];
         loop {
             let (_, peer) = marker_udp.recv_from(&mut bytes).await.unwrap();
             marker_udp.send_to(b"changed", peer).await.unwrap();
         }
     }));
-    let (connection, handle, _) = rtnetlink::new_connection().map_err(io::Error::other)?;
-    let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
-    for shutdown_signal in [libc::SIGTERM, libc::SIGKILL] {
-        write(&config)?;
+    Ok((marker_address, marker_tcp, marker_udp))
+}
+
+async fn check_process_recovery(
+    config: &serde_json::Value,
+    marker_address: std::net::SocketAddr,
+    handle: &rtnetlink::Handle,
+    port: u16,
+    redirect: bool,
+    shutdown_signal: libc::c_int,
+) -> io::Result<()> {
+    write_process_test_config(config)?;
+    let mut process = RecoveryProcess::start(port, shutdown_signal).await?;
+    let index = process_tun_index(handle).await?;
+    let original_identity = process_identity()?;
+    process
+        .check_traffic("initial activation", b"process")
+        .await?;
+    process.reject_topology_reload(config).await?;
+    let mut candidate = config.clone();
+    candidate["rules"][0]["override_address"] = json!(marker_address.to_string());
+    process
+        .rollback_invalid_descriptor(&candidate, &original_identity)
+        .await?;
+    process
+        .reload_routes(&candidate, &original_identity)
+        .await?;
+    process
+        .restore_routes(config, &original_identity, handle, index)
+        .await?;
+    process
+        .profile_reload(redirect, config, &original_identity)
+        .await?;
+    process.stop_and_recover(handle).await
+}
+
+fn write_process_test_config(config: &serde_json::Value) -> io::Result<()> {
+    std::fs::write(
+        PROCESS_TEST_CONFIG,
+        serde_yaml::to_string(&vec![config]).map_err(io::Error::other)?,
+    )
+}
+
+async fn wait_process_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    expected: &str,
+) -> io::Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 {
+                return Err(io::Error::other(format!(
+                    "process exited before {expected}"
+                )));
+            }
+            if line.contains(expected) {
+                return Ok(());
+            }
+        }
+    })
+    .await?
+}
+
+fn process_identity() -> io::Result<serde_json::Value> {
+    let links: serde_json::Value =
+        serde_json::from_str(&run("ip", &["-j", "link", "show", "blazecore0"])?)?;
+    let tables: serde_json::Value = serde_json::from_str(&run("nft", &["-j", "list", "tables"])?)?;
+    let tables: Vec<_> = tables["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["table"]["name"].as_str())
+        .filter(|name| name.starts_with("blazecore_"))
+        .collect();
+    assert_eq!(tables.len(), 1);
+    let firewall: serde_json::Value =
+        serde_json::from_str(&run("nft", &["-j", "list", "table", "inet", tables[0]])?)?;
+    let ports: Vec<_> = firewall["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["rule"]["expr"].as_array())
+        .flatten()
+        .filter_map(|expr| expr["redirect"]["port"].as_u64())
+        .collect();
+    Ok(
+        json!({"ifindex": links[0]["ifindex"], "alias": links[0]["ifalias"],
+        "table": tables[0], "ports": ports}),
+    )
+}
+
+async fn process_tun_index(handle: &rtnetlink::Handle) -> io::Result<u32> {
+    Ok(routes::link(handle, "blazecore0")
+        .await?
+        .unwrap()
+        .header
+        .index)
+}
+
+struct RecoveryProcess {
+    child: tokio::process::Child,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    stderr: tokio::io::BufReader<tokio::process::ChildStderr>,
+    port: u16,
+    shutdown_signal: libc::c_int,
+}
+
+impl RecoveryProcess {
+    async fn start(port: u16, shutdown_signal: libc::c_int) -> io::Result<Self> {
+        use tokio::io::AsyncReadExt;
         let mut child = tokio::process::Command::new(std::env::current_exe()?)
-            .env("BLAZECORE_MANAGED_PROCESS_CONFIG", path)
+            .env("BLAZECORE_MANAGED_PROCESS_CONFIG", PROCESS_TEST_CONFIG)
             .args(KERNEL_TEST_ARGS)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -2518,7 +2979,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
             .spawn()?;
         let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap());
-        if let Err(error) = line(&mut stdout, "Servers ready").await {
+        if let Err(error) = wait_process_line(&mut stdout, "Servers ready").await {
             let mut diagnostic = String::new();
             tokio::time::timeout(
                 Duration::from_secs(1),
@@ -2527,97 +2988,131 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
             .await??;
             return Err(io::Error::other(format!("{error}: {diagnostic}")));
         }
-        let index = routes::link(&handle, "blazecore0")
-            .await?
-            .unwrap()
-            .header
-            .index;
-        let original_identity = identity()?;
-        captured_process_traffic(
-            &mut child,
-            "initial activation",
-            shutdown_signal,
+        Ok(Self {
+            child,
+            stdout,
+            stderr,
             port,
-            b"process",
+            shutdown_signal,
+        })
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        assert_eq!(
+            unsafe { libc::kill(self.child.id().unwrap() as i32, signal) },
+            0
+        );
+    }
+
+    async fn check_traffic(&mut self, phase: &str, payload: &[u8; 7]) -> io::Result<()> {
+        captured_process_traffic(
+            &mut self.child,
+            phase,
+            self.shutdown_signal,
+            self.port,
+            payload,
         )
-        .await?;
+        .await
+    }
+
+    async fn reject_topology_reload(&mut self, config: &serde_json::Value) -> io::Result<()> {
         let mut changed = config.clone();
         changed["mtu"] = json!(1400);
-        write(&changed)?;
-        signal(&child, libc::SIGHUP);
-        line(&mut stderr, "Reload rejected; current servers retained").await?;
-        captured_process_traffic(
-            &mut child,
-            "rejected topology reload",
-            shutdown_signal,
-            port,
-            b"process",
+        write_process_test_config(&changed)?;
+        self.signal(libc::SIGHUP);
+        wait_process_line(
+            &mut self.stderr,
+            "Reload rejected; current servers retained",
         )
         .await?;
-        let mut candidate = config.clone();
-        candidate["rules"][0]["override_address"] = json!(marker_address.to_string());
+        self.check_traffic("rejected topology reload", b"process")
+            .await
+    }
+
+    async fn rollback_invalid_descriptor(
+        &mut self,
+        candidate: &serde_json::Value,
+        original_identity: &serde_json::Value,
+    ) -> io::Result<()> {
         // The invalid descriptor fails only after the managed candidate has started.
         std::fs::write(
-            path,
+            PROCESS_TEST_CONFIG,
             serde_yaml::to_string(&[
                 candidate.clone(),
                 json!({"device_fd": -1, "rules": "allow-all-direct"}),
             ])
             .map_err(io::Error::other)?,
         )?;
-        signal(&child, libc::SIGHUP);
-        line(&mut stderr, "Reload rejected; previous servers restored").await?;
+        self.signal(libc::SIGHUP);
+        wait_process_line(
+            &mut self.stderr,
+            "Reload rejected; previous servers restored",
+        )
+        .await?;
         // Both the failed candidate and rollback must start the retained TUN.
         for _ in 0..2 {
-            line(&mut stdout, "Starting TUN server on device blazecore0").await?;
+            wait_process_line(&mut self.stdout, "Starting TUN server on device blazecore0").await?;
         }
-        assert!(child.try_wait()?.is_none());
-        assert_eq!(identity()?, original_identity);
-        captured_process_traffic(
-            &mut child,
-            "rollback after invalid descriptor",
-            shutdown_signal,
-            port,
-            b"process",
-        )
-        .await?;
-        write(&candidate)?;
-        signal(&child, libc::SIGHUP);
-        line(&mut stdout, "Servers ready").await?;
-        assert_eq!(identity()?, original_identity);
-        captured_process_traffic(
-            &mut child,
-            "successful route reload",
-            shutdown_signal,
-            port,
-            b"changed",
-        )
-        .await?;
-        write(&config)?;
-        signal(&child, libc::SIGHUP);
-        line(&mut stdout, "Servers ready").await?;
-        assert_eq!(
-            routes::link(&handle, "blazecore0")
-                .await?
-                .unwrap()
-                .header
-                .index,
-            index
-        );
-        assert_eq!(identity()?, original_identity);
-        captured_process_traffic(
-            &mut child,
-            "restored original routes",
-            shutdown_signal,
-            port,
-            b"process",
-        )
-        .await?;
-        signal(&child, shutdown_signal);
-        let status = tokio::time::timeout(Duration::from_secs(15), child.wait()).await??;
-        assert_eq!(status.success(), shutdown_signal == libc::SIGTERM);
-        assert!(routes::link(&handle, "blazecore0").await?.is_none());
-        if shutdown_signal == libc::SIGTERM {
+        assert!(self.child.try_wait()?.is_none());
+        assert_eq!(process_identity()?, *original_identity);
+        self.check_traffic("rollback after invalid descriptor", b"process")
+            .await
+    }
+
+    async fn reload_routes(
+        &mut self,
+        candidate: &serde_json::Value,
+        original_identity: &serde_json::Value,
+    ) -> io::Result<()> {
+        write_process_test_config(candidate)?;
+        self.signal(libc::SIGHUP);
+        wait_process_line(&mut self.stdout, "Servers ready").await?;
+        assert_eq!(process_identity()?, *original_identity);
+        self.check_traffic("successful route reload", b"changed")
+            .await
+    }
+
+    async fn restore_routes(
+        &mut self,
+        config: &serde_json::Value,
+        original_identity: &serde_json::Value,
+        handle: &rtnetlink::Handle,
+        index: u32,
+    ) -> io::Result<()> {
+        write_process_test_config(config)?;
+        self.signal(libc::SIGHUP);
+        wait_process_line(&mut self.stdout, "Servers ready").await?;
+        assert_eq!(process_tun_index(handle).await?, index);
+        assert_eq!(process_identity()?, *original_identity);
+        self.check_traffic("restored original routes", b"process")
+            .await
+    }
+
+    async fn profile_reload(
+        &mut self,
+        redirect: bool,
+        config: &serde_json::Value,
+        original_identity: &serde_json::Value,
+    ) -> io::Result<()> {
+        if outbound_profile::should_run(redirect, self.shutdown_signal) {
+            let fixture = outbound_profile::Fixture::prepare()?;
+            for profiled in [true, false] {
+                fixture.write_config(PROCESS_TEST_CONFIG, config, profiled)?;
+                self.signal(libc::SIGHUP);
+                wait_process_line(&mut self.stdout, "Servers ready").await?;
+                assert_eq!(process_identity()?, *original_identity);
+                fixture.exchange(profiled).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_and_recover(mut self, handle: &rtnetlink::Handle) -> io::Result<()> {
+        self.signal(self.shutdown_signal);
+        let status = tokio::time::timeout(Duration::from_secs(15), self.child.wait()).await??;
+        assert_eq!(status.success(), self.shutdown_signal == libc::SIGTERM);
+        assert!(routes::link(handle, "blazecore0").await?.is_none());
+        if self.shutdown_signal == libc::SIGTERM {
             assert!(Journal::lock()?.load()?.is_none());
             assert_no_owned_firewall()?;
         }
@@ -2625,8 +3120,8 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         cleanup().await?;
         assert!(Journal::lock()?.load()?.is_none());
         assert_no_owned_firewall()?;
+        Ok(())
     }
-    Ok(())
 }
 
 fn in_peer<T: Send + 'static>(
@@ -2753,7 +3248,6 @@ async fn device_bound_connections(session: &Session) -> io::Result<()> {
 
 async fn native_services(session: &Session) -> io::Result<()> {
     use std::net::{IpAddr, SocketAddr};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for (local, remote, wildcard) in [
         ("192.0.2.1", "198.51.100.2", "0.0.0.0"),
         ("fd00:1::1", "fd00:2::2", "::"),
@@ -2769,149 +3263,213 @@ async fn native_services(session: &Session) -> io::Result<()> {
         let peer = tokio::net::UdpSocket::from_std(socket)?;
         let server = tokio::net::UdpSocket::bind((wildcard, 0)).await?;
         let destination = SocketAddr::new(local, server.local_addr()?.port());
-        let mut bytes = [0; 128];
-        for untracked in [false, true] {
-            if untracked {
-                run("nft", &["add", "table", "inet", "native_notrack"])?;
-                for (chain, selector) in [("prerouting", "dport"), ("output", "sport")] {
-                    run(
-                        "nft",
-                        &[
-                            "add",
-                            "chain",
-                            "inet",
-                            "native_notrack",
-                            chain,
-                            &format!("{{ type filter hook {chain} priority -300; }}"),
-                        ],
-                    )?;
-                    run(
-                        "nft",
-                        &[
-                            "add",
-                            "rule",
-                            "inet",
-                            "native_notrack",
-                            chain,
-                            "udp",
-                            selector,
-                            &destination.port().to_string(),
-                            "notrack",
-                        ],
-                    )?;
-                }
-            }
-            peer.send_to(b"inbound", destination).await?;
-            let (length, source) =
-                tokio::time::timeout(Duration::from_secs(3), server.recv_from(&mut bytes))
-                    .await??;
-            server.send_to(&bytes[..length], source).await?;
-            let (length, source) =
-                tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
-            assert_eq!(source, destination);
-            assert_eq!(&bytes[..length], b"inbound");
-            if untracked {
-                run("nft", &["delete", "table", "inet", "native_notrack"])?;
-            }
-        }
+        check_native_inbound_udp(&peer, &server, destination).await?;
 
         let protected = session.egress().udp(local.is_ipv6(), None)?;
-        assert_eq!(
-            socket2::SockRef::from(&protected).mark()?,
-            session.record.spec.linux.bypass_mark
-        );
-        socket2::SockRef::from(&protected).set_mark(7)?;
-        session
-            .egress()
-            .apply_mark(socket2::SockRef::from(&protected), None)?;
-        assert_eq!(
-            socket2::SockRef::from(&protected).mark()?,
-            session.record.spec.linux.bypass_mark | 7
-        );
-        protected.send_to(b"protected", peer.local_addr()?).await?;
+        check_native_protected_udp(session, &protected, &peer).await?;
+        check_marked_udp_without_main_route(&protected, &peer, local).await?;
+        check_native_tcp_listener(session, local, remote, wildcard).await?;
+    }
+    Ok(())
+}
+
+async fn check_native_inbound_udp(
+    peer: &tokio::net::UdpSocket,
+    server: &tokio::net::UdpSocket,
+    destination: std::net::SocketAddr,
+) -> io::Result<()> {
+    let mut bytes = [0; 128];
+    for untracked in [false, true] {
+        if untracked {
+            configure_native_notrack(destination.port())?;
+        }
+        peer.send_to(b"inbound", destination).await?;
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(3), server.recv_from(&mut bytes)).await??;
+        server.send_to(&bytes[..length], source).await?;
         let (length, source) =
             tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
-        assert_eq!(&bytes[..length], b"protected");
-        peer.send_to(&bytes[..length], source).await?;
-        let length =
-            tokio::time::timeout(Duration::from_secs(3), protected.recv(&mut bytes)).await??;
-        assert_eq!(&bytes[..length], b"protected");
-        let family = if local.is_ipv4() { "-4" } else { "-6" };
-        let gateway = if local.is_ipv4() {
-            "192.0.2.2"
-        } else {
-            "fd00:1::2"
-        };
-        run(
-            "ip",
-            &[
-                family, "route", "add", "table", "13000", "default", "via", gateway, "dev",
-                "native0",
-            ],
-        )?;
-        run(
-            "ip",
-            &[
-                family,
-                "rule",
-                "add",
-                "priority",
-                "12001",
-                "fwmark",
-                "0x40000000/0x60000000",
-                "table",
-                "13000",
-            ],
-        )?;
-        run("ip", &[family, "route", "del", "default"])?;
-        protected
-            .send_to(b"no-main-route", peer.local_addr()?)
-            .await?;
-        let (length, _) =
-            tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
-        assert_eq!(&bytes[..length], b"no-main-route");
-        run("ip", &[family, "route", "add", "default", "via", gateway])?;
-        run(
-            "ip",
-            &[family, "rule", "del", "priority", "12001", "table", "13000"],
-        )?;
-        run("ip", &[family, "route", "del", "table", "13000", "default"])?;
-        let listener = session
-            .egress()
-            .tcp_listener(SocketAddr::new(wildcard, 0), 16, None)?;
-        assert_eq!(
-            socket2::SockRef::from(&listener).mark()?,
-            session.record.spec.linux.bypass_mark
-        );
-        let destination = SocketAddr::new(local, listener.local_addr()?.port());
-        let client = in_peer(move || {
-            let socket = socket2::Socket::new(
-                socket2::Domain::for_address(destination),
-                socket2::Type::STREAM,
-                Some(socket2::Protocol::TCP),
-            )?;
-            socket.bind(&SocketAddr::new(remote, 0).into())?;
-            socket.connect_timeout(&destination.into(), Duration::from_secs(3))?;
-            socket.set_nonblocking(true)?;
-            Ok(std::net::TcpStream::from(socket))
-        })?;
-        let mut client = tokio::net::TcpStream::from_std(client)?;
-        let (mut accepted, _) =
-            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
-        assert_eq!(
-            socket2::SockRef::from(&accepted).mark()?,
-            session.record.spec.linux.bypass_mark
-        );
-        accepted.write_all(b"listener").await?;
-        let mut answer = [0; 8];
-        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut answer)).await??;
-        assert_eq!(&answer, b"listener");
+        assert_eq!(source, destination);
+        assert_eq!(&bytes[..length], b"inbound");
+        if untracked {
+            run("nft", &["delete", "table", "inet", "native_notrack"])?;
+        }
     }
+    Ok(())
+}
+
+fn configure_native_notrack(port: u16) -> io::Result<()> {
+    run("nft", &["add", "table", "inet", "native_notrack"])?;
+    for (chain, selector) in [("prerouting", "dport"), ("output", "sport")] {
+        run(
+            "nft",
+            &[
+                "add",
+                "chain",
+                "inet",
+                "native_notrack",
+                chain,
+                &format!("{{ type filter hook {chain} priority -300; }}"),
+            ],
+        )?;
+        run(
+            "nft",
+            &[
+                "add",
+                "rule",
+                "inet",
+                "native_notrack",
+                chain,
+                "udp",
+                selector,
+                &port.to_string(),
+                "notrack",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+async fn check_native_protected_udp(
+    session: &Session,
+    protected: &tokio::net::UdpSocket,
+    peer: &tokio::net::UdpSocket,
+) -> io::Result<()> {
+    let mut bytes = [0; 128];
+    assert_eq!(
+        socket2::SockRef::from(protected).mark()?,
+        session.record.spec.linux.bypass_mark
+    );
+    socket2::SockRef::from(protected).set_mark(7)?;
+    session
+        .egress()
+        .apply_mark(socket2::SockRef::from(protected), None)?;
+    assert_eq!(
+        socket2::SockRef::from(protected).mark()?,
+        session.record.spec.linux.bypass_mark | 7
+    );
+    protected.send_to(b"protected", peer.local_addr()?).await?;
+    let (length, source) =
+        tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
+    assert_eq!(&bytes[..length], b"protected");
+    peer.send_to(&bytes[..length], source).await?;
+    let length = tokio::time::timeout(Duration::from_secs(3), protected.recv(&mut bytes)).await??;
+    assert_eq!(&bytes[..length], b"protected");
+    Ok(())
+}
+
+async fn check_marked_udp_without_main_route(
+    protected: &tokio::net::UdpSocket,
+    peer: &tokio::net::UdpSocket,
+    local: std::net::IpAddr,
+) -> io::Result<()> {
+    let mut bytes = [0; 128];
+    let family = if local.is_ipv4() { "-4" } else { "-6" };
+    let gateway = if local.is_ipv4() {
+        "192.0.2.2"
+    } else {
+        "fd00:1::2"
+    };
+    run(
+        "ip",
+        &[
+            family, "route", "add", "table", "13000", "default", "via", gateway, "dev", "native0",
+        ],
+    )?;
+    run(
+        "ip",
+        &[
+            family,
+            "rule",
+            "add",
+            "priority",
+            "12001",
+            "fwmark",
+            "0x40000000/0x60000000",
+            "table",
+            "13000",
+        ],
+    )?;
+    run("ip", &[family, "route", "del", "default"])?;
+    protected
+        .send_to(b"no-main-route", peer.local_addr()?)
+        .await?;
+    let (length, _) =
+        tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
+    assert_eq!(&bytes[..length], b"no-main-route");
+    run("ip", &[family, "route", "add", "default", "via", gateway])?;
+    run(
+        "ip",
+        &[family, "rule", "del", "priority", "12001", "table", "13000"],
+    )?;
+    run("ip", &[family, "route", "del", "table", "13000", "default"])?;
+    Ok(())
+}
+
+async fn check_native_tcp_listener(
+    session: &Session,
+    local: std::net::IpAddr,
+    remote: std::net::IpAddr,
+    wildcard: std::net::IpAddr,
+) -> io::Result<()> {
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = session
+        .egress()
+        .tcp_listener(SocketAddr::new(wildcard, 0), 16, None)?;
+    assert_eq!(
+        socket2::SockRef::from(&listener).mark()?,
+        session.record.spec.linux.bypass_mark
+    );
+    let destination = SocketAddr::new(local, listener.local_addr()?.port());
+    let client = in_peer(move || {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(destination),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.bind(&SocketAddr::new(remote, 0).into())?;
+        socket.connect_timeout(&destination.into(), Duration::from_secs(3))?;
+        socket.set_nonblocking(true)?;
+        Ok(std::net::TcpStream::from(socket))
+    })?;
+    let mut client = tokio::net::TcpStream::from_std(client)?;
+    let (mut accepted, _) =
+        tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+    assert_eq!(
+        socket2::SockRef::from(&accepted).mark()?,
+        session.record.spec.linux.bypass_mark
+    );
+    accepted.write_all(b"listener").await?;
+    let mut answer = [0; 8];
+    tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut answer)).await??;
+    assert_eq!(&answer, b"listener");
     Ok(())
 }
 
 async fn preflight_failures() -> io::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
+    check_native_route_selectors(&resources).await?;
+    let mut ipv4_only = spec(false);
+    ipv4_only.addresses.retain(ipnetwork::IpNetwork::is_ipv4);
+    ipv4_only.routes.retain(ipnetwork::IpNetwork::is_ipv4);
+    for family in ["-4", "-6"] {
+        for inverted in [false, true] {
+            for mark in ["0/0x40000000", "0x40000000/0x40000000"] {
+                check_foreign_mark_reservation(family, inverted, mark, &ipv4_only, &resources)
+                    .await?;
+            }
+        }
+        check_mark_conflict_on_reconcile(family, &ipv4_only, &resources).await?;
+    }
+    assert!(Journal::lock()?.load()?.is_none());
+    assert_no_owned_firewall()?;
+    Ok(())
+}
+
+async fn check_native_route_selectors(
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
     for (family, gateway, selector) in [
         ("-4", "192.0.2.2", ["tos", "0x10"]),
         ("-6", "fd00:1::2", ["from", "fd00:99::/64"]),
@@ -2921,69 +3479,96 @@ async fn preflight_failures() -> io::Result<()> {
         route.extend(selector);
         route.extend(["via", gateway, "dev", "native0"]);
         run("ip", &route)?;
-        drop(Session::prepare(spec(false), &resources).await?);
+        drop(Session::prepare(spec(false), resources).await?);
         route[2] = "del";
         run("ip", &route)?;
         run("ip", &[family, "route", "add", "default", "via", gateway])?;
-        drop(Session::prepare(spec(false), &resources).await?);
+        drop(Session::prepare(spec(false), resources).await?);
     }
-    let mut ipv4_only = spec(false);
-    ipv4_only.addresses.retain(ipnetwork::IpNetwork::is_ipv4);
-    ipv4_only.routes.retain(ipnetwork::IpNetwork::is_ipv4);
-    for family in ["-4", "-6"] {
-        for inverted in [false, true] {
-            for mark in ["0/0x40000000", "0x40000000/0x40000000"] {
-                let mut rule = vec![family, "rule", "add", "priority", "13000"];
-                if inverted {
-                    rule.push("not");
-                }
-                rule.extend(["fwmark", mark, "table", "13000"]);
-                run("ip", &rule)?;
-                for spec in [spec(false), ipv4_only.clone()] {
-                    let error = Session::prepare(spec, &resources)
-                        .await
-                        .err()
-                        .unwrap_or_else(|| panic!("accepted {rule:?}"));
-                    assert!(error.to_string().contains("mark reservation"), "{error}");
-                }
-                rule[2] = "del";
-                run("ip", &rule)?;
-            }
-        }
-        let mut session = Session::prepare(ipv4_only.clone(), &resources).await?;
-        session.prepare_network().await?;
-        session.activate().await?;
-        run(
-            "ip",
-            &[
-                family,
-                "rule",
-                "add",
-                "priority",
-                "13000",
-                "fwmark",
-                "0/0x40000000",
-                "table",
-                "13000",
-            ],
-        )?;
-        let error = session.reconcile().await.unwrap_err();
+    Ok(())
+}
+
+async fn check_foreign_mark_reservation(
+    family: &str,
+    inverted: bool,
+    mark: &str,
+    ipv4_only: &Spec,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    let mut rule = vec![family, "rule", "add", "priority", "13000"];
+    if inverted {
+        rule.push("not");
+    }
+    rule.extend(["fwmark", mark, "table", "13000"]);
+    run("ip", &rule)?;
+    for spec in [spec(false), ipv4_only.clone()] {
+        let error = Session::prepare(spec, resources)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("accepted {rule:?}"));
         assert!(error.to_string().contains("mark reservation"), "{error}");
-        session.close().await?;
-        run(
-            "ip",
-            &[family, "rule", "del", "priority", "13000", "table", "13000"],
-        )?;
     }
-    assert!(Journal::lock()?.load()?.is_none());
-    assert_no_owned_firewall()?;
+    rule[2] = "del";
+    run("ip", &rule)?;
+    Ok(())
+}
+
+async fn check_mark_conflict_on_reconcile(
+    family: &str,
+    ipv4_only: &Spec,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    let mut session = active_session(ipv4_only.clone(), resources).await?;
+    run(
+        "ip",
+        &[
+            family,
+            "rule",
+            "add",
+            "priority",
+            "13000",
+            "fwmark",
+            "0/0x40000000",
+            "table",
+            "13000",
+        ],
+    )?;
+    let error = session.reconcile().await.unwrap_err();
+    assert!(error.to_string().contains("mark reservation"), "{error}");
+    session.close().await?;
+    run(
+        "ip",
+        &[family, "rule", "del", "priority", "13000", "table", "13000"],
+    )?;
     Ok(())
 }
 
 async fn ownership_failures() -> io::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    use std::os::unix::fs::PermissionsExt;
+    check_ipv4_ownership_with_foreign_ipv6(&resources).await?;
+    check_firewall_disappears_during_activation(&resources).await?;
+    for applied in [false, true] {
+        check_failed_firewall_update(&resources, applied).await?;
+    }
+    for failure in ["exit 1", "printf invalid", "printf '{}'"] {
+        check_unreadable_firewall_listing(&resources, failure).await?;
+    }
+    for family in ["-4", "-6"] {
+        check_conflicting_policy_rule(&resources, family).await?;
+    }
+    run("nft", &["add", "table", "inet", "foreign_preserved"])?;
+    check_foreign_rule_and_prepare_rollback(&resources).await?;
+    for orphan in [false, true] {
+        for missing in [false, true] {
+            check_firewall_cleanup_preserves_foreign_tables(&resources, orphan, missing).await?;
+        }
+    }
+    Ok(())
+}
 
+async fn check_ipv4_ownership_with_foreign_ipv6(
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
     run(
         "ip",
         &[
@@ -3003,6 +3588,17 @@ async fn ownership_failures() -> io::Result<()> {
     config.addresses.retain(ipnetwork::IpNetwork::is_ipv4);
     config.route_address = vec!["0.0.0.0/0".parse().unwrap()];
     let ipv4_only = Spec::from_configs(&[crate::config::Config::TunServer(config)])?.unwrap();
+    check_ipv4_session_preserves_foreign_ipv6_rules(resources, &ipv4_only).await?;
+    check_ipv4_rejects_foreign_ipv6_mark(resources, ipv4_only).await?;
+    run("ip", &["-6", "route", "del", "fd00:3::/64"])?;
+    run("ip", &["nexthop", "del", "id", "42"])?;
+    Ok(())
+}
+
+async fn check_ipv4_session_preserves_foreign_ipv6_rules(
+    resources: &Arc<crate::resources::ResourceScope>,
+    ipv4_only: &Spec,
+) -> io::Result<()> {
     run(
         "ip",
         &["-6", "rule", "add", "priority", "100", "table", "12000"],
@@ -3022,21 +3618,26 @@ async fn ownership_failures() -> io::Result<()> {
             "native0",
         ],
     )?;
-    let mut session = Session::prepare(ipv4_only.clone(), &resources).await?;
-    session.prepare_network().await?;
-    session.activate().await?;
+    let mut session = active_session(ipv4_only.clone(), resources).await?;
     session.reconcile().await?;
     session.close().await?;
     drop(session);
     assert!(run("ip", &["-6", "rule", "show"])?.contains("100:"));
     assert!(run("ip", &["-6", "route", "show", "table", "12000"])?.contains("default"));
-    assert!(Session::prepare(spec(true), &resources).await.is_err());
+    assert!(Session::prepare(spec(true), resources).await.is_err());
     run(
         "ip",
         &["-6", "rule", "del", "priority", "100", "table", "12000"],
     )?;
     run("ip", &["-6", "route", "del", "table", "12000", "default"])?;
-    assert!(Session::prepare(spec(true), &resources).await.is_err());
+    assert!(Session::prepare(spec(true), resources).await.is_err());
+    Ok(())
+}
+
+async fn check_ipv4_rejects_foreign_ipv6_mark(
+    resources: &Arc<crate::resources::ResourceScope>,
+    ipv4_only: Spec,
+) -> io::Result<()> {
     run(
         "ip",
         &[
@@ -3051,26 +3652,27 @@ async fn ownership_failures() -> io::Result<()> {
             "main",
         ],
     )?;
-    assert!(Session::prepare(ipv4_only, &resources).await.is_err());
+    assert!(Session::prepare(ipv4_only, resources).await.is_err());
     run(
         "ip",
         &["-6", "rule", "del", "priority", "13000", "table", "main"],
     )?;
-    run("ip", &["-6", "route", "del", "fd00:3::/64"])?;
-    run("ip", &["nexthop", "del", "id", "42"])?;
+    Ok(())
+}
 
-    let mut session = Session::prepare(spec(false), &resources).await?;
-    session.prepare_network().await?;
+async fn check_firewall_disappears_during_activation(
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
+    let mut session = prepared_session(spec(false), resources).await?;
     let executable = session.nft.clone();
     let table = session.record.table();
     let helper = "/run/nft-delete-after-install";
-    std::fs::write(
+    write_nft_test_helper(
         helper,
         format!(
             "#!/bin/sh\n{executable} \"$@\" || exit $?\nif [ \"$*\" = '-j -f -' ]; then\n{executable} delete table inet {table}\nfi\n"
         ),
     )?;
-    std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700))?;
     session.nft = helper.into();
     assert_eq!(
         session.activate().await.unwrap_err().to_string(),
@@ -3080,109 +3682,104 @@ async fn ownership_failures() -> io::Result<()> {
     session.nft = executable;
     session.close().await?;
     drop(session);
+    Ok(())
+}
 
-    for applied in [false, true] {
-        let mut session = Session::prepare(spec(false), &resources).await?;
-        session.prepare_network().await?;
-        session.activate().await?;
-        let record = serde_json::to_value(session.journal.load()?.unwrap())?;
-        let executable = session.nft.clone();
-        let helper = "/run/nft-fail-update";
-        let apply = if applied { "\"$@\"" } else { "--check \"$@\"" };
-        std::fs::write(
-            helper,
-            format!(
-                "#!/bin/sh\nif [ \"$*\" = '-j -f -' ]; then\n{executable} {apply} || exit $?\nexit 1\nfi\nexec {executable} \"$@\"\n"
-            ),
-        )?;
-        std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700))?;
-        session.nft = helper.into();
-        run("ip", &["addr", "add", "192.0.3.1/24", "dev", "native0"])?;
-        assert!(session.reconcile().await.is_err());
-        assert_eq!(
-            serde_json::to_value(session.journal.load()?.unwrap())?,
-            record
-        );
-        assert!(!session.on_link.contains(&"192.0.3.0/24".parse().unwrap()));
-        assert_eq!(
-            run(
-                "nft",
-                &["list", "set", "inet", &session.record.table(), "onlink4"]
-            )?
-            .contains("192.0.3.0/24"),
-            applied
-        );
-        drop(session);
-        cleanup().await?;
-        assert!(Journal::lock()?.load()?.is_none());
-        assert_no_owned_firewall()?;
-        run("ip", &["addr", "del", "192.0.3.1/24", "dev", "native0"])?;
-    }
-
-    for failure in ["exit 1", "printf invalid", "printf '{}'"] {
-        let mut session = Session::prepare(spec(false), &resources).await?;
-        session.prepare_network().await?;
-        session.activate().await?;
-        let executable = session.nft.clone();
-        let helper = "/run/nft-unreadable-tables";
-        std::fs::write(helper, format!("#!/bin/sh\n{failure}\n"))?;
-        std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700))?;
-        session.nft = helper.into();
-        assert!(session.reconcile().await.is_err());
-        assert!(session.close().await.is_err());
-        assert!(session.journal.load()?.unwrap().firewall_pending);
-        run("nft", &["list", "table", "inet", &session.record.table()])?;
-        session.nft = executable;
-        session.close().await?;
-        drop(session);
-        assert!(Journal::lock()?.load()?.is_none());
-        assert_no_owned_firewall()?;
-    }
-
-    for family in ["-4", "-6"] {
-        let mut session = Session::prepare(spec(false), &resources).await?;
-        session.prepare_network().await?;
-        session.activate().await?;
+async fn check_failed_firewall_update(
+    resources: &Arc<crate::resources::ResourceScope>,
+    applied: bool,
+) -> io::Result<()> {
+    let mut session = active_session(spec(false), resources).await?;
+    let record = serde_json::to_value(session.journal.load()?.unwrap())?;
+    let executable = session.nft.clone();
+    let helper = "/run/nft-fail-update";
+    let apply = if applied { "\"$@\"" } else { "--check \"$@\"" };
+    write_nft_test_helper(
+        helper,
+        format!(
+            "#!/bin/sh\nif [ \"$*\" = '-j -f -' ]; then\n{executable} {apply} || exit $?\nexit 1\nfi\nexec {executable} \"$@\"\n"
+        ),
+    )?;
+    session.nft = helper.into();
+    run("ip", &["addr", "add", "192.0.3.1/24", "dev", "native0"])?;
+    assert!(session.reconcile().await.is_err());
+    assert_eq!(
+        serde_json::to_value(session.journal.load()?.unwrap())?,
+        record
+    );
+    assert!(!session.on_link.contains(&"192.0.3.0/24".parse().unwrap()));
+    assert_eq!(
         run(
-            "ip",
-            &[
-                family,
-                "rule",
-                "add",
-                "priority",
-                "12001",
-                "fwmark",
-                "0x20000000/0x60000000",
-                "table",
-                "12000",
-            ],
-        )?;
-        run(
-            "ip",
-            &[family, "rule", "del", "priority", "12000", "table", "12000"],
-        )?;
-        assert!(session.close().await.is_err());
-        assert!(session.journal.load()?.is_some());
-        drop(session);
-        assert!(cleanup().await.is_err());
-        assert!(Journal::lock()?.load()?.is_some());
-        assert!(run("ip", &[family, "rule", "show"])?.contains("12001:"));
-        run(
-            "ip",
-            &[family, "rule", "del", "priority", "12001", "table", "12000"],
-        )?;
-        cleanup().await?;
-        assert!(Journal::lock()?.load()?.is_none());
-        assert_no_owned_firewall()?;
-    }
+            "nft",
+            &["list", "set", "inet", &session.record.table(), "onlink4"]
+        )?
+        .contains("192.0.3.0/24"),
+        applied
+    );
+    drop(session);
+    cleanup().await?;
+    assert!(Journal::lock()?.load()?.is_none());
+    assert_no_owned_firewall()?;
+    run("ip", &["addr", "del", "192.0.3.1/24", "dev", "native0"])?;
+    Ok(())
+}
 
-    run("nft", &["add", "table", "inet", "foreign_preserved"])?;
+async fn check_unreadable_firewall_listing(
+    resources: &Arc<crate::resources::ResourceScope>,
+    failure: &str,
+) -> io::Result<()> {
+    let mut session = active_session(spec(false), resources).await?;
+    let executable = session.nft.clone();
+    let helper = "/run/nft-unreadable-tables";
+    write_nft_test_helper(helper, format!("#!/bin/sh\n{failure}\n"))?;
+    session.nft = helper.into();
+    assert!(session.reconcile().await.is_err());
+    assert!(session.close().await.is_err());
+    assert!(session.journal.load()?.unwrap().firewall_pending);
+    run("nft", &["list", "table", "inet", &session.record.table()])?;
+    session.nft = executable;
+    session.close().await?;
+    drop(session);
+    assert!(Journal::lock()?.load()?.is_none());
+    assert_no_owned_firewall()?;
+    Ok(())
+}
+
+fn write_nft_test_helper(path: &str, contents: String) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, contents)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+async fn check_conflicting_policy_rule(
+    resources: &Arc<crate::resources::ResourceScope>,
+    family: &str,
+) -> io::Result<()> {
+    let mut session = active_session(spec(false), resources).await?;
+    replace_owned_policy_rule(family)?;
+    assert!(session.close().await.is_err());
+    assert!(session.journal.load()?.is_some());
+    drop(session);
+    assert!(cleanup().await.is_err());
+    assert!(Journal::lock()?.load()?.is_some());
+    assert!(run("ip", &[family, "rule", "show"])?.contains("12001:"));
+    delete_conflicting_policy_rule(family)?;
+    cleanup().await?;
+    assert!(Journal::lock()?.load()?.is_none());
+    assert_no_owned_firewall()?;
+    Ok(())
+}
+
+async fn check_foreign_rule_and_prepare_rollback(
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> io::Result<()> {
     run("ip", &["rule", "add", "priority", "12000", "table", "main"])?;
-    assert!(Session::prepare(spec(false), &resources).await.is_err());
+    assert!(Session::prepare(spec(false), resources).await.is_err());
     assert!(run("ip", &["rule", "show"])?.contains("12000:"));
     run("ip", &["rule", "del", "priority", "12000", "table", "main"])?;
-    let mut session = Session::prepare(spec(false), &resources).await?;
-    assert!(Session::prepare(spec(false), &resources).await.is_err());
+    let mut session = Session::prepare(spec(false), resources).await?;
+    assert!(Session::prepare(spec(false), resources).await.is_err());
     let executable = session.nft.clone();
     session.nft = "/bin/false".into();
     assert!(session.prepare_network().await.is_err());
@@ -3190,159 +3787,216 @@ async fn ownership_failures() -> io::Result<()> {
     session.close().await?;
     drop(session);
     assert!(Journal::lock()?.load()?.is_none());
+    Ok(())
+}
 
-    for orphan in [false, true] {
-        for missing in [false, true] {
-            let mut session = Session::prepare(spec(false), &resources).await?;
-            session.prepare_network().await?;
-            session.activate().await?;
-            let record = serde_json::to_value(session.journal.load()?.unwrap())?;
-            let table = session.record.table();
-            let network = "192.0.3.0/24".parse().unwrap();
-            run("ip", &["addr", "add", "192.0.3.1/24", "dev", "native0"])?;
-            session.reconcile().await?;
-            assert!(session.on_link.contains(&network));
-            assert!(
-                run("nft", &["list", "set", "inet", &table, "onlink4"])?.contains("192.0.3.0/24")
-            );
-            run("ip", &["addr", "del", "192.0.3.1/24", "dev", "native0"])?;
-            session.reconcile().await?;
-            assert!(!session.on_link.contains(&network));
-            assert!(
-                !run("nft", &["list", "set", "inet", &table, "onlink4"])?.contains("192.0.3.0/24")
-            );
-            assert_eq!(
-                serde_json::to_value(session.journal.load()?.unwrap())?,
-                record
-            );
-            run("nft", &["add", "table", "ip", &table])?;
-            if missing {
-                run("nft", &["delete", "table", "inet", &table])?;
-                assert_eq!(
-                    session.reconcile().await.unwrap_err().to_string(),
-                    "managed nft table disappeared"
-                );
-            } else {
-                run("nft", &["flush", "chain", "inet", &table, "output"])?;
-                run("nft", &["add", "rule", "inet", &table, "output", "counter"])?;
-                session.reconcile().await?;
-            }
-            if !orphan {
-                session.close().await?;
-            }
-            drop(session);
-            cleanup().await?;
-            assert!(Journal::lock()?.load()?.is_none());
-            run("nft", &["list", "table", "inet", "foreign_preserved"])?;
-            run("nft", &["list", "table", "ip", &table])?;
-            run("nft", &["delete", "table", "ip", &table])?;
-            assert_no_owned_firewall()?;
-        }
+async fn check_firewall_cleanup_preserves_foreign_tables(
+    resources: &Arc<crate::resources::ResourceScope>,
+    orphan: bool,
+    missing: bool,
+) -> io::Result<()> {
+    let mut session = active_session(spec(false), resources).await?;
+    let record = serde_json::to_value(session.journal.load()?.unwrap())?;
+    let table = session.record.table();
+    check_firewall_on_link_updates(&mut session, &table).await?;
+    assert_eq!(
+        serde_json::to_value(session.journal.load()?.unwrap())?,
+        record
+    );
+    run("nft", &["add", "table", "ip", &table])?;
+    change_managed_firewall_before_cleanup(&mut session, &table, missing).await?;
+    if !orphan {
+        session.close().await?;
+    }
+    drop(session);
+    cleanup().await?;
+    check_foreign_firewall_tables(&table)
+}
+
+fn check_foreign_firewall_tables(table: &str) -> io::Result<()> {
+    assert!(Journal::lock()?.load()?.is_none());
+    run("nft", &["list", "table", "inet", "foreign_preserved"])?;
+    run("nft", &["list", "table", "ip", table])?;
+    run("nft", &["delete", "table", "ip", table])?;
+    assert_no_owned_firewall()
+}
+
+async fn check_firewall_on_link_updates(session: &mut Session, table: &str) -> io::Result<()> {
+    let network = "192.0.3.0/24".parse().unwrap();
+    run("ip", &["addr", "add", "192.0.3.1/24", "dev", "native0"])?;
+    session.reconcile().await?;
+    assert!(session.on_link.contains(&network));
+    assert!(run("nft", &["list", "set", "inet", table, "onlink4"])?.contains("192.0.3.0/24"));
+    run("ip", &["addr", "del", "192.0.3.1/24", "dev", "native0"])?;
+    session.reconcile().await?;
+    assert!(!session.on_link.contains(&network));
+    assert!(!run("nft", &["list", "set", "inet", table, "onlink4"])?.contains("192.0.3.0/24"));
+    Ok(())
+}
+
+async fn change_managed_firewall_before_cleanup(
+    session: &mut Session,
+    table: &str,
+    missing: bool,
+) -> io::Result<()> {
+    if missing {
+        run("nft", &["delete", "table", "inet", table])?;
+        assert_eq!(
+            session.reconcile().await.unwrap_err().to_string(),
+            "managed nft table disappeared"
+        );
+    } else {
+        run("nft", &["flush", "chain", "inet", table, "output"])?;
+        run("nft", &["add", "rule", "inet", table, "output", "counter"])?;
+        session.reconcile().await?;
     }
     Ok(())
 }
 
 async fn route_ownership_failures() -> io::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute};
-
     for redirect in [false, true] {
         for ipv6 in [false, true] {
-            let mut session = Session::prepare(spec(redirect), &resources).await?;
-            session.prepare_network().await?;
-            session.activate().await?;
-            let expected =
-                routes::default_route(&session.record.spec, session.record.ifindex.unwrap(), ipv6);
-            routes::request(session.handle.route().del(expected.clone()).execute()).await?;
-            let mut changed = expected;
-            if ipv6 {
-                changed.header.source_prefix_length = 64;
-                changed
-                    .attributes
-                    .push(RouteAttribute::Source(RouteAddress::Inet6(
-                        "fd00:99::".parse().unwrap(),
-                    )));
-            } else {
-                changed.header.tos = 16;
-            }
-            routes::request(session.handle.route().add(changed).execute()).await?;
-            assert!(session.reconcile().await.is_err());
-            assert!(session.close().await.is_err());
-            assert!(session.journal.load()?.is_some());
-            drop(session);
-            cleanup().await?;
-            assert!(Journal::lock()?.load()?.is_none());
+            check_managed_route_selector_conflict(&resources, redirect, ipv6).await?;
         }
     }
     for ipv6 in [false, true] {
         for orphan in [false, true] {
-            let mut session = Session::prepare(spec(false), &resources).await?;
-            session.prepare_network().await?;
-            session.activate().await?;
-            let native = routes::link(&session.handle, "native0")
-                .await?
-                .unwrap()
-                .header
-                .index;
-            routes::request(
-                session
-                    .handle
-                    .route()
-                    .add(routes::default_route(&session.record.spec, native, ipv6))
-                    .replace()
-                    .execute(),
-            )
-            .await?;
-            assert!(session.reconcile().await.is_err());
-            let family = if ipv6 { "-6" } else { "-4" };
-            run(
-                "ip",
-                &[
-                    family,
-                    "rule",
-                    "add",
-                    "priority",
-                    "12001",
-                    "fwmark",
-                    "0x20000000/0x60000000",
-                    "table",
-                    "12000",
-                ],
-            )?;
-            run(
-                "ip",
-                &[family, "rule", "del", "priority", "12000", "table", "12000"],
-            )?;
-            let expected_errors = concat!(
-                "managed TUN routing table was changed externally; refusing to forget it; ",
-                "managed TUN policy rule is changed or conflicting; refusing to remove it",
-            );
-            if !orphan {
-                let retained = session.ingress().unwrap();
-                assert_eq!(
-                    session.close().await.unwrap_err().to_string(),
-                    expected_errors
-                );
-                assert!(routes::link(&session.handle, "blazecore0").await?.is_none());
-                assert!(session.ingress.is_none());
-                assert!(session.journal.load()?.is_some());
-                drop(retained);
-            }
-            drop(session);
-            assert_eq!(cleanup().await.unwrap_err().to_string(), expected_errors);
-            assert!(Journal::lock()?.load()?.is_some());
-            assert!(run("ip", &[family, "rule", "show"])?.contains("12001:"));
-            assert!(run("ip", &[family, "route", "show", "table", "12000"])?.contains("native0"));
-            run(
-                "ip",
-                &[family, "rule", "del", "priority", "12001", "table", "12000"],
-            )?;
-            run("ip", &[family, "route", "del", "table", "12000", "default"])?;
-            cleanup().await?;
-            assert!(Journal::lock()?.load()?.is_none());
-            assert_no_owned_firewall()?;
+            check_managed_route_and_rule_conflicts(&resources, ipv6, orphan).await?;
         }
     }
+    Ok(())
+}
+
+async fn check_managed_route_selector_conflict(
+    resources: &Arc<crate::resources::ResourceScope>,
+    redirect: bool,
+    ipv6: bool,
+) -> io::Result<()> {
+    use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute};
+
+    let mut session = active_session(spec(redirect), resources).await?;
+    let expected =
+        routes::default_route(&session.record.spec, session.record.ifindex.unwrap(), ipv6);
+    routes::request(session.handle.route().del(expected.clone()).execute()).await?;
+    let mut changed = expected;
+    if ipv6 {
+        changed.header.source_prefix_length = 64;
+        changed
+            .attributes
+            .push(RouteAttribute::Source(RouteAddress::Inet6(
+                "fd00:99::".parse().unwrap(),
+            )));
+    } else {
+        changed.header.tos = 16;
+    }
+    routes::request(session.handle.route().add(changed).execute()).await?;
+    assert!(session.reconcile().await.is_err());
+    assert!(session.close().await.is_err());
+    assert!(session.journal.load()?.is_some());
+    drop(session);
+    cleanup().await?;
+    assert!(Journal::lock()?.load()?.is_none());
+    Ok(())
+}
+
+async fn check_managed_route_and_rule_conflicts(
+    resources: &Arc<crate::resources::ResourceScope>,
+    ipv6: bool,
+    orphan: bool,
+) -> io::Result<()> {
+    let mut session = active_session(spec(false), resources).await?;
+    replace_managed_default_route_with_native(&session, ipv6).await?;
+    assert!(session.reconcile().await.is_err());
+    let family = if ipv6 { "-6" } else { "-4" };
+    replace_owned_policy_rule(family)?;
+    let expected_errors = concat!(
+        "managed TUN routing table was changed externally; refusing to forget it; ",
+        "managed TUN policy rule is changed or conflicting; refusing to remove it",
+    );
+    if !orphan {
+        check_conflicting_route_close(&mut session, expected_errors).await?;
+    }
+    drop(session);
+    check_conflicting_route_cleanup(family, expected_errors).await
+}
+
+async fn replace_managed_default_route_with_native(
+    session: &Session,
+    ipv6: bool,
+) -> io::Result<()> {
+    let native = routes::link(&session.handle, "native0")
+        .await?
+        .unwrap()
+        .header
+        .index;
+    routes::request(
+        session
+            .handle
+            .route()
+            .add(routes::default_route(&session.record.spec, native, ipv6))
+            .replace()
+            .execute(),
+    )
+    .await
+}
+
+fn replace_owned_policy_rule(family: &str) -> io::Result<()> {
+    run(
+        "ip",
+        &[
+            family,
+            "rule",
+            "add",
+            "priority",
+            "12001",
+            "fwmark",
+            "0x20000000/0x60000000",
+            "table",
+            "12000",
+        ],
+    )?;
+    run(
+        "ip",
+        &[family, "rule", "del", "priority", "12000", "table", "12000"],
+    )?;
+    Ok(())
+}
+
+fn delete_conflicting_policy_rule(family: &str) -> io::Result<()> {
+    run(
+        "ip",
+        &[family, "rule", "del", "priority", "12001", "table", "12000"],
+    )?;
+    Ok(())
+}
+
+async fn check_conflicting_route_close(
+    session: &mut Session,
+    expected_errors: &str,
+) -> io::Result<()> {
+    let retained = session.ingress().unwrap();
+    assert_eq!(
+        session.close().await.unwrap_err().to_string(),
+        expected_errors
+    );
+    assert!(routes::link(&session.handle, "blazecore0").await?.is_none());
+    assert!(session.ingress.is_none());
+    assert!(session.journal.load()?.is_some());
+    drop(retained);
+    Ok(())
+}
+
+async fn check_conflicting_route_cleanup(family: &str, expected_errors: &str) -> io::Result<()> {
+    assert_eq!(cleanup().await.unwrap_err().to_string(), expected_errors);
+    assert!(Journal::lock()?.load()?.is_some());
+    assert!(run("ip", &[family, "rule", "show"])?.contains("12001:"));
+    assert!(run("ip", &[family, "route", "show", "table", "12000"])?.contains("native0"));
+    delete_conflicting_policy_rule(family)?;
+    run("ip", &[family, "route", "del", "table", "12000", "default"])?;
+    cleanup().await?;
+    assert!(Journal::lock()?.load()?.is_none());
+    assert_no_owned_firewall()?;
     Ok(())
 }
 

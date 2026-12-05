@@ -6,6 +6,11 @@ use std::time::Duration;
 
 #[cfg(all(unix, feature = "wireguard"))]
 use blazecore_test_support::test_fixture::vless_protocol;
+#[cfg(all(unix, feature = "wireguard"))]
+use blazecore_test_support::{
+    socks5::{Socks5UdpAssociation, SocksDestination},
+    wireguard::EchoTargets,
+};
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
@@ -47,6 +52,16 @@ mod clash_api;
 
 #[path = "cases/process_contract/config_tooling.rs"]
 mod config_tooling;
+
+#[path = "cases/process_contract/socks_udp_empty.rs"]
+mod socks_udp_empty;
+
+#[path = "cases/process_contract/anti_dpi.rs"]
+mod anti_dpi;
+
+#[cfg(target_os = "linux")]
+#[path = "cases/process_contract/direct_mss.rs"]
+mod direct_mss;
 
 #[path = "cases/process_contract/xhttp_browser.rs"]
 mod xhttp_browser;
@@ -259,7 +274,6 @@ async fn amnezia_profile_reload_replaces_both_tunnel_backends() -> io::Result<()
 
 #[cfg(all(unix, feature = "wireguard"))]
 async fn wireguard_reload(detour: bool) {
-    use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
     let server_path = directory.path().join("server.yaml");
     let client_path = directory.path().join("client.yaml");
@@ -267,6 +281,61 @@ async fn wireguard_reload(detour: bool) {
     let port = socket.local_addr().unwrap().port();
     let mut ports = blazecore_test_support::port_helper::PortHelper::new();
     let (_, entry) = ports.get_localhost_listener_port();
+    let (mut servers, mut client_configs) =
+        wireguard_reload_configurations(&mut ports, port, entry, detour);
+    let server_config = serde_yaml::to_string(&servers).unwrap();
+    let client_config = serde_yaml::to_string(&client_configs).unwrap();
+    let (mut server, mut client) = start_wireguard_reload_processes(
+        &server_path,
+        &server_config,
+        &client_path,
+        &client_config,
+        socket,
+    )
+    .await;
+    let echo = EchoTargets::new(false).await.unwrap();
+    let mut active = blazecore_test_support::wireguard::connect(entry, echo.tcp())
+        .await
+        .unwrap();
+    check_wireguard_client_reload(
+        &mut client,
+        &client_path,
+        &client_config,
+        &mut client_configs,
+        &mut active,
+        detour,
+    )
+    .await;
+    check_wireguard_server_reload(&mut server, entry, &echo).await;
+    let (udp, mut old_stream) = open_wireguard_flows_before_key_rotation(entry, &echo).await;
+
+    servers[0]["protocol"]["peers"][0]["public_key"] =
+        serde_json::json!(wireguard_support::public(44));
+    std::fs::write(&server_path, serde_yaml::to_string(&servers).unwrap()).unwrap();
+    server.signal(libc::SIGHUP);
+    server.wait_for("Servers ready").await;
+    check_revoked_wireguard_flows(&udp, &mut old_stream, echo.udp()).await;
+
+    // A fresh old-key device distinguishes revocation from a stale handshake after reload.
+    client.signal(libc::SIGHUP);
+    client.wait_for("Servers ready").await;
+    let revoked = Socks5UdpAssociation::connect("127.0.0.1", entry)
+        .await
+        .unwrap();
+    check_fresh_revoked_wireguard_flows(&revoked, entry, &echo).await;
+    check_wireguard_rotated_client(&mut client, &client_path, &client_config, &echo, entry).await;
+    stop_wireguard_reload_processes(&mut client, &mut server, port).await;
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+fn wireguard_reload_configurations(
+    ports: &mut blazecore_test_support::port_helper::PortHelper,
+    port: u16,
+    entry: u16,
+    detour: bool,
+) -> (Vec<serde_json::Value>, serde_json::Value) {
+    use serde_json::json;
+
     let mut servers = vec![wireguard_support::server(port)];
     let mut endpoint = wireguard_support::client(port);
     if detour {
@@ -280,36 +349,77 @@ async fn wireguard_reload(detour: bool) {
             "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}],
         }));
     }
-    let server_config = serde_yaml::to_string(&servers).unwrap();
-    let mut client_configs = json!([endpoint, wireguard_support::socks(entry)]);
-    let client_config = serde_yaml::to_string(&client_configs).unwrap();
-    std::fs::write(&server_path, &server_config).unwrap();
-    std::fs::write(&client_path, &client_config).unwrap();
+    (servers, json!([endpoint, wireguard_support::socks(entry)]))
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+async fn stop_wireguard_reload_processes(client: &mut Process, server: &mut Process, port: u16) {
+    client.signal(libc::SIGTERM);
+    server.signal(libc::SIGTERM);
+    assert!(client.exit().await.success());
+    assert!(server.exit().await.success());
+    std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+async fn start_wireguard_reload_processes(
+    server_path: &Path,
+    server_config: &str,
+    client_path: &Path,
+    client_config: &str,
+    socket: std::net::UdpSocket,
+) -> (Process, Process) {
+    std::fs::write(server_path, server_config).unwrap();
+    std::fs::write(client_path, client_config).unwrap();
     drop(socket);
-    let mut server = Process::start(&server_path, &["--no-reload"]);
-    let mut client = Process::start(&client_path, &["--no-reload"]);
+    let mut server = Process::start(server_path, &["--no-reload"]);
+    let mut client = Process::start(client_path, &["--no-reload"]);
     server.wait_for("Servers ready").await;
     client.wait_for("Servers ready").await;
-    let echo = blazecore_test_support::wireguard::EchoTargets::new(false)
-        .await
-        .unwrap();
-    let mut active = blazecore_test_support::wireguard::connect(entry, echo.tcp())
-        .await
-        .unwrap();
-    roundtrip(&mut active).await;
+    (server, client)
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+async fn check_wireguard_rotated_client(
+    client: &mut Process,
+    client_path: &Path,
+    client_config: &str,
+    echo: &EchoTargets,
+    entry: u16,
+) {
+    let mut rotated: serde_json::Value = serde_yaml::from_str(client_config).unwrap();
+    rotated[0]["client_chains"][0]["protocol"]["private_key"] =
+        serde_json::json!(wireguard_support::key(44));
+    std::fs::write(client_path, serde_yaml::to_string(&rotated).unwrap()).unwrap();
+    client.signal(libc::SIGHUP);
+    client.wait_for("Servers ready").await;
+    echo.check(entry, None).await.unwrap();
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+async fn check_wireguard_client_reload(
+    client: &mut Process,
+    client_path: &Path,
+    client_config: &str,
+    client_configs: &mut serde_json::Value,
+    active: &mut TcpStream,
+    detour: bool,
+) {
+    use serde_json::json;
+    roundtrip(active).await;
     if detour {
         client_configs[0]["client_chains"][0]["protocol"]["peer_client_chain"][0]["protocol"]["udp_enabled"] =
             json!(false);
     } else {
         client_configs[1]["rules"][0]["client_chain"] = json!("missing");
     }
-    let invalid = serde_yaml::to_string(&client_configs).unwrap();
+    let invalid = serde_yaml::to_string(client_configs).unwrap();
     assert_ne!(invalid, client_config);
-    std::fs::write(&client_path, invalid).unwrap();
+    std::fs::write(client_path, invalid).unwrap();
     client.signal(libc::SIGHUP);
     client.wait_for("Reload rejected").await;
-    roundtrip(&mut active).await;
-    std::fs::write(&client_path, &client_config).unwrap();
+    roundtrip(active).await;
+    std::fs::write(client_path, client_config).unwrap();
     client.signal(libc::SIGHUP);
     client.wait_for("Servers ready").await;
     let mut byte = [0; 1];
@@ -317,7 +427,11 @@ async fn wireguard_reload(detour: bool) {
         timeout(Duration::from_secs(3), active.read(&mut byte)).await,
         Ok(Ok(1)) | Err(_)
     ));
-    let udp = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+async fn check_wireguard_server_reload(server: &mut Process, entry: u16, echo: &EchoTargets) {
+    let udp = Socks5UdpAssociation::connect("127.0.0.1", entry)
         .await
         .unwrap();
     assert_eq!(
@@ -333,7 +447,7 @@ async fn wireguard_reload(detour: bool) {
         loop {
             match udp
                 .send_to_with_timeout(
-                    blazecore_test_support::socks5::SocksDestination::Ip(echo.udp()),
+                    SocksDestination::Ip(echo.udp()),
                     b"after server reload",
                     Duration::from_secs(1),
                 )
@@ -350,10 +464,15 @@ async fn wireguard_reload(detour: bool) {
     .await
     .unwrap();
     echo.check(entry, None).await.unwrap();
+}
 
+#[cfg(all(unix, feature = "wireguard"))]
+async fn open_wireguard_flows_before_key_rotation(
+    entry: u16,
+    echo: &EchoTargets,
+) -> (Socks5UdpAssociation, TcpStream) {
     // A new association excludes delayed recovery replies from the revocation check.
-    drop(udp);
-    let udp = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
+    let udp = Socks5UdpAssociation::connect("127.0.0.1", entry)
         .await
         .unwrap();
     assert_eq!(
@@ -364,13 +483,18 @@ async fn wireguard_reload(detour: bool) {
         .await
         .unwrap();
     roundtrip(&mut old_stream).await;
-    servers[0]["protocol"]["peers"][0]["public_key"] = json!(wireguard_support::public(44));
-    std::fs::write(&server_path, serde_yaml::to_string(&servers).unwrap()).unwrap();
-    server.signal(libc::SIGHUP);
-    server.wait_for("Servers ready").await;
+    (udp, old_stream)
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+async fn check_revoked_wireguard_flows(
+    udp: &Socks5UdpAssociation,
+    old_stream: &mut TcpStream,
+    udp_target: SocketAddr,
+) {
     assert!(
         udp.send_to_with_timeout(
-            blazecore_test_support::socks5::SocksDestination::Ip(echo.udp()),
+            SocksDestination::Ip(udp_target),
             b"revoked key",
             Duration::from_secs(2),
         )
@@ -385,16 +509,18 @@ async fn wireguard_reload(detour: bool) {
         timeout(Duration::from_secs(2), old_flow).await,
         Ok(Ok(_))
     ));
-    // A fresh old-key device distinguishes revocation from a stale handshake after reload.
-    client.signal(libc::SIGHUP);
-    client.wait_for("Servers ready").await;
-    let revoked = blazecore_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
-        .await
-        .unwrap();
+}
+
+#[cfg(all(unix, feature = "wireguard"))]
+async fn check_fresh_revoked_wireguard_flows(
+    revoked: &Socks5UdpAssociation,
+    entry: u16,
+    echo: &EchoTargets,
+) {
     assert_eq!(
         revoked
             .send_to_with_timeout(
-                blazecore_test_support::socks5::SocksDestination::Ip(echo.udp()),
+                SocksDestination::Ip(echo.udp()),
                 b"fresh revoked key",
                 Duration::from_secs(3),
             )
@@ -411,17 +537,6 @@ async fn wireguard_reload(detour: bool) {
         .await,
         Ok(Ok(_))
     ));
-    let mut rotated: serde_json::Value = serde_yaml::from_str(&client_config).unwrap();
-    rotated[0]["client_chains"][0]["protocol"]["private_key"] = json!(wireguard_support::key(44));
-    std::fs::write(&client_path, serde_yaml::to_string(&rotated).unwrap()).unwrap();
-    client.signal(libc::SIGHUP);
-    client.wait_for("Servers ready").await;
-    echo.check(entry, None).await.unwrap();
-    client.signal(libc::SIGTERM);
-    server.signal(libc::SIGTERM);
-    assert!(client.exit().await.success());
-    assert!(server.exit().await.success());
-    std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
 }
 
 #[cfg(all(unix, feature = "wireguard"))]
@@ -1931,48 +2046,10 @@ async fn check_descriptor_tun_reload(initially_enabled: bool) {
         .unwrap();
     let mut child = Process::from_child(child);
     child.wait_for("Servers ready").await;
-    // Proxy entries start first; a second TUN forces failure after descriptor adoption.
-    std::fs::write(
-        &path,
-        format!("{config}- device_fd: -1\n  rules: allow-all-direct\n"),
-    )
-    .unwrap();
-    child.signal(libc::SIGHUP);
-    child
-        .wait_for("Reload rejected; previous servers restored")
+    check_failed_tun_activation_retains_descriptor(&path, &config, address, &mut child, &mut peer)
         .await;
-    let error = std::io::Read::read(&mut peer, &mut [0])
-        .expect_err("rejected reload closed the inherited TUN descriptor");
-    assert!(matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    ));
-    roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
     if !initially_enabled {
-        // Commit an unrelated configuration after the first attempt to activate this TUN failed.
-        let other_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        std::fs::write(&path, forward(address, other_target.local_addr().unwrap())).unwrap();
-        child.signal(libc::SIGHUP);
-        child.wait_for("Servers ready").await;
-        timeout(Duration::from_secs(2), async {
-            let mut client = TcpStream::connect(address).await.unwrap();
-            let (mut target, _) = other_target.accept().await.unwrap();
-            target.write_all(b"new").await.unwrap();
-            let mut received = [0; 3];
-            client.read_exact(&mut received).await.unwrap();
-            assert_eq!(&received, b"new");
-        })
-        .await
-        .expect("unrelated reload did not activate the new forward target");
-        peer.set_nonblocking(true).unwrap();
-        let observation = std::io::Read::read(&mut peer, &mut [0]);
-        peer.set_nonblocking(false).unwrap();
-        assert_eq!(
-            observation
-                .expect_err("unrelated reload closed a descriptor before its first successful use")
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
+        check_unrelated_reload_retains_tun_descriptor(&path, address, &mut child, &mut peer).await;
     }
     std::fs::write(&path, config).unwrap();
     child.signal(libc::SIGHUP);
@@ -1983,6 +2060,66 @@ async fn check_descriptor_tun_reload(initially_enabled: bool) {
     assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
     child.signal(libc::SIGTERM);
     assert!(child.exit().await.success());
+}
+
+#[cfg(unix)]
+async fn check_failed_tun_activation_retains_descriptor(
+    path: &Path,
+    config: &str,
+    address: SocketAddr,
+    child: &mut Process,
+    peer: &mut std::os::unix::net::UnixStream,
+) {
+    // Proxy entries start first; a second TUN forces failure after descriptor adoption.
+    std::fs::write(
+        path,
+        format!("{config}- device_fd: -1\n  rules: allow-all-direct\n"),
+    )
+    .unwrap();
+    child.signal(libc::SIGHUP);
+    child
+        .wait_for("Reload rejected; previous servers restored")
+        .await;
+    let error = std::io::Read::read(peer, &mut [0])
+        .expect_err("rejected reload closed the inherited TUN descriptor");
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+    roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
+}
+
+#[cfg(unix)]
+async fn check_unrelated_reload_retains_tun_descriptor(
+    path: &Path,
+    address: SocketAddr,
+    child: &mut Process,
+    peer: &mut std::os::unix::net::UnixStream,
+) {
+    // Commit an unrelated configuration after the first attempt to activate this TUN failed.
+    let other_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::fs::write(path, forward(address, other_target.local_addr().unwrap())).unwrap();
+    child.signal(libc::SIGHUP);
+    child.wait_for("Servers ready").await;
+    timeout(Duration::from_secs(2), async {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut target, _) = other_target.accept().await.unwrap();
+        target.write_all(b"new").await.unwrap();
+        let mut received = [0; 3];
+        client.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"new");
+    })
+    .await
+    .expect("unrelated reload did not activate the new forward target");
+    peer.set_nonblocking(true).unwrap();
+    let observation = std::io::Read::read(peer, &mut [0]);
+    peer.set_nonblocking(false).unwrap();
+    assert_eq!(
+        observation
+            .expect_err("unrelated reload closed a descriptor before its first successful use")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
 }
 
 #[cfg(unix)]

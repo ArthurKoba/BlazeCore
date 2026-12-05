@@ -240,8 +240,8 @@ async fn exchange_tcp(
         stream.shutdown().await
     };
     tokio::select! {
-        result = async { tokio::try_join!(exchange, upstream).map(|_| ()) } => result,
-        result = relay_packets(handle, &mut stack, output) => result,
+        _exchanged = async { tokio::try_join!(exchange, upstream).map(|_| ()) } => _exchanged,
+        _relayed = relay_packets(handle, &mut stack, output) => _relayed,
     }
 }
 
@@ -253,12 +253,12 @@ async fn relay_packets(
     let mut output = stack.output.take().expect("TCP stack packet output");
     loop {
         tokio::select! {
-            packet = output.recv() => {
-                let packet = packet.ok_or(io::ErrorKind::BrokenPipe)?;
+            _outgoing = output.recv() => {
+                let packet = _outgoing.ok_or(io::ErrorKind::BrokenPipe)?;
                 submit(handle, &packet)?;
             }
-            packet = device_output.recv() => {
-                let packet = packet.ok_or(io::ErrorKind::BrokenPipe)?;
+            _incoming = device_output.recv() => {
+                let packet = _incoming.ok_or(io::ErrorKind::BrokenPipe)?;
                 stack.input.send(packet).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
                 stack.handle.wake.notify();
             }

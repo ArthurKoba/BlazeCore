@@ -69,20 +69,20 @@ async fn loss_reordering_and_outer_roaming_preserve_existing_tcp_and_udp_flows()
             let mut flush = tokio::time::interval(Duration::from_millis(20));
             loop {
                 tokio::select! {
-                    request = front.recv_from(&mut up) => {
-                        let (length, source) = request.unwrap();
+                    _request = front.recv_from(&mut up) => {
+                        let (length, source) = _request.unwrap();
                         client = Some(source);
                         impair(&back, server, &up[..length], &mut pending_up, &mut up_sequence, &relay_counts).await.unwrap();
                     }
-                    response = back.recv_from(&mut down), if client.is_some() => {
-                        let (length, source) = response.unwrap();
+                    _response = back.recv_from(&mut down), if client.is_some() => {
+                        let (length, source) = _response.unwrap();
                         assert_eq!(source, server);
                         impair(&front, client.unwrap(), &down[..length], &mut pending_down, &mut down_sequence, &relay_counts).await.unwrap();
                     }
-                    Some(reply) = commands.recv() => {
+                    Some(_reply) = commands.recv() => {
                         // Binding before release forces roaming to use a different port.
                         back = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-                        reply.send(back.local_addr().unwrap().port()).unwrap();
+                        _reply.send(back.local_addr().unwrap().port()).unwrap();
                     }
                     _ = flush.tick() => {
                         if let Some(packet) = pending_up.take() { back.send_to(&packet, server).await.unwrap(); }

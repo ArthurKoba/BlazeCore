@@ -1,5 +1,7 @@
 use std::{fmt, io, net::SocketAddr};
 
+use blazecore_domain::endpoint::DirectIpFamily;
+
 #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
 use std::{os::fd::AsRawFd, sync::Arc};
 
@@ -7,6 +9,8 @@ use super::{
     get_unspecified_socket_addr, into_tokio_udp_socket, new_tcp_socket_inner, new_udp_socket_inner,
     prefer_ipv6_socket,
 };
+use crate::address::NetLocation;
+use crate::resolver::{Resolver, resolve_addresses};
 
 /// Outbound socket construction for a standalone caller or a protected VPN service.
 #[derive(Clone, Default)]
@@ -192,11 +196,94 @@ impl EgressSockets {
         Ok(())
     }
 
+    pub(crate) async fn resolve_direct_udp_peer(
+        &self,
+        resolver: &std::sync::Arc<dyn Resolver>,
+        target: &NetLocation,
+        pinned: Option<SocketAddr>,
+        family: Option<DirectIpFamily>,
+    ) -> io::Result<SocketAddr> {
+        if let Some(address) = pinned.or_else(|| target.to_socket_addr_nonblocking()) {
+            self.check_outbound_address(address.ip())?;
+            check_direct_ip_family(family, address)?;
+            return Ok(address);
+        }
+
+        let addresses = resolve_family_candidates(resolver, target, family).await?;
+        if matches!(self, Self::Standalone) {
+            return Ok(addresses[0]);
+        }
+        let mut first_denial = None;
+        for address in addresses {
+            match self.check_outbound_address(address.ip()) {
+                Ok(()) => return Ok(address),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    first_denial.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(first_denial.expect("resolve_addresses returned at least one candidate"))
+    }
+
+    pub(crate) async fn resolve_tcp_candidates(
+        &self,
+        resolver: &std::sync::Arc<dyn Resolver>,
+        target: &crate::address::ResolvedLocation,
+        family: Option<DirectIpFamily>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        if let Some(address) = target
+            .resolved_addr()
+            .or_else(|| target.location().to_socket_addr_nonblocking())
+        {
+            self.check_outbound_address(address.ip())?;
+            check_direct_ip_family(family, address)?;
+            return Ok(vec![address]);
+        }
+        let mut addresses = resolve_family_candidates(resolver, target.location(), family).await?;
+        self.retain_tcp_candidates(&mut addresses)?;
+        Ok(addresses)
+    }
+
+    pub(crate) fn retain_tcp_candidates(&self, addresses: &mut Vec<SocketAddr>) -> io::Result<()> {
+        if matches!(self, Self::Standalone) {
+            return Ok(());
+        }
+        let mut denied = None;
+        let mut fatal = None;
+        addresses.retain(|address| {
+            if fatal.is_some() {
+                return false;
+            }
+            match self.check_outbound_address(address.ip()) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    denied.get_or_insert(error);
+                    false
+                }
+                Err(error) => {
+                    fatal = Some(error);
+                    false
+                }
+            }
+        });
+        if let Some(error) = fatal {
+            return Err(error);
+        }
+        if addresses.is_empty()
+            && let Some(error) = denied
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn tcp_for(
         &self,
         interface: Option<String>,
         peer: SocketAddr,
     ) -> io::Result<tokio::net::TcpSocket> {
+        self.check_outbound_address(peer.ip())?;
         new_tcp_socket_inner(
             interface,
             peer.is_ipv6(),
@@ -240,6 +327,9 @@ impl EgressSockets {
         bind: Option<SocketAddr>,
         peer: Option<SocketAddr>,
     ) -> io::Result<socket2::Socket> {
+        if let Some(peer) = peer {
+            self.check_outbound_address(peer.ip())?;
+        }
         let local = bind
             .into_iter()
             .chain(peer)
@@ -269,6 +359,34 @@ impl EgressSockets {
         self.protect(socket.as_raw_fd())?;
         into_tokio_udp_socket(socket)
     }
+}
+
+fn check_direct_ip_family(family: Option<DirectIpFamily>, address: SocketAddr) -> io::Result<()> {
+    if family.is_some_and(|family| !family.allows(address.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Direct outbound ip_family excludes the destination address",
+        ));
+    }
+    Ok(())
+}
+
+async fn resolve_family_candidates(
+    resolver: &std::sync::Arc<dyn Resolver>,
+    target: &NetLocation,
+    family: Option<DirectIpFamily>,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut addresses = resolve_addresses(resolver, target).await?;
+    if let Some(family) = family {
+        addresses.retain(|address| family.allows(address.ip()));
+        if addresses.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Direct outbound ip_family excludes all resolved destination addresses",
+            ));
+        }
+    }
+    Ok(addresses)
 }
 
 #[cfg(any(windows, target_os = "linux"))]

@@ -3,13 +3,16 @@
 //! Handles TCP and QUIC transports with bind_interface support.
 //! Created from the socket-related fields of any ResolvedClientConfig.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker, ready};
 
 use async_trait::async_trait;
+use blazecore_domain::endpoint::{DirectIpFamily, Ipv4OptionPadding, TcpUserTimeout};
 use futures::stream::{FuturesUnordered, StreamExt};
 use log::{debug, error};
 use quinn::Runtime;
@@ -24,7 +27,7 @@ use crate::config::{
 };
 use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
-use crate::resolver::{Resolver, resolve_addresses, resolve_location};
+use crate::resolver::{Resolver, resolve_addresses};
 use crate::resources::ResourceScope;
 #[cfg(test)]
 use crate::rustls_config_util::try_create_client_config;
@@ -35,6 +38,11 @@ use crate::xhttp::{connector as xhttp_connector, quic_profile};
 
 use super::chain_builder::ClientTransportFactory;
 use super::socket_connector::SocketConnector;
+
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(windows, path = "socket_connector_impl/udp_copy_windows.rs")]
+mod udp_copy;
+mod udp_ipv4_options;
 
 const MAX_QUIC_ENDPOINTS: usize = 32;
 const TCP_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -113,6 +121,18 @@ fn interleave_tcp_addresses(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
     }
     ordered.extend(alternate);
     ordered
+}
+
+fn canonicalize_mapped_tcp_candidates(addresses: &mut [SocketAddr]) {
+    // Normalize before scheduling so the actual IPv4 dials remain in the
+    // IPv4 candidate order. Native IPv6 retains its flow and scope metadata.
+    for address in addresses {
+        if let SocketAddr::V6(mapped) = *address
+            && let Some(ipv4) = mapped.ip().to_ipv4_mapped()
+        {
+            *address = SocketAddr::new(ipv4.into(), mapped.port());
+        }
+    }
 }
 
 pub(crate) async fn connect_tcp_candidates<T, F>(
@@ -199,14 +219,22 @@ where
 
 #[derive(Debug)]
 enum TransportConfig {
-    Tcp {
-        no_delay: bool,
-    },
+    Tcp(TcpSocketOptions),
     Quic {
         sni_hostname: Option<String>,
         endpoints: QuicEndpoints,
         native: bool,
     },
+}
+
+#[derive(Debug)]
+struct TcpSocketOptions {
+    no_delay: bool,
+    max_segment_size: Option<NonZeroU16>,
+    receive_window_clamp: Option<NonZeroU16>,
+    hop_limit: Option<NonZeroU8>,
+    user_timeout: Option<TcpUserTimeout>,
+    notsent_lowat: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -218,6 +246,7 @@ struct QuicBuffers {
 #[derive(Debug)]
 enum QuicEndpoints {
     Shared {
+        egress: EgressSockets,
         endpoints: Vec<Arc<QuicEndpoint>>,
         next_index: AtomicU8,
     },
@@ -269,6 +298,7 @@ impl QuicEndpoints {
             endpoints.push(Arc::new(endpoint));
         }
         Ok(Self::Shared {
+            egress: factory.egress().clone(),
             endpoints,
             next_index: AtomicU8::new(0),
         })
@@ -281,9 +311,11 @@ impl QuicEndpoints {
     ) -> std::io::Result<Arc<QuicEndpoint>> {
         match self {
             Self::Shared {
+                egress,
                 endpoints,
                 next_index,
             } => {
+                egress.check_outbound_address(address.ip())?;
                 let index = next_index.fetch_add(1, Ordering::Relaxed) as usize % endpoints.len();
                 Ok(endpoints[index].clone())
             }
@@ -390,6 +422,8 @@ pub struct SocketConnectorImpl {
     egress: EgressSockets,
     bind_interface: Option<String>,
     transport: TransportConfig,
+    direct_udp_options: DirectUdpOptions,
+    direct_ip_family: Option<DirectIpFamily>,
 }
 
 impl SocketConnectorImpl {
@@ -447,7 +481,14 @@ impl SocketConnectorImpl {
                     .as_ref()
                     .map(|tc| tc.no_delay)
                     .unwrap_or(true);
-                TransportConfig::Tcp { no_delay }
+                TransportConfig::Tcp(TcpSocketOptions {
+                    no_delay,
+                    max_segment_size: config.protocol.max_segment_size(),
+                    receive_window_clamp: config.protocol.receive_window_clamp(),
+                    hop_limit: config.protocol.tcp_hop_limit(),
+                    user_timeout: config.protocol.tcp_user_timeout_ms(),
+                    notsent_lowat: config.protocol.tcp_notsent_lowat_bytes(),
+                })
             }
             Transport::Quic => {
                 // QUIC requires a target address for endpoint creation
@@ -592,6 +633,13 @@ impl SocketConnectorImpl {
             egress: factory.egress().clone(),
             bind_interface,
             transport,
+            direct_udp_options: DirectUdpOptions {
+                fragmentation: UdpFragmentation::from_config(&config.protocol),
+                hop_limit: config.protocol.udp_hop_limit(),
+                hop_limit_datagrams: config.protocol.udp_hop_limit_datagrams(),
+                ipv4_option_padding: config.protocol.udp_ipv4_option_padding_bytes(),
+            },
+            direct_ip_family: config.protocol.direct_ip_family(),
         })
     }
 
@@ -603,9 +651,62 @@ impl SocketConnectorImpl {
         Self {
             egress: EgressSockets::Standalone,
             bind_interface,
-            transport: TransportConfig::Tcp { no_delay },
+            transport: TransportConfig::Tcp(TcpSocketOptions {
+                no_delay,
+                max_segment_size: None,
+                receive_window_clamp: None,
+                hop_limit: None,
+                user_timeout: None,
+                notsent_lowat: None,
+            }),
+            direct_udp_options: DirectUdpOptions::default(),
+            direct_ip_family: None,
         }
     }
+    async fn connect_native_tcp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+        options: &TcpSocketOptions,
+    ) -> io::Result<tokio::net::TcpStream> {
+        let mut target_addrs = self
+            .egress
+            .resolve_tcp_candidates(resolver, address, self.direct_ip_family)
+            .await?;
+        if self.direct_ip_family == Some(DirectIpFamily::Ipv4Only) || options.hop_limit.is_some() {
+            canonicalize_mapped_tcp_candidates(&mut target_addrs);
+        }
+        let stream = connect_tcp_candidates(target_addrs, |address| {
+            let socket = self.egress.tcp_for(self.bind_interface.clone(), address)?;
+            set_tcp_max_segment_size(&socket, options.max_segment_size)?;
+            set_tcp_receive_window_clamp(&socket, options.receive_window_clamp)?;
+            set_tcp_user_timeout(&socket, options.user_timeout)?;
+            set_tcp_notsent_lowat(&socket, options.notsent_lowat)?;
+            if let Some(hop_limit) = options.hop_limit {
+                set_unicast_hop_limit(
+                    (&socket).into(),
+                    address.is_ipv6(),
+                    u32::from(hop_limit.get()),
+                )?;
+            }
+            Ok(socket.connect(address))
+        })
+        .await?;
+        if let Err(e) = set_tcp_keepalive(
+            &stream,
+            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(30),
+        ) {
+            error!("Failed to set TCP keepalive: {e}");
+        }
+        if options.no_delay
+            && let Err(e) = stream.set_nodelay(true)
+        {
+            error!("Failed to set TCP no-delay: {e}");
+        }
+        Ok(stream)
+    }
+
     async fn connect_quic_candidates<T>(
         &self,
         resolver: &Arc<dyn Resolver>,
@@ -676,6 +777,10 @@ impl SocketConnectorImpl {
 
 #[async_trait]
 impl SocketConnector for SocketConnectorImpl {
+    fn direct_ip_family(&self) -> Option<DirectIpFamily> {
+        self.direct_ip_family
+    }
+
     async fn connect_quic(
         &self,
         resolver: &Arc<dyn Resolver>,
@@ -691,27 +796,8 @@ impl SocketConnector for SocketConnectorImpl {
         address: &ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncStream>> {
         match &self.transport {
-            TransportConfig::Tcp { no_delay } => {
-                let target_addrs = match address.resolved_addr() {
-                    Some(r) => vec![r],
-                    None => resolve_addresses(resolver, address.location()).await?,
-                };
-
-                let stream = connect_tcp_candidates(target_addrs, |address| {
-                    let socket = self.egress.tcp_for(self.bind_interface.clone(), address)?;
-                    Ok(socket.connect(address))
-                })
-                .await?;
-                if let Err(e) = set_tcp_keepalive(
-                    &stream,
-                    std::time::Duration::from_secs(120),
-                    std::time::Duration::from_secs(30),
-                ) {
-                    error!("Failed to set TCP keepalive: {e}");
-                }
-                if *no_delay && let Err(e) = stream.set_nodelay(true) {
-                    error!("Failed to set TCP no-delay: {e}");
-                }
+            TransportConfig::Tcp(options) => {
+                let stream = self.connect_native_tcp(resolver, address, options).await?;
                 Ok(Box::new(stream))
             }
             TransportConfig::Quic { .. } => {
@@ -731,26 +817,28 @@ impl SocketConnector for SocketConnectorImpl {
     async fn connect_udp_bidirectional(
         &self,
         resolver: &Arc<dyn Resolver>,
-        mut target: ResolvedLocation,
+        target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn crate::async_stream::AsyncMessageStream>> {
-        debug!(
-            "[SocketConnector] connect_udp_bidirectional called, target: {}",
-            target.location()
-        );
+        let socket = self
+            .open_direct_udp(resolver, target, DirectUdpMode::Unrestricted)
+            .await?;
+        Ok(Box::new(socket))
+    }
 
-        let remote_addr = resolve_location(&mut target, resolver).await?;
-        let client_socket = self
-            .egress
-            .udp_for(remote_addr, self.bind_interface.clone())?;
-
-        // Don't use connect() - wrap in UnconnectedUdpSocket instead.
-        // A connected UDP socket filters incoming packets by source address,
-        // which breaks when bind_interface causes packets to arrive from
-        // a different source than the target address.
-        Ok(Box::new(UnconnectedUdpSocket::new(
-            client_socket,
-            remote_addr,
-        )))
+    async fn connect_udp_peer_only(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+        deferred: bool,
+    ) -> std::io::Result<Box<dyn crate::async_stream::AsyncMessageStream>> {
+        let mode = if deferred {
+            DirectUdpMode::DeferredPeerOnly
+        } else {
+            DirectUdpMode::PeerOnly
+        };
+        Ok(Box::new(
+            self.open_direct_udp(resolver, target, mode).await?,
+        ))
     }
 
     fn bind_interface(&self) -> Option<&str> {
@@ -758,19 +846,451 @@ impl SocketConnector for SocketConnectorImpl {
     }
 }
 
-/// A UDP socket wrapper that tracks the destination and uses send_to/recv_from.
-/// Unlike a connected UDP socket, this accepts incoming packets from any source.
+#[derive(Clone, Copy)]
+enum DirectUdpMode {
+    Unrestricted,
+    PeerOnly,
+    DeferredPeerOnly,
+}
+
+impl SocketConnectorImpl {
+    async fn open_direct_udp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+        mode: DirectUdpMode,
+    ) -> std::io::Result<UnconnectedUdpSocket> {
+        debug!(
+            "[SocketConnector] connect_udp_bidirectional called, target: {}",
+            target.location()
+        );
+
+        let remote_addr = self
+            .egress
+            .resolve_direct_udp_peer(
+                resolver,
+                target.location(),
+                target.resolved_addr(),
+                self.direct_ip_family,
+            )
+            .await?;
+        self.direct_udp_options.check_peer(remote_addr)?;
+        let bind_interface = self.bind_interface.clone();
+        let socket = if matches!(mode, DirectUdpMode::DeferredPeerOnly) {
+            UdpSocketState::Deferred {
+                egress: self.egress.clone(),
+                bind_interface,
+                options: self.direct_udp_options,
+                reader: None,
+            }
+        } else {
+            open_direct_udp_socket(
+                &self.egress,
+                remote_addr,
+                bind_interface,
+                self.direct_udp_options,
+            )?
+        };
+        // Plain Direct permits replies from a different source, including for bound interfaces.
+        // Profiled Direct checks each received datagram against the resolved target.
+        Ok(UnconnectedUdpSocket {
+            socket,
+            destination: remote_addr,
+            peer_only: !matches!(mode, DirectUdpMode::Unrestricted),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DirectUdpOptions {
+    fragmentation: UdpFragmentation,
+    hop_limit: Option<NonZeroU8>,
+    hop_limit_datagrams: Option<NonZeroU16>,
+    ipv4_option_padding: Option<Ipv4OptionPadding>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum UdpFragmentation {
+    #[default]
+    System,
+    Prohibit,
+    AllowIpv4,
+}
+
+impl UdpFragmentation {
+    fn from_config(protocol: &ResolvedClientProxyConfig) -> Self {
+        if protocol.udp_allow_ipv4_fragmentation() {
+            Self::AllowIpv4
+        } else if protocol.udp_dont_fragment() {
+            Self::Prohibit
+        } else {
+            Self::System
+        }
+    }
+}
+
+impl DirectUdpOptions {
+    fn check_peer(self, peer: SocketAddr) -> io::Result<()> {
+        let ip = peer.ip().to_canonical();
+        if self.ipv4_option_padding.is_some() && !ip.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp_ipv4_option_padding_bytes requires an IPv4 peer",
+            ));
+        }
+        if self.hop_limit.is_some() && (ip.is_multicast() || ip == Ipv4Addr::BROADCAST) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp_hop_limit requires a unicast destination",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply(self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Option<LimitedUdpHop>> {
+        // A mapped destination uses IPv4 even on the dual-stack socket.
+        let ipv6 = peer.ip().to_canonical().is_ipv6();
+        match self.fragmentation {
+            UdpFragmentation::System => (),
+            UdpFragmentation::Prohibit => set_udp_path_mtu_discovery(socket, ipv6, false)?,
+            UdpFragmentation::AllowIpv4 if ipv6 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "udp_allow_ipv4_fragmentation requires an IPv4 peer",
+                ));
+            }
+            UdpFragmentation::AllowIpv4 => set_udp_path_mtu_discovery(socket, false, true)?,
+        }
+        if let Some(padding) = self.ipv4_option_padding {
+            udp_ipv4_options::set(socket, padding)?;
+        }
+        let Some(hop_limit) = self.hop_limit else {
+            return Ok(None);
+        };
+        let limited = self
+            .hop_limit_datagrams
+            .map(|count| LimitedUdpHop::new(socket, ipv6, count))
+            .transpose()?;
+        set_unicast_hop_limit(socket.into(), ipv6, u32::from(hop_limit.get()))?;
+        Ok(limited)
+    }
+}
+
+struct LimitedUdpHop {
+    original: u32,
+    remaining: u16,
+}
+
+impl LimitedUdpHop {
+    fn new(socket: &UdpSocket, ipv6: bool, count: NonZeroU16) -> io::Result<Self> {
+        let socket = socket2::SockRef::from(socket);
+        let original = if ipv6 {
+            socket.unicast_hops_v6()?
+        } else {
+            socket.ttl_v4()?
+        };
+        Ok(Self {
+            original,
+            remaining: count.get(),
+        })
+    }
+
+    fn restore_if_exhausted(
+        state: &mut Option<Self>,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+    ) -> io::Result<()> {
+        if let Some(limit) = state.as_ref().filter(|limit| limit.remaining == 0) {
+            set_unicast_hop_limit(
+                socket.into(),
+                peer.ip().to_canonical().is_ipv6(),
+                limit.original,
+            )?;
+            *state = None;
+        }
+        Ok(())
+    }
+
+    fn accepted(state: &mut Option<Self>) {
+        if let Some(limit) = state {
+            limit.remaining -= 1;
+        }
+    }
+}
+
+fn set_unicast_hop_limit(socket: socket2::SockRef<'_>, ipv6: bool, hops: u32) -> io::Result<()> {
+    if ipv6 {
+        socket.set_unicast_hops_v6(hops)
+    } else {
+        socket.set_ttl_v4(hops)
+    }
+}
+
+fn open_direct_udp_socket(
+    egress: &EgressSockets,
+    peer: SocketAddr,
+    bind_interface: Option<String>,
+    options: DirectUdpOptions,
+) -> io::Result<UdpSocketState> {
+    let socket = egress.udp_for(peer, bind_interface)?;
+    let hop = options.apply(&socket, peer)?;
+    Ok(UdpSocketState::Open { socket, hop })
+}
+
+#[cfg(target_os = "linux")]
+fn set_udp_path_mtu_discovery(socket: &UdpSocket, ipv6: bool, allow: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let (level, option) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+    };
+    let value = if allow {
+        libc::IP_PMTUDISC_DONT
+    } else {
+        libc::IP_PMTUDISC_DO
+    };
+    // The socket and initialized integer are valid until setsockopt returns.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_udp_path_mtu_discovery(socket: &UdpSocket, ipv6: bool, allow: bool) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_MTU_DISCOVER, IP_PMTUDISC_DO, IP_PMTUDISC_DONT, IPPROTO_IP, IPPROTO_IPV6,
+        IPV6_MTU_DISCOVER, SOCKET, SOCKET_ERROR, WSAGetLastError, setsockopt,
+    };
+
+    let (level, option) = if ipv6 {
+        (IPPROTO_IPV6, IPV6_MTU_DISCOVER)
+    } else {
+        (IPPROTO_IP, IP_MTU_DISCOVER)
+    };
+    let value = if allow {
+        IP_PMTUDISC_DONT
+    } else {
+        IP_PMTUDISC_DO
+    } as u32;
+    // The socket and initialized DWORD are valid until setsockopt returns.
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as SOCKET,
+            level,
+            option,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of_val(&value) as i32,
+        )
+    };
+    if result == SOCKET_ERROR {
+        // Read this call's Winsock error before making another socket call.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn set_udp_path_mtu_discovery(_socket: &UdpSocket, _ipv6: bool, allow: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        if allow {
+            "udp_allow_ipv4_fragmentation requires Windows or Linux"
+        } else {
+            "udp_dont_fragment requires Windows or Linux"
+        },
+    ))
+}
+
+fn set_tcp_max_segment_size(
+    socket: &tokio::net::TcpSocket,
+    max_segment_size: Option<NonZeroU16>,
+) -> std::io::Result<()> {
+    let Some(max_segment_size) = max_segment_size else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        socket2::SockRef::from(socket).set_tcp_mss(u32::from(max_segment_size.get()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, max_segment_size);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "max_segment_size requires Linux",
+        ))
+    }
+}
+
+fn set_tcp_receive_window_clamp(
+    socket: &tokio::net::TcpSocket,
+    receive_window_clamp: Option<NonZeroU16>,
+) -> std::io::Result<()> {
+    let Some(receive_window_clamp) = receive_window_clamp else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        let value = libc::c_int::from(receive_window_clamp.get());
+        // The socket stays borrowed and `value` remains valid throughout setsockopt.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_WINDOW_CLAMP,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if result == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, receive_window_clamp);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "receive_window_clamp requires Linux",
+        ))
+    }
+}
+
+fn set_tcp_user_timeout(
+    socket: &tokio::net::TcpSocket,
+    timeout: Option<TcpUserTimeout>,
+) -> io::Result<()> {
+    let Some(timeout) = timeout else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let duration = std::time::Duration::from_millis(u64::from(timeout.as_millis()));
+        socket2::SockRef::from(socket).set_tcp_user_timeout(Some(duration))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, timeout);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tcp_user_timeout_ms requires Linux",
+        ))
+    }
+}
+
+fn set_tcp_notsent_lowat(
+    socket: &tokio::net::TcpSocket,
+    lowat: Option<NonZeroU32>,
+) -> io::Result<()> {
+    let Some(lowat) = lowat else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        socket2::SockRef::from(socket).set_tcp_notsent_lowat(lowat.get())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, lowat);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tcp_notsent_lowat_bytes requires Linux",
+        ))
+    }
+}
+
+enum UdpSocketState {
+    Deferred {
+        egress: EgressSockets,
+        bind_interface: Option<String>,
+        options: DirectUdpOptions,
+        reader: Option<Waker>,
+    },
+    Open {
+        socket: UdpSocket,
+        hop: Option<LimitedUdpHop>,
+    },
+    Closed,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+enum UdpCopyOutcome {
+    Accepted,
+    #[cfg(windows)]
+    SocketUnusable {
+        accepted: bool,
+        error: io::Error,
+    },
+}
+
+/// A UDP socket wrapper with a fixed destination and optional source filtering.
 struct UnconnectedUdpSocket {
-    socket: UdpSocket,
+    socket: UdpSocketState,
     destination: SocketAddr,
+    peer_only: bool,
 }
 
 impl UnconnectedUdpSocket {
-    fn new(socket: UdpSocket, destination: SocketAddr) -> Self {
-        Self {
-            socket,
-            destination,
+    fn open_for_write(&mut self) -> io::Result<(&UdpSocket, &mut Option<LimitedUdpHop>)> {
+        if let UdpSocketState::Deferred {
+            egress,
+            bind_interface,
+            options,
+            reader,
+        } = &mut self.socket
+        {
+            let result =
+                open_direct_udp_socket(egress, self.destination, bind_interface.take(), *options);
+            let reader = reader.take();
+            let result = match result {
+                Ok(open) => {
+                    self.socket = open;
+                    Ok(())
+                }
+                Err(error) => {
+                    self.socket = UdpSocketState::Closed;
+                    Err(error)
+                }
+            };
+            if let Some(reader) = reader {
+                reader.wake();
+            }
+            result?;
         }
+        match &mut self.socket {
+            UdpSocketState::Open { socket, hop } => Ok((socket, hop)),
+            _ => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
+fn same_udp_peer(source: SocketAddr, destination: SocketAddr) -> bool {
+    let destination_ip = destination.ip().to_canonical();
+    if source.port() != destination.port() || source.ip().to_canonical() != destination_ip {
+        return false;
+    }
+    match (source, destination) {
+        (SocketAddr::V6(source), SocketAddr::V6(destination)) if destination_ip.is_ipv6() => {
+            let scoped = destination.ip().is_unicast_link_local() || destination.scope_id() != 0;
+            !scoped || source.scope_id() == destination.scope_id()
+        }
+        _ => true,
     }
 }
 
@@ -784,19 +1304,36 @@ impl crate::async_stream::AsyncReadMessage for UnconnectedUdpSocket {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        match this.socket.poll_recv_from(cx, buf) {
-            Poll::Ready(Ok(addr)) => {
+        let socket = match &mut this.socket {
+            UdpSocketState::Open { socket, .. } => socket,
+            UdpSocketState::Deferred { reader, .. } => {
+                match reader {
+                    Some(reader) => reader.clone_from(cx.waker()),
+                    None => *reader = Some(cx.waker().clone()),
+                }
+                return Poll::Pending;
+            }
+            UdpSocketState::Closed => {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+        };
+        let filled = buf.filled().len();
+        for _ in 0..8 {
+            let addr = ready!(socket.poll_recv_from(cx, buf))?;
+            if !this.peer_only || same_udp_peer(addr, this.destination) {
                 log::debug!(
                     "[UnconnectedUdp] Received {} bytes from {} (target: {})",
                     buf.filled().len(),
                     addr,
                     this.destination
                 );
-                Poll::Ready(Ok(()))
+                return Poll::Ready(Ok(()));
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+            buf.set_filled(filled);
         }
+        // Yield before processing more unmatched replies.
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -807,9 +1344,12 @@ impl crate::async_stream::AsyncWriteMessage for UnconnectedUdpSocket {
         buf: &[u8],
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        this.socket
-            .poll_send_to(cx, buf, this.destination)
-            .map(|r| r.map(|_| ()))
+        let destination = this.destination;
+        let (socket, hop) = this.open_for_write()?;
+        LimitedUdpHop::restore_if_exhausted(hop, socket, destination)?;
+        ready!(socket.poll_send_to(cx, buf, destination))?;
+        LimitedUdpHop::accepted(hop);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -827,6 +1367,14 @@ impl crate::async_stream::AsyncShutdownMessage for UnconnectedUdpSocket {
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let UdpSocketState::Deferred { reader, .. } = &mut this.socket {
+            let reader = reader.take();
+            this.socket = UdpSocketState::Closed;
+            if let Some(reader) = reader {
+                reader.wake();
+            }
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -841,11 +1389,83 @@ impl crate::async_stream::AsyncPing for UnconnectedUdpSocket {
     }
 }
 
-impl crate::async_stream::AsyncMessageStream for UnconnectedUdpSocket {}
+impl crate::async_stream::AsyncMessageStream for UnconnectedUdpSocket {
+    #[cfg(any(target_os = "linux", windows))]
+    fn poll_udp_copy_with_hop_limit(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+        hop_limit: NonZeroU8,
+    ) -> Poll<io::Result<()>> {
+        #[cfg(not(windows))]
+        let _ = cx;
+        let destination = self.destination;
+        let ip = destination.ip().to_canonical();
+        if ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "per-datagram hop limit is unsupported for multicast or limited broadcast",
+            )));
+        }
+        let UdpSocketState::Open { socket, hop } = &mut self.socket else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        let result = socket.try_io(tokio::io::Interest::WRITABLE, || {
+            LimitedUdpHop::restore_if_exhausted(hop, socket, destination)?;
+            udp_copy::send(socket, destination, bytes, hop_limit)
+        });
+        match result {
+            Ok(UdpCopyOutcome::Accepted) => {
+                LimitedUdpHop::accepted(hop);
+                Poll::Ready(Ok(()))
+            }
+            #[cfg(windows)]
+            Ok(UdpCopyOutcome::SocketUnusable { accepted, error }) => {
+                if accepted {
+                    LimitedUdpHop::accepted(hop);
+                }
+                self.socket = UdpSocketState::Closed;
+                cx.waker().wake_by_ref();
+                if accepted {
+                    log::debug!("UDP copy hop limit restoration failed after acceptance: {error}");
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Ready(Err(error))
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiled_udp_reply_identity_includes_port_address_and_native_scope() {
+        use std::net::SocketAddrV6;
+
+        let expected = "127.0.0.1:443".parse().unwrap();
+        assert!(same_udp_peer(
+            "[::ffff:127.0.0.1]:443".parse().unwrap(),
+            expected
+        ));
+        assert!(!same_udp_peer("127.0.0.1:444".parse().unwrap(), expected));
+        assert!(!same_udp_peer("127.0.0.2:443".parse().unwrap(), expected));
+
+        let ip = "fe80::1".parse().unwrap();
+        let expected = SocketAddrV6::new(ip, 443, 1, 7).into();
+        assert!(same_udp_peer(
+            SocketAddrV6::new(ip, 443, 2, 7).into(),
+            expected
+        ));
+        assert!(!same_udp_peer(
+            SocketAddrV6::new(ip, 443, 1, 8).into(),
+            expected
+        ));
+    }
     use crate::option_util::NoneOrOne;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
@@ -874,6 +1494,907 @@ mod tests {
             let addresses = self.0.clone();
             Box::pin(async move { Ok(addresses) })
         }
+    }
+
+    #[tokio::test]
+    async fn direct_ip_family_filters_dns_candidates_and_preserves_explicit_pins() {
+        let egress = EgressSockets::Standalone;
+        let ipv6 = "[::1]:443".parse().unwrap();
+        let mapped = "[::ffff:127.0.0.2]:443".parse().unwrap();
+        let ipv4 = "127.0.0.1:443".parse().unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![ipv6, mapped, ipv4]));
+        let hostname = NetLocation::from_str("family.test:443", None).unwrap();
+        let target = ResolvedLocation::from(hostname.clone());
+        let v4_only = Some(DirectIpFamily::Ipv4Only);
+        assert_eq!(
+            egress
+                .resolve_tcp_candidates(&resolver, &target, v4_only)
+                .await
+                .unwrap(),
+            [mapped, ipv4]
+        );
+        assert_eq!(
+            egress
+                .resolve_direct_udp_peer(&resolver, &hostname, None, v4_only)
+                .await
+                .unwrap(),
+            mapped
+        );
+        assert_eq!(
+            egress
+                .resolve_direct_udp_peer(&resolver, &hostname, None, None)
+                .await
+                .unwrap(),
+            ipv6
+        );
+        let pinned = ResolvedLocation::with_resolved(hostname.clone(), ipv6);
+        assert_eq!(
+            egress
+                .resolve_tcp_candidates(&resolver, &pinned, v4_only)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_eq!(
+            egress
+                .resolve_direct_udp_peer(&resolver, &hostname, Some(ipv6), v4_only)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_eq!(
+            egress
+                .resolve_direct_udp_peer(&resolver, &hostname, Some(ipv4), v4_only)
+                .await
+                .unwrap(),
+            ipv4
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_ipv4_only_connects_tcp_to_an_ipv4_mapped_pin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(origin) = listener.local_addr().unwrap() else {
+            unreachable!("the fixture owns an IPv4 listener");
+        };
+        let mapped = SocketAddr::new(origin.ip().to_ipv6_mapped().into(), origin.port());
+        let hostname = NetLocation::from_str("family.test:443", None).unwrap();
+        let target = ResolvedLocation::with_resolved(hostname, mapped);
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        let mut connector = SocketConnectorImpl::new_tcp(None, true);
+        connector.direct_ip_family = Some(DirectIpFamily::Ipv4Only);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (mut client, (mut server, peer)) =
+                tokio::try_join!(connector.connect(&resolver, &target), listener.accept()).unwrap();
+            assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+            assert_eq!(target.resolved_addr(), Some(mapped));
+            client.write_all(b"mapped").await.unwrap();
+            let mut received = [0; 6];
+            server.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"mapped");
+        })
+        .await
+        .expect("IPv4-only Direct TCP did not accept the mapped pin");
+    }
+
+    #[test]
+    fn direct_ipv4_only_preserves_tcp_candidate_order_with_mapped_addresses() {
+        let first = "127.0.0.1:443".parse().unwrap();
+        let second = "127.0.0.2:443".parse().unwrap();
+        let mapped = "[::ffff:127.0.0.3]:443".parse().unwrap();
+        let mut candidates = vec![first, second, mapped];
+        canonicalize_mapped_tcp_candidates(&mut candidates);
+        assert_eq!(
+            interleave_tcp_addresses(candidates),
+            [first, second, "127.0.0.3:443".parse().unwrap()],
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn managed_shared_quic_rejects_resolved_peer_before_endpoint_selection() {
+        use crate::socket_policy::WindowsSocketPolicy;
+        use std::{net::Ipv6Addr, num::NonZeroU32};
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let endpoint = Arc::new(QuicEndpoint::new(None, socket, 0, resources).unwrap());
+        let egress = EgressSockets::ManagedWindows(Arc::new(
+            WindowsSocketPolicy::new(
+                [Some(NonZeroU32::MIN), None],
+                [None, None],
+                vec!["127.0.0.1/32".parse().unwrap()],
+                vec!["192.0.2.53:53".parse().unwrap()],
+            )
+            .unwrap(),
+        ));
+        let connector = SocketConnectorImpl {
+            egress: egress.clone(),
+            bind_interface: None,
+            direct_udp_options: DirectUdpOptions::default(),
+            direct_ip_family: None,
+            transport: TransportConfig::Quic {
+                endpoints: QuicEndpoints::Shared {
+                    egress,
+                    endpoints: vec![endpoint.clone()],
+                    next_index: AtomicU8::new(0),
+                },
+                sni_hostname: None,
+                native: true,
+            },
+        };
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![address]));
+        let target = NetLocation::from_str("resolved-quic.test:443", None)
+            .unwrap()
+            .into();
+        let Err(error) = connector.connect_quic(&resolver, &target).await else {
+            panic!("the protected QUIC candidate was unexpectedly accepted");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "managed TUN subnet cannot be an outbound target"
+        );
+
+        let TransportConfig::Quic { endpoints, .. } = &connector.transport else {
+            unreachable!();
+        };
+        let QuicEndpoints::Shared { next_index, .. } = endpoints else {
+            unreachable!();
+        };
+        assert_eq!(next_index.load(Ordering::Relaxed), 0);
+        let allowed = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), address.port());
+        assert!(Arc::ptr_eq(
+            &endpoints.open(allowed, None).unwrap(),
+            &endpoint
+        ));
+        assert_eq!(next_index.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_direct_udp_selects_unprotected_candidate_without_opening_a_socket() {
+        use crate::socket_policy::LinuxSocketPolicy;
+
+        #[derive(Debug)]
+        struct NoDns;
+
+        impl Resolver for NoDns {
+            fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+                panic!("a pinned UDP peer must not be resolved again");
+            }
+        }
+
+        let policy = LinuxSocketPolicy::new(
+            "fixture-tun".to_owned(),
+            1,
+            1,
+            vec!["::1/128".parse().unwrap()],
+            Vec::new(),
+        )
+        .unwrap();
+        let mut connector = SocketConnectorImpl::new_tcp(None, true);
+        connector.egress = EgressSockets::ManagedLinux(policy);
+        let denied = "[::1]:443".parse().unwrap();
+        let allowed = "127.0.0.1:443".parse().unwrap();
+        let target = NetLocation::from_str("final-peer.test:443", None).unwrap();
+        let mixed: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![denied, allowed]));
+        let socket = connector
+            .open_direct_udp(
+                &mixed,
+                target.clone().into(),
+                DirectUdpMode::DeferredPeerOnly,
+            )
+            .await
+            .unwrap();
+        assert_eq!(socket.destination, allowed);
+        assert!(socket.peer_only);
+        assert!(matches!(socket.socket, UdpSocketState::Deferred { .. }));
+
+        let all_denied: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![denied]));
+        let no_dns: Arc<dyn Resolver> = Arc::new(NoDns);
+        for (resolver, target) in [
+            (&all_denied, target.clone().into()),
+            (&no_dns, ResolvedLocation::with_resolved(target, denied)),
+        ] {
+            let Err(error) = connector
+                .open_direct_udp(resolver, target, DirectUdpMode::DeferredPeerOnly)
+                .await
+            else {
+                panic!("a protected UDP peer was accepted");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "managed TUN subnet cannot be an outbound target"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn udp_path_mtu_mode(socket: &impl std::os::fd::AsRawFd, peer: SocketAddr) -> u32 {
+        let (level, option) = if peer.ip().to_canonical().is_ipv6() {
+            (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+        };
+        let mut mode: libc::c_int = 0;
+        let expected_len = std::mem::size_of_val(&mode) as libc::socklen_t;
+        let mut len = expected_len;
+        // The socket and initialized output storage live through getsockopt.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                std::ptr::from_mut(&mut mode).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "read UDP MTU mode: {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(len, expected_len);
+        u32::try_from(mode).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn udp_path_mtu_mode(socket: &impl std::os::windows::io::AsRawSocket, peer: SocketAddr) -> u32 {
+        use windows_sys::Win32::Networking::WinSock::{
+            IP_MTU_DISCOVER, IPPROTO_IP, IPPROTO_IPV6, IPV6_MTU_DISCOVER, SOCKET, WSAGetLastError,
+            getsockopt,
+        };
+
+        let (level, option) = if peer.ip().to_canonical().is_ipv6() {
+            (IPPROTO_IPV6, IPV6_MTU_DISCOVER)
+        } else {
+            (IPPROTO_IP, IP_MTU_DISCOVER)
+        };
+        let mut mode = 0u32;
+        let expected_len = std::mem::size_of_val(&mode) as i32;
+        let mut len = expected_len;
+        // The socket and initialized DWORD live through getsockopt.
+        let result = unsafe {
+            getsockopt(
+                socket.as_raw_socket() as SOCKET,
+                level,
+                option,
+                std::ptr::from_mut(&mut mode).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "read UDP MTU mode: {}",
+            io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+        );
+        assert_eq!(len, expected_len);
+        mode
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    async fn direct_udp_round_trip(origin: &UdpSocket, stream: &mut UnconnectedUdpSocket) {
+        use crate::async_stream::{AsyncReadMessage, AsyncWriteMessage};
+        use std::future::poll_fn;
+
+        let request = [0x46; 32];
+        let mut bytes = [0; 64];
+        poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, &request))
+            .await
+            .unwrap();
+        let UdpSocketState::Open { socket, .. } = &stream.socket else {
+            panic!("a successful write must use one native UDP socket");
+        };
+        let local = socket.local_addr().unwrap();
+        assert_eq!(local.is_ipv6(), stream.destination.is_ipv6());
+        let (len, peer) = origin.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..len], request.as_slice());
+        assert_eq!(
+            peer,
+            SocketAddr::new(origin.local_addr().unwrap().ip(), local.port())
+        );
+        origin.send_to(b"df reply", peer).await.unwrap();
+        let mut reply = ReadBuf::new(&mut bytes);
+        poll_fn(|cx| Pin::new(&mut *stream).poll_read_message(cx, &mut reply))
+            .await
+            .unwrap();
+        assert_eq!(reply.filled(), b"df reply");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    async fn assert_direct_udp_socket_options(
+        origin: &UdpSocket,
+        mut stream: UnconnectedUdpSocket,
+        mode: DirectUdpMode,
+        expected: (u32, u32),
+    ) {
+        assert_eq!(
+            matches!(stream.socket, UdpSocketState::Deferred { .. }),
+            matches!(mode, DirectUdpMode::DeferredPeerOnly),
+        );
+        if let UdpSocketState::Open { socket, .. } = &stream.socket {
+            assert_eq!(
+                udp_socket_options(socket.into(), stream.destination),
+                expected
+            );
+        }
+        direct_udp_round_trip(origin, &mut stream).await;
+        let UdpSocketState::Open { socket, .. } = &stream.socket else {
+            unreachable!("the first successful datagram opens the socket");
+        };
+        assert_eq!(
+            udp_socket_options(socket.into(), stream.destination),
+            expected
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn udp_socket_options(socket: socket2::SockRef<'_>, peer: SocketAddr) -> (u32, u32) {
+        (
+            udp_path_mtu_mode(&*socket, peer),
+            socket_hop_limit(&socket, peer.ip().to_canonical().is_ipv6()),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn socket_hop_limit(socket: &socket2::SockRef<'_>, ipv6: bool) -> u32 {
+        if ipv6 {
+            socket.unicast_hops_v6().unwrap()
+        } else {
+            socket.ttl_v4().unwrap()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    async fn native_tcp_hop_limit(
+        connector: &SocketConnectorImpl,
+        listener: &tokio::net::TcpListener,
+        resolver: &Arc<dyn Resolver>,
+        target: &ResolvedLocation,
+    ) -> u32 {
+        let TransportConfig::Tcp(options) = &connector.transport else {
+            unreachable!("the fixture configures Direct TCP");
+        };
+        let (socket, (_, peer)) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::try_join!(
+                connector.connect_native_tcp(resolver, target, options),
+                listener.accept()
+            )
+        })
+        .await
+        .expect("native TCP hop limit connection timed out")
+        .unwrap();
+        let upstream = listener.local_addr().unwrap();
+        assert_eq!(peer.ip(), upstream.ip());
+        assert_eq!(socket.peer_addr().unwrap(), upstream);
+        socket_hop_limit(&(&socket).into(), upstream.is_ipv6())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_tcp_notsent_lowat_sets_native_value_before_connect() {
+        let ordinary = tokio::net::TcpSocket::new_v4().unwrap();
+        let ordinary_native = socket2::SockRef::from(&ordinary);
+        let initial = ordinary_native.tcp_notsent_lowat().unwrap();
+        set_tcp_notsent_lowat(&ordinary, None).unwrap();
+        assert_eq!(ordinary_native.tcp_notsent_lowat().unwrap(), initial);
+
+        let selected = tokio::net::TcpSocket::new_v4().unwrap();
+        let selected_native = socket2::SockRef::from(&selected);
+        let user_timeout = selected_native.tcp_user_timeout().unwrap();
+        set_tcp_notsent_lowat(&selected, NonZeroU32::new(8192)).unwrap();
+        assert_eq!(selected_native.tcp_notsent_lowat().unwrap(), 8192);
+        assert_eq!(selected_native.tcp_user_timeout().unwrap(), user_timeout);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn direct_tcp_user_timeout_applies_to_outbound_socket_only() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let mut config = ResolvedClientConfig::default();
+        let ordinary = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+        let ResolvedClientProxyConfig::Direct {
+            tcp_user_timeout_ms,
+            ..
+        } = &mut config.protocol
+        else {
+            unreachable!("the fixture configures Direct");
+        };
+        *tcp_user_timeout_ms = Some(TcpUserTimeout::from_millis(2345).unwrap());
+        let selected = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let target = ResolvedLocation::from(NetLocation::from_ip_addr(peer.ip(), peer.port()));
+        for (connector, expected) in [
+            (ordinary, None),
+            (selected, Some(Duration::from_millis(2345))),
+        ] {
+            let TransportConfig::Tcp(options) = &connector.transport else {
+                unreachable!("the fixture configures Direct TCP");
+            };
+            let (outbound, (inbound, _)) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(
+                    connector.connect_native_tcp(&resolver, &target, options),
+                    listener.accept(),
+                )
+            })
+            .await
+            .expect("native TCP user timeout connection timed out")
+            .unwrap();
+            assert_eq!(
+                socket2::SockRef::from(&outbound)
+                    .tcp_user_timeout()
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                socket2::SockRef::from(&inbound).tcp_user_timeout().unwrap(),
+                None
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn direct_tcp_hop_limit_applies_to_native_and_mapped_peers_without_affecting_udp() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        for (host, mapped) in [("127.0.0.1", false), ("::1", false), ("127.0.0.1", true)] {
+            let listener = tokio::net::TcpListener::bind((host, 0)).await.unwrap();
+            let origin = listener.local_addr().unwrap();
+            let location = NetLocation::from_ip_addr(origin.ip(), origin.port());
+            let baseline = ResolvedLocation::from(location.clone());
+            let ordinary = SocketConnectorImpl::new_tcp(None, true);
+            let original_limit =
+                native_tcp_hop_limit(&ordinary, &listener, &resolver, &baseline).await;
+            let limit = if original_limit == 37 { 41 } else { 37 };
+            let config = ResolvedClientConfig {
+                protocol: ResolvedClientProxyConfig::Direct {
+                    max_segment_size: None,
+                    receive_window_clamp: None,
+                    udp_dont_fragment: false,
+                    udp_allow_ipv4_fragmentation: false,
+                    udp_hop_limit: None,
+                    udp_hop_limit_datagrams: None,
+                    udp_ipv4_option_padding_bytes: None,
+                    tcp_hop_limit: NonZeroU8::new(limit),
+                    tcp_user_timeout_ms: None,
+                    tcp_notsent_lowat_bytes: None,
+                    ip_family: None,
+                },
+                ..ResolvedClientConfig::default()
+            };
+            let selected = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+            let peer = match (origin, mapped) {
+                (SocketAddr::V4(address), true) => {
+                    SocketAddr::new(address.ip().to_ipv6_mapped().into(), address.port())
+                }
+                _ => origin,
+            };
+            let target = ResolvedLocation::with_resolved(location, peer);
+            assert_eq!(
+                native_tcp_hop_limit(&selected, &listener, &resolver, &target).await,
+                u32::from(limit),
+            );
+            let ordinary_udp = ordinary
+                .open_direct_udp(&resolver, target.clone(), DirectUdpMode::Unrestricted)
+                .await
+                .unwrap();
+            let selected_udp = selected
+                .open_direct_udp(&resolver, target, DirectUdpMode::Unrestricted)
+                .await
+                .unwrap();
+            let (
+                UdpSocketState::Open {
+                    socket: ordinary_udp,
+                    ..
+                },
+                UdpSocketState::Open {
+                    socket: selected_udp,
+                    ..
+                },
+            ) = (ordinary_udp.socket, selected_udp.socket)
+            else {
+                unreachable!("ordinary UDP opens an eager socket");
+            };
+            assert_eq!(
+                udp_socket_options((&ordinary_udp).into(), peer),
+                udp_socket_options((&selected_udp).into(), peer),
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn direct_udp_options_apply_to_native_eager_and_deferred_sockets() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let mut config = ResolvedClientConfig::default();
+        let ordinary = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+        config.protocol = ResolvedClientProxyConfig::Direct {
+            max_segment_size: None,
+            receive_window_clamp: None,
+            udp_dont_fragment: true,
+            udp_allow_ipv4_fragmentation: false,
+            udp_hop_limit: NonZeroU8::new(37),
+            udp_hop_limit_datagrams: None,
+            udp_ipv4_option_padding_bytes: None,
+            tcp_hop_limit: None,
+            tcp_user_timeout_ms: None,
+            tcp_notsent_lowat_bytes: None,
+            ip_family: None,
+        };
+        let selected = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        #[cfg(target_os = "linux")]
+        let dont_fragment = libc::IP_PMTUDISC_DO as u32;
+        #[cfg(windows)]
+        let dont_fragment = windows_sys::Win32::Networking::WinSock::IP_PMTUDISC_DO as u32;
+
+        for (origin_ip, mapped) in [("127.0.0.1", false), ("::1", false), ("127.0.0.1", true)] {
+            let origin = UdpSocket::bind((origin_ip, 0)).await.unwrap();
+            let destination = origin.local_addr().unwrap();
+            let peer = match (destination, mapped) {
+                (SocketAddr::V4(address), true) => {
+                    SocketAddr::new(address.ip().to_ipv6_mapped().into(), address.port())
+                }
+                _ => destination,
+            };
+            let target = ResolvedLocation::with_resolved(
+                NetLocation::from_ip_addr(destination.ip(), destination.port()),
+                peer,
+            );
+            let baseline = socket2::Socket::new(
+                socket2::Domain::for_address(peer),
+                socket2::Type::DGRAM,
+                None,
+            )
+            .unwrap();
+            if peer.is_ipv6() {
+                baseline.set_only_v6(false).unwrap();
+            }
+            let baseline = udp_socket_options((&baseline).into(), peer);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                for (connector, mode, native_mode) in [
+                    (&ordinary, DirectUdpMode::Unrestricted, baseline),
+                    (&selected, DirectUdpMode::Unrestricted, (dont_fragment, 37)),
+                    (
+                        &selected,
+                        DirectUdpMode::DeferredPeerOnly,
+                        (dont_fragment, 37),
+                    ),
+                ] {
+                    let stream = connector
+                        .open_direct_udp(&resolver, target.clone(), mode)
+                        .await
+                        .unwrap();
+                    assert_eq!(stream.destination, peer);
+                    assert_direct_udp_socket_options(&origin, stream, mode, native_mode).await;
+                }
+            })
+            .await
+            .expect("native UDP socket-local options loopback exchange timed out");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn direct_udp_allows_native_ipv4_fragmentation_in_eager_and_deferred_modes() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let config = ResolvedClientConfig {
+            protocol: ResolvedClientProxyConfig::Direct {
+                max_segment_size: None,
+                receive_window_clamp: None,
+                udp_dont_fragment: false,
+                udp_allow_ipv4_fragmentation: true,
+                udp_hop_limit: NonZeroU8::new(37),
+                udp_hop_limit_datagrams: None,
+                udp_ipv4_option_padding_bytes: None,
+                tcp_hop_limit: None,
+                tcp_user_timeout_ms: None,
+                tcp_notsent_lowat_bytes: None,
+                ip_family: Some(DirectIpFamily::Ipv4Only),
+            },
+            ..Default::default()
+        };
+        let connector = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        #[cfg(target_os = "linux")]
+        let allow_fragmentation = libc::IP_PMTUDISC_DONT as u32;
+        #[cfg(windows)]
+        let allow_fragmentation = windows_sys::Win32::Networking::WinSock::IP_PMTUDISC_DONT as u32;
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(address) = origin.local_addr().unwrap() else {
+            unreachable!("origin uses IPv4");
+        };
+        let location = NetLocation::from_ip_addr((*address.ip()).into(), address.port());
+        let mapped = SocketAddr::new(address.ip().to_ipv6_mapped().into(), address.port());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for peer in [SocketAddr::V4(address), mapped] {
+                let target = ResolvedLocation::with_resolved(location.clone(), peer);
+                for mode in [DirectUdpMode::Unrestricted, DirectUdpMode::DeferredPeerOnly] {
+                    let stream = connector
+                        .open_direct_udp(&resolver, target.clone(), mode)
+                        .await
+                        .unwrap();
+                    assert_eq!(stream.destination, peer);
+                    assert_direct_udp_socket_options(
+                        &origin,
+                        stream,
+                        mode,
+                        (allow_fragmentation, 37),
+                    )
+                    .await;
+                }
+            }
+        })
+        .await
+        .expect("native UDP socket-local options loopback exchange timed out");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn direct_udp_ipv4_option_padding_uses_existing_native_socket() {
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        let mut connector = SocketConnectorImpl::new_tcp(None, true);
+        connector.direct_udp_options.ipv4_option_padding = Ipv4OptionPadding::from_bytes(8);
+        connector.direct_udp_options.fragmentation = UdpFragmentation::Prohibit;
+        assert!(
+            connector
+                .direct_udp_options
+                .check_peer("[::1]:53".parse().unwrap())
+                .is_err()
+        );
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(address) = origin.local_addr().unwrap() else {
+            unreachable!("origin uses IPv4");
+        };
+        let location = NetLocation::from_ip_addr((*address.ip()).into(), address.port());
+        let mapped = SocketAddr::new(address.ip().to_ipv6_mapped().into(), address.port());
+        let cases = [
+            (SocketAddr::V4(address), DirectUdpMode::Unrestricted),
+            (mapped, DirectUdpMode::DeferredPeerOnly),
+        ];
+        #[cfg(target_os = "linux")]
+        let dont_fragment = libc::IP_PMTUDISC_DO as u32;
+        #[cfg(windows)]
+        let dont_fragment = windows_sys::Win32::Networking::WinSock::IP_PMTUDISC_DO as u32;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (peer, mode) in cases {
+                let target = ResolvedLocation::with_resolved(location.clone(), peer);
+                let mut stream = connector
+                    .open_direct_udp(&resolver, target, mode)
+                    .await
+                    .unwrap();
+                if let UdpSocketState::Open { socket, .. } = &stream.socket {
+                    assert_eq!(udp_ipv4_options::readback(socket).unwrap(), [1; 8]);
+                }
+                direct_udp_round_trip(&origin, &mut stream).await;
+                let UdpSocketState::Open { socket, .. } = &stream.socket else {
+                    panic!("the first permitted write must open the native socket");
+                };
+                assert_eq!(udp_ipv4_options::readback(socket).unwrap(), [1; 8]);
+                assert_eq!(udp_path_mtu_mode(socket, peer), dont_fragment);
+            }
+        })
+        .await
+        .expect("native IPv4 options loopback exchange timed out");
+    }
+
+    #[test]
+    fn direct_udp_hop_limit_rejects_non_unicast_destinations() {
+        let options = DirectUdpOptions {
+            fragmentation: UdpFragmentation::System,
+            hop_limit: NonZeroU8::new(37),
+            hop_limit_datagrams: None,
+            ipv4_option_padding: None,
+        };
+        for peer in [
+            "224.0.0.1:53",
+            "255.255.255.255:53",
+            "[ff02::1]:53",
+            "[::ffff:224.0.0.1]:53",
+        ] {
+            let peer = peer.parse().unwrap();
+            DirectUdpOptions::default().check_peer(peer).unwrap();
+            assert_eq!(
+                options.check_peer(peer).unwrap_err().to_string(),
+                "udp_hop_limit requires a unicast destination",
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn direct_udp_hop_state(stream: &UnconnectedUdpSocket) -> (u32, Option<u16>) {
+        let UdpSocketState::Open { socket, hop } = &stream.socket else {
+            panic!("an attempted write must allocate the native socket");
+        };
+        (
+            socket_hop_limit(
+                &socket.into(),
+                stream.destination.ip().to_canonical().is_ipv6(),
+            ),
+            hop.as_ref().map(|limit| limit.remaining),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn direct_udp_hop_limit_restores_default_after_successful_datagrams() {
+        use crate::async_stream::AsyncWriteMessage;
+        use std::future::poll_fn;
+
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let mut config = ResolvedClientConfig::default();
+        let ordinary = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        let oversized = vec![0u8; 65536];
+        for (ip, mode) in [
+            ("127.0.0.1", DirectUdpMode::Unrestricted),
+            ("::1", DirectUdpMode::DeferredPeerOnly),
+        ] {
+            let origin = UdpSocket::bind((ip, 0)).await.unwrap();
+            let peer = origin.local_addr().unwrap();
+            let target = ResolvedLocation::from(NetLocation::from_ip_addr(peer.ip(), peer.port()));
+            let baseline = ordinary
+                .open_direct_udp(&resolver, target.clone(), DirectUdpMode::Unrestricted)
+                .await
+                .unwrap();
+            let (default_hops, _) = direct_udp_hop_state(&baseline);
+            let configured = if default_hops == 37 { 41 } else { 37 };
+            config.protocol = ResolvedClientProxyConfig::Direct {
+                max_segment_size: None,
+                receive_window_clamp: None,
+                udp_dont_fragment: false,
+                udp_allow_ipv4_fragmentation: false,
+                udp_hop_limit: NonZeroU8::new(configured),
+                udp_hop_limit_datagrams: NonZeroU16::new(1),
+                udp_ipv4_option_padding_bytes: None,
+                tcp_hop_limit: None,
+                tcp_user_timeout_ms: None,
+                tcp_notsent_lowat_bytes: None,
+                ip_family: None,
+            };
+            let selected = SocketConnectorImpl::from_config(&config, None, &resources).unwrap();
+            let mut stream = selected
+                .open_direct_udp(&resolver, target, mode)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                assert!(
+                    poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, &oversized))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    direct_udp_hop_state(&stream),
+                    (u32::from(configured), Some(1))
+                );
+                direct_udp_round_trip(&origin, &mut stream).await;
+                assert_eq!(
+                    direct_udp_hop_state(&stream),
+                    (u32::from(configured), Some(0))
+                );
+                direct_udp_round_trip(&origin, &mut stream).await;
+                assert_eq!(direct_udp_hop_state(&stream), (default_hops, None));
+            })
+            .await
+            .expect("native UDP socket-local options loopback exchange timed out");
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_direct_udp_opens_native_socket_only_when_written() {
+        use crate::async_stream::{
+            AsyncFlushMessage, AsyncReadMessage, AsyncShutdownMessage, AsyncWriteMessage,
+        };
+        use std::{future::poll_fn, task::Wake};
+
+        #[derive(Default)]
+        struct ReadWake(AtomicUsize);
+        impl Wake for ReadWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = origin.local_addr().unwrap();
+        let target = NetLocation::from_ip_addr(address.ip(), address.port());
+        let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(Vec::new()));
+        let connector = SocketConnectorImpl::new_tcp(None, true);
+        let mut stream = connector
+            .open_direct_udp(
+                &resolver,
+                target.clone().into(),
+                DirectUdpMode::DeferredPeerOnly,
+            )
+            .await
+            .unwrap();
+        let reader = Arc::new(ReadWake::default());
+        let waker = Waker::from(reader.clone());
+        let cx = &mut Context::from_waker(&waker);
+        let mut bytes = [0; 32];
+        let mut buffer = ReadBuf::new(&mut bytes);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read_message(cx, &mut buffer)
+                .is_pending()
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush_message(cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(stream.socket, UdpSocketState::Deferred { .. }));
+        assert_eq!(reader.0.load(Ordering::Relaxed), 0);
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            use crate::async_stream::AsyncMessageStream;
+
+            assert!(matches!(
+                Pin::new(&mut stream).poll_udp_copy_with_hop_limit(
+                    cx,
+                    b"copy",
+                    NonZeroU8::new(37).unwrap(),
+                ),
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::NotConnected
+            ));
+            assert!(matches!(stream.socket, UdpSocketState::Deferred { .. }));
+            assert_eq!(reader.0.load(Ordering::Relaxed), 0);
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, b"request"))
+                .await
+                .unwrap();
+            let UdpSocketState::Open { socket, .. } = &stream.socket else {
+                panic!("permitted write must open one native UDP socket");
+            };
+            let local = socket.local_addr().unwrap();
+            let (len, peer) = origin.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(&bytes[..len], b"request");
+            assert_eq!(peer, SocketAddr::new(address.ip(), local.port()));
+            origin.send_to(b"reply", peer).await.unwrap();
+            let mut reply = ReadBuf::new(&mut bytes);
+            poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut reply))
+                .await
+                .unwrap();
+            assert_eq!(reply.filled(), b"reply");
+        })
+        .await
+        .unwrap();
+        assert_eq!(reader.0.load(Ordering::Relaxed), 1);
+
+        let mut unopened = connector
+            .open_direct_udp(&resolver, target.into(), DirectUdpMode::DeferredPeerOnly)
+            .await
+            .unwrap();
+        let mut buffer = ReadBuf::new(&mut bytes);
+        assert!(
+            Pin::new(&mut unopened)
+                .poll_read_message(cx, &mut buffer)
+                .is_pending()
+        );
+        assert!(matches!(
+            Pin::new(&mut unopened).poll_shutdown_message(cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(unopened.socket, UdpSocketState::Closed));
+        assert_eq!(reader.0.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            Pin::new(&mut unopened).poll_write_message(cx, b"closed"),
+            Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+        ));
     }
 
     #[tokio::test]
@@ -1455,7 +2976,14 @@ mod tests {
         let connector = SocketConnectorImpl::new_tcp(Some("eth0".to_string()), true);
         assert!(matches!(
             connector.transport,
-            TransportConfig::Tcp { no_delay: true }
+            TransportConfig::Tcp(TcpSocketOptions {
+                no_delay: true,
+                max_segment_size: None,
+                receive_window_clamp: None,
+                hop_limit: None,
+                user_timeout: None,
+                notsent_lowat: None,
+            })
         ));
         assert_eq!(connector.bind_interface, Some("eth0".to_string()));
     }
@@ -1468,7 +2996,7 @@ mod tests {
         assert!(connector.is_ok());
         assert!(matches!(
             connector.unwrap().transport,
-            TransportConfig::Tcp { .. }
+            TransportConfig::Tcp(_)
         ));
     }
 }

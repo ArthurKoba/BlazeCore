@@ -1,5 +1,6 @@
 use super::*;
 use crate::control::flows::FlowRegistry;
+use blazecore_domain::anti_dpi::DatagramStrategy;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -167,6 +168,50 @@ async fn actual_rejections_preserve_both_cursors_and_publish_no_flow() {
 }
 
 #[tokio::test]
+async fn scalar_anti_dpi_rejects_wrong_transport_before_dial() {
+    let (resolver, target) = resolver_and_target();
+    for strategy in [
+        DatagramStrategy::QuicInitialRepeat(Default::default()),
+        DatagramStrategy::DiscordDiscoveryRepeat(Default::default()),
+    ] {
+        let (group, calls) = direct_group(&["direct"]);
+        let udp = group.with_anti_dpi(Some(ProfileStrategies::single(Strategy::Datagram(
+            strategy,
+        ))));
+        let error = udp
+            .connect_tcp(target.clone(), &resolver)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "the selected anti_dpi profile requires UDP"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(udp.next_tcp_index.load(Ordering::Relaxed), 0);
+    }
+
+    let (group, calls) = direct_group(&["direct"]);
+    let strategy = Strategy::HttpHostCase(
+        blazecore_domain::anti_dpi::HttpHostCase::new(Some("hOsT"), false, false).unwrap(),
+    );
+    let tcp = group.with_anti_dpi(Some(ProfileStrategies::single(strategy)));
+    let error = tcp
+        .connect_udp_with_info(&resolver, target, FlowInfo::default())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(
+        error.to_string(),
+        "the selected anti_dpi profile requires TCP"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(tcp.next_udp_index.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn observed_failed_dial_consumes_only_tcp_ticket_without_registering_flow() {
     let group = ClientChainGroup::new(vec![ClientProxyChain::new(
         vec![proxy_entry(1080, true)],
@@ -175,7 +220,7 @@ async fn observed_failed_dial_consumes_only_tcp_ticket_without_registering_flow(
     let (group, registry) = observed(group);
     let (resolver, target) = resolver_and_target();
     let error = group
-        .connect_tcp_with_info(target, &resolver, FlowInfo::default())
+        .connect_tcp_with_info(target, &resolver, FlowInfo::default(), None)
         .await
         .err()
         .unwrap();

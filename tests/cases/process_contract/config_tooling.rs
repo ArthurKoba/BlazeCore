@@ -8,6 +8,281 @@ fn diagnostic_contains_path(diagnostic: &str, path: &Path) -> bool {
     diagnostic.contains(path) || diagnostic.contains(&format!("{path:?}"))
 }
 
+#[tokio::test]
+async fn outbound_capabilities_reports_native_support_without_loading_config() {
+    use blazecore::outbound_capabilities::{
+        ManualProbeMode, OutboundCapabilities, TcpInspectionCapabilities, snapshot,
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.blazecore.yaml");
+    let invalid_config = b"- malformed: [\n";
+    std::fs::write(&config, invalid_config).unwrap();
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"))
+            .arg("outbound-capabilities")
+            .current_dir(directory.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("outbound-capabilities did not exit")
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let report: Value = serde_json::from_str(stdout).unwrap();
+    let typed: OutboundCapabilities = snapshot();
+    assert_eq!(typed.schema_version, 1);
+    assert_eq!(typed.target, env!("BLAZECORE_TARGET"));
+    assert_eq!(typed.anti_dpi.protocol_maps.tcp, ["tls", "http"]);
+    assert_eq!(
+        typed.anti_dpi.protocol_maps.udp,
+        ["quic", "discord", "stun", "wireguard", "dtls"]
+    );
+    assert_eq!(typed.anti_dpi.protocol_maps.actions, ["pass", "reject"]);
+    let inspection: TcpInspectionCapabilities = typed.anti_dpi.tcp_inspection;
+    assert_eq!(inspection.tcp_inspection_timeout_ms.default, 300);
+    assert_eq!(inspection.tcp_inspection_max_bytes.default, 65_536);
+    assert!(!inspection.tcp_reject_before_dial.default);
+    assert_eq!(
+        typed.manual_probe.modes,
+        [ManualProbeMode::Compare, ManualProbeMode::Single]
+    );
+    let ffi_available = cfg!(any(
+        target_os = "android",
+        target_os = "ios",
+        feature = "ffi"
+    ));
+    let c_abi_modes = if ffi_available {
+        json!(["compare", "single"])
+    } else {
+        json!([])
+    };
+    let serialized = serde_json::to_string(&typed).unwrap();
+    assert_eq!(stdout.strip_suffix('\n'), Some(serialized.as_str()));
+
+    #[cfg(feature = "ffi")]
+    {
+        use std::ffi::{CStr, c_char};
+
+        let query: extern "C" fn() -> *const c_char =
+            blazecore::ffi::blazecore_get_outbound_capabilities_json;
+        let pointer = query();
+        assert!(!pointer.is_null());
+        assert_eq!(pointer, query());
+        // SAFETY: the ABI guarantees a readable NUL-terminated static string.
+        let native = unsafe { CStr::from_ptr(pointer) };
+        assert_eq!(native.to_bytes(), serialized.as_bytes());
+        assert_eq!(native.to_bytes_with_nul().len(), serialized.len() + 1);
+    }
+
+    let mut mss = json!({
+        "available": cfg!(target_os = "linux"),
+        "min_bytes": 88,
+        "max_bytes": 32767,
+    });
+    let mut window = json!({
+        "available": cfg!(target_os = "linux"),
+        "min_bytes": 4096,
+        "max_bytes": 65535,
+    });
+    let mut tcp_user_timeout = json!({
+        "available": cfg!(target_os = "linux"),
+        "min": 1,
+        "max": 2147483647,
+        "default": null,
+    });
+    let mut tcp_notsent_lowat = json!({
+        "available": cfg!(target_os = "linux"),
+        "min": 1,
+        "max": 4294967295u32,
+        "default": null,
+    });
+    if !cfg!(target_os = "linux") {
+        mss["reason"] = json!("requires_linux_build");
+        window["reason"] = json!("requires_linux_build");
+        tcp_user_timeout["reason"] = json!("requires_linux_build");
+        tcp_notsent_lowat["reason"] = json!("requires_linux_build");
+    }
+    let mut udp_fragmentation = json!({
+        "available": cfg!(any(target_os = "linux", windows)),
+        "default": false,
+    });
+    let mut hop_limit = json!({
+        "available": cfg!(any(target_os = "linux", windows)),
+        "min": 1,
+        "max": 255,
+        "default": null,
+    });
+    let mut ipv4_padding = json!({
+        "available": cfg!(any(target_os = "linux", windows)),
+        "min": 4,
+        "max": 40,
+        "step": 4,
+        "default": null,
+    });
+    if !cfg!(any(target_os = "linux", windows)) {
+        udp_fragmentation["reason"] = json!("requires_linux_or_windows_build");
+        hop_limit["reason"] = json!("requires_linux_or_windows_build");
+        ipv4_padding["reason"] = json!("requires_linux_or_windows_build");
+    }
+    assert_eq!(
+        report,
+        json!({
+            "schema_version": 1,
+            "target": env!("BLAZECORE_TARGET"),
+            "anti_dpi": {
+                "tcp": [
+                    "http_host_case", "tcp_client_hello_chunk", "tcp_hostname_split",
+                    "tcp_pipeline", "tcp_write_split", "tls_client_hello_coalesce",
+                    "tls_client_hello_record_version",
+                    "tls_record_split",
+                ],
+                "udp": ["discord_discovery_repeat", "dtls_client_hello_repeat", "quic_initial_reorder", "quic_initial_repeat", "stun_binding_repeat", "udp_initial_repeat", "wireguard_initiation_repeat"],
+                "protocol_maps": {
+                    "tcp": ["tls", "http"],
+                    "udp": ["quic", "discord", "stun", "wireguard", "dtls"],
+                    "actions": ["pass", "reject"],
+                },
+                "tcp_inspection": {
+                    "tcp_inspection_timeout_ms": {"min": 1, "max": 300, "default": 300},
+                    "tcp_inspection_max_bytes": {"min": 1, "max": 65536, "default": 65536},
+                    "tcp_reject_before_dial": {"default": false},
+                },
+                "tcp_write": {
+                    "max_boundaries": 8,
+                    "inter_write_delay_ms": {"min": 0, "max": 100, "default": 0},
+                },
+                "http_host_case": {
+                    "host_padding_bytes": {"min": 1, "max": 2048, "default": null},
+                    "host_trailing_dot": {"default": false},
+                    "host_trailing_tab": {"default": false},
+                    "move_host_space_to_user_agent": {"default": false},
+                },
+                "tls_record_split": {
+                    "max_boundaries": 8,
+                    "client_hello_chunk_bytes": {"min": 1, "max": 16383, "default": null},
+                },
+                "split_markers": {
+                    "names": [
+                        {"name": "start", "tls_record_split": true},
+                        {"name": "middle", "tls_record_split": true},
+                        {"name": "end", "tls_record_split": true},
+                        {"name": "sni_extension_data_start", "tls_record_split": true},
+                        {"name": "tls_client_hello_start", "tls_record_split": true},
+                        {"name": "tls_client_hello_end", "tls_record_split": true},
+                        {"name": "tls_cipher_suites_start", "tls_record_split": true},
+                        {"name": "tls_extensions_start", "tls_record_split": true},
+                        {"name": "http_method_end", "tls_record_split": false},
+                        {"name": "http_request_target_start", "tls_record_split": false},
+                        {"name": "http_request_target_end", "tls_record_split": false},
+                        {"name": "http_host_header_start", "tls_record_split": false},
+                    ],
+                    "max_offset_magnitude": 65535,
+                    "tls_extension_id": {"prefix": "tls_extension_start:", "min": 0, "max": 65535},
+                    "dns_label": {
+                        "prefixes": ["dns_label_start:", "dns_label_middle:", "dns_label_end:"],
+                        "min": 1,
+                        "max": 127,
+                    },
+                },
+                "quic_reorder": {
+                    "hold_ms": {"min": 1, "max": 100, "default": 20},
+                    "max_initial_datagrams": {"min": 2, "max": 4, "default": 2},
+                    "initial_order": true,
+                    "inter_send_delay_ms": {"min": 1, "max": 50, "default": null},
+                },
+                "dtls_repeat": {
+                    "max_initial_datagrams": {"min": 1, "max": 4, "default": 1},
+                    "default_flight_window_ms": 300,
+                    "repeat_after_cookie": true,
+                },
+                "quic_repeat": {
+                    "max_initial_datagrams": {"min": 1, "max": 4, "default": 4},
+                    "repeat_window_ms": {"min": 1, "max": 300, "default": 300},
+                    "repeat_delay_ms": {"min": 1, "max": 100, "default": null},
+                    "repeat_copies": {"min": 1, "max": 2, "default": 1},
+                    "max_repeat_payload_bytes": {"min": 1, "max": 32768, "default": null},
+                },
+                "one_shot_repeat": {
+                    "repeat_delay_ms": {"min": 1, "max": 100, "default": null},
+                    "repeat_window_ms": {"min": 1, "max": 300, "default": null},
+                    "max_repeat_payload_bytes": {"min": 1, "max": 32768, "default": null},
+                },
+                "repeat_hop_limit": hop_limit,
+            },
+            "direct": {
+                "max_segment_size": mss,
+                "receive_window_clamp": window,
+                "tcp_hop_limit": hop_limit,
+                "tcp_user_timeout_ms": tcp_user_timeout,
+                "tcp_notsent_lowat_bytes": tcp_notsent_lowat,
+                "udp_dont_fragment": udp_fragmentation,
+                "udp_allow_ipv4_fragmentation": udp_fragmentation,
+                "udp_ipv4_option_padding_bytes": ipv4_padding,
+                "udp_hop_limit": hop_limit,
+                "udp_hop_limit_datagrams": {"min": 1, "max": 65535, "default": null},
+                "ip_family": {"values": ["ipv4_only", "ipv6_only"], "default": null},
+            },
+            "manual_probe": {
+                "transports": ["https", "http2", "http3", "discord_discovery", "discord_gateway"],
+                "modes": ["compare", "single"],
+                "c_abi_schema_version": ffi_available.then_some(1),
+                "c_abi_modes": c_abi_modes,
+                "http_get_body_prefix": {"min_bytes": 1, "max_bytes": 4096},
+                "http_get_range": {"min_bytes": 1, "max_bytes": 4096},
+            },
+        })
+    );
+    assert_eq!(std::fs::read(&config).unwrap().as_slice(), invalid_config);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn outbound_capabilities_reserves_only_the_leading_argument() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_name = "outbound-capabilities";
+    let config = directory.path().join(config_name);
+    let contents = b"- global_settings: {max_connections: 42}\n";
+    std::fs::write(&config, contents).unwrap();
+
+    let run = |args: &[&str]| {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"))
+                .args(args)
+                .current_dir(directory.path())
+                .kill_on_drop(true)
+                .env("RUST_LOG", "warn")
+                .output(),
+        )
+    };
+
+    let validation = run(&["check", config_name]).await.unwrap().unwrap();
+    assert!(validation.status.success(), "{validation:?}");
+    assert!(validation.stderr.is_empty(), "{validation:?}");
+    assert!(String::from_utf8_lossy(&validation.stdout).contains("Starting dry run."));
+
+    let rejection = run(&[config_name, "--log-file", "unexpected.log"])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rejection.status.code(), Some(2), "{rejection:?}");
+    assert!(rejection.stdout.is_empty(), "{rejection:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&rejection.stderr).trim_end(),
+        "outbound-capabilities expects no options or arguments"
+    );
+    assert_eq!(std::fs::read(&config).unwrap().as_slice(), contents);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn legacy_global_limits_warns_but_canonical_settings_do_not() {
     let directory = tempfile::tempdir().unwrap();

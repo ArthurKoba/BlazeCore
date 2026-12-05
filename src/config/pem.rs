@@ -673,8 +673,7 @@ mod tests {
     #[tokio::test]
     async fn remote_download_pem_paths_in_server_rules_and_overrides_are_embedded() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = blazecore_test_support::isolated::private_temp_dir().unwrap();
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = certificate.cert.pem();
         let key = certificate.signing_key.serialize_pem();

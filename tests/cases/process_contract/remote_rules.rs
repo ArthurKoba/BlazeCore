@@ -11,7 +11,7 @@ const BLOCK: &[u8] = br#"{"version":1,"rules":[{"ip_cidr":["127.0.0.0/8"]}]}"#;
 const MISS: &[u8] = br#"{"version":1,"rules":[{"ip_cidr":["192.0.2.0/24"]}]}"#;
 
 fn directory() -> tempfile::TempDir {
-    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let dir = blazecore_test_support::isolated::private_temp_dir().unwrap();
     std::fs::create_dir(dir.path().join("cache")).unwrap();
     std::fs::set_permissions(
         dir.path().join("cache"),

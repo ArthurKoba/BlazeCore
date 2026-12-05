@@ -15,6 +15,13 @@
 #define BLAZECORE_CAP_SELECTOR_CONTROL UINT64_C(1)
 
 /**
+ * Optional cancellation callback. Return true to cancel the current probe.
+ * The callback runs on the calling thread, before network I/O and periodically while waiting.
+ * It must return promptly and must not unwind or reenter the probe API.
+ */
+typedef bool (*ProbeCancelCallback)(void *context);
+
+/**
  * Socket protector callback type.
  * Called from Rust to protect sockets from VPN routing.
  * The callback receives a file descriptor and should return true if protected successfully.
@@ -56,6 +63,43 @@ uint64_t blazecore_get_capabilities(void);
  * group and member must point to readable NUL-terminated strings for this call.
  */
 int32_t blazecore_select_outbound(long handle, const char *group, const char *member);
+
+/**
+ * Return this build's outbound capabilities as versioned UTF-8 JSON.
+ * The returned NUL-terminated string is read-only and valid while the library is loaded.
+ * Do not modify or free it. Returns NULL if serialization fails.
+ * This function requires no initialization or active session.
+ */
+const char *blazecore_get_outbound_capabilities_json(void);
+
+/**
+ * Run a single probe or compare two routes from length-delimited UTF-8 JSON (up to 128 KiB).
+ * A `baseline_socks` address selects comparison mode. The baseline runs first.
+ * Call on a worker thread outside Tokio. No BlazeCore session is required.
+ * Returns 0 with a report (including a failed network attempt), 1 for invalid arguments,
+ * 2 for cancellation, or 3 for internal failure. On error the output is NULL.
+ * Release a successful output only with `blazecore_free_outbound_probe_json`.
+ *
+ * # Safety
+ * A non-null `request_json` must point to `request_len` initialized bytes in one allocation
+ * and stay readable and immutable throughout the call. A non-null `out_json` must be aligned,
+ * writable, and disjoint from the request and from memory accessed by the callback.
+ * Any memory used by `cancel` through `context` must remain valid while the call is active.
+ */
+int32_t blazecore_probe_outbound_json(const uint8_t *request_json,
+                                      size_t request_len,
+                                      ProbeCancelCallback cancel,
+                                      void *context,
+                                      char **out_json);
+
+/**
+ * Release the owned report from `blazecore_probe_outbound_json`. NULL is accepted.
+ *
+ * # Safety
+ * A non-null pointer must be the unchanged report pointer from this library. Call once after
+ * all users are done with the report. Do not pass an output from any other allocator.
+ */
+void blazecore_free_outbound_probe_json(char *json);
 
 /**
  * Initialize the blazecore library.

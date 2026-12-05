@@ -140,6 +140,11 @@ impl From<NetworkValue> for Network {
 enum ProtocolValue {
     Stun,
     Dtls,
+    Quic,
+    Tls,
+    Http,
+    Wireguard,
+    Discord,
 }
 
 impl From<ProtocolValue> for Protocol {
@@ -147,6 +152,11 @@ impl From<ProtocolValue> for Protocol {
         match value {
             ProtocolValue::Stun => Self::Stun,
             ProtocolValue::Dtls => Self::Dtls,
+            ProtocolValue::Quic => Self::Quic,
+            ProtocolValue::Tls => Self::Tls,
+            ProtocolValue::Http => Self::Http,
+            ProtocolValue::Wireguard => Self::Wireguard,
+            ProtocolValue::Discord => Self::Discord,
         }
     }
 }
@@ -190,7 +200,7 @@ mod tests {
         use crate::rules::{Compiler, Network, Outcome, Protocol, Traffic};
         for field in ["conditions", "masks"] {
             let rule: crate::config::RuleConfig = serde_json::from_value(json!({
-                field: {"all": [{"network": "udp"}, {"protocol": ["stun", "dtls"]}]}
+                field: {"all": [{"network": "udp"}, {"protocol": ["stun", "dtls", "discord"]}]}
             }))
             .unwrap();
             let encoded = serde_json::to_value(&rule).unwrap();
@@ -216,6 +226,13 @@ mod tests {
                     Traffic {
                         network: Network::Udp,
                         protocol: Some(Protocol::Dtls),
+                    },
+                    Outcome::Match,
+                ),
+                (
+                    Traffic {
+                        network: Network::Udp,
+                        protocol: Some(Protocol::Discord),
                     },
                     Outcome::Match,
                 ),
@@ -341,5 +358,15 @@ mod tests {
                 "{form}"
             );
         }
+    }
+
+    #[test]
+    fn discord_protocol_requires_udp_inspection() {
+        let expression = Expression::from_config(json!({"protocol": "discord"})).unwrap();
+        let predicate = crate::rules::Compiler::default()
+            .compile(expression)
+            .unwrap();
+        assert!(predicate.dependencies.udp_protocol);
+        assert!(!predicate.dependencies.tcp_protocol);
     }
 }

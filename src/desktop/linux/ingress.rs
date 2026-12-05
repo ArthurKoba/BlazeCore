@@ -17,7 +17,7 @@ use crate::client_proxy_selector::ClientProxySelector;
 use crate::clock::RuntimeClock;
 use crate::config::ResolvedTunConfig;
 use crate::resolver::Resolver;
-use crate::tun::TunClientFactory;
+use crate::tun::{TunClientFactory, TunTask};
 #[cfg(test)]
 use crate::{tcp::chain_builder::ClientTransportFactory, thread_util::WorkerCount};
 
@@ -120,7 +120,7 @@ impl Ingress {
         config: &ResolvedTunConfig,
         resolver: Arc<dyn Resolver>,
         admission: Option<Arc<Semaphore>>,
-        tasks: &mut Vec<JoinHandle<io::Result<()>>>,
+        tasks: &mut Vec<TunTask>,
         resources: &Arc<crate::resources::ResourceScope>,
     ) -> io::Result<()> {
         self.start_for_workers(
@@ -144,7 +144,7 @@ impl Ingress {
         &self,
         config: &ResolvedTunConfig,
         admission: Option<Arc<Semaphore>>,
-        tasks: &mut Vec<JoinHandle<io::Result<()>>>,
+        tasks: &mut Vec<TunTask>,
         clients: TunClientFactory<'_>,
     ) -> io::Result<()> {
         let task = crate::tun::start_tun_server_retained(
@@ -156,7 +156,11 @@ impl Ingress {
         .await?;
         // Registers the TUN task for caller cleanup before fallible REDIRECT setup.
         tasks.push(task);
-        tasks.extend(self.start_redirects_with(config, admission, clients)?);
+        tasks.extend(
+            self.start_redirects_with(config, admission, clients)?
+                .into_iter()
+                .map(TunTask::abort_on_stop),
+        );
         Ok(())
     }
 
@@ -272,7 +276,7 @@ async fn serve(
     let mut connections = JoinSet::new();
     loop {
         let (stream, source) = tokio::select! {
-            result = accept(&listener) => result,
+            _result = accept(&listener) => _result,
             _ = connections.join_next(), if !connections.is_empty() => continue,
         };
         let permit = match &admission {

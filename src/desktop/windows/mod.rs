@@ -24,7 +24,8 @@ use crate::{
     tun::{WindowsPacketIo, start_windows_tun},
 };
 
-use self::{capture::Capture, events::Events, spec::Spec};
+use self::{capture::Capture, spec::Spec};
+pub(crate) use events::Events as NetworkEvents;
 
 pub(crate) use broker::run as run_tun_service;
 
@@ -41,7 +42,7 @@ impl WindowsTunDevice {
         config: ResolvedTunConfig,
         resolver: Arc<dyn Resolver>,
         resources: &Arc<crate::resources::ResourceScope>,
-    ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
+    ) -> io::Result<crate::tun::TunTask> {
         self.start_for_workers(
             config,
             resolver,
@@ -60,7 +61,7 @@ impl WindowsTunDevice {
         config: ResolvedTunConfig,
         resolver: Arc<dyn Resolver>,
         transport: &ClientTransportFactory<'_>,
-    ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
+    ) -> io::Result<crate::tun::TunTask> {
         match self {
             Self::Local(device) => start_windows_tun(config, resolver, device, transport).await,
             Self::Service(device) => start_windows_tun(config, resolver, device, transport).await,
@@ -112,7 +113,7 @@ impl NetworkCapture {
 
 pub(super) struct Session {
     spec: Spec,
-    events: Events,
+    events: NetworkEvents,
     capture: Option<NetworkCapture>,
     active: bool,
     policy: Arc<WindowsSocketPolicy>,
@@ -141,7 +142,7 @@ impl Session {
         workers: crate::thread_util::WorkerCount,
         clock: &Arc<crate::clock::RuntimeClock>,
     ) -> io::Result<Self> {
-        let events = Events::new()?;
+        let events = NetworkEvents::new(resources.network_revision().clone(), true)?;
         let defaults = routes::default_interfaces(None)?;
         let loopback = [
             routes::best_interface(Ipv4Addr::LOCALHOST.into()).ok(),
@@ -213,6 +214,7 @@ impl Session {
     }
 
     fn set_capture(&mut self, capture: NetworkCapture) {
+        self.events.set_capture(capture.index());
         self.policy.set_tunnel(capture.index());
         self.capture = Some(capture);
     }
@@ -222,14 +224,22 @@ impl Session {
     }
 
     pub(super) async fn activate(&mut self) -> io::Result<()> {
-        let capture = self
+        let index = self
             .capture
+            .as_ref()
+            .ok_or_else(|| io::Error::other("managed Wintun session is missing"))?
+            .index();
+        let before = self.events.checkpoint();
+        let checkpoint = self.apply_defaults(before, routes::default_interfaces(Some(index)))?;
+        self.capture
             .as_mut()
-            .ok_or_else(|| io::Error::other("managed Wintun session is missing"))?;
-        self.policy
-            .update_defaults(routes::default_interfaces(Some(capture.index()))?)?;
-        capture.activate(&self.spec).await?;
+            .expect("capture used for index")
+            .activate(&self.spec)
+            .await?;
         self.active = true;
+        if let Some(checkpoint) = checkpoint {
+            self.events.reconciled(checkpoint);
+        }
         Ok(())
     }
 
@@ -241,13 +251,45 @@ impl Session {
         if self.active
             && let Some(capture) = &self.capture
         {
+            let before = self.events.checkpoint();
             let index = Some(capture.index());
             let current =
-                tokio::task::spawn_blocking(move || routes::default_interfaces(index)).await??;
-            self.policy.update_defaults(current)?;
+                tokio::task::spawn_blocking(move || routes::default_interfaces(index)).await?;
+            let Some(checkpoint) = self.apply_defaults(before, current)? else {
+                // A later native event will schedule reconciliation with a fresh route table.
+                return Ok(());
+            };
             capture.verify_routes().await?;
+            self.events.reconciled(checkpoint);
         }
         Ok(())
+    }
+
+    fn apply_defaults(
+        &self,
+        before: crate::resources::NetworkCheckpoint,
+        defaults: io::Result<[Option<NonZeroU32>; 2]>,
+    ) -> io::Result<Option<crate::resources::NetworkCheckpoint>> {
+        let Some(result) = self.events.with_binding_checkpoint(before, || {
+            let defaults = defaults?;
+            Ok::<_, io::Error>((defaults, self.policy.has_defaults(defaults)?))
+        }) else {
+            return Ok(None);
+        };
+        let (defaults, same_binding) = result?;
+        let checkpoint = if same_binding {
+            Some(before)
+        } else {
+            self.events.binding_change(before)
+        };
+        let Some(checkpoint) = checkpoint else {
+            return Ok(None);
+        };
+        self.events
+            .with_binding_checkpoint(checkpoint, || {
+                self.policy.update_defaults(defaults).map(|()| checkpoint)
+            })
+            .transpose()
     }
 
     pub(super) async fn deactivate(&mut self) -> io::Result<()> {

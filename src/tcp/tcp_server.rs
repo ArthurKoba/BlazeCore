@@ -10,8 +10,6 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers;
-#[cfg(target_family = "unix")]
-use super::tcp_server_handler_factory::create_tcp_server_handler_for_workers;
 
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
@@ -200,20 +198,24 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
         }
     };
 
-    match setup_result {
+    let (session, setup) = match setup_result {
         TcpServerSetupResult::Authorized(setup) => {
             let (session, setup) = *setup;
-            session
-                .run(relay_setup(
-                    setup,
-                    resolver,
-                    resources,
-                    source,
-                    setup_timeout,
-                ))
-                .await
+            (Some(session), setup)
         }
-        setup => relay_setup(setup, resolver, resources, source, setup_timeout).await,
+        setup => (None, setup),
+    };
+    // Keep a single relay state and borrow it from the authorization wrapper.
+    let relay = std::pin::pin!(relay_setup(
+        setup,
+        resolver,
+        resources,
+        source,
+        setup_timeout,
+    ));
+    match session {
+        Some(session) => session.run(relay).await,
+        None => relay.await,
     }
 }
 
@@ -551,11 +553,10 @@ pub(crate) async fn start_servers_with_listeners(
     match config {
         #[cfg(any(unix, windows))]
         ResolvedConfig::TunServer(tun_config) => {
-            let task = tokio_util::task::AbortOnDropHandle::new(
-                start_tun_server_for_workers(tun_config, resolver, factory).await?,
-            );
+            let task = start_tun_server_for_workers(tun_config, resolver, factory).await?;
             Ok(vec![tokio::spawn(async move {
                 if let Err(error) = task
+                    .wait()
                     .await
                     .unwrap_or_else(|error| Err(std::io::Error::other(error)))
                 {
@@ -705,15 +706,19 @@ async fn start_tcp_servers(
                     tokio::fs::remove_file(&path_buf).await?;
                 }
                 let listener = crate::socket_util::new_unix_listener(path_buf, 4096)?;
-                let tcp_handler: Arc<dyn TcpServerHandler> = create_tcp_server_handler_for_workers(
-                    protocol,
-                    &client_proxy_selector,
-                    &resolver,
-                    None,
-                    factory,
-                    security,
-                )?
-                .into();
+                let mut services = super::tcp_server_handler_factory::HandlerServices::for_workers(
+                    factory, security,
+                )
+                .with_unix_udp_control();
+                let tcp_handler: Arc<dyn TcpServerHandler> =
+                    super::tcp_server_handler_factory::create_tcp_server_handler_shared(
+                        protocol,
+                        &client_proxy_selector,
+                        &resolver,
+                        None,
+                        &mut services,
+                    )?
+                    .into();
                 let admission = sockets.admission.clone();
                 let resources = resources.clone();
                 let handle = tokio::spawn(async move {

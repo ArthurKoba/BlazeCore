@@ -47,6 +47,10 @@ impl<T, H> BufferedTarget<T, H> {
     pub fn prepared(&self) -> &T {
         &self.prepared
     }
+
+    pub fn hint_mut(&mut self) -> Option<&mut H> {
+        self.hint.as_mut()
+    }
 }
 
 pub enum PeekRead<P> {
@@ -96,6 +100,10 @@ pub trait Context: Send + Sized {
         prepared: Self::Prepared,
         hint: Option<Self::Hint>,
     ) -> impl Future<Output = SelectionResult<Self>> + Send;
+    /// Return a silent destination for a buffered packet rejected by the selected route.
+    fn reject_buffered(&mut self, _route: &Self::Route) -> Option<Self::Connected> {
+        None
+    }
     fn resolve_local_reply(
         &mut self,
         wire: &Self::Endpoint,
@@ -146,9 +154,16 @@ pub struct SetupError<E> {
     pub reply: ReplyCheckpoint,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    Forwarding,
+    Rejected,
+}
+
 pub struct Completed<C: Context> {
     pub outbound: C::Connected,
     pub reply_identity: C::Endpoint,
+    pub disposition: Disposition,
     pub replay: Option<C::Replay>,
     pub reply: ReplyCheckpoint,
     pub initial_flush_done: bool,
@@ -308,6 +323,7 @@ enum Inspection<'a, H> {
 
 pub enum Routed<C: Context> {
     Local(C::Connected, C::Endpoint),
+    Rejected(C::Connected, C::Endpoint),
     Forward {
         route: C::Route,
         target: ResolvedEndpoint<C::Endpoint>,
@@ -339,6 +355,7 @@ async fn select_route<C: Context>(
             ))
         }
         Prepared::Forward(prepared) => {
+            let buffered = matches!(&input, Inspection::Classified(_));
             let (hint, replay) = match input {
                 Inspection::Raw(raw) => inspect(context, raw, progress).await?,
                 Inspection::Classified(hint) => (hint, None),
@@ -348,6 +365,9 @@ async fn select_route<C: Context>(
                 .await
                 .map_err(|error| progress.failure(Stage::Select, Cause::Effect(error)))?
                 .ok_or_else(|| progress.failure(Stage::Select, Cause::Blocked))?;
+            if buffered && let Some(sink) = context.reject_buffered(&selected.route) {
+                return Ok((Routed::Rejected(sink, selected.wire), replay));
+            }
             let route = forward_identity(context, selected, format)
                 .await
                 .map_err(|error| progress.failure(Stage::ReplyIdentity, Cause::Effect(error)))?;
@@ -428,8 +448,9 @@ async fn acquire_route<C: Context>(
     replay: Option<C::Replay>,
     progress: &Progress,
 ) -> Result<Completed<C>, SetupError<C::Error>> {
-    let (outbound, reply_identity) = match routed {
-        Routed::Local(outbound, identity) => (outbound, identity),
+    let (outbound, reply_identity, disposition) = match routed {
+        Routed::Local(outbound, identity) => (outbound, identity, Disposition::Forwarding),
+        Routed::Rejected(outbound, identity) => (outbound, identity, Disposition::Rejected),
         Routed::Forward {
             route,
             target,
@@ -440,11 +461,13 @@ async fn acquire_route<C: Context>(
                 .await
                 .map_err(|error| progress.failure(Stage::Acquire, Cause::Effect(error)))?,
             reply_identity,
+            Disposition::Forwarding,
         ),
     };
     Ok(Completed {
         outbound,
         reply_identity,
+        disposition,
         replay,
         reply: progress.reply,
         initial_flush_done: progress.initial_flush_done,

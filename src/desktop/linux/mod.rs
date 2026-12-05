@@ -1,4 +1,5 @@
 mod command;
+mod events;
 mod ingress;
 mod journal;
 mod nft;
@@ -14,10 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use futures::StreamExt;
-use rtnetlink::{Handle, LinkUnspec, MulticastGroup};
+use rtnetlink::{Handle, LinkUnspec};
 use tokio_util::task::AbortOnDropHandle;
 
+pub(crate) use events::NetworkEvents;
 pub(crate) use ingress::Ingress;
 use journal::{Journal, Record};
 pub(crate) use spec::Spec;
@@ -35,9 +36,7 @@ pub(crate) struct Session {
     started: bool,
     egress: crate::socket_util::EgressSockets,
     _bootstrap: Arc<dyn crate::resolver::Resolver>,
-    _connection: AbortOnDropHandle<()>,
-    _events: AbortOnDropHandle<()>,
-    changes: tokio::sync::mpsc::Receiver<()>,
+    events: NetworkEvents,
     reconcile_after: tokio::time::Instant,
 }
 
@@ -63,23 +62,8 @@ impl Session {
     ) -> io::Result<Self> {
         let journal = Journal::lock()?;
         let nft = command::executable("nft")?;
-        let (connection, handle, mut events) = rtnetlink::new_multicast_connection(&[
-            MulticastGroup::Link,
-            MulticastGroup::Ipv4Ifaddr,
-            MulticastGroup::Ipv6Ifaddr,
-            MulticastGroup::Ipv4Route,
-            MulticastGroup::Ipv6Route,
-            MulticastGroup::Ipv4Rule,
-            MulticastGroup::Ipv6Rule,
-        ])
-        .map_err(io::Error::other)?;
-        let connection = AbortOnDropHandle::new(tokio::spawn(connection));
-        let (changed, changes) = tokio::sync::mpsc::channel(1);
-        let events = AbortOnDropHandle::new(tokio::spawn(async move {
-            while events.next().await.is_some() {
-                let _ = changed.try_send(());
-            }
-        }));
+        let events = NetworkEvents::new(factory.resources().network_revision().clone())?;
+        let handle = events.handle().clone();
         if let Some(record) = journal.load()? {
             recover(&handle, &nft, &journal, &record).await?;
         }
@@ -140,9 +124,7 @@ impl Session {
             started: false,
             egress,
             _bootstrap: bootstrap,
-            _connection: connection,
-            _events: events,
-            changes,
+            events,
             reconcile_after: tokio::time::Instant::now(),
         })
     }
@@ -265,7 +247,7 @@ impl Session {
     pub(crate) async fn changed(&mut self) {
         tokio::time::sleep_until(self.reconcile_after).await;
         tokio::select! {
-            _ = self.changes.recv() => {},
+            _ = self.events.changed() => {},
             _ = tokio::time::sleep(Duration::from_secs(10)) => {},
         }
     }
@@ -274,7 +256,7 @@ impl Session {
         if !self.active {
             return Ok(());
         }
-        while self.changes.try_recv().is_ok() {}
+        self.events.drain();
         let index = self.record.ifindex.unwrap();
         for endpoint in &self.record.spec.bootstrap_dns {
             self.egress.check_dns_endpoint(endpoint.ip())?;

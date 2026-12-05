@@ -26,11 +26,17 @@ use crate::thread_util::WorkerCount;
 
 mod attempt;
 mod executor;
+pub(crate) use executor::request_handshaken_http_sample;
 mod scheduler;
 #[cfg(test)]
 use executor::ProbeResolver;
 use executor::{forbidden, request_with_tls_config};
 
+pub use executor::HttpByteRange;
+pub(crate) use executor::{
+    BODY_SAMPLE_LIMIT, BodyPrefixMismatch, BodySampling, HttpSample, HttpSampleEvent, HttpVersion,
+    RangeMismatch, request_http_sample,
+};
 pub(crate) use probe_scheduler::PROBE_CONCURRENCY;
 
 type ProbeMoment = chrono::DateTime<chrono::Utc>;
@@ -287,9 +293,10 @@ pub async fn probe_group(
     members: &[String],
     query: &ProbeQuery,
 ) -> io::Result<serde_json::Map<String, Value>> {
+    let unavailable = || io::Error::new(io::ErrorKind::WouldBlock, "group probes unavailable");
     let epoch = runtime
         .with_probe_generation(generation.id, || runtime.probe_epoch())
-        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "group probes unavailable"))?;
+        .map_err(|_| unavailable())?;
     let started_at = tokio::time::Instant::now().into_std();
     let round = RequestRound::plan(
         started_at,
@@ -316,16 +323,14 @@ pub async fn probe_group(
         },
     )
     .await;
-    match outcome {
+    with_probe_epoch(runtime, generation, &epoch, || match outcome {
         RequestOutcome::Success => Ok(successes),
         RequestOutcome::NoSuccessfulAttempt => {
             Err(io::Error::new(io::ErrorKind::TimedOut, "Timeout"))
         }
-        RequestOutcome::Unavailable => Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "group probes unavailable",
-        )),
-    }
+        RequestOutcome::Unavailable => Err(unavailable()),
+    })
+    .map_err(|_| unavailable())?
 }
 
 async fn acquire_probe(

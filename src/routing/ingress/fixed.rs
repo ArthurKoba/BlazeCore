@@ -232,6 +232,7 @@ pub(crate) async fn setup_fixed<I: FixedInbound + ?Sized>(
         selector,
         resolver,
         source: request.source,
+        auto_authority: None,
     };
     let result = datagram_setup::setup(
         &mut context,
@@ -250,6 +251,7 @@ pub(crate) async fn setup_fixed<I: FixedInbound + ?Sized>(
         outbound: UdpSetup {
             stream: result.outbound,
             reply_identity: result.reply_identity,
+            disposition: result.disposition,
         },
         reply: result.reply,
         initial_flush_done: result.initial_flush_done,
@@ -261,6 +263,7 @@ struct FixedContext<'a, I: ?Sized> {
     selector: &'a ClientProxySelector,
     resolver: &'a Arc<dyn Resolver>,
     source: Option<SocketAddr>,
+    auto_authority: Option<crate::sniff::udp::AutoAuthority>,
 }
 
 impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
@@ -268,7 +271,7 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
     type Endpoint = NetLocation;
     type LocalDns = Arc<DnsContext>;
     type Prepared = PreparedDestination;
-    type Hint = crate::rules::Protocol;
+    type Hint = crate::sniff::udp::Hint;
     type Replay = Box<[u8]>;
     type Route = ForwardRoute<'a>;
     type Connected = Box<dyn AsyncMessageStream>;
@@ -283,12 +286,15 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
                 wire: wire_destination,
                 service: context,
             }),
-            IngressTarget::Forward(target) => Ok(Prepared::Forward(target)),
+            IngressTarget::Forward(target) => {
+                self.auto_authority = self.selector.quic_auto_authority(&target);
+                Ok(Prepared::Forward(target))
+            }
         }
     }
 
     fn has_protocol_rules(&self) -> bool {
-        self.selector.has_protocol_rules()
+        self.selector.has_protocol_rules() || self.auto_authority.is_some()
     }
 
     async fn early_action(&mut self, action: EarlyAction) -> io::Result<()> {
@@ -304,16 +310,20 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
     }
 
     fn classify(&self, datagram: &[u8]) -> Option<Self::Hint> {
-        crate::sniff::udp::classify(datagram)
+        crate::sniff::udp::inspect_for_route(
+            datagram,
+            self.selector.wants_hostname_hint(),
+            false,
+            self.auto_authority,
+        )
     }
 
     async fn select(
         &mut self,
-        mut prepared: Self::Prepared,
+        prepared: Self::Prepared,
         hint: Option<Self::Hint>,
     ) -> SelectionResult<Self> {
-        prepared.traffic.protocol = hint;
-        select_udp_target(self.selector, self.resolver, prepared).await
+        select_udp_target(self.selector, self.resolver, prepared, hint).await
     }
 
     async fn resolve_local_reply(&mut self, wire: &NetLocation) -> io::Result<SocketAddr> {

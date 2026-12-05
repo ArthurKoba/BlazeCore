@@ -203,14 +203,22 @@ async fn start_standalone_tun(
         &clock,
         &EgressSockets::Standalone,
     );
-    start_tun_server_with_fd(config, resolver, fd, &transport).await
+    let task = start_tun(
+        config,
+        fd,
+        None,
+        TunClientFactory::new(resolver, &transport),
+        super::TunShutdown::RawHandle,
+    )
+    .await?;
+    Ok(task.task.detach())
 }
 
 pub(crate) async fn start_tun_server_for_workers(
     config: ResolvedTunConfig,
     resolver: Arc<dyn Resolver>,
     transport: &ClientTransportFactory<'_>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
+) -> std::io::Result<super::TunTask> {
     start_tun_server_with_fd(config, resolver, None, transport).await
 }
 
@@ -219,12 +227,13 @@ pub(crate) async fn start_tun_server_with_fd(
     resolver: Arc<dyn Resolver>,
     owned_fd: Option<OwnedFd>,
     transport: &ClientTransportFactory<'_>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
+) -> std::io::Result<super::TunTask> {
     start_tun(
         config,
         owned_fd,
         None,
         TunClientFactory::new(resolver, transport),
+        super::TunShutdown::Managed,
     )
     .await
 }
@@ -235,7 +244,7 @@ pub(crate) async fn start_tun_server_retained(
     retained: Arc<RetainedDevice>,
     tcp_admission: Option<Arc<Semaphore>>,
     clients: TunClientFactory<'_>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
+) -> std::io::Result<super::TunTask> {
     start_tun(
         config,
         None,
@@ -244,6 +253,7 @@ pub(crate) async fn start_tun_server_retained(
             tcp_admission,
         }),
         clients,
+        super::TunShutdown::Managed,
     )
     .await
 }
@@ -253,7 +263,8 @@ async fn start_tun(
     owned_fd: Option<OwnedFd>,
     retained: Option<RetainedIngress>,
     clients: TunClientFactory<'_>,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
+    mode: super::TunShutdown,
+) -> std::io::Result<super::TunTask> {
     let TunClientFactory {
         resolver,
         transport,
@@ -262,7 +273,7 @@ async fn start_tun(
     let workers = transport.workers();
     let clock = Arc::clone(transport.clock());
     let egress = transport.egress().clone();
-    spawn_tun_task(move |shutdown_rx, ready_tx| async move {
+    spawn_tun_task(mode, move |shutdown_rx, ready_tx| async move {
         let transport = ClientTransportFactory::new(&resources, workers, &clock, &egress);
         let mut ready = Some(ready_tx);
         let result = run_tun_from_config_inner(

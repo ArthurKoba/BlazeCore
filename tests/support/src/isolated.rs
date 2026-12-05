@@ -1,5 +1,16 @@
 use std::process::{Command, Output};
 
+/// Creates a private test directory outside the checkout, using a canonical parent path.
+#[cfg(unix)]
+pub fn private_temp_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = std::env::temp_dir().canonicalize()?;
+    let directory = tempfile::tempdir_in(parent)?;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
 /// Runs exactly one test in a child with an isolated environment marker.
 pub fn run_isolated(name: &str, variable: &str, value: &str) {
     let output = Command::new(std::env::current_exe().unwrap())

@@ -1551,18 +1551,8 @@ impl AsyncStream for TaggedStream {
 
 #[tokio::test]
 async fn transport_metadata_survives_upgrade_and_prefix_wrapping() {
-    use crate::control::flows::{FlowCounters, FlowEntry, FlowMetadata};
-    let flow = Arc::new(FlowEntry {
-        id: "test".into(),
-        generation: 1,
-        start: String::new(),
-        metadata: FlowMetadata::default(),
-        chains: vec![],
-        rule_payload: String::new(),
-        counters: FlowCounters::default(),
-        cancel: tokio_util::sync::CancellationToken::new(),
-        notes: None,
-    });
+    let guard = crate::control::flows::test_guard();
+    let flow = Arc::clone(&guard.entry);
     let (inner, peer) = tokio::io::duplex(8192);
     let mut stream = EarlyWebsocketStream::new(
         Box::new(TaggedStream {

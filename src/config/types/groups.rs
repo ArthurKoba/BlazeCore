@@ -1,5 +1,6 @@
 //! Configuration group types (top-level Config, groups, and NamedPem).
 
+use blazecore_domain::endpoint::DirectIpFamily;
 use serde::{Deserialize, Serialize};
 
 use crate::option_util::OneOrSome;
@@ -25,6 +26,79 @@ pub struct ClientConfigGroup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     pub client_chains: OneOrSome<ClientGroupMember>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectOutboundConfig {
+    pub(crate) client_group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) anti_dpi: Option<super::super::anti_dpi::ProfileBinding>,
+    pub(crate) client_chain: ConfigSelection<ClientConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_segment_size: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) receive_window_clamp: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) udp_dont_fragment: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) udp_allow_ipv4_fragmentation: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) udp_ipv4_option_padding_bytes: Option<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) udp_hop_limit: Option<std::num::NonZeroU8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) udp_hop_limit_datagrams: Option<std::num::NonZeroU16>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) tcp_hop_limit: Option<std::num::NonZeroU8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) tcp_user_timeout_ms: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) tcp_notsent_lowat_bytes: Option<std::num::NonZeroU32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::client::direct_ip_family_codec"
+    )]
+    pub(crate) ip_family: Option<DirectIpFamily>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) tcp_inspection_timeout_ms: Option<u16>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub(crate) tcp_inspection_max_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) tcp_reject_before_dial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -682,6 +756,7 @@ pub enum Config {
     /// This is separate from Server because TUN doesn't use bind_location or transport.
     TunServer(TunConfig),
     ClientConfigGroup(ClientConfigGroup),
+    DirectOutbound(Box<DirectOutboundConfig>),
     RuleConfigGroup(RuleConfigGroup),
     RuleSourceGroup(RuleSourceGroup),
     DnsConfigGroup(DnsConfigGroup),
@@ -769,6 +844,26 @@ impl<'de> serde::de::Deserialize<'de> for Config {
             serde_yaml::from_value(value)
                 .map(Config::NamedPem)
                 .map_err(|e| Error::custom(format!("invalid named PEM config: {e}")))
+        } else if has_client_group
+            && (map.contains_key("anti_dpi")
+                || map.contains_key("max_segment_size")
+                || map.contains_key("receive_window_clamp")
+                || map.contains_key("udp_dont_fragment")
+                || map.contains_key("udp_allow_ipv4_fragmentation")
+                || map.contains_key("udp_ipv4_option_padding_bytes")
+                || map.contains_key("udp_hop_limit")
+                || map.contains_key("udp_hop_limit_datagrams")
+                || map.contains_key("tcp_hop_limit")
+                || map.contains_key("tcp_user_timeout_ms")
+                || map.contains_key("tcp_notsent_lowat_bytes")
+                || map.contains_key("ip_family")
+                || map.contains_key("tcp_inspection_timeout_ms")
+                || map.contains_key("tcp_inspection_max_bytes")
+                || map.contains_key("tcp_reject_before_dial"))
+        {
+            serde_yaml::from_value(value)
+                .map(Config::DirectOutbound)
+                .map_err(|e| Error::custom(format!("invalid profiled Direct outbound: {e}")))
         } else if has_client_group {
             // ClientConfigGroup
             serde_yaml::from_value(value)
@@ -834,6 +929,7 @@ impl serde::ser::Serialize for Config {
             Config::Server(server) => server.serialize(serializer),
             Config::TunServer(tun) => tun.serialize(serializer),
             Config::ClientConfigGroup(group) => group.serialize(serializer),
+            Config::DirectOutbound(outbound) => outbound.serialize(serializer),
             Config::RuleConfigGroup(group) => group.serialize(serializer),
             Config::RuleSourceGroup(group) => group.serialize(serializer),
             Config::DnsConfigGroup(group) => group.serialize(serializer),

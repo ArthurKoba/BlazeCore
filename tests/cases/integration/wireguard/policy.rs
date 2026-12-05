@@ -62,9 +62,9 @@ async fn denied_routes_families_and_unavailable_peers_never_reach_local_targets(
                 };
                 let mut buffer = [0; 64];
                 tokio::select! {
-                    result = attempt => result?,
-                    result = protected_tcp.accept() => panic!("TCP leaked: {failure}, ipv6={ipv6}: {result:?}"),
-                    result = protected_udp.recv_from(&mut buffer) => panic!("UDP leaked: {failure}, ipv6={ipv6}: {result:?}"),
+                    _result = attempt => _result?,
+                    _result = protected_tcp.accept() => panic!("TCP leaked: {failure}, ipv6={ipv6}: {_result:?}"),
+                    _result = protected_udp.recv_from(&mut buffer) => panic!("UDP leaked: {failure}, ipv6={ipv6}: {_result:?}"),
                 }
             }
         }

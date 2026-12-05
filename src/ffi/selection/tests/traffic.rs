@@ -73,8 +73,8 @@ async fn egress(label: u8) -> io::Result<(SocketAddr, tokio_util::task::AbortOnD
         let mut bytes = [0; 2048];
         loop {
             tokio::select! {
-                accepted = tcp.accept() => {
-                    let (mut socket, _) = accepted.unwrap();
+                _accepted = tcp.accept() => {
+                    let (mut socket, _) = _accepted.unwrap();
                     tasks.spawn(async move {
                         let mut bytes = [0; 2048];
                         while let Ok(n) = socket.read(&mut bytes).await {
@@ -85,8 +85,8 @@ async fn egress(label: u8) -> io::Result<(SocketAddr, tokio_util::task::AbortOnD
                         io::Result::Ok(())
                     });
                 }
-                received = udp.recv_from(&mut bytes) => {
-                    let (n, peer) = received.unwrap();
+                _received = udp.recv_from(&mut bytes) => {
+                    let (n, peer) = _received.unwrap();
                     udp.send_to(&[&[label], &bytes[..n]].concat(), peer).await.unwrap();
                 }
                 _ = tasks.join_next(), if !tasks.is_empty() => {}

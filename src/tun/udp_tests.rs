@@ -119,35 +119,9 @@ fn check_reply(packet: &[u8], src: SocketAddr, dst: SocketAddr, payload: &[u8], 
         packet
     };
     let (udp_bytes, source, destination) = if src.is_ipv6() {
-        assert_eq!(packet[0] >> 4, 6);
-        let ip = Ipv6Packet::new_checked(packet).unwrap();
-        assert_eq!(ip.next_header(), IpProtocol::Udp);
-        assert_eq!(usize::from(ip.payload_len()) + 40, packet.len());
-        assert_eq!(usize::from(ip.payload_len()), payload.len() + 8);
-        assert_eq!(IpAddr::V6(ip.src_addr()), src.ip());
-        assert_eq!(IpAddr::V6(ip.dst_addr()), dst.ip());
-        (
-            &packet[40..],
-            IpAddress::from(ip.src_addr()),
-            IpAddress::from(ip.dst_addr()),
-        )
+        ipv6_reply_payload(packet, src, dst, payload.len())
     } else {
-        assert_eq!(packet[0] >> 4, 4);
-        let ip = Ipv4Packet::new_checked(packet).unwrap();
-        assert_eq!(ip.next_header(), IpProtocol::Udp);
-        assert!(ip.verify_checksum());
-        assert_eq!(usize::from(ip.total_len()), packet.len());
-        assert_eq!(
-            packet.len(),
-            usize::from(ip.header_len()) + 8 + payload.len()
-        );
-        assert_eq!(IpAddr::V4(ip.src_addr()), src.ip());
-        assert_eq!(IpAddr::V4(ip.dst_addr()), dst.ip());
-        (
-            &packet[usize::from(ip.header_len())..],
-            IpAddress::from(ip.src_addr()),
-            IpAddress::from(ip.dst_addr()),
-        )
+        ipv4_reply_payload(packet, src, dst, payload.len())
     };
     let udp = UdpPacket::new_checked(udp_bytes).unwrap();
     assert_eq!(udp.src_port(), src.port());
@@ -156,6 +130,47 @@ fn check_reply(packet: &[u8], src: SocketAddr, dst: SocketAddr, payload: &[u8], 
     assert_ne!(udp.checksum(), 0);
     assert!(udp.verify_checksum(&source, &destination));
     assert_eq!(udp.payload(), payload);
+}
+
+fn ipv6_reply_payload(
+    packet: &[u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload_len: usize,
+) -> (&[u8], IpAddress, IpAddress) {
+    assert_eq!(packet[0] >> 4, 6);
+    let ip = Ipv6Packet::new_checked(packet).unwrap();
+    assert_eq!(ip.next_header(), IpProtocol::Udp);
+    assert_eq!(usize::from(ip.payload_len()) + 40, packet.len());
+    assert_eq!(usize::from(ip.payload_len()), payload_len + 8);
+    assert_eq!(IpAddr::V6(ip.src_addr()), src.ip());
+    assert_eq!(IpAddr::V6(ip.dst_addr()), dst.ip());
+    (
+        &packet[40..],
+        IpAddress::from(ip.src_addr()),
+        IpAddress::from(ip.dst_addr()),
+    )
+}
+
+fn ipv4_reply_payload(
+    packet: &[u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload_len: usize,
+) -> (&[u8], IpAddress, IpAddress) {
+    assert_eq!(packet[0] >> 4, 4);
+    let ip = Ipv4Packet::new_checked(packet).unwrap();
+    assert_eq!(ip.next_header(), IpProtocol::Udp);
+    assert!(ip.verify_checksum());
+    assert_eq!(usize::from(ip.total_len()), packet.len());
+    assert_eq!(packet.len(), usize::from(ip.header_len()) + 8 + payload_len);
+    assert_eq!(IpAddr::V4(ip.src_addr()), src.ip());
+    assert_eq!(IpAddr::V4(ip.dst_addr()), dst.ip());
+    (
+        &packet[usize::from(ip.header_len())..],
+        IpAddress::from(ip.src_addr()),
+        IpAddress::from(ip.dst_addr()),
+    )
 }
 
 async fn roundtrips(ipv6: bool, framed: bool) {

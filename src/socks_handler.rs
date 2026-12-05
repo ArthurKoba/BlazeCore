@@ -1,3 +1,4 @@
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -43,6 +44,32 @@ pub const REPLY_SUCCESS: u8 = 0x00;
 pub const REPLY_GENERAL_FAILURE: u8 = 0x01;
 pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 
+/// A recognized negative response, preserving the SOCKS client's error kind and message.
+#[derive(Debug)]
+pub(crate) struct SocksRejection(String);
+
+impl SocksRejection {
+    pub(crate) fn error(kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
+        io::Error::new(kind, Self(message.into()))
+    }
+
+    pub(crate) fn from_reply(kind: io::ErrorKind, reply: u8, message: String) -> io::Error {
+        if (1..=8).contains(&reply) {
+            Self::error(kind, message)
+        } else {
+            io::Error::new(kind, message)
+        }
+    }
+}
+
+impl std::fmt::Display for SocksRejection {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SocksRejection {}
+
 #[derive(Clone, Debug)]
 pub struct SocksRouting {
     egress: crate::socket_util::EgressSockets,
@@ -51,6 +78,7 @@ pub struct SocksRouting {
     targeted_udp: TargetedUdpIngress,
     udp: Arc<ClientProxySelector>,
     resources: Arc<crate::resources::ResourceScope>,
+    unix_udp_control: bool,
 }
 impl SocksRouting {
     pub(crate) fn new(
@@ -67,8 +95,30 @@ impl SocksRouting {
             targeted_udp,
             udp: selector,
             resources: resources.clone(),
+            unix_udp_control: false,
         }
     }
+    pub(crate) fn with_unix_udp_control(mut self, enabled: bool) -> Self {
+        self.unix_udp_control = enabled;
+        self
+    }
+
+    fn udp_associate_addresses(
+        &self,
+        bind_ip: IpAddr,
+        control_peer: Option<SocketAddr>,
+    ) -> Option<(IpAddr, SocketAddr)> {
+        match control_peer {
+            Some(peer) if !peer.ip().to_canonical().is_unspecified() => Some((bind_ip, peer)),
+            None if self.unix_udp_control => {
+                // A filesystem control socket can only establish a local UDP relay.
+                let loopback = Ipv4Addr::LOCALHOST;
+                Some((loopback.into(), (loopback, 0).into()))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn resource_scope(&self) -> &Arc<crate::resources::ResourceScope> {
         &self.resources
     }
@@ -488,8 +538,22 @@ async fn handle_udp_associate(
     mut server_stream: Box<dyn AsyncStream>,
     stream_reader: &mut StreamReader,
 ) -> std::io::Result<TcpServerSetupResult> {
-    // NAT and some clients make this hint differ from the actual UDP source.
+    // The request can carry a wildcard or a stale NAT mapping, so learn the port
+    // from the first valid datagram sent by the TCP control peer.
     let _client_hint = read_location(&mut server_stream, stream_reader).await?;
+    let Some((bind_ip, control_peer)) =
+        routing.udp_associate_addresses(bind_ip, server_stream.peer_addr())
+    else {
+        send_rejection(
+            &mut server_stream,
+            &build_error_response(REPLY_GENERAL_FAILURE),
+        )
+        .await?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SOCKS5 UDP ASSOCIATE requires a concrete control peer address",
+        ));
+    };
 
     // Uses 2MB buffer to prevent packet drops during bursts.
     const UDP_BUFFER_SIZE: usize = 2 * 1024 * 1024;
@@ -530,7 +594,7 @@ async fn handle_udp_associate(
     write_all(&mut server_stream, &response).await?;
     server_stream.flush().await?;
 
-    let relay_stream = Socks5UdpRelayStream::new(udp_socket);
+    let relay_stream = Socks5UdpRelayStream::new(udp_socket, control_peer);
     let resources = routing.resources.clone();
     let proxy_selector = routing.udp.clone();
     let resolver = resolver.clone();
@@ -693,7 +757,7 @@ impl TcpClientHandler for SocksTcpClientHandler {
 
         let auth_method = stream_reader.read_u8(&mut client_stream).await?;
         if auth_method == METHOD_INVALID {
-            return Err(std::io::Error::new(
+            return Err(SocksRejection::error(
                 std::io::ErrorKind::InvalidInput,
                 "SOCKS server rejected auth method",
             ));
@@ -719,7 +783,7 @@ impl TcpClientHandler for SocksTcpClientHandler {
 
             let auth_result = stream_reader.read_u8(&mut client_stream).await?;
             if auth_result != RESULT_SUCCESS {
-                return Err(std::io::Error::new(
+                return Err(SocksRejection::error(
                     std::io::ErrorKind::InvalidInput,
                     format!("SOCKS server authentication failed: error {auth_result}"),
                 ));
@@ -744,13 +808,6 @@ impl TcpClientHandler for SocksTcpClientHandler {
         }
 
         let connect_response = stream_reader.read_u8(&mut client_stream).await?;
-        if connect_response != RESULT_SUCCESS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("SOCKS server connect command failed: error {connect_response}"),
-            ));
-        }
-
         let reserved = stream_reader.read_u8(&mut client_stream).await?;
         if reserved != 0 {
             return Err(std::io::Error::new(
@@ -761,6 +818,14 @@ impl TcpClientHandler for SocksTcpClientHandler {
 
         // Read the final location part of the connect response.
         read_location(&mut client_stream, &mut stream_reader).await?;
+
+        if connect_response != RESULT_SUCCESS {
+            return Err(SocksRejection::from_reply(
+                std::io::ErrorKind::InvalidInput,
+                connect_response,
+                format!("SOCKS server connect command failed: error {connect_response}"),
+            ));
+        }
 
         let early_data = stream_reader.unparsed_data();
         let early_data = if early_data.is_empty() {
@@ -952,6 +1017,95 @@ mod tests {
     use std::io;
     use std::time::Duration;
     use tokio::io::DuplexStream;
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn unix_socks_and_mixed_udp_associations_relay_only_on_loopback() {
+        use crate::config::ResolvedServerProxyConfig::{Mixed, Socks};
+        use crate::tcp::tcp_server_handler_factory::{
+            HandlerServices, create_tcp_server_handler_shared,
+        };
+        use tokio::net::{UdpSocket, UnixStream};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let resources = crate::resources::test_support::new_scope(Default::default());
+            let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+            let selector = Arc::new(
+                crate::tcp::tcp_client_handler_factory::create_test_selector(
+                    vec![crate::config::ResolvedRuleConfig::default()],
+                    resolver.clone(),
+                    &resources,
+                )
+                .unwrap(),
+            );
+            for protocol in [
+                Socks {
+                    username: None,
+                    password: None,
+                    udp_enabled: true,
+                },
+                Mixed {
+                    username: None,
+                    password: None,
+                    udp_enabled: true,
+                },
+            ] {
+                let handler = create_tcp_server_handler_shared(
+                    protocol,
+                    &selector,
+                    &resolver,
+                    None,
+                    &mut HandlerServices::new(&resources).with_unix_udp_control(),
+                )
+                .unwrap();
+                let (mut control, server) = UnixStream::pair().unwrap();
+                let task = tokio::spawn(async move {
+                    let TcpServerSetupResult::Session(session) =
+                        handler.setup_server_stream(Box::new(server)).await.unwrap()
+                    else {
+                        panic!("expected UDP session");
+                    };
+                    session.await;
+                });
+                control.write_all(&[5, 1, 0]).await.unwrap();
+                let mut method = [0; 2];
+                control.read_exact(&mut method).await.unwrap();
+                assert_eq!(method, [5, 0]);
+                control
+                    .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                let mut reply = [0; 10];
+                control.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
+                let relay = (
+                    Ipv4Addr::LOCALHOST,
+                    u16::from_be_bytes([reply[8], reply[9]]),
+                );
+                let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let target = echo.local_addr().unwrap();
+                let mut packet = vec![];
+                crate::socks5_udp_relay::encode_socks5_udp_packet(
+                    &NetLocation::from_ip_addr(target.ip(), target.port()),
+                    b"relay",
+                    &mut packet,
+                );
+                udp.send_to(&packet, relay).await.unwrap();
+                let mut payload = [0; 64];
+                let (count, from) = echo.recv_from(&mut payload).await.unwrap();
+                assert_eq!(&payload[..count], b"relay");
+                echo.send_to(&payload[..count], from).await.unwrap();
+                let (count, from) = udp.recv_from(&mut payload).await.unwrap();
+                assert_eq!(from, SocketAddr::from(relay));
+                assert_eq!(&payload[..count], &packet);
+                drop(control);
+                task.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn wildcard_udp_replies_use_control_local_address_through_wrappers() {
@@ -1242,7 +1396,10 @@ mod tests {
                 Arc::new(NativeResolver::new()),
                 &crate::resources::test_support::new_scope(Default::default()),
             )
-            .setup_server_stream(Box::new(FlushGatedStream::new(server_stream)))
+            .setup_server_stream(Box::new(
+                FlushGatedStream::new(server_stream)
+                    .with_peer_addr("127.0.0.1:1234".parse().unwrap()),
+            ))
             .await
         });
 
@@ -1316,6 +1473,44 @@ mod tests {
 
             let result = bounded(setup).await.unwrap().unwrap();
             assert_eq!(result.early_data.as_deref(), Some(&b"banner"[..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn client_classifies_only_complete_connect_rejections() {
+        let mut valid = CONNECT_REPLY.to_vec();
+        valid[1] = 5;
+        let mut invalid_reserved = valid.clone();
+        invalid_reserved[2] = 1;
+        let truncated = &valid[..valid.len() - 1];
+        for (reply, rejected) in [
+            (valid.as_slice(), true),
+            (invalid_reserved.as_slice(), false),
+            (truncated, false),
+        ] {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let setup = spawn_client(None, Box::new(client));
+            read_bytes(&mut server, 3).await;
+            server.write_all(&[VER_SOCKS5, METHOD_NONE]).await.unwrap();
+            read_bytes(&mut server, CONNECT_REQUEST.len()).await;
+            server.write_all(reply).await.unwrap();
+            server.shutdown().await.unwrap();
+
+            let error = bounded(setup).await.unwrap().err().unwrap();
+            assert_eq!(
+                error
+                    .get_ref()
+                    .is_some_and(|error| error.is::<SocksRejection>()),
+                rejected,
+                "{error}"
+            );
+            if rejected {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(
+                    error.to_string(),
+                    "SOCKS server connect command failed: error 5"
+                );
+            }
         }
     }
 

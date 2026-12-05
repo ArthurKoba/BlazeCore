@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::config::AntiDpiProfileConfig;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GlobalSettings {
@@ -10,6 +14,8 @@ pub struct GlobalSettings {
     pub default_dns: Option<super::dns::DnsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ntp: Option<super::ntp::NtpConfig>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig>,
 }
 
 impl<'de> Deserialize<'de> for GlobalSettings {
@@ -31,12 +37,23 @@ impl<'de> Deserialize<'de> for GlobalSettings {
             Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
             None => None,
         };
+        let anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig> =
+            match fields.remove("anti_dpi_profiles") {
+                Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+                None => BTreeMap::new(),
+            };
+        for (name, profile) in &anti_dpi_profiles {
+            profile
+                .to_strategy()
+                .map_err(|error| Error::custom(format!("anti_dpi profile {name:?}: {error}")))?;
+        }
         let limits = serde_yaml::from_value(Value::Mapping(fields)).map_err(Error::custom)?;
         Ok(Self {
             limits,
             rule_cache_dir,
             default_dns,
             ntp,
+            anti_dpi_profiles,
         })
     }
 }

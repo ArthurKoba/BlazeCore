@@ -148,29 +148,7 @@ fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
         }));
         let (running, service, egress) =
             start_test_service(serde_yaml::to_string(&configs).unwrap(), protector);
-        // Only WireGuard opens sockets before the first forwarded packet.
-        let protected_sockets: Vec<_> = (0..2)
-            .map(|_| {
-                protected_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("WireGuard socket was not protected")
-            })
-            .collect();
-        assert!(
-            protected_sockets
-                .iter()
-                .all(|(kind, _)| *kind == socket2::Type::DGRAM)
-        );
-        assert!(
-            protected_sockets
-                .iter()
-                .any(|(_, address)| address.port() == port)
-        );
-        assert!(
-            protected_sockets
-                .iter()
-                .any(|(_, address)| address.port() != 0 && address.port() != port)
-        );
+        assert_protected_sockets(&protected_rx, port);
         let (stack, mut tasks) = runtime.block_on(bridge(wire, framed)).unwrap();
         let _active = runtime.block_on(async {
             timeout(Duration::from_secs(30), async {
@@ -256,4 +234,30 @@ fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
         runtime.block_on(tasks.shutdown());
         drop(stack);
     }
+}
+
+fn assert_protected_sockets(protected_rx: &mpsc::Receiver<(socket2::Type, SocketAddr)>, port: u16) {
+    // Only WireGuard opens sockets before the first forwarded packet.
+    let protected_sockets: Vec<_> = (0..2)
+        .map(|_| {
+            protected_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("WireGuard socket was not protected")
+        })
+        .collect();
+    assert!(
+        protected_sockets
+            .iter()
+            .all(|(kind, _)| *kind == socket2::Type::DGRAM)
+    );
+    assert!(
+        protected_sockets
+            .iter()
+            .any(|(_, address)| address.port() == port)
+    );
+    assert!(
+        protected_sockets
+            .iter()
+            .any(|(_, address)| address.port() != 0 && address.port() != port)
+    );
 }

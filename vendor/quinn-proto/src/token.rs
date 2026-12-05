@@ -138,7 +138,9 @@ impl IncomingToken {
         //
         // > If the token is invalid, then the server SHOULD proceed as if the client did not have
         // > a validated address, including potentially sending a Retry packet.
-        let Some(retry) = Token::decode(&*server_config.token_key, &header.token) else {
+        let Some(retry) =
+            Token::decode_for_version(&*server_config.token_key, &header.token, header.version)
+        else {
             return Ok(unvalidated);
         };
 
@@ -163,6 +165,9 @@ impl IncomingToken {
                 })
             }
             TokenPayload::Validation { ip, issued } => {
+                if header.version == crate::QUIC_VERSION_2 {
+                    return Ok(unvalidated);
+                }
                 if ip != remote_address.ip() {
                     return Ok(unvalidated);
                 }
@@ -214,6 +219,10 @@ impl Token {
 
     /// Encode and encrypt
     pub(crate) fn encode(&self, key: &dyn HandshakeTokenKey) -> Vec<u8> {
+        self.encode_for_version(key, 1)
+    }
+
+    pub(crate) fn encode_for_version(&self, key: &dyn HandshakeTokenKey, version: u32) -> Vec<u8> {
         let mut buf = Vec::new();
 
         // Encode payload
@@ -237,14 +246,23 @@ impl Token {
 
         // Encrypt
         let aead_key = key.aead_from_hkdf(&self.nonce.to_le_bytes());
-        aead_key.seal(&mut buf, &[]).unwrap();
+        aead_key.seal(&mut buf, token_scope(version)).unwrap();
         buf.extend(&self.nonce.to_le_bytes());
 
         buf
     }
 
     /// Decode and decrypt
+    #[cfg(test)]
     fn decode(key: &dyn HandshakeTokenKey, raw_token_bytes: &[u8]) -> Option<Self> {
+        Self::decode_for_version(key, raw_token_bytes, 1)
+    }
+
+    fn decode_for_version(
+        key: &dyn HandshakeTokenKey,
+        raw_token_bytes: &[u8],
+        version: u32,
+    ) -> Option<Self> {
         // Decrypt
 
         // MSRV: split_at_checked requires 1.80.0
@@ -255,7 +273,9 @@ impl Token {
 
         let aead_key = key.aead_from_hkdf(nonce_bytes);
         let mut sealed_token = sealed_token.to_vec();
-        let data = aead_key.open(&mut sealed_token, &[]).ok()?;
+        let data = aead_key
+            .open(&mut sealed_token, token_scope(version))
+            .ok()?;
 
         // Decode payload
         let mut reader = &data[..];
@@ -278,6 +298,13 @@ impl Token {
 
         Some(Self { nonce, payload })
     }
+}
+
+fn token_scope(version: u32) -> &'static [u8] {
+    if version == crate::QUIC_VERSION_2 {
+        return b"quic-v2 retry token";
+    }
+    &[]
 }
 
 /// Content of a [`Token`] that is encrypted from the client

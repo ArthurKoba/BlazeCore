@@ -1,10 +1,12 @@
 use blazecore_application::route_preparation::{
     self, MatchFacts, PrepareEffects, RouteEffects, RoutingDecision, TargetEffects,
 };
+use blazecore_domain::anti_dpi::TcpInspectionSettings;
+use blazecore_domain::endpoint::DirectIpFamily;
 use blazecore_domain::route_preparation::{
     CachePolicy, DestinationError, DestinationOrigin, RuleAction, RuleKey,
 };
-use blazecore_domain::routing::{Outcome, RuleEvaluation};
+use blazecore_domain::routing::{Outcome, RuleEvaluation, RuleStep};
 use log::debug;
 
 #[cfg(test)]
@@ -12,6 +14,7 @@ use log::debug;
 mod measurement_bench;
 use lru::LruCache;
 use parking_lot::RwLock;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -27,7 +30,7 @@ use crate::dns::DnsContext;
 use crate::resolver::{Resolver, resolve_single_address};
 #[cfg(test)]
 use crate::rules::Compiler;
-use crate::rules::{Predicate, Traffic, domain};
+use crate::rules::{Predicate, Protocol, Traffic, domain};
 
 /// Cache key for routing decisions.
 /// We cache based on the destination address and port.
@@ -153,6 +156,68 @@ impl ConnectRule {
             action,
         }
     }
+
+    fn profile_needs_tcp_inspection(&self) -> bool {
+        matches!(&self.action, ConnectAction::Allow { chain_group, .. }
+            if chain_group.needs_tcp_inspection())
+    }
+
+    fn auto_quic_target(&self) -> Option<&NetLocation> {
+        match &self.action {
+            ConnectAction::Allow { chain_group, .. } => {
+                chain_group.auto_quic_target().map(|(target, _)| target)
+            }
+            ConnectAction::Block => None,
+        }
+    }
+
+    fn profile_tcp_inspection_settings(&self) -> Option<TcpInspectionSettings> {
+        match &self.action {
+            ConnectAction::Allow { chain_group, .. } => chain_group.tcp_inspection_settings(),
+            ConnectAction::Block => None,
+        }
+    }
+
+    fn tcp_preflight_step(
+        &self,
+        hostname: Option<&str>,
+        ip: Option<IpAddr>,
+        port: u16,
+    ) -> Option<RuleStep> {
+        let step = self.evaluate(hostname, ip, port, Traffic::TCP).step();
+        if step == RuleStep::ResolveSameRule {
+            return None;
+        }
+        if !self.predicate.dependencies.tcp_protocol {
+            return Some(step);
+        }
+        // The stream probe can produce TLS, HTTP, or no classification.
+        [Protocol::Tls, Protocol::Http]
+            .into_iter()
+            .all(|protocol| {
+                let traffic = Traffic {
+                    protocol: Some(protocol),
+                    ..Traffic::TCP
+                };
+                self.evaluate(hostname, ip, port, traffic).step() == step
+            })
+            .then_some(step)
+    }
+
+    fn evaluate(
+        &self,
+        hostname: Option<&str>,
+        ip: Option<IpAddr>,
+        port: u16,
+        traffic: Traffic,
+    ) -> RuleEvaluation {
+        RuleEvaluation {
+            outcome: self
+                .predicate
+                .evaluate_with_traffic(hostname, ip, port, Some(traffic)),
+            no_resolve: self.no_resolve,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -187,12 +252,54 @@ pub struct ClientProxySelector {
     cache: Option<RoutingCache>,
     cache_policy: CachePolicy,
     has_hostname_rules: bool,
-    has_protocol_rules: bool,
+    has_udp_protocol_rules: bool,
+    auto_quic_targets: AutoQuicTargets,
+    has_tcp_protocol_rules: bool,
+    has_tcp_inspection_profiles: bool,
+    has_rejecting_udp_profiles: bool,
     sniff_enabled: bool,
     tracks_flows: bool,
     notes_registry: Option<Arc<FlowRegistry>>,
     fake_dns: Option<Arc<DnsContext>>,
     dns_interception: Option<Arc<DnsContext>>,
+}
+
+#[derive(Debug, Default)]
+struct AutoQuicTargets {
+    literal: HashSet<NetLocation>,
+    named: HashMap<u16, HashSet<String>>,
+}
+
+impl AutoQuicTargets {
+    fn new(rules: &[ConnectRule]) -> Self {
+        let mut targets = Self::default();
+        for endpoint in rules.iter().filter_map(ConnectRule::auto_quic_target) {
+            if let Some(hostname) = endpoint.address().hostname() {
+                targets
+                    .named
+                    .entry(endpoint.port())
+                    .or_default()
+                    .insert(hostname.to_owned());
+            } else {
+                targets.literal.insert(endpoint.clone());
+            }
+        }
+        targets
+    }
+
+    fn authority(&self, endpoint: &NetLocation) -> Option<crate::sniff::udp::AutoAuthority> {
+        use crate::sniff::udp::AutoAuthority;
+        if let Some(hostname) = endpoint.address().hostname() {
+            let authorized = self.named.get(&endpoint.port())?;
+            let name = domain::normalize(hostname).ok()?;
+            return authorized
+                .contains(name.as_ref())
+                .then_some(AutoAuthority::Named);
+        }
+        self.literal
+            .contains(endpoint)
+            .then_some(AutoAuthority::Literal)
+    }
 }
 
 #[derive(Debug)]
@@ -208,6 +315,13 @@ pub(crate) enum IngressTarget {
 pub(crate) struct PreparedDestination {
     destination: route_preparation::PreparedDestination<NetLocation>,
     pub(crate) traffic: Traffic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpInspection {
+    Unneeded,
+    BeforeRoute,
+    SelectedProfile(TcpInspectionSettings),
 }
 
 impl PreparedDestination {
@@ -264,11 +378,23 @@ impl ClientProxySelector {
         force_cache: bool,
         cache_capacity: usize,
     ) -> Self {
-        let has_protocol_rules = rules
+        let auto_quic_targets = AutoQuicTargets::new(&rules);
+        let has_udp_protocol_rules = rules
             .iter()
-            .any(|rule| rule.predicate.dependencies.protocol);
-        let traffic_dependent =
-            has_protocol_rules || rules.iter().any(|rule| rule.predicate.dependencies.network);
+            .any(|rule| rule.predicate.dependencies.udp_protocol);
+        let has_tcp_protocol_rules = rules
+            .iter()
+            .any(|rule| rule.predicate.dependencies.tcp_protocol);
+        let has_tcp_inspection_profiles =
+            rules.iter().any(ConnectRule::profile_needs_tcp_inspection);
+        let has_rejecting_udp_profiles = rules.iter().any(|rule| {
+            matches!(&rule.action, ConnectAction::Allow { chain_group, .. }
+                if chain_group.can_reject_buffered_udp())
+        });
+        let traffic_dependent = rules.iter().any(|rule| {
+            let dependencies = rule.predicate.dependencies;
+            dependencies.protocol || dependencies.network
+        });
         let has_ip_rules = rules.iter().any(|rule| rule.predicate.dependencies.ip);
         let cache_policy = CachePolicy::new(
             rules.len(),
@@ -304,7 +430,11 @@ impl ClientProxySelector {
             cache,
             cache_policy,
             has_hostname_rules,
-            has_protocol_rules,
+            has_udp_protocol_rules,
+            auto_quic_targets,
+            has_tcp_protocol_rules,
+            has_tcp_inspection_profiles,
+            has_rejecting_udp_profiles,
             sniff_enabled: false,
             tracks_flows,
             notes_registry,
@@ -316,6 +446,17 @@ impl ClientProxySelector {
     pub(crate) fn with_egress(mut self, egress: &crate::socket_util::EgressSockets) -> Self {
         self.egress = egress.clone();
         self
+    }
+
+    pub(crate) async fn resolve_direct_udp_peer(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: &NetLocation,
+        family: Option<DirectIpFamily>,
+    ) -> std::io::Result<std::net::SocketAddr> {
+        self.egress
+            .resolve_direct_udp_peer(resolver, target, None, family)
+            .await
     }
 
     pub(crate) fn with_sniff(mut self, enabled: bool) -> Self {
@@ -407,8 +548,62 @@ impl ClientProxySelector {
             .should_sniff(self.sniff_enabled, self.has_hostname_rules)
     }
 
+    pub(crate) fn wants_hostname_hint(&self) -> bool {
+        self.sniff_enabled && self.has_hostname_rules
+    }
+
     pub(crate) fn has_protocol_rules(&self) -> bool {
-        self.has_protocol_rules
+        self.has_udp_protocol_rules
+    }
+
+    pub(crate) fn quic_auto_authority(
+        &self,
+        target: &PreparedDestination,
+    ) -> Option<crate::sniff::udp::AutoAuthority> {
+        self.auto_quic_targets
+            .authority(target.destination.connection_target().endpoint())
+    }
+
+    pub(crate) fn can_reject_buffered_udp(&self) -> bool {
+        self.has_rejecting_udp_profiles
+    }
+
+    pub(crate) fn tcp_inspection(&self, target: &PreparedDestination) -> TcpInspection {
+        if !self.has_tcp_protocol_rules && !self.has_tcp_inspection_profiles {
+            return TcpInspection::Unneeded;
+        }
+        let target = target.destination.connection_target();
+        let endpoint = target.endpoint();
+        let Ok(hostname) = endpoint
+            .address()
+            .hostname()
+            .map(domain::normalize)
+            .transpose()
+        else {
+            return TcpInspection::BeforeRoute;
+        };
+        let ip = target
+            .resolved_addr()
+            .or_else(|| endpoint.socket_addr())
+            .map(|address| address.ip().to_canonical());
+        let port = endpoint.port();
+        // This precheck only decides whether to inspect the prefix. The ordered
+        // routing pass still owns DNS, applying the action and cache updates.
+        for rule in &self.rules {
+            let Some(step) = rule.tcp_preflight_step(hostname.as_deref(), ip, port) else {
+                return TcpInspection::BeforeRoute;
+            };
+            match step {
+                RuleStep::Select => {
+                    return rule
+                        .profile_tcp_inspection_settings()
+                        .map_or(TcpInspection::Unneeded, TcpInspection::SelectedProfile);
+                }
+                RuleStep::Skip => {}
+                RuleStep::ResolveSameRule => return TcpInspection::BeforeRoute,
+            }
+        }
+        TcpInspection::Unneeded
     }
 
     pub(crate) fn fake_dns_enabled(&self) -> bool {
@@ -482,7 +677,7 @@ impl ClientProxySelector {
             if let Some(hostname) = hostname {
                 notes.event(Phase::Routing, format_args!("sniff hint {hostname}"));
             }
-            if self.has_protocol_rules && target.traffic.network == crate::rules::Network::Udp {
+            if self.has_udp_protocol_rules && target.traffic.network == crate::rules::Network::Udp {
                 notes.event(
                     Phase::Routing,
                     format_args!(
@@ -638,22 +833,19 @@ impl RouteEffects<NetLocation, Traffic> for SelectorEffects<'_, &Arc<dyn Resolve
 
     fn evaluate_rule(&self, index: usize, facts: MatchFacts<'_, Traffic>) -> RuleEvaluation {
         let rule = &self.selector.rules[index];
-        let outcome = rule.predicate.evaluate_with_traffic(
+        let evaluation = rule.evaluate(
             facts.hostname,
             facts.ip,
             facts.connection_target.port(),
-            Some(facts.traffic),
+            facts.traffic,
         );
-        if outcome == Outcome::Match {
+        if evaluation.outcome == Outcome::Match {
             debug!(
                 "Matched routing rule {index} for {}",
                 facts.connection_target
             );
         }
-        RuleEvaluation {
-            outcome,
-            no_resolve: rule.no_resolve,
-        }
+        evaluation
     }
 
     async fn resolve_target(&self, target: &NetLocation) -> std::io::Result<SocketAddr> {

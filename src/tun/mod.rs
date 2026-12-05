@@ -46,6 +46,10 @@ mod device;
 mod mobile;
 #[cfg(unix)]
 mod offload;
+#[cfg(all(test, any(unix, windows), feature = "ffi"))]
+mod packet_profile_tests;
+#[cfg(all(test, windows, feature = "ffi"))]
+pub(crate) use packet_profile_tests::udp::quinn_initial as test_quinn_initial;
 #[cfg(unix)]
 mod retained;
 use crate::ip_stack::tcp_conn;
@@ -118,7 +122,11 @@ use std::sync::Arc;
 #[cfg(any(unix, windows))]
 use tokio::sync::oneshot;
 #[cfg(any(unix, windows))]
+use tokio::task::JoinError;
+#[cfg(any(unix, all(test, windows)))]
 use tokio::task::JoinHandle;
+#[cfg(any(unix, windows))]
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::client_proxy_selector::ClientProxySelector;
 #[cfg(all(test, windows))]
@@ -168,23 +176,90 @@ fn report_startup(
 }
 
 #[cfg(any(unix, windows))]
+pub(crate) struct TunTask {
+    task: AbortOnDropHandle<std::io::Result<()>>,
+    stop: TunStop,
+}
+
+#[cfg(any(unix, windows))]
+enum TunStop {
+    #[cfg(unix)]
+    Abort,
+    Signal(Option<oneshot::Sender<()>>),
+}
+
+#[cfg(any(unix, windows))]
+impl TunTask {
+    #[cfg(test)]
+    pub(crate) fn cooperative(
+        shutdown: oneshot::Sender<()>,
+        task: JoinHandle<std::io::Result<()>>,
+    ) -> Self {
+        Self {
+            task: AbortOnDropHandle::new(task),
+            stop: TunStop::Signal(Some(shutdown)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn abort_on_stop(task: JoinHandle<std::io::Result<()>>) -> Self {
+        Self {
+            task: AbortOnDropHandle::new(task),
+            stop: TunStop::Abort,
+        }
+    }
+
+    pub(crate) fn request_stop(&mut self) {
+        match &mut self.stop {
+            #[cfg(unix)]
+            TunStop::Abort => self.task.abort(),
+            TunStop::Signal(shutdown) => {
+                if let Some(shutdown) = shutdown.take() {
+                    let _ = shutdown.send(());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn task_mut(&mut self) -> &mut AbortOnDropHandle<std::io::Result<()>> {
+        &mut self.task
+    }
+
+    pub(crate) async fn wait(self) -> Result<std::io::Result<()>, JoinError> {
+        self.task.await
+    }
+}
+
+#[cfg(any(unix, windows))]
+enum TunShutdown {
+    #[cfg(unix)]
+    RawHandle,
+    Managed,
+}
+
+#[cfg(any(unix, windows))]
 async fn spawn_tun_task<F>(
+    mode: TunShutdown,
     run: impl FnOnce(oneshot::Receiver<()>, oneshot::Sender<std::io::Result<()>>) -> F + Send + 'static,
-) -> std::io::Result<JoinHandle<std::io::Result<()>>>
+) -> std::io::Result<TunTask>
 where
     F: Future<Output = std::io::Result<()>> + Send + 'static,
 {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
-    let handle = tokio::spawn(async move {
-        let _keep_alive = shutdown_tx;
+    let (stop, keep_alive): (_, Option<oneshot::Sender<()>>) = match mode {
+        #[cfg(unix)]
+        TunShutdown::RawHandle => (TunStop::Abort, Some(shutdown_tx)),
+        TunShutdown::Managed => (TunStop::Signal(Some(shutdown_tx)), None),
+    };
+    let task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let _keep_alive = keep_alive;
         run(shutdown_rx, ready_tx).await
-    });
-    let handle = tokio_util::task::AbortOnDropHandle::new(handle);
+    }));
     ready_rx
         .await
         .map_err(|_| std::io::Error::other("TUN task exited before startup completed"))??;
-    Ok(handle.detach())
+    Ok(TunTask { task, stop })
 }
 
 #[cfg(windows)]

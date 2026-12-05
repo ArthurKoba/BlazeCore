@@ -209,15 +209,120 @@ and writes are limited to 1 MiB; remove obsolete entries only while blazecore is
 The [Local Management API](/operations/management-api/) can administer managed
 inbounds and request reloads on opted-in Unix listeners.
 
-Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,
+Supported endpoints include `/version`, read-only `/outbound-capabilities`,
+read-only `/configs`, `/proxies`, `/group`,
 selector PUTs, node/group `/delay`, read-only `/rules`, `/connections` snapshots
 and DELETE cancellation, plus WebSocket/NDJSON `/traffic`, `/memory`, and `/logs`.
-Provider collections return `{"providers":{}}`. Traffic counters measure outbound
-application payload, not headers, padding, or retransmissions. Probes, internal
-DNS/carrier traffic, and unauthenticated camouflage/fallback forwarding are excluded;
+Provider collections return `{"providers":{}}`. TCP upload counters measure
+bytes accepted from the relay by the tracked outbound stream. TLS record
+headers in those bytes count toward upload, including any added while preparing
+the initial prefix. The streaming TLS record adapter adds extra headers after
+that accounting point.
+UDP counters measure datagram payload bytes, including outgoing Anti-DPI copies.
+Network headers, carrier padding, and transport retransmissions are excluded.
+Probes, internal DNS/carrier traffic, and unauthenticated camouflage/fallback forwarding are excluded;
 synthetic fake-DNS answers and ICMP are not represented as connections.
 Connection speeds are derived by the dashboard from successive byte counters.
 Process/GeoIP data is not fabricated.
+
+Authenticated `GET /outbound-capabilities` returns the build's version 1
+snapshot shared with the CLI, Rust, and C interfaces. It reports supported
+profiles, protocol-map keys and explicit actions, Direct socket options, and
+manual probe transports. The response is available before forwarding traffic
+and requires no configured Anti-DPI profiles. [Outbound capabilities](/operations/cli/#outbound-capabilities)
+
+In `/connections`, `blazecoreUdpRepeats` reports `datagrams` and
+`payloadBytes` for successful Anti-DPI UDP copy sends. Each live connection
+reports its own counts. Top-level counts include current and closed flows
+and reset with the connection registry. The field is omitted in either place
+until that scope has a successful copy. These payload bytes are already
+included in `upload` and `uploadTotal`. The counters measure socket acceptance.
+
+In `/connections`, `blazecoreTcpWriteBoundaries` reports `reached` and
+`skipped` for planned Anti-DPI TCP write boundaries. A boundary is reached
+when the outbound socket accepts the write through that position. Remaining
+boundaries count as skipped on successful write half-close. Counts are
+available without connection notes. Each live connection reports its own
+counts, while the top-level totals include active and closed flows for the
+lifetime of the registry. The object is omitted when both counts are zero.
+These counts describe write boundaries, independent of TCP segmentation and
+TLS record boundaries.
+
+The top-level `blazecoreAntiDpiRejects` field reports `tcpFlows` and
+`udpDestinations` rejected by Anti-DPI protocol maps, including explicit
+`{action: reject}` branches and `unmatched: reject`. Each TCP flow and each live
+UDP destination entry contributes at most one decision. The field appears after
+the first rejection and resets with the connection registry.
+After the first TCP rejection, `tcpReasons` breaks the TCP total down into
+`explicitTls`, `explicitHttp`, and `unmatched`. The first two count recognized
+protocols denied by an explicit branch. `unmatched` counts refusals under the
+map's fallback policy.
+
+`GET /rules` returns the `rules` array and `blazecoreGeneration` for the same
+active configuration. Compare this ID with the `blazecoreGeneration` on an
+individual `/connections` row to identify flows still using an earlier
+configuration during reload draining.
+
+For an allow rule that resolves to one Direct hop, `blazecore.direct` lists
+configured socket options: `ip_family`, `max_segment_size`,
+`receive_window_clamp`, `udp_hop_limit`, `udp_hop_limit_datagrams`, `tcp_hop_limit`,
+`tcp_user_timeout_ms`, `tcp_notsent_lowat_bytes`,
+`udp_dont_fragment`, `udp_allow_ipv4_fragmentation`, and
+`udp_ipv4_option_padding_bytes`. For example,
+`{"ip_family":"ipv4_only","udp_allow_ipv4_fragmentation":true}` describes an
+IPv4 Direct route that allows the kernel to fragment UDP. Default options are
+omitted. A rule with no options, multiple route alternatives, or multiple hops
+omits the object. This metadata describes the compiled route policy. Socket
+and packet observations are separate.
+
+In `/rules`, an Anti-DPI allow rule includes `blazecore.anti_dpi` with the
+configured strategy kind for each applicable transport. For example,
+`{"tcp":"tls_record_split","udp":"discord_discovery_repeat"}` identifies a
+rule with both profiles. TCP and UDP protocol maps list configured branches
+under `tcp_protocols` and `udp_protocols`. Named profiles appear as strategy kind
+strings. Explicit branch actions appear as `{"action":"pass"}` or
+`{"action":"reject"}`, for example
+`"tcp_protocols":{"tls":"tls_record_split","http":{"action":"pass"},"unmatched":"reject"}`.
+UDP maps use `quic`, `discord`, `stun`, `wireguard`, and `dtls` as branch names. For both maps,
+the `unmatched` field is omitted for the default `pass` policy. Other
+rules omit `anti_dpi`. The rule view describes the configured plan using
+strategy kinds in place of profile names. For a
+named Direct outbound, `/rules` shows `tcp_inspection_timeout_ms` and
+`tcp_inspection_max_bytes` when those settings are explicitly configured. These
+limits apply when prefix inspection is needed only for the selected profile.
+`/rules` shows `tcp_reject_before_dial` only when it is enabled. See the
+[Direct route rules](/routing/rules/#anti-dpi-for-direct-routes) for the SOCKS
+reply and inspection order.
+When a rule configures UDP repeats, `udp_repeats` lists the effective
+settings under `quic`, `discord`, `stun`, `wireguard`, or `dtls`. A protocol-map branch appears
+only when it names a repeat strategy. Each entry gives `repeat_copies`, `repeat_delay_ms`,
+`repeat_window_ms`, and `max_repeat_payload_bytes`. The delay is `null`
+for immediate repeats, the window is `null` when there is no deadline, and
+the payload budget is `null` when there is no byte cap.
+An entry includes `repeat_hop_limit` when the profile explicitly configures
+the Hop Limit for its optional copies on Linux or Windows.
+The QUIC entry and the DTLS entry with fragmented ClientHello support include
+`max_initial_datagrams`.
+The DTLS entry includes `repeat_after_cookie` when the selected profile follows
+HelloVerifyRequest.
+For `quic_initial_reorder`, `quic_reorder_hold_ms` and
+`quic_reorder_max_initial_datagrams` report the effective deadline and datagram
+limit for the flight. `quic_reorder_initial_order` and
+`quic_reorder_inter_send_delay_ms` appear when configured. A named protocol map
+can report these alongside repeat budgets for its other protocols.
+
+The `udp_initial_repeat` strategy lists both QUIC and Discord. The Discord
+entry shares the copy count, delay, and configured copy Hop Limit. Its effective window is 300 ms with
+pacing and `null` for immediate repeats, and its payload budget is `null`.
+The existing top-level `max_repeat_payload_bytes` still appears when
+explicitly configured for the QUIC repeat window. Use the optional
+`/connections` notes to see what happened on an actual flow.
+
+An active connection opened through `anti_dpi_auto` reports
+`blazecoreAutoSelection` in the HTTP and WebSocket `/connections` snapshots.
+Its `profile` is the configured name. Its `outcome` is `verified` after a
+successful probe or `fallback` for the configured fallback profile.
+The field is available independently of `connection_notes`.
 
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
@@ -237,6 +342,33 @@ Notes contain hostnames and addresses, never payloads, credentials, or error
 messages; errors use only their kind.
 They may reveal outbound proxy server hostnames and IP addresses not otherwise
 exposed by the API.
+
+Selected Anti-DPI outbounds add `setup` notes with a strategy kind and event,
+for example `anti_dpi strategy=tcp_pipeline event=prepared write_boundaries=1`.
+`selected` means the outbound is established. `prepared` reports a detected
+TLS record split, a change to buffered input, or planned TCP write boundaries.
+`write_boundary` reports a planned boundary reached by bytes accepted for
+writing, while TCP segmentation remains up to the operating system and network.
+`write_skipped reason=stream_ended` counts the planned boundaries still unreached
+when the outbound write half closes successfully. `remaining_boundaries` counts
+boundaries, and earlier `write_boundary` events still apply.
+`repeat_sent` reports an additional QUIC Initial, Discord IP Discovery, STUN
+Binding Request, WireGuard handshake initiation, or DTLS ClientHello datagram
+accepted for sending.
+`initial_pair_reordered` means the outbound accepted both original QUIC
+Initial datagrams for sending in reverse order.
+`initial_flight_reordered` reports the number of originals accepted for sending
+in a reversed flight of three or four datagrams.
+For `udp_initial_repeat`, `classified protocol=quic` or
+`classified protocol=discord` records the behavior chosen for the first
+successfully sent datagram.
+`skipped`, `repeat_skipped`, and `repeat_failed` describe inapplicable input,
+a skipped copy, or a failed extra write. The `repeat_skipped` reason is
+`socket_busy`, `deadline`, or `payload_budget`. Anti-DPI notes contain no
+profile names, hostnames, payloads, or system error messages.
+
+A paced copy whose earliest send time reaches or exceeds its deadline records
+`repeat_skipped reason=deadline` before it is queued.
 
 At most 256 connections (including pending setup) collect notes at once. Each
 buffer holds 32 events with at most 128 UTF-8 bytes of text each, plus an overflow

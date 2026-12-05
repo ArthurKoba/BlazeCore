@@ -165,6 +165,77 @@ async fn route_source(path: &std::path::Path, named: bool) {
     wire.set_nonblocking(true).unwrap();
     let wire = tokio::net::UnixDatagram::from_std(wire).unwrap();
     let echo = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let config = rule_source_config(
+        path,
+        named,
+        tun.as_raw_fd(),
+        echo.local_addr().unwrap().port(),
+    );
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let mut service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        start_from_config(&config, shutdown_rx).await
+    }));
+    wire.send(&rule_source_packet([192, 0, 2, 1], 443, b"allowed"))
+        .await
+        .unwrap();
+    let mut bytes = [0; 2048];
+    let (length, peer) = tokio::select! {
+        _service_result = &mut service => panic!("FFI service exited before routing: {_service_result:?}"),
+        _received = echo.recv_from(&mut bytes) => _received.unwrap(),
+    };
+    assert_eq!(&bytes[..length], b"allowed");
+    echo.send_to(&bytes[..length], peer).await.unwrap();
+    let length = wire.recv(&mut bytes).await.unwrap();
+    assert_routed_reply(&bytes[..length]);
+
+    assert_rule_source_filtering(&wire, &echo, &mut bytes).await;
+    shutdown.send(()).unwrap();
+    service.await.unwrap().unwrap();
+    assert!(
+        unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFD) } >= 0,
+        "FFI closed the caller's TUN descriptor"
+    );
+}
+
+fn rule_source_packet(destination: [u8; 4], port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::new();
+    etherparse::PacketBuilder::ipv4([10, 23, 0, 2], destination, 64)
+        .udp(12001, port)
+        .write(&mut packet, payload)
+        .unwrap();
+    packet
+}
+
+async fn assert_rule_source_filtering(
+    wire: &tokio::net::UnixDatagram,
+    echo: &UdpSocket,
+    bytes: &mut [u8],
+) {
+    wire.send(&rule_source_packet([198, 51, 100, 1], 443, b"blocked IP"))
+        .await
+        .unwrap();
+    wire.send(&rule_source_packet([192, 0, 2, 1], 80, b"blocked port"))
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(250), echo.recv_from(bytes))
+            .await
+            .is_err(),
+        "unmatched TUN packet reached the override target"
+    );
+    wire.send(&rule_source_packet([192, 0, 2, 1], 443, b"still usable"))
+        .await
+        .unwrap();
+    let (length, _) = echo.recv_from(bytes).await.unwrap();
+    assert_eq!(&bytes[..length], b"still usable");
+}
+
+fn rule_source_config(
+    path: &std::path::Path,
+    named: bool,
+    fd: std::os::fd::RawFd,
+    port: u16,
+) -> String {
     let mut configs = Vec::new();
     let masks = if named {
         configs.push(json!({"rule_source_group": "source", "rule": path}));
@@ -173,62 +244,18 @@ async fn route_source(path: &std::path::Path, named: bool) {
         json!({"path": path})
     };
     configs.push(json!({
-        "device_fd": tun.as_raw_fd(), "packet_information": false,
+        "device_fd": fd, "packet_information": false,
         "rules": [{"masks": masks,
-            "override_address": format!("127.0.0.1:{}", echo.local_addr().unwrap().port())}, "block-all"]
+            "override_address": format!("127.0.0.1:{port}")}, "block-all"]
     }));
-    let config = serde_json::to_string(&configs).unwrap();
-    let (shutdown, shutdown_rx) = oneshot::channel();
-    let mut service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        start_from_config(&config, shutdown_rx).await
-    }));
-    let packet = |destination, port, payload: &[u8]| {
-        let mut bytes = Vec::new();
-        etherparse::PacketBuilder::ipv4([10, 23, 0, 2], destination, 64)
-            .udp(12001, port)
-            .write(&mut bytes, payload)
-            .unwrap();
-        bytes
-    };
-    wire.send(&packet([192, 0, 2, 1], 443, b"allowed"))
-        .await
-        .unwrap();
-    let mut bytes = [0; 2048];
-    let (length, peer) = tokio::select! {
-        result = &mut service => panic!("FFI service exited before routing: {result:?}"),
-        result = echo.recv_from(&mut bytes) => result.unwrap(),
-    };
-    assert_eq!(&bytes[..length], b"allowed");
-    echo.send_to(&bytes[..length], peer).await.unwrap();
-    let length = wire.recv(&mut bytes).await.unwrap();
-    let ip = smoltcp::wire::Ipv4Packet::new_checked(&bytes[..length]).unwrap();
+    serde_json::to_string(&configs).unwrap()
+}
+
+fn assert_routed_reply(packet: &[u8]) {
+    let ip = smoltcp::wire::Ipv4Packet::new_checked(packet).unwrap();
     assert_eq!(ip.src_addr().octets(), [192, 0, 2, 1]);
     assert_eq!(ip.dst_addr().octets(), [10, 23, 0, 2]);
     let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
     assert_eq!((udp.src_port(), udp.dst_port()), (443, 12001));
     assert_eq!(udp.payload(), b"allowed");
-
-    wire.send(&packet([198, 51, 100, 1], 443, b"blocked IP"))
-        .await
-        .unwrap();
-    wire.send(&packet([192, 0, 2, 1], 80, b"blocked port"))
-        .await
-        .unwrap();
-    assert!(
-        timeout(Duration::from_millis(250), echo.recv_from(&mut bytes))
-            .await
-            .is_err(),
-        "unmatched TUN packet reached the override target"
-    );
-    wire.send(&packet([192, 0, 2, 1], 443, b"still usable"))
-        .await
-        .unwrap();
-    let (length, _) = echo.recv_from(&mut bytes).await.unwrap();
-    assert_eq!(&bytes[..length], b"still usable");
-    shutdown.send(()).unwrap();
-    service.await.unwrap().unwrap();
-    assert!(
-        unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFD) } >= 0,
-        "FFI closed the caller's TUN descriptor"
-    );
 }

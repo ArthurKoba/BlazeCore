@@ -15,6 +15,14 @@ the Handshake ACK and fresh CRYPTO in separate datagrams, and can combine
 ACKs with retransmitted CRYPTO. Native clients and servers use the upstream
 packet layout.
 
+An endpoint configured with only QUIC v2 supports the v2 long-header types,
+Retry integrity, and authenticated `version_information` transport parameter.
+Retry tokens are bound to their wire version. This configuration uses fresh
+handshakes and opts out of compatible version switching, TLS resumption,
+0-RTT, and persistent `NEW_TOKEN` exchange. BlazeCore uses it for explicitly
+configured outgoing HTTP/3 probes. See [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html)
+and [RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html).
+
 Endpoints can disable sending stateless resets while retaining reset tokens
 and validation of resets sent by peers. XHTTP exposes this on HTTP/3 listeners.
 

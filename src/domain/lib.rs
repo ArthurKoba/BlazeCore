@@ -2,6 +2,7 @@
 //! membership, validated policy, synchronization and probe execution.
 #![forbid(unsafe_code)]
 
+pub mod anti_dpi;
 pub mod datagram_association;
 pub mod datagram_setup;
 pub mod endpoint;

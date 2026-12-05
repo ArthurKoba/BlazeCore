@@ -17,7 +17,8 @@
 //!
 //! # Thread Safety
 //!
-//! - `blazecore_init` must be called once before any other function
+//! - `blazecore_init` must be called before starting a service
+//! - `blazecore_get_outbound_capabilities_json` can be called without initialization
 //! - `blazecore_start` / Android `start` starts a background runtime for the TUN service
 //! - `blazecore_stop` signals shutdown and waits for cleanup
 
@@ -49,6 +50,14 @@ mod selection;
 pub use selection::{
     BLAZECORE_CAP_SELECTOR_CONTROL, SelectorStatus, blazecore_get_capabilities,
     blazecore_select_outbound,
+};
+
+mod outbound_capabilities;
+pub use outbound_capabilities::blazecore_get_outbound_capabilities_json;
+
+mod outbound_probe;
+pub use outbound_probe::{
+    ProbeCancelCallback, blazecore_free_outbound_probe_json, blazecore_probe_outbound_json,
 };
 
 #[cfg(target_os = "android")]

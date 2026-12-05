@@ -22,8 +22,13 @@ use crate::{
     crypto::{
         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
     },
-    transport_parameters::TransportParameters,
+    transport_parameters::{
+        TransportParameters, validate_v2_version_information, write_v2_version_information,
+    },
 };
+
+#[cfg(test)]
+mod version_information_tests;
 
 impl From<Side> for rustls::Side {
     fn from(s: Side) -> Self {
@@ -134,10 +139,13 @@ impl crypto::Session for TlsSession {
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
         match self.inner.quic_transport_parameters() {
             None => Ok(None),
-            Some(buf) => match TransportParameters::read(self.side(), &mut io::Cursor::new(buf)) {
-                Ok(params) => Ok(Some(params)),
-                Err(e) => Err(e.into()),
-            },
+            Some(buf) => {
+                let params = TransportParameters::read(self.side(), &mut io::Cursor::new(buf))?;
+                if matches!(self.version, Version::V2) {
+                    validate_v2_version_information(buf, self.side())?;
+                }
+                Ok(Some(params))
+            }
         }
     }
 
@@ -185,11 +193,7 @@ impl crypto::Session for TlsSession {
         let tag_start = tag_start + pseudo_packet.len();
         pseudo_packet.extend_from_slice(payload);
 
-        let (nonce, key) = match self.version {
-            Version::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
-            Version::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
-            _ => unreachable!(),
-        };
+        let (nonce, key) = retry_integrity(self.version);
 
         let nonce = aead::Nonce::assume_unique_for_key(nonce);
         let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, &key).unwrap());
@@ -224,6 +228,22 @@ const RETRY_INTEGRITY_KEY_V1: [u8; 16] = [
 const RETRY_INTEGRITY_NONCE_V1: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 ];
+
+const RETRY_INTEGRITY_KEY_V2: [u8; 16] = [
+    0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2, 0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92,
+];
+const RETRY_INTEGRITY_NONCE_V2: [u8; 12] = [
+    0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a,
+];
+
+fn retry_integrity(version: Version) -> ([u8; 12], [u8; 16]) {
+    match version {
+        Version::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
+        Version::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
+        Version::V2 => (RETRY_INTEGRITY_NONCE_V2, RETRY_INTEGRITY_KEY_V2),
+        _ => unreachable!(),
+    }
+}
 
 impl crypto::HeaderKey for Box<dyn HeaderProtectionKey> {
     fn decrypt(&self, pn_offset: usize, packet: &mut [u8]) {
@@ -361,18 +381,26 @@ impl crypto::ClientConfig for QuicClientConfig {
         params: &TransportParameters,
     ) -> Result<Box<dyn crypto::Session>, ConnectError> {
         let version = interpret_version(version)?;
+        let tls = if matches!(version, Version::V2) {
+            let mut config = (*self.inner).clone();
+            config.resumption = rustls::client::Resumption::disabled();
+            config.enable_early_data = false;
+            Arc::new(config)
+        } else {
+            self.inner.clone()
+        };
         Ok(Box::new(TlsSession {
             version,
             got_handshake_data: false,
             next_secrets: None,
             inner: rustls::quic::Connection::Client(
                 rustls::quic::ClientConnection::new(
-                    self.inner.clone(),
+                    tls,
                     version,
                     ServerName::try_from(server_name)
                         .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?
                         .to_owned(),
-                    to_vec(params),
+                    to_vec(params, version),
                 )
                 .unwrap(),
             ),
@@ -517,13 +545,22 @@ impl crypto::ServerConfig for QuicServerConfig {
     ) -> Box<dyn crypto::Session> {
         // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
         let version = interpret_version(version).unwrap();
+        let tls = if matches!(version, Version::V2) {
+            let mut config = (*self.inner).clone();
+            config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            config.ticketer = Arc::new(NoV2Tickets);
+            config.send_tls13_tickets = 0;
+            config.max_early_data_size = 0;
+            Arc::new(config)
+        } else {
+            self.inner.clone()
+        };
         Box::new(TlsSession {
             version,
             got_handshake_data: false,
             next_secrets: None,
             inner: rustls::quic::Connection::Server(
-                rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
-                    .unwrap(),
+                rustls::quic::ServerConnection::new(tls, version, to_vec(params, version)).unwrap(),
             ),
             suite: self.initial,
         })
@@ -541,11 +578,7 @@ impl crypto::ServerConfig for QuicServerConfig {
     fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
         // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
         let version = interpret_version(version).unwrap();
-        let (nonce, key) = match version {
-            Version::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
-            Version::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
-            _ => unreachable!(),
-        };
+        let (nonce, key) = retry_integrity(version);
 
         let mut pseudo_packet = Vec::with_capacity(packet.len() + orig_dst_cid.len() + 1);
         pseudo_packet.push(orig_dst_cid.len() as u8);
@@ -561,6 +594,27 @@ impl crypto::ServerConfig for QuicServerConfig {
         let mut result = [0; 16];
         result.copy_from_slice(tag.as_ref());
         result
+    }
+}
+
+#[derive(Debug)]
+struct NoV2Tickets;
+
+impl rustls::server::ProducesTickets for NoV2Tickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    fn lifetime(&self) -> u32 {
+        0
+    }
+
+    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
     }
 }
 
@@ -587,9 +641,12 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
-fn to_vec(params: &TransportParameters) -> Vec<u8> {
+fn to_vec(params: &TransportParameters, version: Version) -> Vec<u8> {
     let mut bytes = Vec::new();
     params.write(&mut bytes);
+    if matches!(version, Version::V2) {
+        write_v2_version_information(&mut bytes);
+    }
     bytes
 }
 
@@ -651,6 +708,7 @@ fn interpret_version(version: u32) -> Result<Version, UnsupportedVersion> {
     match version {
         0xff00_001d..=0xff00_0020 => Ok(Version::V1Draft),
         0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(Version::V1),
+        crate::QUIC_VERSION_2 => Ok(Version::V2),
         _ => Err(UnsupportedVersion),
     }
 }

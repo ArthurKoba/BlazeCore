@@ -28,7 +28,7 @@ use std::{
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use tokio::task::{JoinHandle, JoinSet};
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 #[cfg(all(test, feature = "wireguard"))]
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -620,10 +620,17 @@ impl PreparedEndpoint {
         let resources = Arc::clone(&self.resources);
         let task = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
+            let flow_tasks = TaskTracker::new();
             let mut inbound_udp_count = None;
             if let Some((selector, resolver)) = inbound {
                 inbound_udp_count = Some(spawn_inbound(
-                    &mut tasks, &mut stack, selector, resolver, limits, &resources,
+                    &mut tasks,
+                    &mut stack,
+                    selector,
+                    resolver,
+                    limits,
+                    &resources,
+                    &flow_tasks,
                 ));
             }
             let mut report = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -651,6 +658,8 @@ impl PreparedEndpoint {
                 log::error!("WireGuard endpoint {name} stopped unexpectedly; routes remain closed");
             }
             tasks.shutdown().await;
+            flow_tasks.close();
+            flow_tasks.wait().await;
             device.stop().await;
             // Destruction of the transport workers releases the bind.
             let _ = released.await;
@@ -672,6 +681,7 @@ fn spawn_inbound(
     resolver: Arc<dyn Resolver>,
     limits: crate::resources::PacketResourceLimits,
     resources: &Arc<crate::resources::ResourceScope>,
+    flow_tasks: &TaskTracker,
 ) -> Arc<crate::resources::Budget> {
     let udp = stack.udp.take().unwrap();
     let (reader, writer) = crate::routing::packet_udp::UdpHandler::new(
@@ -686,6 +696,7 @@ fn spawn_inbound(
         selector.clone(),
         resolver.clone(),
         limits,
+        flow_tasks.clone(),
     );
     let udp_count = manager.destination_counter();
     tasks.spawn(async move {
@@ -695,6 +706,7 @@ fn spawn_inbound(
     });
     let mut tcp = stack.tcp.take().unwrap();
     let resources = Arc::clone(resources);
+    let flow_tasks = flow_tasks.clone();
     tasks.spawn(async move {
         let mut flows = JoinSet::new();
         loop {
@@ -708,7 +720,7 @@ fn spawn_inbound(
             let selector = selector.clone();
             let resolver = resolver.clone();
             let resources = Arc::clone(&resources);
-            flows.spawn(async move {
+            flows.spawn(flow_tasks.track_future(async move {
                 log::debug!(
                     "WireGuard TCP {} -> {}",
                     connection.source,
@@ -725,7 +737,7 @@ fn spawn_inbound(
                     &resources,
                 )
                 .await;
-            });
+            }));
         }
     });
     udp_count

@@ -9,7 +9,7 @@ use blazecore_application::admission::{
 use blazecore_domain::resources::{AdmissionLimits, PeerAccounting};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 
-use super::{Budget, BudgetPermit, ResourceExhausted, ResourceSnapshot};
+use super::{Budget, BudgetPermit, NetworkRevision, ResourceExhausted, ResourceSnapshot};
 use crate::atomic::AtomicU64;
 use crate::config::GlobalLimits;
 
@@ -21,6 +21,8 @@ pub struct ResourceScope {
     peers: Mutex<PeerAccounting>,
     peer_rejections: AtomicU64,
     inbound_access: OnceLock<Arc<crate::inbound_access::InboundAccess>>,
+    outbound_probe_slots: tokio::sync::Semaphore,
+    network_revision: NetworkRevision,
 }
 
 impl std::fmt::Debug for ResourceScope {
@@ -54,6 +56,8 @@ impl ResourceScope {
             peers: Mutex::new(PeerAccounting::default()),
             peer_rejections: AtomicU64::new(0),
             inbound_access: OnceLock::new(),
+            outbound_probe_slots: tokio::sync::Semaphore::new(4),
+            network_revision: NetworkRevision::default(),
         }))
     }
 
@@ -90,6 +94,14 @@ impl ResourceScope {
 
     pub(crate) fn try_stream(&self) -> Option<BudgetPermit> {
         admission::budget(&BudgetAdmission(self), BudgetRequest::Stream)
+    }
+
+    pub(crate) fn try_outbound_probe(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.outbound_probe_slots.try_acquire().ok()
+    }
+
+    pub(crate) fn network_revision(&self) -> &NetworkRevision {
+        &self.network_revision
     }
 
     pub(crate) fn try_quic_memory(&self, bytes: usize) -> Option<BudgetPermit> {

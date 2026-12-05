@@ -6,6 +6,7 @@ pub mod isolated;
 pub mod measure;
 pub mod port_helper;
 pub mod process;
+pub mod quic;
 pub mod socks5;
 pub mod test_fixture;
 pub mod test_servers;

@@ -1,10 +1,13 @@
 use super::*;
-use crate::control::runtime::{ControlService, Generation};
+use crate::async_stream::AsyncStream;
+use crate::control::runtime::{ControlRuntime, ControlService, Generation};
+use crate::control::selection::SelectionView;
 use crate::resources::ResourceScope;
 use blazecore_test_support::measure::{process_usage, settle};
 use serde_json::json;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Weak;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,8 +23,8 @@ async fn peer(marker: Option<u8>) -> (SocketAddr, AbortOnDropHandle<()>) {
         let mut sessions = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (mut socket, _) = accepted.unwrap();
+                _accepted = listener.accept() => {
+                    let (mut socket, _) = _accepted.unwrap();
                     socket.set_nodelay(true).unwrap();
                     sessions.spawn(async move {
                         let mut greeting = [0; 3];
@@ -55,8 +58,8 @@ async fn peer(marker: Option<u8>) -> (SocketAddr, AbortOnDropHandle<()>) {
                         Ok::<_, io::Error>(())
                     });
                 }
-                result = sessions.join_next(), if !sessions.is_empty() => {
-                    if let Err(error) = result.unwrap().unwrap() {
+                _result = sessions.join_next(), if !sessions.is_empty() => {
+                    if let Err(error) = _result.unwrap().unwrap() {
                         assert!(matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe), "{error}");
                     }
                 }
@@ -159,6 +162,30 @@ fn path_lifecycle_churn_releases_generations_tasks_and_sockets() {
         });
 }
 
+struct PathFixtures {
+    east: SocketAddr,
+    west: SocketAddr,
+    relay: SocketAddr,
+    resolver: Arc<dyn Resolver>,
+    target: ResolvedLocation,
+    downstream: Arc<dyn ProxyConnector>,
+}
+
+#[derive(Default)]
+struct RetainedPaths {
+    old: Vec<(Box<dyn AsyncStream>, u8)>,
+    pinned: Vec<(Arc<dyn CarrierDialer>, u8)>,
+}
+
+impl RetainedPaths {
+    async fn verify_pinned(&self) {
+        for (prefix, marker) in &self.pinned {
+            let mut stream = prefix.open_stream().await.unwrap();
+            echo(stream.as_mut(), *marker).await;
+        }
+    }
+}
+
 async fn exercise() {
     let resources = crate::resources::test_support::new_scope(Default::default());
     let (east, _east) = peer(Some(b'E')).await;
@@ -180,103 +207,128 @@ async fn exercise() {
         .unwrap()
         .unwrap()
         .into();
+    let fixtures = PathFixtures {
+        east,
+        west,
+        relay,
+        resolver,
+        target,
+        downstream,
+    };
     let baseline = sample(&resources);
     for cycle in 0..12 {
-        let mut service = ControlService::new(Default::default()).unwrap();
-        let mut old = Vec::new();
-        let mut pinned = Vec::new();
-        let mut retired = Vec::new();
-        let mut selections = Vec::new();
-        for index in 0..4 {
-            let (generation, chain) = build(index + 1, east, west, relay, &resources);
-            service.runtime.begin_activation(&generation).await.unwrap();
-            service.runtime.publish(generation.clone()).await.unwrap();
-            service.runtime.resume().await.unwrap();
-            assert!(
-                retired
-                    .iter()
-                    .all(|generation: &std::sync::Weak<Generation>| generation.upgrade().is_none())
-            );
-            assert!(selections.iter().all(
-                |selection: &std::sync::Weak<crate::control::selection::SelectionView>| {
-                    selection.upgrade().is_none()
-                }
-            ));
-            retired.push(Arc::downgrade(&generation));
-            selections.push(Arc::downgrade(&generation.catalog.selection));
-            for turn in 0..16 {
-                let (member, marker) = if turn % 2 == 0 {
-                    ("east", b'E')
-                } else {
-                    ("via-west", b'W')
-                };
-                service
-                    .runtime
-                    .select(generation.id, "manual".into(), member.into())
-                    .await
-                    .unwrap();
-                let mut stream = chain
-                    .connect_tcp(target.clone(), &resolver)
-                    .await
-                    .unwrap()
-                    .client_stream;
-                echo(stream.as_mut(), marker).await;
-                if turn < 2 {
-                    old.push((stream, marker));
-                    let mut route = chain.select(false).unwrap().selected_route(&resolver);
-                    // The excluded downstream hop leaves the entire selected path in the prefix.
-                    route.subsequent.push(downstream.clone());
-                    pinned.push((route.prefix(target.clone()), marker));
-                }
-                if turn == 2 {
-                    for (prefix, marker) in &pinned {
-                        let mut stream = prefix.open_stream().await.unwrap();
-                        echo(stream.as_mut(), *marker).await;
-                    }
-                }
-            }
-            // Publication retires control ownership; established transports still work.
-            for (stream, marker) in &mut old {
-                echo(stream.as_mut(), *marker).await;
-            }
-            settle(
-                "automatic recovery after selector burst",
-                CLEANUP,
-                || generation.catalog.selection.automatic.0["auto"].health("manual"),
-                |health| *health == "healthy",
-            )
-            .await;
-            let weak = Arc::downgrade(chain.composition().unwrap());
-            drop(chain);
-            assert!(weak.upgrade().is_none());
-            for (prefix, marker) in &pinned {
-                let mut stream = prefix.open_stream().await.unwrap();
-                echo(stream.as_mut(), *marker).await;
-            }
-        }
-        drop((old, pinned));
-        service.shutdown().await;
-        drop(service);
-        assert!(
-            retired
-                .iter()
-                .all(|generation| generation.upgrade().is_none())
-        );
-        assert!(
-            selections
-                .iter()
-                .all(|selection| selection.upgrade().is_none())
-        );
-        let restored = settle(
-            "path churn cleanup",
-            CLEANUP,
-            || sample(&resources),
-            |value| *value == baseline,
-        )
-        .await;
-        let rss = process_usage(std::process::id()).unwrap().rss_kib;
-        println!(
-            "PATH_LIFECYCLE,cycle={cycle},tasks_fds_connections_streams={restored:?},rss_kib={rss}"
-        );
+        exercise_cycle(&fixtures, &resources, baseline, cycle).await;
     }
+}
+
+async fn exercise_cycle(
+    fixtures: &PathFixtures,
+    resources: &Arc<ResourceScope>,
+    baseline: (usize, usize, usize, usize),
+    cycle: usize,
+) {
+    let mut service = ControlService::new(Default::default()).unwrap();
+    let mut paths = RetainedPaths::default();
+    let mut retired = Vec::new();
+    let mut selections = Vec::new();
+    for index in 0..4 {
+        let (generation, chain) = build(
+            index + 1,
+            fixtures.east,
+            fixtures.west,
+            fixtures.relay,
+            resources,
+        );
+        service.runtime.begin_activation(&generation).await.unwrap();
+        service.runtime.publish(generation.clone()).await.unwrap();
+        service.runtime.resume().await.unwrap();
+        assert_retired(&retired, &selections);
+        retired.push(Arc::downgrade(&generation));
+        selections.push(Arc::downgrade(&generation.catalog.selection));
+        exercise_generation(&service.runtime, &generation, chain, fixtures, &mut paths).await;
+    }
+    drop(paths);
+    service.shutdown().await;
+    drop(service);
+    assert_retired(&retired, &selections);
+    let restored = settle(
+        "path churn cleanup",
+        CLEANUP,
+        || sample(resources),
+        |value| *value == baseline,
+    )
+    .await;
+    let rss = process_usage(std::process::id()).unwrap().rss_kib;
+    println!(
+        "PATH_LIFECYCLE,cycle={cycle},tasks_fds_connections_streams={restored:?},rss_kib={rss}"
+    );
+}
+
+fn assert_retired(generations: &[Weak<Generation>], selections: &[Weak<SelectionView>]) {
+    assert!(
+        generations
+            .iter()
+            .all(|generation| generation.upgrade().is_none())
+    );
+    assert!(
+        selections
+            .iter()
+            .all(|selection| selection.upgrade().is_none())
+    );
+}
+
+async fn exercise_generation(
+    runtime: &ControlRuntime,
+    generation: &Generation,
+    chain: ClientProxyChain,
+    fixtures: &PathFixtures,
+    paths: &mut RetainedPaths,
+) {
+    for turn in 0..16 {
+        let (member, marker) = if turn % 2 == 0 {
+            ("east", b'E')
+        } else {
+            ("via-west", b'W')
+        };
+        runtime
+            .select(generation.id, "manual".into(), member.into())
+            .await
+            .unwrap();
+        let mut stream = chain
+            .connect_tcp(fixtures.target.clone(), &fixtures.resolver)
+            .await
+            .unwrap()
+            .client_stream;
+        echo(stream.as_mut(), marker).await;
+        if turn < 2 {
+            paths.old.push((stream, marker));
+            let mut route = chain
+                .select(false)
+                .unwrap()
+                .selected_route(&fixtures.resolver);
+            // The excluded downstream hop leaves the entire selected path in the prefix.
+            route.subsequent.push(fixtures.downstream.clone());
+            paths
+                .pinned
+                .push((route.prefix(fixtures.target.clone()), marker));
+        }
+        if turn == 2 {
+            paths.verify_pinned().await;
+        }
+    }
+    // Publication retires control ownership; established transports still work.
+    for (stream, marker) in &mut paths.old {
+        echo(stream.as_mut(), *marker).await;
+    }
+    settle(
+        "automatic recovery after selector burst",
+        CLEANUP,
+        || generation.catalog.selection.automatic.0["auto"].health("manual"),
+        |health| *health == "healthy",
+    )
+    .await;
+    let weak = Arc::downgrade(chain.composition().unwrap());
+    drop(chain);
+    assert!(weak.upgrade().is_none());
+    paths.verify_pinned().await;
 }

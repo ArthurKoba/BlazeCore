@@ -698,6 +698,89 @@ async fn url_test_canceled_api_group_cannot_adopt_a_resumed_epoch() {
     service.shutdown().await;
 }
 
+#[tokio::test]
+async fn manual_group_probe_rejects_partial_result_after_epoch_changes() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn accept_head(listener: &TcpListener) -> TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for expected in ["CONNECT 192.0.2.1:80 HTTP/1.1", "HEAD / HTTP/1.1"] {
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(stream.read_u8().await.unwrap());
+                assert!(header.len() < 8192);
+            }
+            assert!(header.starts_with(expected.as_bytes()));
+            if expected.starts_with("CONNECT") {
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        }
+        stream
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let fast = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let catalog = crate::config::create_server_configs(
+            serde_json::from_value(json!([{
+                "client_group": "manual",
+                "type": "selector",
+                "client_chains": [
+                    {"chain": [{"name": "fast", "address": fast.local_addr().unwrap(), "protocol": {"type": "http"}}]},
+                    {"chain": [{"name": "held", "address": held.local_addr().unwrap(), "protocol": {"type": "http"}}]},
+                ],
+            }]))
+            .unwrap(),
+        )
+        .unwrap()
+        .catalog
+        .unwrap();
+        let generation = Arc::new(generation(catalog, Arc::new(Answers(Vec::new()))));
+        let mut service = crate::control::runtime::ControlService::new(Default::default()).unwrap();
+        let runtime = &service.runtime;
+        publish_for_api_probes(runtime, &generation).await;
+        let members = ["fast".into(), "held".into()];
+        let query = ProbeQuery {
+            url: "http://192.0.2.1/".parse().unwrap(),
+            timeout: Duration::from_secs(20),
+            expected: Vec::new(),
+        };
+        let mut group = Box::pin(probe_group(runtime, &generation, &members, &query));
+        let peers = async {
+            let (mut fast, held) = tokio::join!(accept_head(&fast), accept_head(&held));
+            fast.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            held
+        };
+        let mut held = tokio::select! {
+            _held = peers => _held,
+            _result = &mut group => panic!("the second probe must still be pending: {_result:?}"),
+        };
+        let history = |member| generation.probes.url_history(member, query.url.as_str());
+        while history("fast").as_array().unwrap().is_empty() {
+            assert!(futures::poll!(&mut group).is_pending());
+            tokio::task::yield_now().await;
+        }
+        let fast_history = history("fast");
+        assert_eq!(fast_history.as_array().unwrap().len(), 1);
+        assert!(fast_history[0]["delay"].as_u64().unwrap() > 0);
+
+        runtime.begin_activation(&generation).await.unwrap();
+        runtime.resume().await.unwrap();
+        assert_eq!(group.await.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(held.read(&mut [0]).await.unwrap(), 0, "cancellation closed the held peer");
+        assert_eq!(history("fast"), fast_history);
+        assert!(history("held").as_array().unwrap().is_empty());
+        service.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn url_test_canceled_round_stops_waiting_for_admission_and_can_restart() {
     let mut service = crate::control::runtime::ControlService::new(Default::default()).unwrap();

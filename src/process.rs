@@ -682,7 +682,7 @@ struct RunningServers {
     ntp: Option<crate::ntp::Running>,
     listeners: Vec<JoinHandle<()>>,
     #[cfg(any(unix, windows))]
-    tun: Vec<JoinHandle<io::Result<()>>>,
+    tun: Vec<crate::tun::TunTask>,
     reporter: Option<resources::ResourceReporter>,
     dns_snapshots: Option<dns::DnsSnapshotTask>,
     quic_retirements: crate::listener_tasks::QuicRetirements,
@@ -723,7 +723,9 @@ impl RunningServers {
     async fn tun_failure(&mut self) -> io::Error {
         #[cfg(any(unix, windows))]
         if !self.tun.is_empty() {
-            let (result, index, _) = futures::future::select_all(self.tun.iter_mut()).await;
+            let (result, index, _) =
+                futures::future::select_all(self.tun.iter_mut().map(crate::tun::TunTask::task_mut))
+                    .await;
             drop(self.tun.swap_remove(index));
             return match result {
                 Ok(Err(error)) => error,
@@ -765,11 +767,11 @@ impl RunningServers {
     async fn stop_listeners(&mut self) {
         #[cfg(any(unix, windows))]
         {
-            for task in &self.tun {
-                task.abort();
+            for task in &mut self.tun {
+                task.request_stop();
             }
             for task in self.tun.drain(..) {
-                let _ = task.await;
+                let _ = task.wait().await;
             }
         }
         for task in &self.listeners {
@@ -1281,10 +1283,6 @@ impl blazecore_application::runtime::Effects for WorkerEffects {
 
 impl Drop for RunningServers {
     fn drop(&mut self) {
-        #[cfg(any(unix, windows))]
-        for task in &self.tun {
-            task.abort();
-        }
         for task in &self.listeners {
             task.abort();
         }

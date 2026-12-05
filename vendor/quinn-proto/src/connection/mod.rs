@@ -2394,6 +2394,11 @@ impl Connection {
                 }
             }
             Ok((packet, number)) => {
+                if self.version == crate::QUIC_VERSION_2
+                    && !self.accepts_v2_handshake_control(&packet)
+                {
+                    return;
+                }
                 let span = match number {
                     Some(pn) => trace_span!("recv", space = ?packet.header.space(), pn),
                     None => trace_span!("recv", space = ?packet.header.space()),
@@ -2421,7 +2426,9 @@ impl Connection {
                         }
                     }
 
-                    if !self.state.is_closed() {
+                    let v2_version_negotiation = self.version == crate::QUIC_VERSION_2
+                        && matches!(packet.header, Header::VersionNegotiate { .. });
+                    if !self.state.is_closed() && !v2_version_negotiation {
                         let spin = match packet.header {
                             Header::Short { spin, .. } => spin,
                             _ => false,
@@ -2542,13 +2549,14 @@ impl Connection {
                     return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
                 }
 
-                if self.total_authed_packets > 1
+                if self.version != crate::QUIC_VERSION_2
+                    && (self.total_authed_packets > 1
                             || packet.payload.len() <= 16 // token + 16 byte tag
                             || !self.crypto.is_valid_retry(
                                 &self.rem_cids.active(),
                                 &packet.header_data,
                                 &packet.payload,
-                            )
+                            ))
                 {
                     trace!("discarding invalid Retry");
                     // - After the client has received and processed an Initial or Retry
@@ -2749,6 +2757,42 @@ impl Connection {
             Header::Short { .. } => unreachable!(
                 "short packets received during handshake are discarded in handle_packet"
             ),
+        }
+    }
+
+    fn accepts_v2_handshake_control(&self, packet: &Packet) -> bool {
+        match packet.header {
+            Header::VersionNegotiate {
+                dst_cid, src_cid, ..
+            } => {
+                // VN is never authenticated. An ignored VN must not prevent a subsequent Retry.
+                self.side.is_client()
+                    && self.state.is_handshake()
+                    && self.total_authed_packets == 0
+                    && dst_cid == self.handshake_cid
+                    && src_cid == self.initial_dst_cid
+                    && !packet.payload.is_empty()
+                    && packet.payload.len() % 4 == 0
+            }
+            Header::Retry {
+                dst_cid,
+                src_cid,
+                version,
+            } => {
+                self.side.is_client()
+                    && self.state.is_handshake()
+                    && self.total_authed_packets == 0
+                    && version == self.version
+                    && dst_cid == self.handshake_cid
+                    && src_cid != self.initial_dst_cid
+                    && packet.payload.len() > 16
+                    && self.crypto.is_valid_retry(
+                        &self.initial_dst_cid,
+                        &packet.header_data,
+                        &packet.payload,
+                    )
+            }
+            _ => true,
         }
     }
 
@@ -3948,6 +3992,10 @@ impl Connection {
     /// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
     fn on_path_validated(&mut self) {
         self.path.validated = true;
+        if self.version == crate::QUIC_VERSION_2 {
+            // The isolated v2 endpoint permits Retry only within the current attempt.
+            return;
+        }
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
         };

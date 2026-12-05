@@ -44,6 +44,7 @@ pub(super) struct Groups {
     leaves: Box<[Option<DraftClient>]>,
     browser: Dialer,
     kinds: HashMap<String, GroupType>,
+    pub(super) profiled_direct: super::profiled_direct::Outbounds,
 }
 #[cfg(test)]
 impl Default for Groups {
@@ -53,6 +54,7 @@ impl Default for Groups {
             leaves: Vec::new().into_boxed_slice(),
             kinds: HashMap::new(),
             browser: Dialer::Native,
+            profiled_direct: Default::default(),
         }
     }
 }
@@ -71,6 +73,7 @@ impl Groups {
             leaves: vec![Some(DraftClient::Ready(client))].into_boxed_slice(),
             kinds: HashMap::from([(key.0, GroupType::RoundRobin)]),
             browser: Dialer::Native,
+            profiled_direct: Default::default(),
         }
     }
     #[cfg(unix)]
@@ -87,7 +90,11 @@ impl Groups {
                 .into_boxed_slice(),
             browser: browser.clone(),
             kinds: HashMap::from([(key.0, GroupType::RoundRobin)]),
+            profiled_direct: Default::default(),
         }
+    }
+    pub(super) fn contains_group(&self, name: &str) -> bool {
+        self.kinds.contains_key(name)
     }
     pub(super) fn visit_clients(&self, visit: &mut impl FnMut(&ResolvedClientConfig)) {
         for node in self.plans.plans().values() {
@@ -383,6 +390,7 @@ pub(super) fn compile_groups(
         leaves,
         kinds,
         browser: browser.clone(),
+        profiled_direct: Default::default(),
     })
 }
 fn compact_catalog(

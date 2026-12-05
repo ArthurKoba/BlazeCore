@@ -138,6 +138,11 @@ impl Socks5UdpAssociation {
         &self.socket
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn control_mut(&mut self) -> &mut TcpStream {
+        &mut self._control
+    }
+
     pub fn close_control(self) -> (UdpSocket, SocketAddr) {
         let Self {
             _control,

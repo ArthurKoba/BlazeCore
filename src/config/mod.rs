@@ -13,6 +13,7 @@
 //! - [`create_server_configs`]: Validate and create final server configs
 //! - [`singbox::convert_singbox_config`]: Convert sing-box configs to blazecore format
 
+mod anti_dpi;
 pub(crate) mod client_visit;
 mod compiler;
 pub(crate) mod composition;
@@ -20,8 +21,10 @@ pub(crate) mod composition;
 mod composition_tests;
 mod fake_dns;
 mod lower;
+mod outbound_selection;
 mod pem;
 mod plan_ops;
+mod profiled_direct;
 pub mod resolved;
 pub(crate) mod resolved_visit;
 pub(crate) mod rule_visit;
@@ -34,11 +37,18 @@ mod validate;
 #[cfg(any(unix, windows))]
 mod wireguard_devices;
 
+pub(crate) use anti_dpi::UDP_REPEAT_HOP_LIMIT_AVAILABLE;
+pub use anti_dpi::{AntiDpiProfileConfig, AntiDpiProfileRef};
 #[cfg(unix)]
 pub(crate) use fake_dns::source_tun_endpoint_ips;
 pub(crate) use fake_dns::{protects_tun_endpoints, tun_endpoint_ips, validate_tun_endpoints};
+pub use outbound_selection::AutoProfileConfig;
 pub use pem::convert_cert_paths;
 pub(crate) use pem::{is_pem_file_path, pem_candidate_dependencies, pem_reload_dependencies};
+pub(crate) use profiled_direct::{
+    DIRECT_IP_OPTIONS_AVAILABLE, DIRECT_TCP_OPTIONS_AVAILABLE, MAX_SEGMENT_SIZE_MAX_BYTES,
+    MAX_SEGMENT_SIZE_MIN_BYTES, RECEIVE_WINDOW_CLAMP_MAX_BYTES, RECEIVE_WINDOW_CLAMP_MIN_BYTES,
+};
 pub use resolved::*;
 pub use types::*;
 #[cfg(all(test, unix))]

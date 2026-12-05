@@ -16,12 +16,19 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use blazecore_domain::anti_dpi::{
+    ProfileStrategies, Strategy, TcpInspectionSettings, TcpProfileDecision, TcpProtocol,
+    TcpRejectReason, UdpProfiles, UdpProtocolProfiles,
+};
+use blazecore_domain::endpoint::DirectIpFamily;
 use blazecore_domain::group_selection::{
     ChainCapabilities, Cursor, GroupError, GroupPlan, Purpose,
 };
 use log::debug;
 
 use crate::address::{NetLocation, ResolvedLocation};
+pub(crate) use crate::anti_dpi::TcpPrefix;
+use crate::anti_dpi::{PreparedSplits, UdpFirstProtocol};
 use crate::async_stream::AsyncMessageStream;
 use crate::control::catalog::{MemberOrigin, RuleDescription};
 use crate::control::connection_notes::{self, Phase};
@@ -33,6 +40,12 @@ use crate::tcp::socket_connector::SocketConnector;
 use crate::tcp::tcp_handler::TcpClientSetupResult;
 
 pub(crate) mod composition;
+
+fn defers_udp_socket(strategy: UdpProfiles) -> bool {
+    matches!(
+        strategy, UdpProfiles::ByProtocol(map) if map.can_reject()
+    )
+}
 
 /// Entry in the initial hop (hop 0) pool.
 ///
@@ -366,7 +379,7 @@ impl ClientProxyChain {
         if let Some(names) = names {
             *names = path.route_names();
         }
-        path.with_route_activity(path.connect_udp(resolver, target))
+        path.with_route_activity(path.connect_udp(resolver, target, None))
             .await
     }
 }
@@ -499,7 +512,21 @@ impl SelectedPath {
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
+        strategy: Option<UdpProfiles>,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        if let Some(strategy) = strategy {
+            if let InitialHopEntry::Direct(socket) = self.initial.as_ref()
+                && self.subsequent.is_empty()
+            {
+                return socket
+                    .connect_udp_peer_only(resolver, target, defers_udp_socket(strategy))
+                    .await;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the selected anti_dpi UDP profile requires one Direct hop",
+            ));
+        }
         if self.needs_carrier_dialer() {
             return self.connect_carrier_udp(resolver, target).await;
         }
@@ -842,6 +869,9 @@ impl PrefixDialer {
 /// A group of proxy chains for round-robin selection.
 pub struct ClientChainGroup {
     description: Option<Arc<RuleDescription>>,
+    // Keep the compiled plan off ordinary rules that do not use a profile.
+    anti_dpi: Option<Box<ProfileStrategies>>,
+    anti_dpi_auto: Option<Box<crate::outbound_selection::AutoProfile>>,
     chains: Vec<ClientProxyChain>,
     next_tcp_index: AtomicU32,
     plan: GroupPlan,
@@ -871,6 +901,71 @@ impl ClientChainGroup {
         self
     }
 
+    pub(crate) fn with_anti_dpi(mut self, profiles: Option<ProfileStrategies>) -> Self {
+        self.anti_dpi = profiles.map(Box::new);
+        self
+    }
+
+    pub(crate) fn with_anti_dpi_auto(
+        mut self,
+        auto: Option<crate::outbound_selection::AutoProfile>,
+    ) -> Self {
+        self.anti_dpi_auto = auto.map(Box::new);
+        self
+    }
+
+    pub(crate) fn needs_tcp_inspection(&self) -> bool {
+        self.anti_dpi_auto
+            .as_deref()
+            .is_some_and(|auto| auto.transport().is_https())
+            || self
+                .anti_dpi
+                .as_deref()
+                .is_some_and(ProfileStrategies::needs_tcp_inspection)
+    }
+
+    pub(crate) fn tcp_inspection_settings(&self) -> Option<TcpInspectionSettings> {
+        if self
+            .anti_dpi_auto
+            .as_deref()
+            .is_some_and(|auto| auto.transport().is_https())
+        {
+            return Some(TcpInspectionSettings {
+                timeout: Default::default(),
+                limit: Default::default(),
+                reject_before_dial: true,
+            });
+        }
+        self.anti_dpi.as_deref()?.tcp_inspection_settings()
+    }
+
+    pub(crate) fn auto_quic_target(&self) -> Option<(&NetLocation, crate::sniff::QuicVersion)> {
+        self.anti_dpi_auto.as_deref()?.quic_target()
+    }
+
+    fn rejecting_udp_protocols(&self) -> Option<UdpProtocolProfiles> {
+        let UdpProfiles::ByProtocol(protocols) = self.anti_dpi.as_deref()?.udp()? else {
+            return None;
+        };
+        protocols.can_reject().then_some(protocols)
+    }
+
+    pub(crate) fn can_reject_buffered_udp(&self) -> bool {
+        self.rejecting_udp_protocols().is_some()
+    }
+
+    pub(crate) fn reject_buffered_udp(
+        &self,
+        first: UdpFirstProtocol,
+    ) -> Option<Box<dyn AsyncMessageStream>> {
+        crate::anti_dpi::reject_buffered_udp(
+            self.rejecting_udp_protocols()?,
+            first,
+            self.tracking()
+                .map(|(_, context)| context.registry.as_ref()),
+        )
+    }
+
     pub fn new(chains: Vec<ClientProxyChain>) -> Self {
         let plan = GroupPlan::new(chains.iter().map(|chain| ChainCapabilities {
             udp: chain.supports_udp(),
@@ -881,6 +976,8 @@ impl ClientChainGroup {
 
         Self {
             description: None,
+            anti_dpi: None,
+            anti_dpi_auto: None,
             chains,
             next_tcp_index: AtomicU32::new(0),
             plan,
@@ -893,7 +990,7 @@ impl ClientChainGroup {
         remote_location: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
-        self.connect_tcp_with_info(remote_location, resolver, Default::default())
+        self.connect_tcp_with_info(remote_location, resolver, Default::default(), None)
             .await
     }
 
@@ -902,64 +999,193 @@ impl ClientChainGroup {
         remote_location: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
         info: FlowInfo,
+        prefix: Option<TcpPrefix<'_>>,
     ) -> std::io::Result<TcpClientSetupResult> {
-        let tracking = self.tracking();
-        let path = self.select_group_path(Purpose::Tcp, tracking.map(|_| &info))?;
-        let Some((description, context)) = tracking else {
-            return path
-                .with_route_activity(path.connect_tcp(remote_location, resolver))
-                .await;
-        };
-        let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
-        let names = path.route_names();
-        let mut result = path
-            .with_route_activity(path.connect_tcp(remote_location.clone(), &resolver))
-            .await?;
-        if let Some(notes) = &info.notes {
-            notes.event(
-                Phase::Setup,
-                format_args!(
-                    "outbound ready; peer {:?}",
-                    result.client_stream.peer_addr()
-                ),
-            );
+        let path = self.select_tcp_path(&info)?;
+        if let Some(auto) = self.anti_dpi_auto.as_deref() {
+            let prefix = prefix.ok_or_else(auto_requires_tls)?;
+            auto.check_client_hello(&prefix)?;
+            let selected = self
+                .select_auto_tcp(auto, &path, remote_location, resolver, &info)
+                .await?;
+            let prepared = crate::anti_dpi::prepare_auto_tcp(*selected.strategy, prefix)?;
+            let mut dialed = auto
+                .connect_current(
+                    selected.checkpoint,
+                    self.dial_tcp_path(&path, selected.target, resolver, info),
+                )
+                .await?;
+            if let Some(registration) = dialed.registration.as_mut() {
+                registration.info.auto_selection = Some(selected.selection.for_tracking());
+            }
+            return Ok(dialed.finish(Some(*selected.strategy), prepared));
         }
-        let guard = register_flow(description, context, "tcp", &remote_location, names, info);
-        guard
-            .entry
-            .counters
-            .download(result.early_data.as_ref().map_or(0, Vec::len));
-        result.client_stream = Box::new(crate::control::tracked_stream::TrackedStream::new(
-            result.client_stream,
-            guard,
-        ));
-        Ok(result)
+        let protocol = prefix.as_ref().and_then(|prefix| prefix.protocol);
+        let strategy = select_tcp_profile(self.anti_dpi.as_deref(), protocol, |reason| {
+            if let Some((_, context)) = self.tracking() {
+                context.registry.record_anti_dpi_tcp_reject(reason);
+            }
+        })?;
+        let prepared = strategy.map_or_else(PreparedSplits::default, |strategy| {
+            crate::anti_dpi::prepare_tcp_splits(*strategy, prefix, path.is_direct_only())
+        });
+        let dialed = self
+            .dial_tcp_path(&path, remote_location, resolver, info)
+            .await?;
+        Ok(dialed.finish(strategy.copied(), prepared))
+    }
+
+    pub(crate) async fn dial_tcp(
+        &self,
+        remote_location: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+        info: FlowInfo,
+    ) -> std::io::Result<DialedTcp<'_>> {
+        if self.anti_dpi_auto.is_some() {
+            return Err(auto_requires_tls());
+        }
+        let path = self.select_tcp_path(&info)?;
+        self.dial_tcp_path(&path, remote_location, resolver, info)
+            .await
+    }
+
+    async fn select_auto_tcp<'a>(
+        &self,
+        auto: &'a crate::outbound_selection::AutoProfile,
+        path: &SelectedPath,
+        remote_location: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+        info: &FlowInfo,
+    ) -> std::io::Result<crate::outbound_selection::SelectedProfile<'a, &'a Strategy>> {
+        auto.select_tcp(
+            remote_location,
+            resolver,
+            self.direct_ip_family(),
+            info.notes.as_deref(),
+            |target| path.connect_tcp(target, resolver),
+        )
+        .await
+    }
+
+    fn select_tcp_path(
+        &self,
+        info: &FlowInfo,
+    ) -> std::io::Result<std::borrow::Cow<'_, SelectedPath>> {
+        if self
+            .anti_dpi
+            .as_deref()
+            .is_some_and(|profiles| !profiles.supports_tcp())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the selected anti_dpi profile requires UDP",
+            ));
+        }
+        self.select_group_path(Purpose::Tcp, self.tracking().map(|_| info))
+    }
+
+    async fn dial_tcp_path(
+        &self,
+        path: &SelectedPath,
+        remote_location: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+        info: FlowInfo,
+    ) -> std::io::Result<DialedTcp<'_>> {
+        let (result, registration) = if let Some((description, context)) = self.tracking() {
+            let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
+            let names = path.route_names();
+            let result = path
+                .with_route_activity(path.connect_tcp(remote_location.clone(), &resolver))
+                .await?;
+            (
+                result,
+                Some(TcpRegistration {
+                    description,
+                    context,
+                    remote_location,
+                    names,
+                    info,
+                }),
+            )
+        } else {
+            let result = path
+                .with_route_activity(path.connect_tcp(remote_location, resolver))
+                .await?;
+            (result, None)
+        };
+        Ok(DialedTcp {
+            result,
+            registration,
+            profiles: self.anti_dpi.as_deref(),
+            direct: path.is_direct_only(),
+        })
     }
 
     pub(crate) async fn connect_udp_with_info(
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
-        info: FlowInfo,
+        mut info: FlowInfo,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        let strategy = self
+            .anti_dpi
+            .as_deref()
+            .map(|profiles| {
+                profiles.udp().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "the selected anti_dpi profile requires TCP",
+                    )
+                })
+            })
+            .transpose()?;
         let tracking = self.tracking();
         let path = self.select_group_path(Purpose::Udp, tracking.map(|_| &info))?;
-        let Some((description, context)) = tracking else {
-            return path
-                .with_route_activity(path.connect_udp(resolver, target))
-                .await;
-        };
-        let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
-        let names = path.route_names();
-        let stream = path
-            .with_route_activity(path.connect_udp(&resolver, target.clone()))
+        let (target, strategy, confirmation) = if let Some(auto) = self.anti_dpi_auto.as_deref() {
+            let selected = Box::pin(auto.select_udp(
+                target,
+                resolver,
+                self.direct_ip_family(),
+                &info,
+                |target, strategy| path.connect_udp(resolver, target, Some(strategy)),
+            ))
             .await?;
+            (
+                selected.target,
+                Some(selected.strategy),
+                Some((auto, selected.checkpoint, selected.selection)),
+            )
+        } else {
+            (target, strategy, None)
+        };
+        let noted_resolver = tracking
+            .map(|_| connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial));
+        let resolver = noted_resolver.as_ref().unwrap_or(resolver);
+        let dial = path.with_route_activity(path.connect_udp(resolver, target.clone(), strategy));
+        let stream = if let Some((auto, checkpoint, _)) = confirmation {
+            Box::pin(auto.connect_current(checkpoint, dial)).await?
+        } else {
+            dial.await?
+        };
+        let Some((description, context)) = tracking else {
+            return Ok(crate::anti_dpi::wrap_udp(stream, strategy, None));
+        };
+        info.auto_selection = confirmation.map(|(_, _, selection)| selection.for_tracking());
+        let names = path.route_names();
         if let Some(notes) = &info.notes {
-            notes.event(Phase::Setup, format_args!("outbound ready"));
+            let event = if strategy.is_some_and(defers_udp_socket) {
+                "outbound prepared"
+            } else {
+                "outbound ready"
+            };
+            notes.event(Phase::Setup, format_args!("{event}"));
         }
         let guard = register_flow(description, context, "udp", &target, names, info);
-        Ok(Box::new(
-            crate::control::tracked_stream::TrackedMessageStream::new(stream, guard),
+        let stream = crate::control::tracked_stream::TrackedMessageStream::new(stream, guard);
+        Ok(crate::anti_dpi::wrap_udp(
+            Box::new(stream),
+            strategy,
+            Some(&context.registry),
         ))
     }
 
@@ -971,6 +1197,21 @@ impl ClientChainGroup {
     /// Returns true if all chains are direct-only.
     pub fn is_direct_only(&self) -> bool {
         self.plan.direct_only()
+    }
+
+    pub(crate) fn direct_ip_family(&self) -> Option<DirectIpFamily> {
+        let [
+            ClientProxyChain {
+                plan: ChainPlan::Fixed(path),
+            },
+        ] = self.chains.as_slice()
+        else {
+            return None;
+        };
+        let InitialHopEntry::Direct(socket) = path.initial.as_ref() else {
+            return None;
+        };
+        socket.direct_ip_family()
     }
 
     pub(crate) fn may_connect_directly(&self) -> bool {
@@ -1001,12 +1242,139 @@ impl ClientChainGroup {
 
     /// Selects the interface for a new direct UDP/QUIC DNS socket.
     pub fn select_bind_interface(&self) -> std::io::Result<Option<String>> {
+        if self.anti_dpi_auto.is_some() {
+            return Err(auto_requires_tls());
+        }
         let path = self.select_group_path(Purpose::DnsDirectInterface, None)?;
         let InitialHopEntry::Direct(socket) = path.initial.as_ref() else {
             unreachable!("direct-only chain checked above")
         };
         Ok(socket.bind_interface().map(str::to_owned))
     }
+}
+
+pub(crate) struct DialedTcp<'a> {
+    result: TcpClientSetupResult,
+    registration: Option<TcpRegistration<'a>>,
+    profiles: Option<&'a ProfileStrategies>,
+    direct: bool,
+}
+
+struct TcpRegistration<'a> {
+    description: &'a RuleDescription,
+    context: &'a FlowContext,
+    remote_location: ResolvedLocation,
+    names: Vec<String>,
+    info: FlowInfo,
+}
+
+fn select_tcp_profile(
+    profiles: Option<&ProfileStrategies>,
+    protocol: Option<TcpProtocol>,
+    record_reject: impl FnOnce(TcpRejectReason),
+) -> std::io::Result<Option<&Strategy>> {
+    match profiles.map_or(TcpProfileDecision::Pass, |profiles| {
+        profiles.for_tcp(protocol)
+    }) {
+        TcpProfileDecision::Apply(strategy) => Ok(Some(strategy)),
+        TcpProfileDecision::Pass => Ok(None),
+        TcpProfileDecision::Reject(reason) => {
+            record_reject(reason);
+            let message = match reason {
+                TcpRejectReason::Explicit(TcpProtocol::Tls) => {
+                    "TLS rejected by the explicit TCP branch of the selected anti_dpi binding"
+                }
+                TcpRejectReason::Explicit(TcpProtocol::Http) => {
+                    "HTTP rejected by the explicit TCP branch of the selected anti_dpi binding"
+                }
+                TcpRejectReason::Unmatched => {
+                    "unmatched TCP protocol rejected by the selected anti_dpi binding"
+                }
+            };
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                message,
+            ))
+        }
+    }
+}
+
+impl DialedTcp<'_> {
+    pub(crate) fn finish_profile(
+        mut self,
+        prefix: TcpPrefix<'_>,
+        protocol: Option<crate::rules::Protocol>,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        let strategy = select_tcp_profile(self.profiles, prefix.protocol, |reason| {
+            if let Some(registration) = &self.registration {
+                registration
+                    .context
+                    .registry
+                    .record_anti_dpi_tcp_reject(reason);
+            }
+        })?;
+        let prepared = strategy.map_or_else(PreparedSplits::default, |strategy| {
+            crate::anti_dpi::prepare_tcp_splits(*strategy, Some(prefix), self.direct)
+        });
+        if let Some(registration) = &mut self.registration {
+            registration.info.sniff_protocol = protocol;
+        }
+        Ok(self.finish(strategy.copied(), prepared))
+    }
+
+    fn finish(
+        mut self,
+        strategy: Option<Strategy>,
+        prepared: PreparedSplits,
+    ) -> TcpClientSetupResult {
+        let guard = self.registration.map(|registration| {
+            let TcpRegistration {
+                description,
+                context,
+                remote_location,
+                names,
+                info,
+            } = registration;
+            let guard = register_flow(description, context, "tcp", &remote_location, names, info);
+            guard
+                .entry
+                .counters
+                .download(self.result.early_data.as_ref().map_or(0, Vec::len));
+            guard
+        });
+        if let Some(strategy) = strategy {
+            self.result.client_stream = crate::anti_dpi::wrap_tcp(
+                self.result.client_stream,
+                strategy,
+                prepared,
+                guard.as_ref().map(|guard| &guard.entry),
+            );
+        }
+        if let Some(guard) = guard {
+            if let Some(notes) = &guard.entry.notes {
+                notes.event(
+                    Phase::Setup,
+                    format_args!(
+                        "outbound ready; peer {:?}",
+                        self.result.client_stream.peer_addr()
+                    ),
+                );
+            }
+            self.result.client_stream =
+                Box::new(crate::control::tracked_stream::TrackedStream::new(
+                    self.result.client_stream,
+                    guard,
+                ));
+        }
+        self.result
+    }
+}
+
+fn auto_requires_tls() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "anti_dpi_auto requires a validated TLS ClientHello over TCP",
+    )
 }
 
 struct GroupCursors<'a> {

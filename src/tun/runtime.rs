@@ -7,6 +7,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
+use tokio_util::task::TaskTracker;
 
 use crate::{
     address::NetLocation,
@@ -42,10 +43,12 @@ pub(super) async fn relay_tun(
     tcp_stack.ready().await?;
 
     let mut tasks = JoinSet::new();
+    let flow_tasks = TaskTracker::new();
     if config.tcp_enabled {
         let proxy_selector = proxy_selector.clone();
         let resolver = resolver.clone();
         let resources = Arc::clone(resources);
+        let flow_tasks = flow_tasks.clone();
 
         tasks.spawn(async move {
             info!("Starting TCP connection handler");
@@ -62,7 +65,7 @@ pub(super) async fn relay_tun(
                 let resolver = resolver.clone();
                 let resources = Arc::clone(&resources);
 
-                connections.spawn(async move {
+                connections.spawn(flow_tasks.track_future(async move {
                     let remote_addr = new_conn.remote_addr;
                     let target = NetLocation::from_ip_addr(remote_addr.ip(), remote_addr.port());
 
@@ -80,7 +83,7 @@ pub(super) async fn relay_tun(
                     {
                         debug!("TCP connection to {} failed: {}", remote_addr, e);
                     }
-                });
+                }));
             }
 
             debug!("TCP connection handler ended");
@@ -93,6 +96,7 @@ pub(super) async fn relay_tun(
         let resolver = resolver.clone();
         let limits = config.resource_limits.clone();
         let wake = tcp_stack.wake_handle();
+        let flow_tasks = flow_tasks.clone();
 
         tasks.spawn(async move {
             handle_udp_packets(
@@ -102,6 +106,7 @@ pub(super) async fn relay_tun(
                 resolver,
                 limits,
                 wake,
+                flow_tasks,
             )
             .await
         });
@@ -112,7 +117,7 @@ pub(super) async fn relay_tun(
         let _ = ready.send(Ok(()));
     }
 
-    let result = supervise_relay(shutdown_rx, tcp_stack.finished(), tasks).await;
+    let result = supervise_relay(shutdown_rx, tcp_stack.finished(), tasks, flow_tasks).await;
 
     // tcp_stack is dropped here, which stops the stack thread
 
@@ -124,6 +129,7 @@ async fn supervise_relay(
     mut shutdown_rx: oneshot::Receiver<()>,
     stack_finished: impl Future<Output = io::Result<()>>,
     mut tasks: JoinSet<io::Result<()>>,
+    flow_tasks: TaskTracker,
 ) -> io::Result<()> {
     tokio::pin!(stack_finished);
     let result = loop {
@@ -150,6 +156,8 @@ async fn supervise_relay(
         }
     };
     tasks.shutdown().await;
+    flow_tasks.close();
+    flow_tasks.wait().await;
     result
 }
 
@@ -170,13 +178,15 @@ async fn handle_udp_packets(
     resolver: Arc<dyn Resolver>,
     limits: PacketResourceLimits,
     wake: Wake,
+    flow_tasks: TaskTracker,
 ) -> io::Result<()> {
     info!("Starting UDP handler (session-based)");
 
     let udp_handler = UdpHandler::new(from_stack_rx, to_stack_tx, wake);
     let (reader, writer) = udp_handler.split();
 
-    let manager = PacketUdpManager::new(reader, writer, proxy_selector, resolver, limits);
+    let manager =
+        PacketUdpManager::new(reader, writer, proxy_selector, resolver, limits, flow_tasks);
 
     let result = manager.run().await;
     info!("UDP handler stopped");
@@ -187,6 +197,53 @@ async fn handle_udp_packets(
 mod tests {
     use super::*;
     use std::{future::pending, time::Duration};
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_shutdown_waits_for_tracked_descendant_after_worker_drop() {
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let (parent_guard, parent_dropped) = oneshot::channel::<()>();
+        let (child_guard, mut child_dropped) = oneshot::channel::<()>();
+        let (started, child_started) = oneshot::channel();
+        let (release, child_release) = oneshot::channel::<()>();
+        let flow_tasks = TaskTracker::new();
+        let child_tasks = flow_tasks.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _parent_guard = parent_guard;
+            let _child = child_tasks.spawn(async move {
+                let _child_guard = child_guard;
+                started.send(()).unwrap();
+                child_release.await.unwrap();
+            });
+            pending().await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            child_started.await.unwrap();
+            shutdown.send(()).unwrap();
+            let supervisor = supervise_relay(shutdown_rx, pending(), tasks, flow_tasks.clone());
+            tokio::pin!(supervisor);
+            tokio::select! {
+                _result = &mut supervisor => panic!("relay exited before reaping descendants: {_result:?}"),
+                _result = parent_dropped => assert!(_result.is_err()),
+            }
+            assert!(futures::poll!(&mut supervisor).is_pending());
+            assert_eq!(
+                child_dropped.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+
+            release.send(()).unwrap();
+            supervisor.await.unwrap();
+            assert_eq!(
+                child_dropped.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+            assert!(flow_tasks.is_empty());
+        })
+        .await
+        .expect("relay shutdown did not finish after releasing the descendant");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn worker_failure_stops_relay_and_reaps_sibling_with_stack_live() {
@@ -209,7 +266,7 @@ mod tests {
 
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            supervise_relay(shutdown_rx, pending(), tasks),
+            supervise_relay(shutdown_rx, pending(), tasks, TaskTracker::new()),
         )
         .await
         .unwrap()
@@ -237,7 +294,7 @@ mod tests {
             Err(io::Error::new(io::ErrorKind::InvalidData, "stack failed"))
         };
 
-        let error = supervise_relay(shutdown_rx, stack_finished, tasks)
+        let error = supervise_relay(shutdown_rx, stack_finished, tasks, TaskTracker::new())
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -265,7 +322,7 @@ mod tests {
                 ))),
             }
         });
-        let error = supervise_relay(shutdown_rx, stack_finished, tasks)
+        let error = supervise_relay(shutdown_rx, stack_finished, tasks, TaskTracker::new())
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);

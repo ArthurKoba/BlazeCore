@@ -321,6 +321,7 @@ mod tests {
         },
         resolver::NativeResolver,
         resources::PacketResourceLimits,
+        tun::TunTask,
     };
     use std::net::SocketAddr;
     use tokio::{
@@ -354,7 +355,7 @@ mod tests {
     async fn start_pipe_tun(
         label: &str,
         echo: SocketAddr,
-    ) -> anyhow::Result<(Client, NamedPipeServer, AbortOnDropHandle<io::Result<()>>)> {
+    ) -> anyhow::Result<(Client, NamedPipeServer, TunTask)> {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let configs = service_configs(echo)?;
         let config = crate::config::compile_configs(configs)
@@ -373,24 +374,20 @@ mod tests {
             .create(&name)?;
         let pipe = pipe::open_when_idle(&name).await?;
         let client = Client::with_pipe(wire::framed(pipe), NonZeroU32::MIN, tun.mtu)?;
-        let relay = AbortOnDropHandle::new(
-            timeout(
-                TEST_LIMIT,
-                WindowsTunDevice::Service(client.device()).start(
-                    tun,
-                    Arc::new(NativeResolver::new()),
-                    &resources,
-                ),
-            )
-            .await??,
-        );
+        let relay = timeout(
+            TEST_LIMIT,
+            WindowsTunDevice::Service(client.device()).start(
+                tun,
+                Arc::new(NativeResolver::new()),
+                &resources,
+            ),
+        )
+        .await??;
         Ok((client, server, relay))
     }
 
-    async fn expect_pipe_disconnect(
-        relay: AbortOnDropHandle<io::Result<()>>,
-    ) -> anyhow::Result<()> {
-        let error = timeout(TEST_LIMIT, relay).await??.unwrap_err();
+    async fn expect_pipe_disconnect(relay: TunTask) -> anyhow::Result<()> {
+        let error = timeout(TEST_LIMIT, relay.wait()).await??.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         Ok(())
     }

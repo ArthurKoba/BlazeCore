@@ -832,9 +832,7 @@ async fn resolved_synthetic_targets_and_downstream_proxies_are_rejected_before_c
 }
 
 fn directory() -> tempfile::TempDir {
-    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    directory
+    blazecore_test_support::isolated::private_temp_dir().unwrap()
 }
 
 fn write_rule(path: &Path, bytes: &[u8]) {
@@ -1620,37 +1618,45 @@ fn ownership_lock_stale_stage_and_unsafe_paths() {
     std::fs::set_permissions(stage_path(&path), std::fs::Permissions::from_mode(0o600)).unwrap();
     drop(Install::open(&path).unwrap());
     assert!(!stage_path(&path).exists());
-    let alias = dir.path().join("alias");
-    symlink(&path, &alias).unwrap();
+    assert_unsafe_rule_links_are_rejected(dir.path(), &path);
+    assert_unsafe_rule_permissions_are_rejected(dir.path(), &path);
+    assert_eq!(std::fs::read(&path).unwrap(), OLD);
+}
+
+fn assert_unsafe_rule_links_are_rejected(dir: &Path, path: &Path) {
+    let alias = dir.join("alias");
+    symlink(path, &alias).unwrap();
     assert!(Install::open(&alias).is_err());
     std::fs::remove_file(&alias).unwrap();
-    symlink(dir.path(), &alias).unwrap();
+    symlink(dir, &alias).unwrap();
     assert!(Install::open(&alias.join("rules.json")).is_err());
-    assert!(Install::open(&dir.path().join("../rules.json")).is_err());
-    drop(Install::open(&dir.path().join("missing.json")).unwrap());
-    let link = dir.path().join("hardlink");
-    std::fs::hard_link(&path, &link).unwrap();
-    assert!(Install::open(&path).is_err());
+    assert!(Install::open(&dir.join("../rules.json")).is_err());
+    drop(Install::open(&dir.join("missing.json")).unwrap());
+    let link = dir.join("hardlink");
+    std::fs::hard_link(path, &link).unwrap();
+    assert!(Install::open(path).is_err());
     std::fs::remove_file(&link).unwrap();
-    symlink(&path, stage_path(&path)).unwrap();
-    assert!(Install::open(&path).is_err());
-    std::fs::remove_file(stage_path(&path)).unwrap();
-    let lock = dir.path().join("rules.json.blazecore-update.lock");
+    symlink(path, stage_path(path)).unwrap();
+    assert!(Install::open(path).is_err());
+    std::fs::remove_file(stage_path(path)).unwrap();
+    let lock = dir.join("rules.json.blazecore-update.lock");
     std::fs::remove_file(&lock).unwrap();
-    symlink(&path, &lock).unwrap();
-    assert!(Install::open(&path).is_err());
+    symlink(path, &lock).unwrap();
+    assert!(Install::open(path).is_err());
     std::fs::remove_file(&lock).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(Install::open(&path).is_err());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(Install::open(&path).is_err());
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let fifo = dir.path().join("fifo");
+}
+
+fn assert_unsafe_rule_permissions_are_rejected(dir: &Path, path: &Path) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(Install::open(path).is_err());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(Install::open(path).is_err());
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fifo = dir.join("fifo");
     let fifo_name = c_name(fifo.as_os_str()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
     assert!(Install::open(&fifo).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), OLD);
 }
 
 #[tokio::test]
@@ -1667,9 +1673,9 @@ async fn cancelled_download_never_opens_a_stage_or_update_lock() {
         let future = update(&options, Limits::default(), &resources);
         tokio::pin!(future);
         tokio::select! {
-            result = &mut future => panic!("unexpected completion: {result:?}"),
-            accepted = listener.accept() => {
-                let _stream = accepted.unwrap();
+            _completed = &mut future => panic!("unexpected completion: {_completed:?}"),
+            _accepted = listener.accept() => {
+                let _stream = _accepted.unwrap();
                 assert!(!stage_path(&path).exists());
                 assert!(!dir.path().join("rules.json.blazecore-update.lock").exists());
             }
@@ -2451,8 +2457,8 @@ async fn refresh_routes_rotate_after_success_failure_and_generation_replacement(
                 for attempt in 0..attempts {
                     let (index, mut stream) = timeout(Duration::from_secs(5), async {
                         tokio::select! {
-                            result = a.accept() => (0, result.unwrap().0),
-                            result = b.accept() => (1, result.unwrap().0),
+                            _accepted = a.accept() => (0, _accepted.unwrap().0),
+                            _accepted = b.accept() => (1, _accepted.unwrap().0),
                         }
                     })
                     .await
@@ -2533,8 +2539,8 @@ async fn refresh_routes_rotate_after_success_failure_and_generation_replacement(
                 );
                 if outcome == "cancelled" && attempt == outcome_attempt {
                     tokio::select! {
-                        result = future => panic!("download completed before cancellation: {result:?}"),
-                        result = timeout(Duration::from_secs(5), &mut admission) => result.unwrap().unwrap(),
+                        _completed = future => panic!("download completed before cancellation: {_completed:?}"),
+                        _admitted = timeout(Duration::from_secs(5), &mut admission) => _admitted.unwrap().unwrap(),
                     }
                     assert_eq!(std::fs::read(&path).unwrap(), cached);
                 } else if outcome == "failure" && attempt == outcome_attempt {

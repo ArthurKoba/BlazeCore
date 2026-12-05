@@ -141,5 +141,5 @@ fn valid_packet(packet: &[u8]) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -197,8 +197,8 @@ async fn egress(marker: u8) -> (SocketAddr, AbortOnDropHandle<()>) {
         let mut sessions = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (mut socket, _) = accepted.unwrap();
+                _accepted = listener.accept() => {
+                    let (mut socket, _) = _accepted.unwrap();
                     sessions.spawn(async move {
                         let mut greeting = [0; 3];
                         socket.read_exact(&mut greeting).await?;

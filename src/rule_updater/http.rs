@@ -247,7 +247,7 @@ pub(super) async fn download(
     tokio::pin!(receive);
     tokio::select! {
         biased;
-        result = &mut receive => result,
+        _received = &mut receive => _received,
         _ = connection => receive.await,
     }
 }
