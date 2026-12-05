@@ -8,14 +8,14 @@ use rtnetlink::packet_route::{
     address::{AddressAttribute, AddressFlags, AddressHeaderFlags},
     link::LinkFlags,
 };
-use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::task::JoinSet;
 
-use crate::client_proxy_selector::ClientProxySelector;
 #[cfg(test)]
 use crate::clock::RuntimeClock;
 use crate::config::ResolvedTunConfig;
+#[cfg(test)]
 use crate::resolver::Resolver;
 use crate::tun::{TunClientFactory, TunTask};
 #[cfg(test)]
@@ -156,11 +156,7 @@ impl Ingress {
         .await?;
         // Registers the TUN task for caller cleanup before fallible REDIRECT setup.
         tasks.push(task);
-        tasks.extend(
-            self.start_redirects_with(config, admission, clients)?
-                .into_iter()
-                .map(TunTask::abort_on_stop),
-        );
+        tasks.extend(self.start_redirects_with(config, admission, clients)?);
         Ok(())
     }
 
@@ -171,7 +167,7 @@ impl Ingress {
         resolver: Arc<dyn Resolver>,
         admission: Option<Arc<Semaphore>>,
         resources: &Arc<crate::resources::ResourceScope>,
-    ) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
+    ) -> io::Result<Vec<TunTask>> {
         self.start_redirects_with(
             config,
             admission,
@@ -192,7 +188,7 @@ impl Ingress {
         config: &ResolvedTunConfig,
         admission: Option<Arc<Semaphore>>,
         clients: TunClientFactory<'_>,
-    ) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
+    ) -> io::Result<Vec<TunTask>> {
         if self.listeners.is_empty() {
             return Ok(Vec::new());
         }
@@ -201,14 +197,40 @@ impl Ingress {
             .listeners
             .iter()
             .map(|listener| {
-                tokio::spawn(serve(
+                let selector = selector.clone();
+                let resolver = clients.resolver.clone();
+                let resources = clients.resources().clone();
+                let egress = self.egress.clone();
+                start_redirect(
                     listener.clone(),
-                    selector.clone(),
-                    clients.resolver.clone(),
                     admission.clone(),
-                    clients.resources().clone(),
-                    self.egress.clone(),
-                ))
+                    move |stream, source| {
+                        let target = match original_destination(&stream, &egress) {
+                            Ok(target) => target,
+                            Err(error) => {
+                                log::debug!("Rejected redirect connection: {error}");
+                                return None;
+                            }
+                        };
+                        let selector = selector.clone();
+                        let resolver = resolver.clone();
+                        let resources = resources.clone();
+                        Some(async move {
+                            let _ = crate::routing::packet_tcp::handle_tcp_connection(
+                                stream,
+                                crate::address::NetLocation::from_ip_addr(
+                                    target.ip(),
+                                    target.port(),
+                                ),
+                                selector,
+                                resolver,
+                                Some(source),
+                                &resources,
+                            )
+                            .await;
+                        })
+                    },
+                )
             })
             .collect())
     }
@@ -265,53 +287,44 @@ async fn loopback_available(handle: &Handle) -> io::Result<[bool; 2]> {
     Ok(available)
 }
 
-async fn serve(
+fn start_redirect<F>(
     listener: Arc<TcpListener>,
-    selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
     admission: Option<Arc<Semaphore>>,
-    resources: Arc<crate::resources::ResourceScope>,
-    egress: crate::socket_util::EgressSockets,
-) -> io::Result<()> {
-    let mut connections = JoinSet::new();
-    loop {
-        let (stream, source) = tokio::select! {
-            _result = accept(&listener) => _result,
-            _ = connections.join_next(), if !connections.is_empty() => continue,
-        };
-        let permit = match &admission {
-            Some(admission) => match admission.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => continue,
-            },
-            None => None,
-        };
-        let target = match original_destination(&stream, &egress) {
-            Ok(target) => target,
-            Err(error) => {
-                log::debug!("Rejected redirect connection: {error}");
+    mut handle: impl FnMut(TcpStream, SocketAddr) -> Option<F> + Send + 'static,
+) -> TunTask
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            let (stream, source) = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                result = accept(&listener) => result,
+            };
+            let permit = admission
+                .as_ref()
+                .map(|limit| limit.clone().try_acquire_owned())
+                .transpose();
+            let Ok(permit) = permit else { continue };
+            let Some(connection) = handle(stream, source) else {
                 continue;
-            }
-        };
-        let selector = selector.clone();
-        let resolver = resolver.clone();
-        let resources = resources.clone();
-        connections.spawn(async move {
-            let _permit = permit;
-            let _ = crate::routing::packet_tcp::handle_tcp_connection(
-                stream,
-                crate::address::NetLocation::from_ip_addr(target.ip(), target.port()),
-                selector,
-                resolver,
-                Some(source),
-                &resources,
-            )
-            .await;
-        });
-    }
+            };
+            connections.spawn(async move {
+                let _permit = permit;
+                connection.await;
+            });
+        }
+        connections.shutdown().await;
+        Ok(())
+    });
+    TunTask::cooperative(shutdown_tx, task)
 }
 
-async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
+async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
             Ok(connection) => return connection,
@@ -324,7 +337,7 @@ async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
 }
 
 fn original_destination(
-    stream: &tokio::net::TcpStream,
+    stream: &TcpStream,
     egress: &crate::socket_util::EgressSockets,
 ) -> io::Result<SocketAddr> {
     let socket = socket2::SockRef::from(stream);
@@ -355,6 +368,55 @@ fn original_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirect_stop_waits_for_active_connection_resources() -> io::Result<()> {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+        let address = listener.local_addr()?;
+        let admission = Arc::new(Semaphore::new(1));
+        let generation = Arc::new(());
+        let retired_generation = Arc::downgrade(&generation);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut connection_signals = Some((entered_tx, release_rx));
+        let deadline = Duration::from_secs(5);
+        let mut task = start_redirect(listener, Some(admission.clone()), move |stream, _| {
+            let (entered, release) = connection_signals.take().unwrap();
+            let generation = generation.clone();
+            Some(async move {
+                let _connection_resources = (stream, generation);
+                entered.send(()).unwrap();
+                // Keep this poll in progress so abort alone cannot release its resources.
+                release.recv_timeout(deadline).unwrap();
+                std::future::pending::<()>().await;
+            })
+        });
+        let mut client = TcpStream::connect(address).await?;
+        tokio::time::timeout(deadline, entered_rx).await?.unwrap();
+        assert_eq!(admission.available_permits(), 0);
+
+        task.request_stop();
+        let stopped = task.wait();
+        tokio::pin!(stopped);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut stopped)
+                .await
+                .is_err(),
+            "redirect listener stopped while its connection was still running"
+        );
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(deadline, stopped).await???;
+
+        assert_eq!(admission.available_permits(), 1);
+        assert!(retired_generation.upgrade().is_none());
+        assert_eq!(
+            tokio::time::timeout(deadline, client.read(&mut [0])).await??,
+            0
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn redirect_accept_recovers_after_descriptor_exhaustion() -> io::Result<()> {

@@ -22,6 +22,12 @@ pub struct Generation {
     pub leaf_udp_support: std::collections::HashMap<String, bool>,
 }
 
+#[derive(Default)]
+struct ActiveGeneration {
+    generation: Option<Arc<Generation>>,
+    ready: bool,
+}
+
 pub struct ControlRuntime {
     pub config: ControlConfig,
     pub flows: Arc<FlowRegistry>,
@@ -31,7 +37,7 @@ pub struct ControlRuntime {
     pub subscribers: Arc<tokio::sync::Semaphore>,
     pub probes: Arc<tokio::sync::Semaphore>,
     pub logs: Arc<super::logs::LogHub>,
-    active: RwLock<Option<Arc<Generation>>>,
+    active: RwLock<ActiveGeneration>,
     probe_epoch: RwLock<CancellationToken>,
     next_generation: AtomicU64,
     commands: mpsc::Sender<Command>,
@@ -94,7 +100,7 @@ impl ControlService {
                 super::probes::PROBE_CONCURRENCY,
             )),
             logs: Arc::new(super::logs::LogHub::new()),
-            active: RwLock::new(None),
+            active: RwLock::default(),
             probe_epoch: RwLock::new(CancellationToken::new()),
             next_generation: AtomicU64::new(1),
             commands,
@@ -136,7 +142,10 @@ impl ControlRuntime {
         let active = self.active.read();
         if self.shutdown.is_cancelled()
             || self.activating.load(Ordering::Acquire)
-            || active.as_ref().is_none_or(|active| active.id != generation)
+            || active
+                .generation
+                .as_ref()
+                .is_none_or(|active| active.id != generation)
         {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -159,15 +168,38 @@ impl ControlRuntime {
     }
 
     pub fn generation(&self) -> io::Result<Arc<Generation>> {
-        self.active.read().clone().ok_or_else(unavailable)
+        self.active
+            .read()
+            .generation
+            .clone()
+            .ok_or_else(unavailable)
     }
 
     pub(crate) fn readiness(&self) -> (Option<u64>, bool) {
         let active = self.active.read();
-        let ready = active.is_some()
-            && !self.activating.load(Ordering::Acquire)
-            && !self.shutdown.is_cancelled();
-        (active.as_ref().map(|generation| generation.id), ready)
+        (
+            active.generation.as_ref().map(|generation| generation.id),
+            active.ready && !self.shutdown.is_cancelled(),
+        )
+    }
+
+    pub(crate) fn commit_readiness(&self, generation: u64) -> io::Result<()> {
+        let mut active = self.active.write();
+        if self.shutdown.is_cancelled()
+            || self.activating.load(Ordering::Acquire)
+            || active
+                .generation
+                .as_ref()
+                .is_none_or(|active| active.id != generation)
+        {
+            return Err(unavailable());
+        }
+        active.ready = true;
+        Ok(())
+    }
+
+    pub(crate) fn withdraw_readiness(&self) {
+        self.active.write().ready = false;
     }
 
     pub async fn select(&self, generation: u64, group: String, member: String) -> io::Result<()> {
@@ -244,7 +276,8 @@ async fn begin_owner_activation(
     owner.reconcile(view)?;
     *paused = true;
     if let Some(runtime) = runtime.upgrade() {
-        let _active = runtime.active.write();
+        let mut active = runtime.active.write();
+        active.ready = false;
         runtime.activating.store(true, Ordering::Release);
         runtime.cancel_probes();
     }
@@ -277,7 +310,10 @@ fn publish_generation(
     {
         let mut active = runtime.active.write();
         runtime.cancel_probes();
-        *active = Some(generation);
+        *active = ActiveGeneration {
+            generation: Some(generation),
+            ready: false,
+        };
     }
     let _ = reply.send(result);
 }
@@ -413,7 +449,11 @@ mod tests {
         assert_eq!(runtime.readiness(), (None, false));
         runtime.begin_activation(&initial).await.unwrap();
         runtime.publish(initial.clone()).await.unwrap();
+        assert!(runtime.commit_readiness(1).is_err());
         runtime.resume().await.unwrap();
+        assert!(runtime.with_probe_generation(1, || ()).is_ok());
+        assert_eq!(runtime.readiness(), (Some(1), false));
+        runtime.commit_readiness(1).unwrap();
         assert_eq!(runtime.readiness(), (Some(1), true));
 
         runtime.begin_activation(&candidate).await.unwrap();
@@ -421,15 +461,23 @@ mod tests {
         runtime.publish(initial).await.unwrap();
         assert_eq!(runtime.readiness(), (Some(1), false));
         runtime.resume().await.unwrap();
+        assert_eq!(runtime.readiness(), (Some(1), false));
+        runtime.commit_readiness(1).unwrap();
         assert_eq!(runtime.readiness(), (Some(1), true));
 
         runtime.begin_activation(&candidate).await.unwrap();
         runtime.publish(candidate).await.unwrap();
         assert_eq!(runtime.readiness(), (Some(2), false));
         runtime.resume().await.unwrap();
+        assert!(runtime.commit_readiness(1).is_err());
+        assert_eq!(runtime.readiness(), (Some(2), false));
+        runtime.commit_readiness(2).unwrap();
         assert_eq!(runtime.readiness(), (Some(2), true));
 
+        runtime.withdraw_readiness();
+        assert_eq!(runtime.readiness(), (Some(2), false));
         service.shutdown().await;
+        assert!(runtime.commit_readiness(2).is_err());
         assert_eq!(runtime.readiness(), (Some(2), false));
     }
 

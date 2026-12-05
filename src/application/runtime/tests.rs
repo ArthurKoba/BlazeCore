@@ -86,6 +86,13 @@ impl RegistryCleanup for Fake {
         self.perform(step, &mut generation, &mut ()).await
     }
 }
+
+impl StartupMonitor for bool {
+    async fn shutdown_requested(&mut self) -> bool {
+        *self
+    }
+}
+
 fn run<T>(future: impl Future<Output = T>) -> T {
     let mut future = pin!(future);
     let mut context = Context::from_waker(Waker::noop());
@@ -116,11 +123,11 @@ const STOP_WORKERS: &[Step] = &[
 ];
 
 #[test]
-fn initial_publication_and_api_precede_workers_and_network_is_last() {
+fn initial_publication_and_api_precede_workers_and_network_precedes_readiness() {
     let mut fake = Fake::default();
     run(before_workers(Mode::Initial, &mut fake, &mut 1, &mut ())).unwrap();
     run(start_workers(Mode::Initial, &mut fake, &mut 1, &mut ())).unwrap();
-    run(after_workers(Mode::Initial, &mut fake, &mut 1, &mut ())).unwrap();
+    assert!(run(finish_initial(&mut fake, &mut 1, &mut (), &mut false)).unwrap());
     let expected: Vec<_> = [Step::BeginActivation, Step::Publish, Step::StartApi]
         .into_iter()
         .chain(WORKERS.iter().copied())
@@ -129,6 +136,8 @@ fn initial_publication_and_api_precede_workers_and_network_is_last() {
             Step::StartCertificates,
             Step::AdmitConnections,
             Step::ActivateNetwork,
+            Step::CheckTunWorkers,
+            Step::CommitReadiness,
         ])
         .collect();
     assert_eq!(fake.trace, stages(1, &expected));
@@ -151,16 +160,36 @@ fn initial_activation_recipes_stop_at_each_failed_stage() {
         Step::StartCertificates,
         Step::AdmitConnections,
         Step::ActivateNetwork,
+        Step::CheckTunWorkers,
+        Step::CommitReadiness,
     ];
     for (index, &step) in after.iter().enumerate() {
         let mut fake = Fake {
             failures: vec![(1, step)],
             ..Fake::default()
         };
-        let failure = run(after_workers(Mode::Initial, &mut fake, &mut 1, &mut ())).unwrap_err();
+        let failure = run(finish_initial(&mut fake, &mut 1, &mut (), &mut false)).unwrap_err();
         assert_eq!(failure.error, (1, step));
         assert_eq!(fake.trace, stages(1, &after[..=index]));
     }
+}
+
+#[test]
+fn shutdown_at_network_activation_completion_prevents_initial_readiness() {
+    let mut fake = Fake::default();
+    assert!(!run(finish_initial(&mut fake, &mut 1, &mut (), &mut true)).unwrap());
+    assert_eq!(
+        fake.trace,
+        stages(
+            1,
+            &[
+                Step::ResumeControl,
+                Step::StartCertificates,
+                Step::AdmitConnections,
+                Step::ActivateNetwork,
+            ],
+        ),
+    );
 }
 
 #[test]
@@ -168,7 +197,7 @@ fn mobile_recipe_preserves_prepared_resources_and_publishes_before_clock() {
     let mut fake = Fake::default();
     run(before_workers(Mode::Mobile, &mut fake, &mut 1, &mut ())).unwrap();
     run(start_workers(Mode::Mobile, &mut fake, &mut 1, &mut ())).unwrap();
-    run(after_workers(Mode::Mobile, &mut fake, &mut 1, &mut ())).unwrap();
+    run(after_mobile_workers(&mut fake, &mut 1, &mut ())).unwrap();
     assert_eq!(
         fake.trace,
         stages(
@@ -260,10 +289,14 @@ fn process_shutdown_preserves_network_error_and_per_registry_close_order() {
     let report = run(shutdown_process(&mut fake, &mut 1, &mut (), true));
     assert_eq!(report.network, Some((1, Step::DeactivateNetwork)));
     assert_eq!(report.workers.len(), 2);
-    assert!(
-        fake.trace
-            .starts_with(&stages(1, &[Step::StopClock, Step::DeactivateNetwork]))
-    );
+    assert!(fake.trace.starts_with(&stages(
+        1,
+        &[
+            Step::WithdrawReadiness,
+            Step::StopClock,
+            Step::DeactivateNetwork
+        ],
+    )));
     assert!(fake.trace.ends_with(&[
         Event::Stage(10, Step::StopCertificates),
         Event::Stage(10, Step::Checkpoint),
@@ -298,6 +331,14 @@ fn reservation_fences_before_old_runtime_retirement() {
         .position(|event| *event == Event::Stage(2, Step::StartClock))
         .unwrap();
     assert!(retirement < activation);
+    assert!(fake.trace.ends_with(&stages(
+        2,
+        &[
+            Step::AdmitConnections,
+            Step::CheckTunWorkers,
+            Step::CommitReadiness
+        ],
+    )));
 }
 
 #[test]
@@ -337,6 +378,8 @@ fn every_candidate_activation_failure_restores_previous_generation() {
             Step::ResumeControl,
             Step::StartCertificates,
             Step::AdmitConnections,
+            Step::CheckTunWorkers,
+            Step::CommitReadiness,
         ]
         .iter(),
     ) {
@@ -355,8 +398,14 @@ fn every_candidate_activation_failure_restores_previous_generation() {
                 Step::ResumeControl,
                 Step::StartCertificates,
                 Step::AdmitConnections,
+                Step::CheckTunWorkers,
+                Step::CommitReadiness,
             ]
         )));
+        assert_eq!(
+            fake.trace.contains(&Event::Stage(2, Step::CommitReadiness)),
+            step == Step::CommitReadiness,
+        );
         let released = fake
             .trace
             .iter()
@@ -373,17 +422,23 @@ fn every_candidate_activation_failure_restores_previous_generation() {
 
 #[test]
 fn restoration_failure_retains_both_errors() {
-    let mut fake = Fake {
-        failures: vec![(2, Step::StartListeners), (1, Step::StartWireguard)],
-        ..Fake::default()
-    };
-    assert!(matches!(
-        run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
-        Replacement::Failed {
-            activation: (2, Step::StartListeners),
-            restoration: (1, Step::StartWireguard)
-        }
-    ));
+    for (activation, restoration) in [
+        ((2, Step::StartListeners), (1, Step::StartWireguard)),
+        ((2, Step::CheckTunWorkers), (1, Step::CheckTunWorkers)),
+    ] {
+        let mut fake = Fake {
+            failures: vec![activation, restoration],
+            ..Fake::default()
+        };
+        assert_eq!(
+            run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
+            Replacement::Failed {
+                activation,
+                restoration
+            },
+        );
+        assert!(!fake.trace.contains(&Event::Stage(1, Step::CommitReadiness)));
+    }
 }
 
 #[test]

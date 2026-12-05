@@ -123,7 +123,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 #[cfg(any(unix, windows))]
 use tokio::task::JoinError;
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(any(target_os = "linux", all(test, any(unix, windows))))]
 use tokio::task::JoinHandle;
 #[cfg(any(unix, windows))]
 use tokio_util::task::AbortOnDropHandle;
@@ -190,7 +190,7 @@ enum TunStop {
 
 #[cfg(any(unix, windows))]
 impl TunTask {
-    #[cfg(test)]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn cooperative(
         shutdown: oneshot::Sender<()>,
         task: JoinHandle<std::io::Result<()>>,
@@ -198,14 +198,6 @@ impl TunTask {
         Self {
             task: AbortOnDropHandle::new(task),
             stop: TunStop::Signal(Some(shutdown)),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn abort_on_stop(task: JoinHandle<std::io::Result<()>>) -> Self {
-        Self {
-            task: AbortOnDropHandle::new(task),
-            stop: TunStop::Abort,
         }
     }
 

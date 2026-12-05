@@ -12,6 +12,14 @@
 //! let _: ResolvedClientConfig = serde_yaml::from_str("{}").unwrap();
 //! ```
 //!
+//! Automatic profile rules cannot reintroduce unchecked settings after compilation.
+//! ```compile_fail
+//! use blazecore::config::{AutoProfileConfig, resolved::ResolvedRuleConfig};
+//! fn replace_auto_profile(rule: &mut ResolvedRuleConfig, source: AutoProfileConfig) {
+//!     rule.criteria.anti_dpi_auto = Some(Box::new(source));
+//! }
+//! ```
+//!
 //! Carrier routes cannot reintroduce source syntax through a resolved client.
 //! ```compile_fail
 //! use blazecore::config::{ClientChain, resolved::ResolvedWireguardClientConfig};
@@ -40,8 +48,9 @@
 //! ```no_run
 //! use blazecore::config::{ClientChain, ClientChainHop, ClientConfig, ConfigSelection};
 //! use blazecore::config::resolved::{
-//!     ResolvedClientChain, ResolvedClientChoice, ResolvedClientConfig,
-//!     ResolvedClientHop, ResolvedWireguardClientConfig,
+//!     ResolvedAutoProfileConfig, ResolvedClientChain, ResolvedClientChoice,
+//!     ResolvedClientConfig, ResolvedClientHop, ResolvedRuleConfig,
+//!     ResolvedWireguardClientConfig,
 //! };
 //! let _: ClientConfig = ClientConfig::default();
 //! let _: ResolvedClientConfig = ResolvedClientConfig::default();
@@ -51,6 +60,9 @@
 //! }
 //! fn replace_carrier(client: &mut ResolvedWireguardClientConfig, route: ResolvedClientChain) {
 //!     client.peer_client_chain = Some(route);
+//! }
+//! fn replace_auto_profile(rule: &mut ResolvedRuleConfig, profile: ResolvedAutoProfileConfig) {
+//!     rule.criteria.anti_dpi_auto = Some(Box::new(profile));
 //! }
 //! fn source(client: ClientConfig) -> ClientChainHop {
 //!     ClientChainHop::Single(ConfigSelection::Config(client))
@@ -68,6 +80,7 @@ use super::GroupType;
 use super::types::{client, rules, server, tun, wireguard, xhttp};
 use crate::option_util::OneOrSome;
 
+pub use super::outbound_selection::ResolvedAutoProfileConfig;
 pub use client::ResolvedClientProxyConfig;
 pub use server::ResolvedServerProxyConfig;
 
@@ -121,7 +134,7 @@ impl std::ops::DerefMut for ResolvedWireguardClientConfig {
 }
 pub type ResolvedWireguardServerConfig = wireguard::WireguardServerRecord<ResolvedClientChain>;
 
-pub type ResolvedRuleConfig = rules::RuleRecord<ResolvedClientChain>;
+pub type ResolvedRuleConfig = rules::RuleRecord<ResolvedClientChain, ResolvedAutoProfileConfig>;
 pub type ResolvedRuleActionConfig = rules::RuleActionRecord<ResolvedClientChain>;
 pub type ResolvedServerConfig =
     server::ServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig, ResolvedDnsConfig>;

@@ -11,6 +11,45 @@ fn compile(configs: Value) -> std::io::Result<ValidatedConfigs> {
 }
 
 #[test]
+fn resolved_auto_profile_validates_named_ca_and_preserves_wire_format() {
+    let rule = json!({
+        "conditions": {"network": "tcp"},
+        "anti_dpi_auto": {
+            "target": "https://Example.INVALID:443/health",
+            "profiles": ["split"],
+            "fallback_profile": "split",
+            "ca_pem": "probe-ca",
+        },
+    });
+    let mut configs = json!([
+        {"pem": "probe-ca", "data": "missing certificate"},
+        {"global_settings": {"anti_dpi_profiles": {
+            "split": {"strategy": "tls_record_split", "record_split_offsets": [4]},
+        }}},
+        {"rule_group": "auto", "rules": [rule.clone()]},
+        {"address": "127.0.0.1:1080", "protocol": {"type": "socks"}, "rules": "auto"},
+    ]);
+
+    let error = compile(configs.clone()).err().expect("invalid probe CA");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .contains("CA PEM contains no certificates")
+    );
+
+    let cert = rcgen::generate_simple_self_signed(vec!["example.invalid".into()]).unwrap();
+    configs[0]["data"] = json!(cert.cert.pem());
+    let compiled = compile(configs).unwrap();
+    let ResolvedConfig::Server(server) = &compiled.configs[0] else {
+        panic!("expected resolved server");
+    };
+    let resolved_rule = server.rules.iter().next().unwrap();
+    let auto = resolved_rule.criteria.anti_dpi_auto.as_deref().unwrap();
+    assert_eq!(serde_json::to_value(auto).unwrap(), rule["anti_dpi_auto"]);
+}
+
+#[test]
 fn resolved_routes_preserve_identity_serialization_shape() {
     let source = super::super::ClientChain::default();
     let resolved = ResolvedClientChain::default();

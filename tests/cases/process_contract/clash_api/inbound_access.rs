@@ -1156,7 +1156,9 @@ async fn live_revoke_and_rotation_preserve_other_subject_and_its_totals() {
     exchange(&mut first, b"abc", b"\0\0abc").await;
     exchange(&mut second, b"\0\x03def", b"\0\0\0\x03def").await;
 
-    let (_, runtime) = admin_at(&fixture.socket, "GET", "/v1/runtime", Value::Null, &[AUTH]).await;
+    let (status, runtime) =
+        admin_at(&fixture.socket, "GET", "/v1/runtime", Value::Null, &[AUTH]).await;
+    assert_eq!(status, 200);
     assert_eq!(runtime["ready"], true);
     let reload = json!({"epoch":runtime["epoch"],"generation":runtime["generation"]});
     std::fs::write(&fixture.config, b"{").unwrap();
@@ -1172,6 +1174,10 @@ async fn live_revoke_and_rotation_preserve_other_subject_and_its_totals() {
         .0,
         422
     );
+    assert_eq!(
+        admin_at(&fixture.socket, "GET", "/v1/runtime", Value::Null, &[AUTH]).await,
+        (200, runtime.clone())
+    );
     fixture.write("managed-reloaded");
     let (status, applied) = admin_at(
         &fixture.socket,
@@ -1183,6 +1189,13 @@ async fn live_revoke_and_rotation_preserve_other_subject_and_its_totals() {
     .await;
     assert_eq!(status, 200);
     assert_ne!(runtime["generation"], applied["generation"]);
+    assert_eq!(
+        admin_at(&fixture.socket, "GET", "/v1/runtime", Value::Null, &[AUTH]).await,
+        (
+            200,
+            json!({"epoch": applied["epoch"], "generation": applied["generation"], "ready": true})
+        )
+    );
     assert_eq!(
         admin_at(
             &fixture.socket,

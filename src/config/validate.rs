@@ -1,7 +1,7 @@
 //! Configuration validation - validates configs and creates final ServerConfigs.
 
 use crate::address::NetLocation;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -257,6 +257,7 @@ pub(super) fn create_server_configs_with_memory(
         &named_pems,
         global_limits,
     )?;
+    client_groups.anti_dpi_profiles = anti_dpi_profiles;
     client_groups.validate_browser_probes(!control.listeners.is_empty())?;
 
     // Extract inline DNS configs from server/tun configs into dns_groups.
@@ -2830,8 +2831,8 @@ pub(super) fn resolve_rule_config(
     global_limits: GlobalLimits,
 ) -> std::io::Result<ResolvedRuleConfig> {
     rule.compile(&mut crate::rules::Compiler::default())?;
-    let action = match rule.action {
-        RuleActionConfig::Block => ResolvedRuleActionConfig::Block,
+    let (action, auto) = match rule.action {
+        RuleActionConfig::Block => (ResolvedRuleActionConfig::Block, None),
         RuleActionConfig::Allow {
             override_address,
             mut client_chains,
@@ -2854,20 +2855,24 @@ pub(super) fn resolve_rule_config(
                     compiler::compile_chain(chain.hops, client_groups, named_pems, global_limits)
                 })?,
             };
-            resolve_rule_profiles(
+            let auto = resolve_rule_profiles(
                 &mut rule.criteria,
                 &client_chains,
                 named_pems,
                 override_address.as_ref(),
+                &client_groups.anti_dpi_profiles,
             )?;
-            ResolvedRuleActionConfig::Allow {
-                override_address,
-                client_chains,
-            }
+            (
+                ResolvedRuleActionConfig::Allow {
+                    override_address,
+                    client_chains,
+                },
+                auto,
+            )
         }
     };
     Ok(ResolvedRuleConfig {
-        criteria: rule.criteria,
+        criteria: rule.criteria.with_auto_profile(auto),
         action,
     })
 }
@@ -2877,23 +2882,27 @@ fn resolve_rule_profiles(
     chains: &NoneOrSome<super::ResolvedClientChain>,
     named_pems: &HashMap<String, String>,
     override_address: Option<&NetLocation>,
-) -> std::io::Result<()> {
+    profiles: &BTreeMap<String, super::AntiDpiProfileConfig>,
+) -> std::io::Result<Option<Box<ResolvedAutoProfileConfig>>> {
     let predicate = criteria
         .compiled
         .as_deref()
         .expect("rule predicate was compiled");
-    if let Some(auto) = &mut criteria.anti_dpi_auto {
+    if let Some(auto) = criteria.anti_dpi_auto.take() {
         if override_address.is_some() || criteria.anti_dpi.is_some() {
             return Err(super::composition::invalid(
                 "anti_dpi_auto cannot be combined with anti_dpi or override_address",
             ));
         }
-        auto.resolve(chains, named_pems, predicate)?;
-    } else if let Some(profile) = &criteria.anti_dpi {
+        return auto
+            .resolve(chains, named_pems, predicate, profiles)
+            .map(|config| Some(Box::new(config)));
+    }
+    if let Some(profile) = &criteria.anti_dpi {
         profile.validate_chains(chains)?;
         profile.validate_transport(predicate)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn resolve_rules(

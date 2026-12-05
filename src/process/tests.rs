@@ -65,6 +65,49 @@ async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
     running.shutdown(&[&candidate, &previous]).await.unwrap();
 }
 
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn cancelled_listener_stop_can_be_resumed() {
+    use tokio::sync::oneshot;
+
+    let (shutdown, stop) = oneshot::channel();
+    let (stopping, stop_requested) = oneshot::channel();
+    let (finish, allow_exit) = oneshot::channel();
+    let (cleaned_up, mut cleanup) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        stop.await.unwrap();
+        stopping.send(()).unwrap();
+        allow_exit.await.unwrap();
+        cleaned_up.send(()).unwrap();
+        Ok(())
+    });
+    let mut running = RunningServers::default();
+    running
+        .tun
+        .push(crate::tun::TunTask::cooperative(shutdown, task));
+
+    let deadline = Duration::from_secs(5);
+    {
+        let stopping = running.stop_listeners();
+        tokio::pin!(stopping);
+        assert!(futures::poll!(&mut stopping).is_pending());
+        tokio::time::timeout(deadline, stop_requested)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    {
+        let stopping = running.stop_listeners();
+        tokio::pin!(stopping);
+        assert!(futures::poll!(&mut stopping).is_pending());
+        finish.send(()).unwrap();
+        tokio::time::timeout(deadline, stopping).await.unwrap();
+    }
+
+    cleanup.try_recv().unwrap();
+    assert!(running.tun.is_empty());
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {

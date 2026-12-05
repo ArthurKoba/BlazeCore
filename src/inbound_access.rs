@@ -19,23 +19,25 @@ use crate::atomic::AtomicU64;
 use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::vmess::inbound_key::InboundKey;
 
+mod credentials;
 mod tuic;
+pub(crate) use credentials::{CredentialInput, GrantChange, GrantInput, PrepareError};
 pub(crate) use tuic::TuicCredential;
 
 const SESSION_LIMIT: usize = 64;
-pub(crate) const MAX_VMESS_KEYS: usize = 256;
+const MAX_VMESS_KEYS: usize = 256;
 
 pub(crate) type VmessKeys = Vec<(Credential, Arc<InboundKey>)>;
 
 #[derive(Default)]
-pub(crate) struct ProtocolKeys {
-    pub vmess: VmessKeys,
-    pub tuic: Vec<TuicCredential>,
+struct ProtocolKeys {
+    vmess: VmessKeys,
+    tuic: Vec<TuicCredential>,
 }
 
 pub(crate) struct PreparedChange {
-    pub change: Change,
-    pub keys: ProtocolKeys,
+    change: Change,
+    keys: ProtocolKeys,
 }
 
 pub(crate) struct InboundAccess {
@@ -173,27 +175,24 @@ pub(crate) enum ApplyError {
     Change(blazecore_domain::inbound_access::Error),
 }
 
-#[derive(serde::Serialize)]
 pub(crate) struct Receipt<'a> {
     pub epoch: &'a str,
     pub revision: u64,
     pub replay: bool,
 }
 
-#[derive(serde::Serialize)]
 pub(crate) struct Snapshot<'a> {
     pub epoch: &'a str,
     pub revision: u64,
-    subjects: Vec<SubjectSnapshot>,
+    pub subjects: Vec<SubjectSnapshot>,
 }
 
-#[derive(serde::Serialize)]
-struct SubjectSnapshot {
-    subject: String,
-    expires_at: Option<u64>,
-    active_sessions: usize,
-    upload: String,
-    download: String,
+pub(crate) struct SubjectSnapshot {
+    pub subject: Subject,
+    pub expires_at: Option<u64>,
+    pub active_sessions: usize,
+    pub upload: u64,
+    pub download: u64,
 }
 
 impl Default for InboundAccess {
@@ -260,22 +259,14 @@ impl InboundAccess {
             .accounts
             .iter()
             .map(|(subject, account)| SubjectSnapshot {
-                subject: uuid::Uuid::from_bytes(account.accounting.subject().0).to_string(),
+                subject: account.accounting.subject(),
                 expires_at: state
                     .directory
                     .grant(*subject)
                     .map(|grant| grant.expires_at),
                 active_sessions: SESSION_LIMIT - account.permits.available_permits(),
-                upload: account
-                    .accounting
-                    .upload
-                    .load(Ordering::Relaxed)
-                    .to_string(),
-                download: account
-                    .accounting
-                    .download
-                    .load(Ordering::Relaxed)
-                    .to_string(),
+                upload: account.accounting.upload.load(Ordering::Relaxed),
+                download: account.accounting.download.load(Ordering::Relaxed),
             })
             .collect();
         Snapshot {

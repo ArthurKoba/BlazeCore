@@ -137,6 +137,15 @@ enum ReloadActivation {
     Shutdown,
 }
 
+impl blazecore_application::runtime::StartupMonitor for ShutdownSignals {
+    async fn shutdown_requested(&mut self) -> bool {
+        use futures::FutureExt;
+        tokio::task::unconstrained(self.recv())
+            .now_or_never()
+            .is_some()
+    }
+}
+
 impl desktop_initial::Effects for Supervisor<'_> {
     type Configs = Vec<config::Config>;
     type Candidate = PreparedServers;
@@ -244,17 +253,18 @@ impl Supervisor<'_> {
         let started = tokio::select! {
             biased;
             _ = self.shutdown.recv() => {
-                running.shutdown_network(&[prepared], self.network).await?;
+                running.shutdown_network(&[prepared], self.network, self.control.as_ref()).await?;
                 return Ok(false);
             }
             _result = running.start(prepared) => _result,
         };
         if let Err(error) = started {
-            let _ = running.shutdown_network(&[prepared], self.network).await;
+            let _ = running
+                .shutdown_network(&[prepared], self.network, self.control.as_ref())
+                .await;
             return Err(error);
         }
-        let activation = blazecore_application::runtime::after_workers(
-            blazecore_domain::runtime::Mode::Initial,
+        let activation = blazecore_application::runtime::finish_initial(
             &mut super::ActivationEffects {
                 control: self.control.as_ref(),
                 api: Some(self.api),
@@ -263,23 +273,38 @@ impl Supervisor<'_> {
             },
             prepared,
             running,
+            self.shutdown,
         )
         .await;
-        if let Err(failure) = activation {
-            let cleanup = running.shutdown_network(&[prepared], self.network).await;
-            let context = match failure.step {
-                blazecore_domain::runtime::Step::ResumeControl => "controller activation failed",
-                _ => "managed network activation failed",
-            };
-            return Err(io::Error::other(format!(
-                "{context}: {}; shutdown: {cleanup:?}",
-                failure.error,
-            )));
+        match activation {
+            Ok(true) => {
+                #[cfg(unix)]
+                running.commit_tun_descriptors(prepared);
+                println!("Servers ready");
+                Ok(true)
+            }
+            Ok(false) => {
+                running
+                    .shutdown_network(&[prepared], self.network, self.control.as_ref())
+                    .await?;
+                Ok(false)
+            }
+            Err(failure) => {
+                let cleanup = running
+                    .shutdown_network(&[prepared], self.network, self.control.as_ref())
+                    .await;
+                use blazecore_domain::runtime::Step;
+                let context = match failure.step {
+                    Step::ResumeControl | Step::CommitReadiness => "controller activation failed",
+                    Step::CheckTunWorkers => "TUN failed during startup",
+                    _ => "managed network activation failed",
+                };
+                Err(io::Error::other(format!(
+                    "{context}: {}; shutdown: {cleanup:?}",
+                    failure.error,
+                )))
+            }
         }
-        #[cfg(unix)]
-        running.commit_tun_descriptors(prepared);
-        println!("Servers ready");
-        Ok(true)
     }
 
     async fn supervise(
@@ -295,9 +320,9 @@ impl Supervisor<'_> {
             self.watches.refresh_for_reload(&mut self.changes);
             let candidate = tokio::select! {
                 biased;
-                _ = self.shutdown.recv() => return running.shutdown_network(&[prepared], self.network).await,
+                _ = self.shutdown.recv() => return running.shutdown_network(&[prepared], self.network, self.control.as_ref()).await,
                 _error = running.tun_failure() => {
-                    let _ = running.shutdown_network(&[prepared], self.network).await;
+                    let _ = running.shutdown_network(&[prepared], self.network, self.control.as_ref()).await;
                     return Err(_error);
                 },
                 _result = Box::pin(prepare_reload(&self.paths, &mut self.watches, prepared, self.control, self.network)) => _result,
@@ -350,6 +375,7 @@ impl Supervisor<'_> {
             watches,
             changes,
             api_requests,
+            control,
             network,
             ..
         } = self;
@@ -370,16 +396,22 @@ impl Supervisor<'_> {
         .await;
         let trigger = match change {
             Ok(Change::Shutdown) => {
-                running.shutdown_network(&[prepared], network).await?;
+                running
+                    .shutdown_network(&[prepared], network, control.as_ref())
+                    .await?;
                 return Ok(None);
             }
             Ok(Change::TunFailure(error)) => {
-                let _ = running.shutdown_network(&[prepared], network).await;
+                let _ = running
+                    .shutdown_network(&[prepared], network, control.as_ref())
+                    .await;
                 return Err(error);
             }
             Ok(Change::Reload(trigger)) => trigger,
             Err(error) => {
-                let cleanup = running.shutdown_network(&[prepared], network).await;
+                let cleanup = running
+                    .shutdown_network(&[prepared], network, control.as_ref())
+                    .await;
                 return Err(io::Error::other(format!(
                     "managed network changed: {error}; shutdown: {cleanup:?}"
                 )));
@@ -389,11 +421,11 @@ impl Supervisor<'_> {
             tokio::select! {
                 biased;
                 _ = shutdown.recv() => {
-                    running.shutdown_network(&[prepared], network).await?;
+                    running.shutdown_network(&[prepared], network, control.as_ref()).await?;
                     return Ok(None);
                 },
                 _error = running.tun_failure() => {
-                    let _ = running.shutdown_network(&[prepared], network).await;
+                    let _ = running.shutdown_network(&[prepared], network, control.as_ref()).await;
                     return Err(_error);
                 },
                 _ = reload.recv() => {}
@@ -426,7 +458,7 @@ impl Supervisor<'_> {
             Replacement::Applied => Ok(ReloadActivation::Applied),
             Replacement::Cancelled => {
                 running
-                    .shutdown_network(&[prepared, candidate], self.network)
+                    .shutdown_network(&[prepared, candidate], self.network, self.control.as_ref())
                     .await?;
                 Ok(ReloadActivation::Shutdown)
             }
@@ -436,7 +468,7 @@ impl Supervisor<'_> {
             }
             Replacement::RetirementFailed(error) => {
                 let _ = running
-                    .shutdown_network(&[prepared, candidate], self.network)
+                    .shutdown_network(&[prepared, candidate], self.network, self.control.as_ref())
                     .await;
                 Err(error)
             }
@@ -445,7 +477,7 @@ impl Supervisor<'_> {
                 restoration,
             } => {
                 let cleanup = running
-                    .shutdown_network(&[prepared, candidate], self.network)
+                    .shutdown_network(&[prepared, candidate], self.network, self.control.as_ref())
                     .await;
                 Err(io::Error::other(format!(
                     "Reload activation failed: {activation}; rollback failed: {restoration}; shutdown: {cleanup:?}"

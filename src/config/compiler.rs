@@ -11,7 +11,7 @@ use blazecore_domain::source_plan::{
     Chain, ExpandedGroups, Group, GroupKey, Leaf, Node, NodeBudget, PlanError, Program, Selection,
     SourceLeaf, SourceLeafId, Stage,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 #[derive(Debug, Clone)]
@@ -45,6 +45,7 @@ pub(super) struct Groups {
     browser: Dialer,
     kinds: HashMap<String, GroupType>,
     pub(super) profiled_direct: super::profiled_direct::Outbounds,
+    pub(super) anti_dpi_profiles: BTreeMap<String, super::AntiDpiProfileConfig>,
 }
 #[cfg(test)]
 impl Default for Groups {
@@ -55,6 +56,7 @@ impl Default for Groups {
             kinds: HashMap::new(),
             browser: Dialer::Native,
             profiled_direct: Default::default(),
+            anti_dpi_profiles: Default::default(),
         }
     }
 }
@@ -74,6 +76,7 @@ impl Groups {
             kinds: HashMap::from([(key.0, GroupType::RoundRobin)]),
             browser: Dialer::Native,
             profiled_direct: Default::default(),
+            anti_dpi_profiles: Default::default(),
         }
     }
     #[cfg(unix)]
@@ -91,6 +94,7 @@ impl Groups {
             browser: browser.clone(),
             kinds: HashMap::from([(key.0, GroupType::RoundRobin)]),
             profiled_direct: Default::default(),
+            anti_dpi_profiles: Default::default(),
         }
     }
     pub(super) fn contains_group(&self, name: &str) -> bool {
@@ -391,6 +395,7 @@ pub(super) fn compile_groups(
         kinds,
         browser: browser.clone(),
         profiled_direct: Default::default(),
+        anti_dpi_profiles: Default::default(),
     })
 }
 fn compact_catalog(

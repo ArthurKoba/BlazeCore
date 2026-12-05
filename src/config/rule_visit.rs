@@ -77,8 +77,9 @@ pub(crate) fn compile(configs: &mut [Config], compiler: &mut Compiler) -> io::Re
             if let Some(profile) = &mut rule.criteria.anti_dpi {
                 profile.bind(&profiles)?;
             }
-            if let Some(auto) = &mut rule.criteria.anti_dpi_auto {
-                auto.bind_profiles(&profiles)?;
+            if let Some(auto) = &rule.criteria.anti_dpi_auto {
+                // Check profile references even in rule groups no listener uses.
+                auto.validate_profiles(&profiles)?;
             }
             rule.compile(compiler)
         },

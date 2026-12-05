@@ -82,28 +82,48 @@ pub async fn before_workers<E: Effects>(
     sequence(effects, prepared, running, steps).await
 }
 
-pub async fn after_workers<E: Effects>(
-    mode: Mode,
+pub trait StartupMonitor: Send {
+    fn shutdown_requested(&mut self) -> impl Future<Output = bool> + Send;
+}
+
+/// Finish the network transaction before checking for an interruption and publishing readiness.
+pub async fn finish_initial<E: Effects>(
     effects: &mut E,
     prepared: &mut E::Prepared,
     running: &mut E::Running,
-) -> Result<(), Failure<E::Error>> {
-    let steps: &[Step] = match mode {
-        Mode::Initial => &[
+    monitor: &mut impl StartupMonitor,
+) -> Result<bool, Failure<E::Error>> {
+    sequence(
+        effects,
+        prepared,
+        running,
+        &[
             Step::ResumeControl,
             Step::StartCertificates,
             Step::AdmitConnections,
             Step::ActivateNetwork,
         ],
-        Mode::Reload => &[
-            Step::Publish,
-            Step::ResumeControl,
-            Step::StartCertificates,
-            Step::AdmitConnections,
-        ],
-        Mode::Mobile => &[Step::StartCertificates],
-    };
-    sequence(effects, prepared, running, steps).await
+    )
+    .await?;
+    if monitor.shutdown_requested().await {
+        return Ok(false);
+    }
+    sequence(
+        effects,
+        prepared,
+        running,
+        &[Step::CheckTunWorkers, Step::CommitReadiness],
+    )
+    .await?;
+    Ok(true)
+}
+
+pub async fn after_mobile_workers<E: Effects>(
+    effects: &mut E,
+    prepared: &mut E::Prepared,
+    running: &mut E::Running,
+) -> Result<(), Failure<E::Error>> {
+    sequence(effects, prepared, running, &[Step::StartCertificates]).await
 }
 
 /// Mobile final cleanup retains every failure in stage order.
@@ -150,8 +170,8 @@ pub struct ProcessCleanupReport<E> {
     pub workers: Vec<Failure<E>>,
 }
 
-/// Network capture is disabled before workers; each registry closes certificates
-/// immediately before its own checkpoint, retaining every failure.
+/// Withdraw readiness before teardown. Network capture is disabled before workers;
+/// each registry closes certificates immediately before its own checkpoint.
 pub async fn shutdown_process<E: RegistryCleanup>(
     effects: &mut E,
     prepared: &mut E::Prepared,
@@ -159,6 +179,9 @@ pub async fn shutdown_process<E: RegistryCleanup>(
     deactivate_network: bool,
 ) -> ProcessCleanupReport<E::Error> {
     let mut workers = Vec::new();
+    if let Err(failure) = sequence(effects, prepared, running, &[Step::WithdrawReadiness]).await {
+        workers.push(failure);
+    }
     let network = if deactivate_network {
         if let Err(error) = effects.perform(Step::StopClock, prepared, running).await {
             workers.push(Failure {
@@ -333,9 +356,21 @@ pub async fn activate_replacement<E: ReplacementEffects>(
     running: &mut E::Running,
 ) -> Result<(), E::Error> {
     effects.retry_workers(prepared, running).await?;
-    after_workers(Mode::Reload, effects, prepared, running)
-        .await
-        .map_err(|failure| failure.error)
+    sequence(
+        effects,
+        prepared,
+        running,
+        &[
+            Step::Publish,
+            Step::ResumeControl,
+            Step::StartCertificates,
+            Step::AdmitConnections,
+            Step::CheckTunWorkers,
+            Step::CommitReadiness,
+        ],
+    )
+    .await
+    .map_err(|failure| failure.error)
 }
 
 /// Release candidate-owned resources before reactivating previous listeners.

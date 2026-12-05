@@ -705,6 +705,7 @@ impl RunningServers {
         &mut self,
         registries: &[&PreparedServers],
         network: &mut crate::desktop::NetworkSession,
+        control: Option<&crate::control::runtime::ControlService>,
     ) -> io::Result<()> {
         finish_shutdown(
             blazecore_application::runtime::shutdown_process(
@@ -712,6 +713,7 @@ impl RunningServers {
                 &mut ShutdownResources {
                     registries,
                     network: Some(network),
+                    control,
                 },
                 self,
                 true,
@@ -744,6 +746,7 @@ impl RunningServers {
                 &mut ShutdownResources {
                     registries,
                     network: None,
+                    control: None,
                 },
                 self,
                 false,
@@ -770,15 +773,18 @@ impl RunningServers {
             for task in &mut self.tun {
                 task.request_stop();
             }
-            for task in self.tun.drain(..) {
-                let _ = task.wait().await;
+            // A cancelled reload can resume shutdown using the same handles.
+            while let Some(task) = self.tun.last_mut() {
+                let _ = task.task_mut().await;
+                drop(self.tun.pop());
             }
         }
         for task in &self.listeners {
             task.abort();
         }
-        for task in self.listeners.drain(..) {
+        while let Some(task) = self.listeners.last_mut() {
             let _ = task.await;
+            drop(self.listeners.pop());
         }
     }
 
@@ -902,6 +908,7 @@ impl RunningServers {
 struct ShutdownResources<'a> {
     registries: &'a [&'a PreparedServers],
     network: Option<&'a mut crate::desktop::NetworkSession>,
+    control: Option<&'a crate::control::runtime::ControlService>,
 }
 
 struct ShutdownEffects<'a>(std::marker::PhantomData<&'a ()>);
@@ -919,6 +926,11 @@ impl<'a> blazecore_application::runtime::Effects for ShutdownEffects<'a> {
     ) -> io::Result<()> {
         use blazecore_domain::runtime::Step;
         match step {
+            Step::WithdrawReadiness => {
+                if let Some(control) = prepared.control {
+                    control.runtime.withdraw_readiness();
+                }
+            }
             Step::StopClock => {
                 if let Some(ntp) = &mut running.ntp {
                     ntp.stop().await;
@@ -1162,7 +1174,7 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
         &mut self,
         step: blazecore_domain::runtime::Step,
         prepared: &mut PreparedServers,
-        _running: &mut RunningServers,
+        running: &mut RunningServers,
     ) -> io::Result<()> {
         use blazecore_domain::runtime::Step;
         match step {
@@ -1187,6 +1199,20 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
             Step::ActivateNetwork => {
                 if let Some(network) = self.network.as_mut() {
                     network.activate().await?;
+                }
+            }
+            Step::CheckTunWorkers => {
+                use futures::FutureExt;
+                // A completed task must be observed even if this poll exhausted its task budget.
+                if let Some(error) =
+                    tokio::task::unconstrained(running.tun_failure()).now_or_never()
+                {
+                    return Err(error);
+                }
+            }
+            Step::CommitReadiness => {
+                if let (Some(control), Some(generation)) = (self.control, &prepared.generation) {
+                    control.runtime.commit_readiness(generation.id)?;
                 }
             }
             _ => return Err(io::Error::other("unsupported activation lifecycle stage")),

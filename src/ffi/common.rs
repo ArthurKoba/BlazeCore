@@ -913,7 +913,7 @@ async fn run_with_security(
             }
             return Err(failure.error);
         }
-        runtime::after_workers(Mode::Mobile, &mut effects, &mut prepared, &mut running)
+        runtime::after_mobile_workers(&mut effects, &mut prepared, &mut running)
             .await
             .map_err(|failure| failure.error)?;
     }

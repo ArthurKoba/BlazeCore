@@ -105,8 +105,12 @@ impl Inline for ResolvedClientHop {
 impl Inline for ResolvedRuleConfig {
     type Source = RuleConfig;
     fn inline(source: RuleConfig) -> Self {
+        assert!(
+            source.criteria.anti_dpi_auto.is_none(),
+            "anti_dpi_auto fixtures require configuration compilation"
+        );
         Self {
-            criteria: source.criteria,
+            criteria: source.criteria.with_auto_profile(None),
             action: match source.action {
                 RuleActionConfig::Block => ResolvedRuleActionConfig::Block,
                 RuleActionConfig::Allow {

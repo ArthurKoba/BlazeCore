@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::address::{NetLocation, NetLocationMask};
-use crate::config::AntiDpiProfileRef;
+use crate::config::{AntiDpiProfileRef, AutoProfileConfig};
 use crate::option_util::{NoneOrSome, OneOrSome};
 use crate::rules::Expression;
 
@@ -11,24 +11,24 @@ use super::client::ClientConfig;
 use super::selection::ConfigSelection;
 
 #[derive(Debug, Clone)]
-pub struct RuleRecord<C> {
-    pub criteria: RuleCriteria,
+pub struct RuleRecord<C, A = AutoProfileConfig> {
+    pub criteria: RuleCriteria<A>,
     pub action: RuleActionRecord<C>,
 }
 
 pub type RuleConfig = RuleRecord<ClientChain>;
 
 #[derive(Debug, Clone)]
-pub struct RuleCriteria {
+pub struct RuleCriteria<A = AutoProfileConfig> {
     pub description: Option<std::sync::Arc<crate::control::catalog::RuleDescription>>,
     pub expression: Expression,
     pub no_resolve: bool,
     pub anti_dpi: Option<Box<AntiDpiProfileRef>>,
-    pub anti_dpi_auto: Option<Box<crate::config::AutoProfileConfig>>,
+    pub anti_dpi_auto: Option<Box<A>>,
     pub compiled: Option<std::sync::Arc<crate::rules::Predicate>>,
 }
 
-impl Default for RuleCriteria {
+impl<A> Default for RuleCriteria<A> {
     fn default() -> Self {
         Self {
             description: None,
@@ -41,7 +41,23 @@ impl Default for RuleCriteria {
     }
 }
 
-impl<C> RuleRecord<C> {
+impl<A> RuleCriteria<A> {
+    pub(in crate::config) fn with_auto_profile<B>(
+        self,
+        anti_dpi_auto: Option<Box<B>>,
+    ) -> RuleCriteria<B> {
+        RuleCriteria {
+            description: self.description,
+            expression: self.expression,
+            no_resolve: self.no_resolve,
+            anti_dpi: self.anti_dpi,
+            anti_dpi_auto,
+            compiled: self.compiled,
+        }
+    }
+}
+
+impl<C, A> RuleRecord<C, A> {
     pub(crate) fn compile(&mut self, compiler: &mut crate::rules::Compiler) -> std::io::Result<()> {
         if self.criteria.anti_dpi.is_some() && matches!(self.action, RuleActionRecord::Block) {
             return Err(crate::config::composition::invalid(
@@ -284,7 +300,7 @@ impl<'de> Deserialize<'de> for RuleConfig {
             #[serde(default)]
             no_resolve: bool,
             anti_dpi: Option<String>,
-            anti_dpi_auto: Option<Box<crate::config::AutoProfileConfig>>,
+            anti_dpi_auto: Option<Box<AutoProfileConfig>>,
             // Action fields (from RuleActionConfig)
             #[serde(default)]
             action: Option<String>,
@@ -388,7 +404,7 @@ impl<'de> Deserialize<'de> for RuleConfig {
     }
 }
 
-impl<C: Serialize> Serialize for RuleRecord<C> {
+impl<C: Serialize, A: Serialize> Serialize for RuleRecord<C, A> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,

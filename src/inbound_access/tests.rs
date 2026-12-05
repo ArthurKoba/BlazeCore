@@ -110,3 +110,20 @@ async fn renewing_an_active_grant_preserves_sessions_until_the_new_deadline() {
     );
     assert!(access.login(credential).is_none());
 }
+
+#[test]
+fn vmess_capacity_is_checked_before_preparing_credentials() {
+    let grant = GrantInput {
+        subject: String::new(),
+        credentials: (0..=MAX_VMESS_KEYS)
+            .map(|_| CredentialInput::Vmess {
+                uuid: String::new(),
+            })
+            .collect(),
+        expires_at: 0,
+    };
+    assert!(matches!(
+        GrantChange::Upsert(grant).prepare(),
+        Err(PrepareError::VmessCapacity)
+    ));
+}

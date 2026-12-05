@@ -534,19 +534,13 @@ pub(crate) fn create_tcp_client_proxy_selector_for_workers(
                         .map(crate::config::AntiDpiProfileRef::strategies)
                         .transpose()?
                         .cloned();
-                    let auto = criteria
-                        .anti_dpi_auto
-                        .as_deref()
-                        .map(|settings| {
-                            settings.plan().map(|plan| {
-                                crate::outbound_selection::AutoProfile::new(
-                                    plan,
-                                    factory.resources().clone(),
-                                    factory.egress().clone(),
-                                )
-                            })
-                        })
-                        .transpose()?;
+                    let auto = criteria.anti_dpi_auto.map(|settings| {
+                        crate::outbound_selection::AutoProfile::new(
+                            settings.into_plan(),
+                            factory.resources().clone(),
+                            factory.egress().clone(),
+                        )
+                    });
                     let chain_group = factory
                         .build_group(
                             client_chains,

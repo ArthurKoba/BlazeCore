@@ -1,19 +1,17 @@
-use blazecore_domain::inbound_access::{
-    Change, Credential, Error, Grant, MAX_CREDENTIALS, Subject,
-};
+use blazecore_domain::inbound_access::Error;
 use hyper::{Method, Response, StatusCode};
-use serde::Deserialize;
-use uuid::{Uuid, Variant};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{Body, error, json};
 use crate::inbound_access::{
-    ApplyError, InboundAccess, MAX_VMESS_KEYS, PreparedChange, ProtocolKeys, TuicCredential,
-    anytls_key, hysteria2_key, naive_key, trojan_key, vless_key, vmess_key,
+    ApplyError, CredentialInput, GrantChange, GrantInput, InboundAccess, PrepareError, Receipt,
+    Snapshot, SubjectSnapshot,
 };
 
 pub(super) fn route(method: &Method, access: &InboundAccess, body: &[u8]) -> Response<Body> {
     match *method {
-        Method::GET => json(StatusCode::OK, &access.snapshot()),
+        Method::GET => json(StatusCode::OK, &SnapshotResponse::from(access.snapshot())),
         Method::POST => mutate(access, body),
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST"),
     }
@@ -55,113 +53,96 @@ enum CredentialFields {
     Tuic { uuid: String, password: String },
 }
 
-impl CredentialFields {
-    fn into_key(self, subject: Uuid, keys: &mut ProtocolKeys) -> Option<Credential> {
-        match self {
-            Self::Vless { uuid } => {
-                let credential = uuid_v4(&uuid)?;
-                (credential != subject).then(|| vless_key(credential.as_bytes()))
+impl From<CredentialFields> for CredentialInput {
+    fn from(fields: CredentialFields) -> Self {
+        match fields {
+            CredentialFields::Vless { uuid } => Self::Vless { uuid },
+            CredentialFields::Trojan { password } => Self::Trojan { password },
+            CredentialFields::Vmess { uuid } => Self::Vmess { uuid },
+            CredentialFields::Anytls { password } => Self::Anytls { password },
+            CredentialFields::Naiveproxy { username, password } => {
+                Self::Naiveproxy { username, password }
             }
-            Self::Trojan { password } if managed_password(&password, subject) => Some(trojan_key(
-                &crate::trojan_handler::create_password_hash(&password),
-            )),
-            Self::Trojan { .. } => None,
-            Self::Anytls { password } => managed_password(&password, subject)
-                .then(|| anytls_key(&crate::anytls::password_hash(&password))),
-            Self::Hysteria2 { password } => {
-                managed_password(&password, subject).then(|| hysteria2_key(password.as_bytes()))
-            }
-            Self::Naiveproxy { username, password } => (base64url_characters(&username, 32)
-                && managed_password(&password, subject))
-            .then(|| {
-                naive_key(crate::naiveproxy::encode_credentials(&username, &password).as_bytes())
-            }),
-            Self::Vmess { uuid } => {
-                let uuid = uuid_v4(&uuid).filter(|uuid| *uuid != subject)?;
-                let digest = vmess_key(uuid.as_bytes());
-                let key = crate::vmess::inbound_key::InboundKey::new(uuid.as_bytes());
-                keys.vmess.push((digest, std::sync::Arc::new(key)));
-                Some(digest)
-            }
-            Self::Tuic { uuid, password } => {
-                let password = zeroize::Zeroizing::new(password);
-                let uuid = uuid_v4(&uuid).filter(|uuid| *uuid != subject)?;
-                if !managed_password(&password, subject) {
-                    return None;
-                }
-                let credential = TuicCredential::new(*uuid.as_bytes(), password);
-                let digest = credential.digest();
-                keys.tuic.push(credential);
-                Some(digest)
+            CredentialFields::Hysteria2 { password } => Self::Hysteria2 { password },
+            CredentialFields::Tuic { uuid, password } => Self::Tuic { uuid, password },
+        }
+    }
+}
+
+impl From<GrantFields> for GrantInput {
+    fn from(fields: GrantFields) -> Self {
+        Self {
+            subject: fields.subject,
+            credentials: fields.credentials.into_iter().map(Into::into).collect(),
+            expires_at: fields.expires_at,
+        }
+    }
+}
+
+impl From<MutationKind> for GrantChange {
+    fn from(kind: MutationKind) -> Self {
+        match kind {
+            MutationKind::Upsert { grant } => Self::Upsert(grant.into()),
+            MutationKind::Revoke { subject } => Self::Revoke(subject),
+            MutationKind::Replace { grants } => {
+                Self::Replace(grants.into_iter().map(Into::into).collect())
             }
         }
     }
 }
 
-fn managed_password(password: &str, subject: Uuid) -> bool {
-    base64url_characters(password, 128) && uuid_v4(password) != Some(subject)
+#[derive(Serialize)]
+struct MutationResponse<'a> {
+    epoch: &'a str,
+    revision: u64,
+    replay: bool,
 }
 
-fn base64url_characters(value: &str, max_len: usize) -> bool {
-    (1..=max_len).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-fn uuid_v4(value: &str) -> Option<Uuid> {
-    let uuid = Uuid::parse_str(value).ok()?;
-    (uuid.get_version_num() == 4 && uuid.get_variant() == Variant::RFC4122).then_some(uuid)
-}
-
-impl GrantFields {
-    fn vmess_count(&self) -> usize {
-        self.credentials
-            .iter()
-            .filter(|key| matches!(key, CredentialFields::Vmess { .. }))
-            .count()
-    }
-
-    fn into_grant(self, keys: &mut ProtocolKeys) -> Option<Grant> {
-        if !(1..=MAX_CREDENTIALS).contains(&self.credentials.len()) {
-            return None;
-        }
-        let subject = uuid_v4(&self.subject)?;
-        let credentials = self
-            .credentials
-            .into_iter()
-            .map(|credential| credential.into_key(subject, keys))
-            .collect::<Option<_>>()?;
-        Some(Grant {
-            subject: Subject(*subject.as_bytes()),
-            credentials,
-            expires_at: self.expires_at,
-        })
-    }
-}
-
-impl MutationKind {
-    fn vmess_count(&self) -> usize {
-        match self {
-            Self::Upsert { grant } => grant.vmess_count(),
-            Self::Revoke { .. } => 0,
-            Self::Replace { grants } => grants.iter().map(GrantFields::vmess_count).sum(),
+impl<'a> From<Receipt<'a>> for MutationResponse<'a> {
+    fn from(receipt: Receipt<'a>) -> Self {
+        Self {
+            epoch: receipt.epoch,
+            revision: receipt.revision,
+            replay: receipt.replay,
         }
     }
+}
 
-    fn into_change(self) -> Option<PreparedChange> {
-        let mut keys = ProtocolKeys::default();
-        let change = match self {
-            Self::Upsert { grant } => Change::Upsert(grant.into_grant(&mut keys)?),
-            Self::Revoke { subject } => Change::Revoke(Subject(*uuid_v4(&subject)?.as_bytes())),
-            Self::Replace { grants } => Change::Replace(
-                grants
-                    .into_iter()
-                    .map(|grant| grant.into_grant(&mut keys))
-                    .collect::<Option<_>>()?,
-            ),
-        };
-        Some(PreparedChange { change, keys })
+#[derive(Serialize)]
+struct SnapshotResponse<'a> {
+    epoch: &'a str,
+    revision: u64,
+    subjects: Vec<SubjectResponse>,
+}
+
+impl<'a> From<Snapshot<'a>> for SnapshotResponse<'a> {
+    fn from(snapshot: Snapshot<'a>) -> Self {
+        Self {
+            epoch: snapshot.epoch,
+            revision: snapshot.revision,
+            subjects: snapshot.subjects.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SubjectResponse {
+    subject: String,
+    expires_at: Option<u64>,
+    active_sessions: usize,
+    upload: String,
+    download: String,
+}
+
+impl From<SubjectSnapshot> for SubjectResponse {
+    fn from(snapshot: SubjectSnapshot) -> Self {
+        Self {
+            subject: Uuid::from_bytes(snapshot.subject.0).to_string(),
+            expires_at: snapshot.expires_at,
+            active_sessions: snapshot.active_sessions,
+            upload: snapshot.upload.to_string(),
+            download: snapshot.download.to_string(),
+        }
     }
 }
 
@@ -169,14 +150,15 @@ fn mutate(access: &InboundAccess, body: &[u8]) -> Response<Body> {
     let Ok(input) = serde_json::from_slice::<Mutation>(body) else {
         return error(StatusCode::BAD_REQUEST, "invalid inbound access request");
     };
-    if input.change.vmess_count() > MAX_VMESS_KEYS {
-        return apply_error(ApplyError::VmessCapacity);
-    }
-    let Some(change) = input.change.into_change() else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid subject or protocol credential",
-        );
+    let change = match GrantChange::from(input.change).prepare() {
+        Ok(change) => change,
+        Err(PrepareError::VmessCapacity) => return apply_error(ApplyError::VmessCapacity),
+        Err(PrepareError::InvalidCredential) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid subject or protocol credential",
+            );
+        }
     };
     let fingerprint = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
     match access.apply(
@@ -185,7 +167,7 @@ fn mutate(access: &InboundAccess, body: &[u8]) -> Response<Body> {
         fingerprint.as_ref().try_into().expect("SHA256 length"),
         change,
     ) {
-        Ok(receipt) => json(StatusCode::OK, &receipt),
+        Ok(receipt) => json(StatusCode::OK, &MutationResponse::from(receipt)),
         Err(failure) => apply_error(failure),
     }
 }
@@ -222,4 +204,42 @@ fn apply_error(failure: ApplyError) -> Response<Body> {
         ),
     };
     error(status, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use blazecore_domain::inbound_access::Subject;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn snapshot_preserves_uuid_and_full_width_decimal_counters() {
+        let subject = "a39ed410-a5ee-404a-86a3-b7d9912000b7";
+        let snapshot = Snapshot {
+            epoch: "current-epoch",
+            revision: 12,
+            subjects: vec![SubjectSnapshot {
+                subject: Subject(*Uuid::parse_str(subject).unwrap().as_bytes()),
+                expires_at: None,
+                active_sessions: 1,
+                upload: u64::MAX,
+                download: 9_007_199_254_740_993,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(SnapshotResponse::from(snapshot)).unwrap(),
+            json!({
+                "epoch": "current-epoch",
+                "revision": 12,
+                "subjects": [{
+                    "subject": subject,
+                    "expires_at": null,
+                    "active_sessions": 1,
+                    "upload": "18446744073709551615",
+                    "download": "9007199254740993"
+                }]
+            })
+        );
+    }
 }
