@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use bytes::BytesMut;
 use dashmap::DashMap;
 use log::{debug, error};
+use subtle::ConstantTimeEq;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -18,6 +19,7 @@ use crate::async_stream::AsyncStream;
 #[cfg(test)]
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
+use crate::inbound_access::{AccessSession, inherit_accounting};
 #[cfg(test)]
 use crate::resolver::Resolver;
 use crate::resources::ResourceScope;
@@ -94,12 +96,7 @@ async fn process_connection(
     // This reduces latency at the cost of some security (0-RTT data is vulnerable
     // to replay attacks, though for incoming server connections it's 0.5-RTT which
     // is safer but still shouldn't be used for client-authenticated data).
-    let TuicAuthentication {
-        uuid,
-        password,
-        zero_rtt_handshake,
-    } = authentication;
-    let connection = if zero_rtt_handshake {
+    let connection = if authentication.zero_rtt_handshake {
         // For incoming connections, into_0rtt() always succeeds per quinn docs
         let (connection, _zero_rtt_accepted) = conn
             .into_0rtt()
@@ -109,29 +106,61 @@ async fn process_connection(
         conn.await?
     };
 
+    let (pending, session) =
+        authenticate_connection(&connection, &authentication, pre_auth_settings, resources).await?;
+    let relay = relay_connection(&connection, tcp_ingress, open_udp, pending, resources);
+    let result = match session {
+        Some(session) => session.run(relay).await,
+        None => relay.await,
+    };
+    if result.is_err() {
+        connection.close(0u32.into(), b"");
+    }
+    result
+}
+
+async fn authenticate_connection(
+    connection: &quinn::Connection,
+    authentication: &TuicAuthentication,
+    settings: pre_auth::Settings,
+    resources: &Arc<ResourceScope>,
+) -> std::io::Result<(pre_auth::Pending, Option<AccessSession>)> {
     // Authentication with timeout - per sing-box reference, default 3 seconds.
     // This prevents malicious clients from holding connections open without authenticating.
-    let pending_commands = match timeout(
+    match timeout(
         AUTH_TIMEOUT,
-        pre_auth::authenticate(&connection, &uuid, &password, pre_auth_settings, resources),
+        pre_auth::authenticate(
+            connection,
+            |credentials| authentication.verify(connection, resources, credentials),
+            settings,
+            resources,
+        ),
     )
     .await
     {
-        Ok(Ok(pending)) => pending,
+        Ok(Ok(pending)) => Ok(pending),
         Ok(Err(e)) => {
             connection.close(0u32.into(), b"auth failed");
-            return Err(e);
+            Err(e)
         }
         Err(_elapsed) => {
             error!("Authentication timeout");
             connection.close(0u32.into(), b"auth timeout");
-            return Err(std::io::Error::new(
+            Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "authentication timeout",
-            ));
+            ))
         }
-    };
+    }
+}
 
+async fn relay_connection(
+    connection: &quinn::Connection,
+    tcp_ingress: IngressService,
+    open_udp: OpenUdpAssociation,
+    pending: pre_auth::Pending,
+    resources: &Arc<ResourceScope>,
+) -> std::io::Result<()> {
     // Create a cancellation token for the entire connection lifecycle.
     // When cancelled, all spawned tasks (UDP sessions, cleanup task, heartbeat) will terminate gracefully.
     let cancel_token = CancellationToken::new();
@@ -160,34 +189,19 @@ async fn process_connection(
     // This reduces task count and avoids spawning separate tasks for the main loops.
     let heartbeat_loop = run_heartbeat_loop(heartbeat_connection, heartbeat_cancel_token);
 
-    let bi_loop =
-        run_bidirectional_loop(bi_connection, tcp_ingress, pending_commands.bi, resources);
+    let bi_loop = run_bidirectional_loop(bi_connection, tcp_ingress, pending.bi, resources);
 
     let uni_loop = run_unidirectional_loop(
         uni_connection,
         uni_udp_session_map,
         uni_cancel_token,
-        pending_commands.uni,
+        pending.uni,
     );
 
     let datagram_loop =
         run_datagram_loop(datagram_connection, udp_session_map, datagram_cancel_token);
 
-    let result = tokio::try_join!(heartbeat_loop, bi_loop, uni_loop, datagram_loop);
-
-    // Cancel all remaining tasks (UDP session loops, cleanup task, heartbeat)
-    cancel_token.cancel();
-
-    // Per sing-box reference (service.go:382-398), close connection on error
-    if let Err(ref e) = result {
-        error!("Connection failed: {e}");
-        connection.close(0u32.into(), b"");
-    }
-
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    }
+    tokio::try_join!(heartbeat_loop, bi_loop, uni_loop, datagram_loop).map(|_| ())
 }
 
 /// Sends periodic heartbeat datagrams to the client to maintain connection liveness.
@@ -227,6 +241,7 @@ async fn run_bidirectional_loop(
     let mut tasks = JoinSet::new();
     let mut pending = pending.into_iter();
     loop {
+        tokio::task::coop::consume_budget().await;
         let reader = if let Some(reader) = pending.next() {
             reader
         } else {
@@ -266,7 +281,7 @@ async fn run_bidirectional_loop(
             continue;
         };
         let tcp_ingress = tcp_ingress.clone();
-        tasks.spawn(async move {
+        tasks.spawn(inherit_accounting(async move {
             let _permit = permit;
             let result = async {
                 let Some(stream) = reader.await? else {
@@ -288,7 +303,7 @@ async fn run_bidirectional_loop(
                     error!("Error processing TCP stream: {e}");
                 }
             }
-        });
+        }));
     }
     Ok(())
 }
@@ -693,6 +708,7 @@ async fn run_unidirectional_loop(
 
     let mut pending_commands = pending_commands.into_iter();
     loop {
+        tokio::task::coop::consume_budget().await;
         let reader = if let Some(pending) = pending_commands.next() {
             pending
         } else {
@@ -731,7 +747,7 @@ async fn run_unidirectional_loop(
         let connection = connection.clone();
         let udp_session_map = udp_session_map.clone();
         let cancel_token = cancel_token.clone();
-        tasks.spawn(async move {
+        tasks.spawn(inherit_accounting(async move {
             let _permit = permit;
             // Per TUIC protocol, each uni stream carries exactly ONE command.
             // The reference implementation (handle_stream.rs) handles one task per stream.
@@ -754,7 +770,7 @@ async fn run_unidirectional_loop(
                     connection.close(0u32.into(), b"");
                 }
             }
-        });
+        }));
     }
     Ok(())
 }
@@ -988,6 +1004,7 @@ async fn run_datagram_loop(
     cancel_token: CancellationToken,
 ) -> std::io::Result<()> {
     loop {
+        tokio::task::coop::consume_budget().await;
         let data = connection
             .read_datagram()
             .await
@@ -1054,12 +1071,97 @@ fn configure_transport(
 }
 
 #[derive(Clone)]
-pub struct TuicAuthentication {
-    pub uuid: Arc<[u8]>,
-    pub password: Arc<str>,
-    pub zero_rtt_handshake: bool,
+pub(crate) struct TuicAuthentication {
+    credentials: TuicCredentials,
+    zero_rtt_handshake: bool,
 }
-pub async fn start_tuic_server(
+
+#[derive(Clone)]
+enum TuicCredentials {
+    Static { uuid: Arc<[u8]>, password: Arc<str> },
+    Managed,
+}
+
+impl TuicAuthentication {
+    pub(crate) fn new(
+        uuid: Option<String>,
+        password: Option<String>,
+        managed_users: bool,
+        zero_rtt_handshake: bool,
+    ) -> std::io::Result<Self> {
+        let credentials = match (uuid, password, managed_users) {
+            (Some(uuid), Some(password), false) => TuicCredentials::Static {
+                uuid: crate::uuid_util::parse_uuid(&uuid)?.into(),
+                password: password.into(),
+            },
+            (None, None, true) => TuicCredentials::Managed,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TUIC requires either uuid and password, or managed_users",
+                ));
+            }
+        };
+        Ok(Self {
+            credentials,
+            zero_rtt_handshake,
+        })
+    }
+
+    fn verify(
+        &self,
+        connection: &quinn::Connection,
+        resources: &ResourceScope,
+        credentials: &[u8; 48],
+    ) -> std::io::Result<Option<AccessSession>> {
+        match &self.credentials {
+            TuicCredentials::Static { uuid, password } => {
+                verify_exporter(connection, uuid, password.as_bytes(), credentials)?;
+                Ok(None)
+            }
+            TuicCredentials::Managed => {
+                let uuid = credentials
+                    .first_chunk::<16>()
+                    .expect("fixed TUIC credential length");
+                let access = resources.inbound_access();
+                let material = access
+                    .tuic_credential(uuid)
+                    .ok_or_else(incorrect_credentials)?;
+                verify_exporter(connection, uuid, material.password(), credentials)?;
+                access
+                    .login(material.digest())
+                    .map(Some)
+                    .ok_or_else(incorrect_credentials)
+            }
+        }
+    }
+}
+
+fn incorrect_credentials() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "incorrect credentials",
+    )
+}
+
+fn verify_exporter(
+    connection: &quinn::Connection,
+    uuid: &[u8],
+    password: &[u8],
+    credentials: &[u8; 48],
+) -> std::io::Result<()> {
+    let mut token = [0; 32];
+    connection
+        .export_keying_material(&mut token, uuid, password)
+        .map_err(|_| std::io::Error::other("TUIC keying material unavailable"))?;
+    if bool::from(credentials[..16].ct_eq(uuid) & credentials[16..].ct_eq(&token)) {
+        Ok(())
+    } else {
+        Err(incorrect_credentials())
+    }
+}
+
+pub(crate) async fn start_tuic_server(
     bind_address: SocketAddr,
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
     authentication: TuicAuthentication,
@@ -1488,8 +1590,10 @@ mod auth_tests {
                 IngressCapability::from(selector).bind(resolver),
                 open_udp,
                 TuicAuthentication {
-                    uuid: Arc::from(UUID.as_slice()),
-                    password: PASSWORD.into(),
+                    credentials: TuicCredentials::Static {
+                        uuid: Arc::from(UUID.as_slice()),
+                        password: PASSWORD.into(),
+                    },
                     zero_rtt_handshake: false,
                 },
                 incoming.accept().unwrap(),

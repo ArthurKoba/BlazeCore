@@ -51,7 +51,13 @@ pub(crate) use validate::{
 };
 
 fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, serde_yaml::Error> {
-    use serde::de::{Deserializer, Error, SeqAccess, Visitor};
+    decode_config_list(serde_yaml::Deserializer::from_str(config_str))
+}
+
+fn decode_config_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Config>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
 
     struct ConfigList;
 
@@ -64,7 +70,7 @@ fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, serde_yaml::Error>
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut configs = Vec::new();
-            // Keep YAML locations intact; only Config decoding needs an added index.
+            // Preserve decoder locations and reject duplicate map keys in both formats.
             while let Some(value) = seq.next_element::<serde_yaml::Value>()? {
                 let config = serde_yaml::from_value(value).map_err(|error| {
                     A::Error::custom(format!("config[{}]: {error}", configs.len()))
@@ -75,12 +81,12 @@ fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, serde_yaml::Error>
         }
     }
 
-    serde_yaml::Deserializer::from_str(config_str).deserialize_seq(ConfigList)
+    deserializer.deserialize_seq(ConfigList)
 }
 
 /// Loads configuration files from the provided paths.
 ///
-/// Reads each file, parses it as YAML, and returns the combined list of configs.
+/// Reads YAML or strict `.json` files and returns the combined list of configs.
 /// File-backed PEMs are prepared by [`create_server_configs`] or [`compile_configs`].
 pub async fn load_configs(args: &[String]) -> std::io::Result<Vec<Config>> {
     let mut configs = load_config_files(args).await?;
@@ -112,7 +118,10 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
             }
         };
 
-        let parsed = tokio::task::spawn_blocking(move || parse_config_yaml(&config_str))
+        let is_json = std::path::Path::new(config_filename)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+        let parsed = tokio::task::spawn_blocking(move || parse_config_file(&config_str, is_json))
             .await
             .map_err(std::io::Error::other)?;
         let mut configs = match parsed {
@@ -120,7 +129,7 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
             Err(e) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("Could not parse config file {config_filename} as config YAML: {e}"),
+                    format!("Could not parse config file {config_filename}: {e}"),
                 ));
             }
         };
@@ -129,6 +138,16 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
     }
 
     Ok(all_configs)
+}
+
+fn parse_config_file(input: &str, is_json: bool) -> Result<Vec<Config>, String> {
+    if !is_json {
+        return parse_config_yaml(input).map_err(|error| error.to_string());
+    }
+    let mut json = serde_json::Deserializer::from_str(input);
+    let configs = decode_config_list(&mut json).map_err(|error| error.to_string())?;
+    json.end().map_err(|error| error.to_string())?;
+    Ok(configs)
 }
 
 /// Prepares file-backed PEMs asynchronously and validates configs on a blocking worker.

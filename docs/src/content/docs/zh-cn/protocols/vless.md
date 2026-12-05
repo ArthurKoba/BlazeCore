@@ -18,6 +18,8 @@ protocol:
   fallback: string?            # Optional fallback destination for failed auth (e.g., "127.0.0.1:80")
 ```
 
+若要通过[本地管理 API](/zh-cn/operations/management-api/)实时管理访问权限，设置 `managed_users: true` 并省略 `user_id` 和 `fallback`。客户端继续在 `user_id` 中使用获发的 VLESS 凭据 UUID。
+
 
 <a id="client"></a>
 ## 客户端

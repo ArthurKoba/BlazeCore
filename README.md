@@ -16,6 +16,7 @@ on Windows x64.
 | Where to start | Documentation |
 | --- | --- |
 | Configure listeners, protocols, routing, and DNS | [English](docs/src/content/docs/index.mdx) · [Simplified Chinese](docs/src/content/docs/zh-cn/index.mdx) |
+| Manage inbound access, traffic totals, and configuration reloads | [Local Management API](docs/src/content/docs/operations/management-api.md) |
 | Build the CLI and native libraries | [Development](docs/development.md) |
 | Configure a WireGuard-compatible peer with AmneziaWG | [AmneziaWG](docs/amneziawg.md) |
 | Understand the core and client boundaries | [Project goals](docs/vision.md) · [Architecture](docs/architecture.md) |

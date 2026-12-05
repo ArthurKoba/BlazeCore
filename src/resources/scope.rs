@@ -1,7 +1,7 @@
 //! One explicit admission owner per logical runtime; generations share this handle.
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
 use blazecore_application::admission::{
     self, BudgetClass, BudgetEffects, BudgetRequest, ConnectionEffects,
@@ -20,6 +20,7 @@ pub struct ResourceScope {
     quic_bytes: Arc<Budget>,
     peers: Mutex<PeerAccounting>,
     peer_rejections: AtomicU64,
+    inbound_access: OnceLock<Arc<crate::inbound_access::InboundAccess>>,
 }
 
 impl std::fmt::Debug for ResourceScope {
@@ -52,7 +53,12 @@ impl ResourceScope {
             quic_bytes: Arc::new(Budget::new(caps.quic_memory_bytes)),
             peers: Mutex::new(PeerAccounting::default()),
             peer_rejections: AtomicU64::new(0),
+            inbound_access: OnceLock::new(),
         }))
+    }
+
+    pub(crate) fn inbound_access(&self) -> &Arc<crate::inbound_access::InboundAccess> {
+        self.inbound_access.get_or_init(Arc::default)
     }
 
     pub(crate) fn limits(&self) -> GlobalLimits {

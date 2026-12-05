@@ -11,6 +11,7 @@ OPTIONS:
   -l, --log-file PATH  Log to a file; repeatable ("-" means stderr)
   -d, --dry-run        Validate config and certificates without starting listeners
   --no-reload          Disable automatic reloads on file changes
+  --inherit-tun-fd FD  Transfer an inherited TUN descriptor (Unix, repeatable)
   -V                   Print the short version
   --version            Print version, target, and compiler
 
@@ -29,6 +30,13 @@ COMMANDS:
 `generate-vless-encryption` 接受重复的 `--auth x25519|mlkem768`、`--mode native|xorpub|random`、`--rtt 0rtt|1rtt` 和 `--lifetime 600s|N-Ms|0s`。请参阅[VLESS 加密](/zh-cn/protocols/vless-encryption/)。即使使用 `--no-reload`，SIGHUP 也会重新加载配置； SIGINT/SIGTERM 停止监听器，无需等待 TCP 重新加载耗尽。
 
 `check` 和 `--dry-run` 退出，状态 0 表示配置有效，状态 1 表示错误。它们不打开监听器、创建文件观察器或执行 DNS 引导程序网络。成功检查后，仍然可能出现运行时故障，例如不可用的绑定地址。
+
+在 Unix 上，YAML 中的数字 `device_fd` 默认会被复制。要将继承的描述符移交给独立进程，
+请在配置路径之前传入 `--inherit-tun-fd FD`，并在 `device_fd` 中使用同一数字。
+后续重新加载可能使用多个描述符，此选项可重复。启动方须在 exec 时将各描述符的所有权独占移交给 BlazeCore。
+接受描述符 0，拒绝描述符 1、2 和重复声明。每个声明在配置成功激活之前保持可用，包括配置被拒绝后。
+激活后由配置拥有该描述符。成功重新加载并移除对应 TUN 后，进程会关闭描述符，此编号不再重用。
+未使用该选项时，请保持描述符可用，直到 BlazeCore 启动并复制它。
 
 ### 构建信息
 
@@ -82,6 +90,10 @@ unset TENDNS_KEY
 仍会导致查询失败。生成发布内容不会启用 BlazeCore 的 tendns 解析；目前尚未提供运行时启用功能。
 
 ### 配置诊断
+
+YAML 和严格 JSON 的文件格式、验证及生成规则见[配置模型](/zh-cn/start/configuration-model/#file-formats)。
+
+启用管理功能的 Unix 套接字支持通过[本地管理 API](/zh-cn/operations/management-api/)请求重新加载。
 
 检查启动时将使用的同一组文件：
 

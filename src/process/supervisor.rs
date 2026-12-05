@@ -14,6 +14,7 @@ use crate::{
     tcp::tcp_server::TcpListeners,
 };
 
+use super::reload_requests::{Outcome as ApiReloadOutcome, Request as ApiReload};
 use super::{
     ConfigWatches, PreparedServers, ReloadSignal, RunningServers, ShutdownSignals,
     prepare_tracking, remote_rule_change, wait_with_reconciliation,
@@ -45,6 +46,7 @@ pub(super) async fn run(
     let resources = crate::resources::ResourceScope::new(config::GlobalLimits::default())?;
     crate::resources::designate_snapshot(&resources);
     let (change_tx, changes) = mpsc::channel(1);
+    let (api_reload, api_requests) = mpsc::channel(1);
     let watches = ConfigWatches::new(&paths, change_tx, no_reload)?;
     let mut supervisor = Supervisor {
         paths,
@@ -55,6 +57,8 @@ pub(super) async fn run(
         network,
         shutdown,
         reload,
+        api_reload,
+        api_requests,
         resources,
         workers,
         browser,
@@ -89,6 +93,8 @@ struct Supervisor<'a> {
     network: &'a mut NetworkSession,
     shutdown: &'a mut ShutdownSignals,
     reload: &'a mut ReloadSignal,
+    api_reload: mpsc::Sender<ApiReload>,
+    api_requests: mpsc::Receiver<ApiReload>,
     resources: std::sync::Arc<crate::resources::ResourceScope>,
     egress: super::EgressSockets,
     security: crate::tcp::tcp_server_handler_factory::ServerSecurity,
@@ -99,7 +105,30 @@ struct Supervisor<'a> {
 enum Change {
     Shutdown,
     TunFailure(io::Error),
-    Reload { debounce: bool },
+    Reload(ReloadTrigger),
+}
+
+enum ReloadTrigger {
+    Signal,
+    Watch,
+    Api(ApiReload),
+}
+
+impl ReloadTrigger {
+    fn notify(self, outcome: ApiReloadOutcome) {
+        if let Self::Api(request) = self {
+            let _ = request.reply.send(outcome);
+        }
+    }
+
+    fn should_apply(&self, generation: Option<u64>) -> bool {
+        match self {
+            Self::Api(request) => {
+                !request.reply.is_closed() && Some(request.expected_generation) == generation
+            }
+            _ => true,
+        }
+    }
 }
 
 enum ReloadActivation {
@@ -204,6 +233,7 @@ impl Supervisor<'_> {
             &mut super::ActivationEffects {
                 control: self.control.as_ref(),
                 api: Some(self.api),
+                api_reload: Some(&self.api_reload),
                 network: Some(self.network),
             },
             prepared,
@@ -228,6 +258,7 @@ impl Supervisor<'_> {
             &mut super::ActivationEffects {
                 control: self.control.as_ref(),
                 api: Some(self.api),
+                api_reload: Some(&self.api_reload),
                 network: Some(self.network),
             },
             prepared,
@@ -256,7 +287,11 @@ impl Supervisor<'_> {
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
-        while self.wait_to_reload(running, prepared).await? {
+        while let Some(trigger) = self.wait_to_reload(running, prepared).await? {
+            if !trigger.should_apply(prepared.generation.as_ref().map(|generation| generation.id)) {
+                trigger.notify(ApiReloadOutcome::Stale);
+                continue;
+            }
             self.watches.refresh_for_reload(&mut self.changes);
             let candidate = tokio::select! {
                 biased;
@@ -271,6 +306,7 @@ impl Supervisor<'_> {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     eprintln!("Reload rejected; current servers retained: {error}");
+                    trigger.notify(ApiReloadOutcome::Rejected);
                     continue;
                 }
             };
@@ -278,12 +314,16 @@ impl Supervisor<'_> {
                 reserve_reload(prepared, &mut candidate, self.control.as_ref()).await
             {
                 eprintln!("Reload rejected; current servers retained: {error}");
+                trigger.notify(ApiReloadOutcome::Rejected);
                 continue;
             }
             // Keep replacement state out of the supervisor's native stack frame.
             match Box::pin(self.activate_reload(running, prepared, &mut candidate)).await? {
                 ReloadActivation::Shutdown => return Ok(()),
-                ReloadActivation::Restored => continue,
+                ReloadActivation::Restored => {
+                    trigger.notify(ApiReloadOutcome::Rejected);
+                    continue;
+                }
                 ReloadActivation::Applied => {}
             }
             #[cfg(unix)]
@@ -292,6 +332,9 @@ impl Supervisor<'_> {
             let mut retired = std::mem::replace(prepared, candidate);
             retired.certificates.shutdown().await;
             println!("Servers ready");
+            if let Some(generation) = &prepared.generation {
+                trigger.notify(ApiReloadOutcome::Applied(generation.id));
+            }
         }
         Ok(())
     }
@@ -300,12 +343,13 @@ impl Supervisor<'_> {
         &mut self,
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<ReloadTrigger>> {
         let Self {
             shutdown,
             reload,
             watches,
             changes,
+            api_requests,
             network,
             ..
         } = self;
@@ -315,24 +359,25 @@ impl Supervisor<'_> {
                     biased;
                     _ = shutdown.recv() => Change::Shutdown,
                     _error = running.tun_failure() => Change::TunFailure(_error),
-                    _ = reload.recv() => Change::Reload { debounce: false },
-                    _ = remote_rule_change(prepared) => Change::Reload { debounce: false },
-                    _ = watches.changed(changes) => Change::Reload { debounce: true },
+                    _ = reload.recv() => Change::Reload(ReloadTrigger::Signal),
+                    Some(_request) = api_requests.recv() => Change::Reload(ReloadTrigger::Api(_request)),
+                    _ = remote_rule_change(prepared) => Change::Reload(ReloadTrigger::Signal),
+                    _ = watches.changed(changes) => Change::Reload(ReloadTrigger::Watch),
                 }
             },
             network,
         )
         .await;
-        let debounce = match change {
+        let trigger = match change {
             Ok(Change::Shutdown) => {
                 running.shutdown_network(&[prepared], network).await?;
-                return Ok(false);
+                return Ok(None);
             }
             Ok(Change::TunFailure(error)) => {
                 let _ = running.shutdown_network(&[prepared], network).await;
                 return Err(error);
             }
-            Ok(Change::Reload { debounce }) => debounce,
+            Ok(Change::Reload(trigger)) => trigger,
             Err(error) => {
                 let cleanup = running.shutdown_network(&[prepared], network).await;
                 return Err(io::Error::other(format!(
@@ -340,12 +385,12 @@ impl Supervisor<'_> {
                 )));
             }
         };
-        if debounce {
+        if matches!(trigger, ReloadTrigger::Watch) {
             tokio::select! {
                 biased;
                 _ = shutdown.recv() => {
                     running.shutdown_network(&[prepared], network).await?;
-                    return Ok(false);
+                    return Ok(None);
                 },
                 _error = running.tun_failure() => {
                     let _ = running.shutdown_network(&[prepared], network).await;
@@ -355,7 +400,7 @@ impl Supervisor<'_> {
                 _ = watches.debounce(changes) => {}
             }
         }
-        Ok(true)
+        Ok(Some(trigger))
     }
 
     async fn activate_reload(

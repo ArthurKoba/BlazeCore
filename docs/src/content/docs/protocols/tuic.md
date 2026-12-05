@@ -17,6 +17,11 @@ protocol:
   zero_rtt_handshake: false    # Default: false (enables 0-RTT for lower latency)
 ```
 
+Use `managed_users: true` in place of `uuid` and `password` to enable the
+[Local Management API](/operations/management-api/) on this inbound. A grant
+authenticates one QUIC connection and covers its TCP and UDP flows. Expiry,
+revocation, or credential rotation closes the connections of the affected subject.
+
 ## Client
 
 **Complete client example:** [quic_clients.yaml](/examples/quic_clients/).

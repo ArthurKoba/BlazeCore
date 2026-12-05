@@ -3,6 +3,57 @@ use std::{fmt, io};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::address::NetLocation;
+
+type ServerFields = (
+    Option<String>,
+    bool,
+    VlessEncryptionSetting,
+    (),
+    bool,
+    Option<VlessEncryptionLimits>,
+    bool,
+    Option<NetLocation>,
+);
+
+pub(super) fn deserialize_server<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ServerFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        user_id: Option<String>,
+        #[serde(default)]
+        managed_users: bool,
+        #[serde(default)]
+        decryption: VlessEncryptionSetting,
+        #[serde(
+            default,
+            rename = "encryption",
+            deserialize_with = "reject_server_encryption"
+        )]
+        invalid_encryption: (),
+        #[serde(default)]
+        vision: bool,
+        encryption_limits: Option<VlessEncryptionLimits>,
+        #[serde(default = "super::common::default_true")]
+        udp_enabled: bool,
+        fallback: Option<NetLocation>,
+    }
+
+    let fields = Fields::deserialize(deserializer)?;
+    Ok((
+        fields.user_id,
+        fields.managed_users,
+        fields.decryption,
+        fields.invalid_encryption,
+        fields.vision,
+        fields.encryption_limits,
+        fields.udp_enabled,
+        fields.fallback,
+    ))
+}
+
 pub(super) fn reject_client_decryption<'de, D: serde::Deserializer<'de>>(
     _: D,
 ) -> Result<(), D::Error> {

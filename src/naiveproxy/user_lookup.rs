@@ -4,9 +4,42 @@
 //! to prevent timing attacks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use base64::engine::{Engine as _, general_purpose::STANDARD as BASE64};
 use subtle::ConstantTimeEq;
+
+use crate::inbound_access::{AccessSession, InboundAccess, naive_key};
+
+#[derive(Debug, Clone)]
+pub(crate) enum NaiveUsers {
+    Static(Arc<UserLookup>),
+    Managed,
+}
+
+impl NaiveUsers {
+    pub(crate) fn authenticate(
+        &self,
+        header: &str,
+        access: &InboundAccess,
+    ) -> Option<(String, Option<AccessSession>)> {
+        match self {
+            Self::Static(users) => users.validate(header).map(|name| (name.into(), None)),
+            Self::Managed => {
+                let session = access.login(naive_key(basic_credentials(header)?))?;
+                Some(("managed".into(), Some(session)))
+            }
+        }
+    }
+}
+
+pub(crate) fn encode_credentials(username: &str, password: &str) -> String {
+    BASE64.encode(format!("{username}:{password}"))
+}
+
+fn basic_credentials(header: &str) -> Option<&[u8]> {
+    header.strip_prefix("Basic ").map(str::as_bytes)
+}
 
 /// Single user credential entry
 struct UserEntry {
@@ -49,8 +82,7 @@ impl UserLookup {
         let mut users = Vec::with_capacity(credentials.len());
 
         for (i, (name, username, password)) in credentials.into_iter().enumerate() {
-            let cred_string = format!("{}:{}", username, password);
-            let encoded = BASE64.encode(&cred_string).into_bytes();
+            let encoded = encode_credentials(&username, &password).into_bytes();
             let hash = blake3::hash(&encoded);
             lookup.insert(*hash.as_bytes(), i);
             users.push(UserEntry { encoded, name });
@@ -63,7 +95,7 @@ impl UserLookup {
     ///
     /// O(1) lookup via hash, then constant-time comparison for security.
     pub fn validate(&self, auth_header: &str) -> Option<&str> {
-        let encoded = auth_header.strip_prefix("Basic ")?.as_bytes();
+        let encoded = basic_credentials(auth_header)?;
         let hash = blake3::hash(encoded);
         let idx = self.lookup.get(hash.as_bytes())?;
         let user = &self.users[*idx];

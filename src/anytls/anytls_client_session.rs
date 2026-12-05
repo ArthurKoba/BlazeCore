@@ -3,7 +3,6 @@
 //! Provides AnyTLS client support for outbound connections.
 //! Creates multiplexed streams over a single TLS connection.
 
-use aws_lc_rs::digest::{SHA256, digest};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -237,9 +236,7 @@ impl ClientSessionState {
         password: &str,
         padding: SharedPadding,
     ) -> io::Result<(Arc<Self>, Vec<tokio::task::AbortHandle>)> {
-        let hash_result = digest(&SHA256, password.as_bytes());
-        let mut password_hash = [0u8; 32];
-        password_hash.copy_from_slice(hash_result.as_ref());
+        let password_hash = super::password_hash(password);
 
         // Send authentication (this is packet 0, sent separately)
         let initial_padding = padding.read().clone();

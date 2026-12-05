@@ -19,6 +19,8 @@ protocol:
     password: string
 ```
 
+若要通过[本地管理 API](/zh-cn/operations/management-api/)实时管理访问权限，使用 `managed_users: true` 代替外层 `password`。各客户端使用获发的 Trojan 密码。可选的 `shadowsocks` 加密层使用独立的设置。
+
 
 <a id="client"></a>
 ## 客户端

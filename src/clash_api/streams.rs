@@ -398,6 +398,7 @@ mod tests {
                 let mut service = ControlService::new(config).unwrap();
                 let (sender, samples) = watch::channel(Sample::initial());
                 let state = Arc::new(ApiState {
+                    management: None,
                     runtime: service.runtime.clone(),
                     samples,
                     tasks: Default::default(),
@@ -502,6 +503,7 @@ mod tests {
         let connections = runtime.connections.available_permits();
         let (_sender, samples) = watch::channel(Sample::initial());
         let state = Arc::new(ApiState {
+            management: None,
             runtime: runtime.clone(),
             samples,
             tasks: Default::default(),
@@ -543,6 +545,7 @@ mod tests {
         let subscriptions = runtime.subscribers.available_permits();
         let (samples_sender, samples) = watch::channel(Sample::initial());
         let state = Arc::new(ApiState {
+            management: None,
             runtime: runtime.clone(),
             samples,
             tasks: Default::default(),
@@ -581,6 +584,7 @@ mod tests {
             let service = ControlService::new(Default::default()).unwrap();
             let (sender, samples) = watch::channel(Sample::initial());
             let state = Arc::new(ApiState {
+                management: None,
                 runtime: service.runtime.clone(),
                 samples,
                 tasks: Default::default(),
@@ -641,6 +645,7 @@ mod tests {
         let service = ControlService::new(Default::default()).unwrap();
         let (_sender, samples) = watch::channel(Sample::initial());
         let state = ApiState {
+            management: None,
             runtime: service.runtime.clone(),
             samples,
             tasks: Default::default(),
@@ -667,6 +672,7 @@ mod tests {
         let service = ControlService::new(Default::default()).unwrap();
         let (sender, samples) = watch::channel(Sample::initial());
         let state = ApiState {
+            management: None,
             runtime: service.runtime.clone(),
             samples,
             tasks: Default::default(),

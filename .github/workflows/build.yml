@@ -132,6 +132,8 @@ jobs:
   release:
     name: Publish ${{ needs.prepare.outputs.tag }}
     needs: [prepare, build]
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     concurrency:
       group: blazecore-publish-${{ needs.prepare.outputs.stable == 'true' && 'stable' || github.sha }}
       cancel-in-progress: false
@@ -172,6 +174,20 @@ jobs:
           subject-path: release-artifacts/*
 
       - name: Publish complete release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-release.sh
+
+  stable_oci:
+    name: Publish Stable OCI image
+    needs: [prepare, release]
+    if: needs.prepare.outputs.stable == 'true' && needs.release.outputs.published == 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      release_tag: ${{ needs.prepare.outputs.tag }}

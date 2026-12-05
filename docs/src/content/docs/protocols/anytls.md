@@ -22,6 +22,9 @@ protocol:
 
 AnyTLS is a TLS-based multiplexing proxy protocol with traffic obfuscation. Should be used within TLS or Reality.
 
+For [live access management](/operations/management-api/), set `managed_users: true`
+in place of `users` and omit `fallback`. The client still uses its AnyTLS password.
+Revoking access closes the subject's authenticated session and its TCP and UDP flows.
 
 ## Client
 

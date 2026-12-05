@@ -206,6 +206,9 @@ and writes are limited to 1 MiB; remove obsolete entries only while blazecore is
 
 ## API behavior
 
+The [Local Management API](/operations/management-api/) can administer managed
+inbounds and request reloads on opted-in Unix listeners.
+
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,
 selector PUTs, node/group `/delay`, read-only `/rules`, `/connections` snapshots
 and DELETE cancellation, plus WebSocket/NDJSON `/traffic`, `/memory`, and `/logs`.

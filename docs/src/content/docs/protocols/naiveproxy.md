@@ -23,6 +23,10 @@ protocol:
 
 NaiveProxy implements HTTP/2 CONNECT with padding for censorship resistance. Should be used within TLS with `alpn_protocols: ["h2"]`.
 
+For [live access management](/operations/management-api/), set `managed_users: true`
+in place of `users`. Each CONNECT tunnel is authorized by its Basic credentials.
+Revocation closes the subject's tunnels while other subjects can continue using
+the same HTTP/2 connection. The optional `fallback` serves read-only HTTP requests.
 
 ## Client
 

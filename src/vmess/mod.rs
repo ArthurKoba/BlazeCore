@@ -1,5 +1,6 @@
 mod crc32;
 mod fnv1a;
+pub(crate) mod inbound_key;
 mod md5;
 mod nonce;
 mod replay;
@@ -8,5 +9,5 @@ mod sha2;
 mod typed;
 mod vmess_handler;
 mod vmess_stream;
-pub(crate) use vmess_handler::{DataCipher, VmessRoutes};
+pub(crate) use vmess_handler::{DataCipher, VmessAuthentication, VmessRoutes};
 pub use vmess_handler::{VmessTcpClientHandler, VmessTcpServerHandler};

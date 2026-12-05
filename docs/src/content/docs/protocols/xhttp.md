@@ -23,8 +23,9 @@ Place `type: xhttp` in a client hop's `protocol`. `protocol` is the required
 inner client protocol. Match the server's `path`, `host`, and any required
 `matching_headers` values using client `headers`. The defaults are
 `mode: auto`, `http_version: auto`, `download_idle_timeout_secs: 900`, and
-`packet_pipeline_depth: 30`. The client `pool` defaults to three H2/H3
-connections, at most 64 H1 connections, and a 60-second idle timeout.
+`packet_pipeline_depth: 30`. The default `xmux` profile targets three reusable
+logical clients. The `pool` allows up to 64 H1 connections and keeps idle
+connections for up to 300 seconds by default.
 
 Use `download_settings` with `packet-up` or `stream-up` to send the download
 GET to another address on the selected proxy chain. The two addresses must
@@ -365,9 +366,7 @@ loopback and validate the worker's page origin and token.
   Prefer H2/H3 or a streaming mode for these clients; disabling GC is not a production fix.
 - BlazeCore pools physical carriers and applies its own HTTP, session and
   memory budgets. Xray pools Go HTTP clients, each of which can create multiple
-  underlying connections. Browser-assisted dialing and Xray's custom H3
-  congestion-control and QUIC fingerprint options are outside this transport.
-  Legacy Vision requires direct TLS or REALITY. Public CDN compatibility
+  underlying connections. Legacy Vision requires direct TLS or REALITY. Public CDN compatibility
   requires testing the deployment's HTTP path.
 - REALITY XHTTP interoperates with Xray 26.10.29 in both directions over H2,
   including all three modes and `auto`. REALITY prefers X25519MLKEM768 with

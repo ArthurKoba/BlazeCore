@@ -36,7 +36,16 @@ use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, 
 use tokio::io::AsyncReadExt;
 
 use super::naive_padding_stream::{NaivePaddingStream, PaddingDirection, PaddingType};
-use super::user_lookup::UserLookup;
+use super::user_lookup::NaiveUsers;
+
+#[cfg(test)]
+fn fixture_users() -> NaiveUsers {
+    NaiveUsers::Static(Arc::new(super::UserLookup::new(vec![(
+        "test".into(),
+        "user".into(),
+        "pass".into(),
+    )])))
+}
 
 #[cfg(test)]
 mod h2_test_peer {
@@ -129,11 +138,7 @@ mod fallback_tests {
             std::fs::write(dir.path().join("file.txt"), content).unwrap();
             let config = Arc::new(NaiveServiceConfig {
                 peer: None,
-                users: Arc::new(UserLookup::new(vec![(
-                    "test".into(),
-                    "user".into(),
-                    "pass".into(),
-                )])),
+                users: fixture_users(),
                 fallback_path: Some(dir.path().to_path_buf()),
                 resolver: Arc::new(crate::resolver::NativeResolver::new()),
                 proxy_selector: Arc::new(ClientProxySelector::new(Vec::new())),
@@ -197,7 +202,7 @@ mod fallback_tests {
 struct NaiveServiceConfig {
     resources: Arc<ResourceScope>,
     peer: Option<std::net::SocketAddr>,
-    users: Arc<UserLookup>,
+    users: NaiveUsers,
     fallback_path: Option<PathBuf>,
     resolver: Arc<dyn Resolver>,
     proxy_selector: Arc<ClientProxySelector>,
@@ -478,11 +483,7 @@ mod sniff_tests {
                     };
                     let config = Arc::new(NaiveServiceConfig {
                         peer: None,
-                        users: Arc::new(UserLookup::new(vec![(
-                            "test".into(),
-                            "user".into(),
-                            "pass".into(),
-                        )])),
+                        users: fixture_users(),
                         fallback_path: None,
                         resolver: fixture.resolver.clone(),
                         proxy_selector: fixture.selector.clone(),
@@ -533,11 +534,7 @@ mod sniff_tests {
                         case.fixture(&mut upstreams, &resources).await;
                     let config = Arc::new(NaiveServiceConfig {
                         peer: None,
-                        users: Arc::new(UserLookup::new(vec![(
-                            "test".into(),
-                            "user".into(),
-                            "pass".into(),
-                        )])),
+                        users: fixture_users(),
                         fallback_path: None,
                         resolver,
                         proxy_selector: selector,
@@ -598,11 +595,7 @@ mod sniff_tests {
             ] {
                 let config = Arc::new(NaiveServiceConfig {
                     peer: None,
-                    users: Arc::new(UserLookup::new(vec![(
-                        "test".into(),
-                        "user".into(),
-                        "pass".into(),
-                    )])),
+                    users: fixture_users(),
                     fallback_path: None,
                     resolver: resolver.clone(),
                     proxy_selector: selector.clone(),
@@ -1017,11 +1010,7 @@ mod h2_lifecycle_tests {
         });
         NaiveConfig {
             resources,
-            users: Arc::new(UserLookup::new(vec![(
-                "test".into(),
-                "user".into(),
-                "pass".into(),
-            )])),
+            users: fixture_users(),
             fallback_path: None,
             udp_enabled: false,
             padding_enabled: false,

@@ -20,8 +20,11 @@ on:
       - .github/workflows/docker-publish.yml
   push:
     branches: [master]
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -29,13 +32,13 @@ permissions:
 env:
   REGISTRY: ghcr.io
   BLAZECORE_BUILD_REVISION: ${{ github.sha }}
-  BLAZECORE_RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
-  COMMIT_TAG: sha-${{ github.sha }}${{ github.event_name == 'release' && '-release' || '' }}
+  BLAZECORE_RELEASE_TAG: ${{ inputs.release_tag || '' }}
+  COMMIT_TAG: sha-${{ github.sha }}${{ inputs.release_tag && '-release' || '' }}
 
 jobs:
   verify_pr:
     name: Docker Smoke
-    if: github.repository == 'cfal/shoes' && (github.event_name == 'pull_request')
+    if: github.repository == 'ArthurKoba/BlazeCore' && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
@@ -70,7 +73,10 @@ jobs:
 
   build:
     name: Build Image (${{ matrix.arch }})
-    if: github.repository == 'cfal/shoes' && (github.event_name == 'push' || github.event_name == 'release')
+    if: >-
+      github.repository == 'ArthurKoba/BlazeCore' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/master' && !inputs.release_tag) ||
+       (github.ref == 'refs/heads/stable' && inputs.release_tag != ''))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -90,12 +96,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify release tag still targets this checkout
-        if: github.event_name == 'release'
+      - name: Verify Stable release tag and build version
+        if: inputs.release_tag != ''
         run: |
+          [[ "$BLAZECORE_RELEASE_TAG" =~ ^stable-[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git fetch --no-tags origin "refs/tags/$BLAZECORE_RELEASE_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "BLAZECORE_DISTRIBUTION_VERSION=${BLAZECORE_RELEASE_TAG#stable-}" >> "$GITHUB_ENV"
 
       - name: Set image name
         run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
@@ -127,10 +135,11 @@ jobs:
           build-args: |
             BLAZECORE_BUILD_REVISION=${{ env.BLAZECORE_BUILD_REVISION }}
             BLAZECORE_RELEASE_TAG=${{ env.BLAZECORE_RELEASE_TAG }}
+            BLAZECORE_DISTRIBUTION_VERSION=${{ env.BLAZECORE_DISTRIBUTION_VERSION }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.metadata.outputs.labels }}
-          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}${{ github.event_name == 'release' && '-release' || '' }}
-          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}${{ github.event_name == 'release' && '-release' || '' }},ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}${{ inputs.release_tag && '-release' || '' }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}${{ inputs.release_tag && '-release' || '' }},ignore-error=true
 
       - name: Export digest
         env:
@@ -153,7 +162,7 @@ jobs:
           retention-days: 30
 
   publish_sha:
-    if: github.repository == 'cfal/shoes'
+    if: github.repository == 'ArthurKoba/BlazeCore'
     name: Publish Commit Image
     needs: build
     runs-on: ubuntu-24.04
@@ -265,7 +274,7 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
   smoke:
-    if: github.repository == 'cfal/shoes'
+    if: github.repository == 'ArthurKoba/BlazeCore'
     name: Verify Published Image (${{ matrix.arch }})
     needs: publish_sha
     runs-on: ${{ matrix.runner }}
@@ -300,11 +309,14 @@ jobs:
           DIGEST: ${{ needs.publish_sha.outputs.digest }}
           TARGET: ${{ matrix.arch == 'amd64' && 'x86_64-unknown-linux-gnu' || 'aarch64-unknown-linux-gnu' }}
         run: |
+          if [[ -n "$BLAZECORE_RELEASE_TAG" ]]; then
+            export BLAZECORE_DISTRIBUTION_VERSION="${BLAZECORE_RELEASE_TAG#stable-}"
+          fi
           docker pull "${IMAGE}@${DIGEST}"
           python3 scripts/smoke-docker.py "${IMAGE}@${DIGEST}"
 
   promote:
-    if: github.repository == 'cfal/shoes'
+    if: github.repository == 'ArthurKoba/BlazeCore'
     name: Advance Branch Or Release Tags
     needs: [publish_sha, smoke]
     runs-on: ubuntu-24.04
@@ -312,8 +324,10 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     concurrency:
-      group: docker-promote-${{ github.event_name }}
+      group: docker-promote-${{ github.ref }}
       cancel-in-progress: false
       queue: max
     env:
@@ -332,7 +346,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Advance master tag
-        if: github.event_name == 'push'
+        if: ${{ !inputs.release_tag }}
         run: |
           set -euo pipefail
           head_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/master" --jq .commit.sha)"
@@ -343,27 +357,37 @@ jobs:
           docker buildx imagetools create --tag "${IMAGE}:master" "${IMAGE}@${DIGEST}"
           echo "Published ${IMAGE}:master at ${DIGEST}." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish release tags
-        if: github.event_name == 'release'
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_ID: ${{ github.event.release.id }}
-          PRERELEASE: ${{ github.event.release.prerelease }}
+      - name: Attest the tested Stable OCI index
+        if: inputs.release_tag != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+
+      - name: Publish Stable tags
+        if: inputs.release_tag != ''
         run: |
           set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] ||
-             [[ "$RELEASE_TAG" == master || "$RELEASE_TAG" == latest ||
-                "$RELEASE_TAG" == buildcache* || "$RELEASE_TAG" == sha-* ]]; then
-            echo "Release tag is invalid or reserved for container publishing: ${RELEASE_TAG}" >&2
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$GITHUB_REPOSITORY" \
+            --bundle-from-oci --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker-publish.yml"
+          stable_image="${IMAGE}:${BLAZECORE_RELEASE_TAG}"
+          error_path="${RUNNER_TEMP}/stable-manifest-error.log"
+          if current_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$stable_image" 2> "$error_path"); then
+            if [ "$current_digest" != "$DIGEST" ]; then
+              echo "Stable image ${stable_image} already points to ${current_digest}, expected ${DIGEST}." >&2
+              exit 1
+            fi
+          elif grep -Eiq 'manifest unknown|not found' "$error_path"; then
+            docker buildx imagetools create --tag "$stable_image" "${IMAGE}@${DIGEST}"
+          else
+            cat "$error_path" >&2
             exit 1
           fi
-          docker buildx imagetools create --tag "${IMAGE}:${RELEASE_TAG}" "${IMAGE}@${DIGEST}"
-          echo "Published ${IMAGE}:${RELEASE_TAG} at ${DIGEST}." >> "$GITHUB_STEP_SUMMARY"
-          if [ "$PRERELEASE" = true ]; then
-            exit 0
-          fi
-          latest_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .id)"
-          if [ "$latest_id" != "$RELEASE_ID" ]; then
+          echo "Stable image ${stable_image} is available at ${DIGEST}." >> "$GITHUB_STEP_SUMMARY"
+          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+          if [ "$latest_tag" != "$BLAZECORE_RELEASE_TAG" ]; then
             echo "Release is not GitHub's latest stable release; leaving :latest unchanged." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi

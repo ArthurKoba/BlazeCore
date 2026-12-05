@@ -201,6 +201,30 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
     };
 
     match setup_result {
+        TcpServerSetupResult::Authorized(setup) => {
+            let (session, setup) = *setup;
+            session
+                .run(relay_setup(
+                    setup,
+                    resolver,
+                    resources,
+                    source,
+                    setup_timeout,
+                ))
+                .await
+        }
+        setup => relay_setup(setup, resolver, resources, source, setup_timeout).await,
+    }
+}
+
+async fn relay_setup(
+    setup_result: TcpServerSetupResult,
+    resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
+    source: Option<std::net::SocketAddr>,
+    setup_timeout: Duration,
+) -> std::io::Result<()> {
+    match setup_result {
         TcpServerSetupResult::TcpForward {
             remote_location,
             stream: server_stream,
@@ -269,6 +293,9 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             drop(resolver);
             session.await;
             Ok(())
+        }
+        TcpServerSetupResult::Authorized(_) => {
+            Err(std::io::Error::other("nested inbound authorization"))
         }
     }
 }

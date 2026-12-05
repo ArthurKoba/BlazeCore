@@ -477,13 +477,13 @@ where
         let resolver = resolver.clone();
         let resources = resources.clone();
 
-        tasks.spawn(async move {
+        tasks.spawn(crate::inbound_access::inherit_accounting(async move {
             if let Err(e) =
                 handle_h2mux_stream(inbound, udp_enabled, routes, resolver, &resources).await
             {
                 debug!("H2MUX stream error: {}", e);
             }
-        });
+        }));
     }
 
     debug!("H2MUX: Session ended");

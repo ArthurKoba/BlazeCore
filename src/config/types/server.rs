@@ -114,8 +114,140 @@ where
     state.end()
 }
 
+type TrojanFields = (Option<String>, bool, Option<ShadowsocksConfig>);
+
+fn deserialize_hysteria2_server<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(Option<String>, bool, bool), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        password: Option<String>,
+        #[serde(default)]
+        managed_users: bool,
+        #[serde(default = "default_true")]
+        udp_enabled: bool,
+    }
+
+    let fields = Fields::deserialize(deserializer)?;
+    Ok((fields.password, fields.managed_users, fields.udp_enabled))
+}
+
+type TuicFields = (Option<String>, Option<String>, bool, bool);
+
+fn deserialize_tuic_server<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TuicFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        uuid: Option<String>,
+        password: Option<String>,
+        #[serde(default)]
+        managed_users: bool,
+        #[serde(default)]
+        zero_rtt_handshake: bool,
+    }
+
+    let fields = Fields::deserialize(deserializer)?;
+    Ok((
+        fields.uuid,
+        fields.password,
+        fields.managed_users,
+        fields.zero_rtt_handshake,
+    ))
+}
+
+type AnyTlsFields = (
+    Option<OneOrSome<AnyTlsUserConfig>>,
+    bool,
+    Option<Vec<String>>,
+    bool,
+    Option<NetLocation>,
+);
+
+type NaiveFields = (
+    Option<OneOrSome<NaiveUserConfig>>,
+    bool,
+    bool,
+    Option<NaiveFallbackConfig>,
+    bool,
+);
+
+fn deserialize_naive_server<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NaiveFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        #[serde(alias = "user")]
+        users: Option<OneOrSome<NaiveUserConfig>>,
+        #[serde(default)]
+        managed_users: bool,
+        #[serde(default = "default_true")]
+        padding: bool,
+        fallback: Option<NaiveFallbackConfig>,
+        #[serde(default = "default_true")]
+        udp_enabled: bool,
+    }
+
+    let fields = Fields::deserialize(deserializer)?;
+    Ok((
+        fields.users,
+        fields.managed_users,
+        fields.padding,
+        fields.fallback,
+        fields.udp_enabled,
+    ))
+}
+
+fn deserialize_anytls_server<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AnyTlsFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        #[serde(alias = "user")]
+        users: Option<OneOrSome<AnyTlsUserConfig>>,
+        #[serde(default)]
+        managed_users: bool,
+        #[serde(alias = "padding")]
+        padding_scheme: Option<Vec<String>>,
+        #[serde(default = "default_true")]
+        udp_enabled: bool,
+        fallback: Option<NetLocation>,
+    }
+
+    let fields = Fields::deserialize(deserializer)?;
+    Ok((
+        fields.users,
+        fields.managed_users,
+        fields.padding_scheme,
+        fields.udp_enabled,
+        fields.fallback,
+    ))
+}
+
+fn deserialize_trojan_server<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TrojanFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        password: Option<String>,
+        #[serde(default)]
+        managed_users: bool,
+        shadowsocks: Option<ShadowsocksConfig>,
+    }
+
+    let fields = Fields::deserialize(deserializer)?;
+    Ok((fields.password, fields.managed_users, fields.shadowsocks))
+}
+
+type VmessFields = (String, Option<String>, bool, bool);
+
 /// Custom deserializer for ServerProxyConfig::Vmess that validates legacy force_aead field
-fn deserialize_vmess_server<'de, D>(deserializer: D) -> Result<(String, String, bool), D::Error>
+fn deserialize_vmess_server<'de, D>(deserializer: D) -> Result<VmessFields, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -125,7 +257,9 @@ where
     #[serde(deny_unknown_fields)]
     struct VmessServerTemp {
         cipher: String,
-        user_id: String,
+        user_id: Option<String>,
+        #[serde(default)]
+        managed_users: bool,
         #[serde(default = "default_true")]
         udp_enabled: bool,
         #[serde(default)]
@@ -149,7 +283,12 @@ where
         );
     }
 
-    Ok((temp.cipher, temp.user_id, temp.udp_enabled))
+    Ok((
+        temp.cipher,
+        temp.user_id,
+        temp.managed_users,
+        temp.udp_enabled,
+    ))
 }
 
 pub fn direct_allow_rule() -> NoneOrSome<ConfigSelection<RuleConfig>> {
@@ -771,34 +910,33 @@ pub enum ServerProxyConfig {
         #[serde(default = "default_true")]
         udp_enabled: bool,
     },
+    #[serde(deserialize_with = "super::vless::deserialize_server")]
     Vless {
-        user_id: String,
-        #[serde(
-            default,
-            skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        managed_users: bool,
+        #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         decryption: super::vless::VlessEncryptionSetting,
-        #[serde(
-            default,
-            rename = "encryption",
-            skip_serializing,
-            deserialize_with = "super::vless::reject_server_encryption"
-        )]
+        #[serde(skip_serializing)]
         _invalid_encryption: (),
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         vision: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         encryption_limits: Option<super::vless::VlessEncryptionLimits>,
-        #[serde(default = "default_true")]
         udp_enabled: bool,
         /// Fallback destination for failed authentication (optional)
         /// When set, failed auth attempts are proxied here instead of rejected
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         fallback: Option<NetLocation>,
     },
+    #[serde(deserialize_with = "deserialize_trojan_server")]
     Trojan {
-        password: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        managed_users: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
     },
     Tls {
@@ -823,18 +961,21 @@ pub enum ServerProxyConfig {
     #[serde(deserialize_with = "deserialize_vmess_server")]
     Vmess {
         cipher: String,
-        user_id: String,
-        #[serde(default = "default_true")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        managed_users: bool,
         udp_enabled: bool,
     },
     /// AnyTLS inner protocol handler
     /// Used as inner protocol within TLS/Reality/etc.
+    #[serde(deserialize_with = "deserialize_anytls_server")]
     Anytls {
-        #[serde(alias = "user")]
-        users: OneOrSome<AnyTlsUserConfig>,
-        #[serde(alias = "padding")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        users: Option<OneOrSome<AnyTlsUserConfig>>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         padding_scheme: Option<Vec<String>>,
-        #[serde(default = "default_true")]
         udp_enabled: bool,
         /// Fallback destination for failed authentication (optional)
         /// When set, failed auth attempts are proxied here instead of rejected
@@ -851,19 +992,25 @@ pub enum ServerProxyConfig {
         #[serde(alias = "target")]
         targets: OneOrSome<NetLocation>,
     },
+    #[serde(deserialize_with = "deserialize_hysteria2_server")]
     Hysteria2 {
-        password: String,
-        #[serde(default = "default_true")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         udp_enabled: bool,
     },
-    #[serde(alias = "tuic")]
+    #[serde(alias = "tuic", deserialize_with = "deserialize_tuic_server")]
     TuicV5 {
-        uuid: String,
-        password: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uuid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         /// Enable 0-RTT (0.5-RTT for server) handshake for faster connection establishment.
         /// Default is false for security - 0-RTT data is vulnerable to replay attacks.
         /// See: https://blog.cloudflare.com/even-faster-connection-establishment-with-quic-0-rtt-resumption/
-        #[serde(default)]
         zero_rtt_handshake: bool,
     },
     /// Mixed HTTP+SOCKS5 server (auto-detects protocol from first byte)
@@ -880,20 +1027,16 @@ pub enum ServerProxyConfig {
     },
     /// NaiveProxy server (HTTP/2 CONNECT with padding)
     /// Should be used within TLS for proper camouflage
-    #[serde(alias = "naive")]
+    #[serde(alias = "naive", deserialize_with = "deserialize_naive_server")]
     Naiveproxy {
-        /// List of authorized users
-        #[serde(alias = "user")]
-        users: OneOrSome<NaiveUserConfig>,
-        /// Enable padding protocol (default: true)
-        #[serde(default = "default_true")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        users: Option<OneOrSome<NaiveUserConfig>>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         padding: bool,
-        /// Fallback for probe resistance (optional)
-        /// Can be either a URL (http:// or https://) to reverse proxy, or an absolute path to serve files from
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Absolute directory for read-only HTTP fallback.
+        #[serde(skip_serializing_if = "Option::is_none")]
         fallback: Option<NaiveFallbackConfig>,
-        /// Enable UDP-over-TCP (UoT) support (default: true)
-        #[serde(default = "default_true")]
         udp_enabled: bool,
     },
 }
@@ -981,7 +1124,10 @@ pub enum ResolvedServerProxyConfig {
         udp_enabled: bool,
     },
     Vless {
-        user_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        managed_users: bool,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         decryption: super::vless::VlessEncryptionSetting,
         #[serde(rename = "encryption", skip_serializing)]
@@ -995,7 +1141,10 @@ pub enum ResolvedServerProxyConfig {
         fallback: Option<NetLocation>,
     },
     Trojan {
-        password: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        managed_users: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
     },
@@ -1011,11 +1160,17 @@ pub enum ResolvedServerProxyConfig {
     },
     Vmess {
         cipher: String,
-        user_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        managed_users: bool,
         udp_enabled: bool,
     },
     Anytls {
-        users: OneOrSome<AnyTlsUserConfig>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        users: Option<OneOrSome<AnyTlsUserConfig>>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         padding_scheme: Option<Vec<String>>,
         udp_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1028,12 +1183,19 @@ pub enum ResolvedServerProxyConfig {
         targets: OneOrSome<NetLocation>,
     },
     Hysteria2 {
-        password: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         udp_enabled: bool,
     },
     TuicV5 {
-        uuid: String,
-        password: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uuid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         zero_rtt_handshake: bool,
     },
     Mixed {
@@ -1044,7 +1206,10 @@ pub enum ResolvedServerProxyConfig {
         udp_enabled: bool,
     },
     Naiveproxy {
-        users: OneOrSome<NaiveUserConfig>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        users: Option<OneOrSome<NaiveUserConfig>>,
+        #[serde(skip_serializing_if = "is_false")]
+        managed_users: bool,
         padding: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         fallback: Option<NaiveFallbackConfig>,

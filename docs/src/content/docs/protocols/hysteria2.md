@@ -16,6 +16,10 @@ protocol:
   udp_enabled: true            # Default: true
 ```
 
+For [live access management](/operations/management-api/), set `managed_users: true`
+in place of `password`. Each authenticated QUIC connection owns its TCP streams
+and UDP associations. Revoking the grant closes that connection and its flows.
+
 ## Client
 
 **Complete client example:** [quic_clients.yaml](/examples/quic_clients/).

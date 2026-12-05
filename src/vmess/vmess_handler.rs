@@ -7,8 +7,7 @@ use aws_lc_rs::aead::{
     AES_128_GCM, Aad, BoundKey, CHACHA20_POLY1305, OpeningKey, SealingKey, UnboundKey,
 };
 use aws_lc_rs::cipher::{
-    AES_128, DecryptingKey as CipherDecryptingKey, DecryptionContext,
-    EncryptingKey as CipherEncryptingKey, EncryptionContext, UnboundCipherKey,
+    AES_128, EncryptingKey as CipherEncryptingKey, EncryptionContext, UnboundCipherKey,
 };
 use bytes::BytesMut;
 use rand::{Rng, RngExt};
@@ -17,6 +16,7 @@ use shake::digest::{ExtendableOutput, Update};
 use tokio::io::AsyncWriteExt;
 
 use super::fnv1a::Fnv1aHasher;
+use super::inbound_key::InboundKey;
 use super::md5::{compute_md5, create_chacha_key};
 use super::nonce::{SingleUseNonce, VmessNonceSequence};
 use super::vmess_stream::{ReadHeaderInfo, VmessStream};
@@ -24,6 +24,7 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::inbound_access::{AccessSession, InboundAccess, authenticated_setup};
 use crate::resolver::Resolver;
 use crate::routing::ingress::fixed::FixedUdpIngress;
 use crate::routing::ingress::session::SessionUdpIngress;
@@ -87,8 +88,7 @@ pub struct VmessTcpServerHandler {
     replay: Arc<super::Replay>,
     resources: Arc<crate::resources::ResourceScope>,
     data_cipher: DataCipher,
-    instruction_key: [u8; 16],
-    aead_decrypting_key: CipherDecryptingKey,
+    authentication: VmessAuthentication,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
     fixed_udp: FixedUdpIngress,
@@ -101,6 +101,73 @@ pub(crate) struct VmessRoutes {
     pub selector: Arc<ClientProxySelector>,
     pub fixed_udp: FixedUdpIngress,
     pub session_udp: SessionUdpIngress,
+}
+
+pub(crate) enum VmessAuthentication {
+    Static(Box<InboundKey>),
+    Managed(Arc<InboundAccess>),
+}
+
+impl VmessAuthentication {
+    pub(crate) fn for_runtime(
+        user_id: Option<&str>,
+        managed: bool,
+        resources: &crate::resources::ResourceScope,
+    ) -> std::io::Result<Self> {
+        match (user_id, managed) {
+            (Some(user_id), false) => Ok(Self::Static(Box::new(InboundKey::new(&parse_uuid(
+                user_id,
+            )?)))),
+            (None, true) => Ok(Self::Managed(resources.inbound_access().clone())),
+            _ => Err(std::io::Error::other("invalid VMess authentication policy")),
+        }
+    }
+
+    fn identify(
+        &self,
+        auth_id: [u8; 16],
+        replay: &super::Replay,
+    ) -> std::io::Result<([u8; 16], Option<AccessSession>)> {
+        let (key, timestamp, session) = match self {
+            Self::Static(key) => (key.instruction(), key.timestamp(auth_id)?, None),
+            Self::Managed(access) => identify_managed(access, auth_id, replay.now()?)?,
+        };
+        replay.admit(key, auth_id, timestamp)?;
+        Ok((key, session))
+    }
+
+    #[cfg(test)]
+    fn static_timestamp(&self, auth_id: [u8; 16]) -> std::io::Result<u64> {
+        let Self::Static(key) = self else {
+            panic!("expected static test key")
+        };
+        key.timestamp(auth_id).map_err(Into::into)
+    }
+}
+
+fn identify_managed(
+    access: &InboundAccess,
+    auth_id: [u8; 16],
+    now: u64,
+) -> std::io::Result<([u8; 16], u64, Option<AccessSession>)> {
+    let (_permit, candidates) = access.vmess_candidates().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "VMess authentication is busy",
+        )
+    })?;
+    for (digest, key) in candidates.iter() {
+        if let Ok(timestamp) = key.timestamp(auth_id)
+            && timestamp.abs_diff(now) <= AUTH_ID_TIME_WINDOW_SECS
+            && let Some(session) = access.login(*digest)
+        {
+            return Ok((key.instruction(), timestamp, Some(session)));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "VMess admission denied",
+    ))
 }
 
 impl std::fmt::Debug for VmessTcpServerHandler {
@@ -144,9 +211,32 @@ impl VmessTcpServerHandler {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_replay(
         cipher_name: &str,
         user_id: &str,
+        udp_enabled: bool,
+        routes: VmessRoutes,
+        resolver: Arc<dyn Resolver>,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+        replay: Arc<super::Replay>,
+    ) -> std::io::Result<Self> {
+        let authentication =
+            VmessAuthentication::for_runtime(Some(user_id), false, factory.resources())?;
+        Self::for_runtime(
+            cipher_name,
+            authentication,
+            udp_enabled,
+            routes,
+            resolver,
+            factory,
+            replay,
+        )
+    }
+
+    pub(crate) fn for_runtime(
+        cipher_name: &str,
+        authentication: VmessAuthentication,
         udp_enabled: bool,
         routes: VmessRoutes,
         resolver: Arc<dyn Resolver>,
@@ -158,14 +248,6 @@ impl VmessTcpServerHandler {
             fixed_udp,
             session_udp,
         } = routes;
-        let mut user_id_bytes = parse_uuid(user_id)?;
-        user_id_bytes.extend(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
-        let instruction_key: [u8; 16] = compute_md5(&user_id_bytes);
-
-        let derived_key = super::sha2::kdf(&instruction_key, &[b"AES Auth ID Encryption"]);
-        let unbound_key = UnboundCipherKey::new(&AES_128, &derived_key[0..16]).unwrap();
-        let aead_decrypting_key = CipherDecryptingKey::ecb(unbound_key).unwrap();
-
         Ok(Self {
             resources: factory.resources().clone(),
             legacy_xudp_resolver: crate::xudp::legacy_resolver(
@@ -175,8 +257,7 @@ impl VmessTcpServerHandler {
             ),
             replay,
             data_cipher: DataCipher::try_from(cipher_name)?,
-            aead_decrypting_key,
-            instruction_key,
+            authentication,
             udp_enabled,
             proxy_selector,
             fixed_udp,
@@ -199,107 +280,111 @@ impl TcpServerHandler for VmessTcpServerHandler {
             .read_slice_into(&mut server_stream, &mut cert_hash)
             .await?;
 
-        // we need to copy it over because if this is an aead request, we need the original
-        // bytes for decrypting the header.
-        let mut aead_bytes = [0u8; 16];
-        aead_bytes.copy_from_slice(&cert_hash);
+        let (instruction_key, session) = self.authentication.identify(cert_hash, &self.replay)?;
+        authenticated_setup(
+            session,
+            self.server_request(server_stream, stream_reader, cert_hash, instruction_key),
+        )
+        .await
+    }
+}
 
-        self.aead_decrypting_key
-            .decrypt(&mut aead_bytes, DecryptionContext::None)
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "AEAD auth ID decryption failed",
-                )
-            })?;
-        let checksum = super::crc32::crc32c(&aead_bytes[0..12]);
-        let expected_checksum = u32::from_be_bytes(aead_bytes[12..16].try_into().unwrap());
+async fn open_request_header(
+    mut server_stream: Box<dyn AsyncStream>,
+    stream_reader: &mut StreamReader,
+    cert_hash: [u8; 16],
+    instruction_key: [u8; 16],
+) -> std::io::Result<AeadHeaderReader> {
+    let mut encrypted_payload_length = [0u8; 18];
+    stream_reader
+        .read_slice_into(&mut server_stream, &mut encrypted_payload_length)
+        .await?;
 
-        if checksum != expected_checksum {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "AEAD authentication failed: checksum mismatch",
-            ));
-        }
+    let mut nonce = [0u8; 8];
+    stream_reader
+        .read_slice_into(&mut server_stream, &mut nonce)
+        .await?;
 
-        let time_secs = u64::from_be_bytes(aead_bytes[0..8].try_into().unwrap());
-        self.replay
-            .admit(self.instruction_key, cert_hash, time_secs)?;
+    let header_length_aead_key = super::sha2::kdf(
+        &instruction_key,
+        &[b"VMess Header AEAD Key_Length", &cert_hash, &nonce],
+    );
 
-        let mut encrypted_payload_length = [0u8; 18];
-        stream_reader
-            .read_slice_into(&mut server_stream, &mut encrypted_payload_length)
-            .await?;
+    let header_length_nonce = super::sha2::kdf(
+        &instruction_key,
+        &[b"VMess Header AEAD Nonce_Length", &cert_hash, &nonce],
+    );
 
-        let mut nonce = [0u8; 8];
-        stream_reader
-            .read_slice_into(&mut server_stream, &mut nonce)
-            .await?;
+    // TODO: don't unwrap
+    let unbound_key = UnboundKey::new(&AES_128_GCM, &header_length_aead_key[0..16]).unwrap();
 
-        let header_length_aead_key = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Key_Length", &cert_hash, &nonce],
-        );
+    let mut opening_key = OpeningKey::new(
+        unbound_key,
+        SingleUseNonce::new(&header_length_nonce[0..12]),
+    );
 
-        let header_length_nonce = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Nonce_Length", &cert_hash, &nonce],
-        );
+    if opening_key
+        .open_in_place(Aad::from(&cert_hash), &mut encrypted_payload_length)
+        .is_err()
+    {
+        return Err(std::io::Error::other(
+            "failed to open encrypted header length",
+        ));
+    }
 
-        // TODO: don't unwrap
-        let unbound_key = UnboundKey::new(&AES_128_GCM, &header_length_aead_key[0..16]).unwrap();
+    let payload_length = u16::from_be_bytes(encrypted_payload_length[0..2].try_into().unwrap());
 
-        let mut opening_key = OpeningKey::new(
-            unbound_key,
-            SingleUseNonce::new(&header_length_nonce[0..12]),
-        );
+    let header_aead_key = super::sha2::kdf(
+        &instruction_key,
+        &[b"VMess Header AEAD Key", &cert_hash, &nonce],
+    );
 
-        if opening_key
-            .open_in_place(Aad::from(&cert_hash), &mut encrypted_payload_length)
-            .is_err()
-        {
-            return Err(std::io::Error::other(
-                "failed to open encrypted header length",
-            ));
-        }
+    let header_nonce = super::sha2::kdf(
+        &instruction_key,
+        &[b"VMess Header AEAD Nonce", &cert_hash, &nonce],
+    );
 
-        let payload_length = u16::from_be_bytes(encrypted_payload_length[0..2].try_into().unwrap());
+    let mut encrypted_header = allocate_vec(payload_length as usize + TAG_LEN);
 
-        let header_aead_key = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Key", &cert_hash, &nonce],
-        );
+    stream_reader
+        .read_slice_into(&mut server_stream, &mut encrypted_header)
+        .await?;
 
-        let header_nonce = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Nonce", &cert_hash, &nonce],
-        );
+    // TODO: don't unwrap
+    let unbound_key = UnboundKey::new(&AES_128_GCM, &header_aead_key[0..16]).unwrap();
 
-        let mut encrypted_header = allocate_vec(payload_length as usize + TAG_LEN);
+    let mut opening_key = OpeningKey::new(unbound_key, SingleUseNonce::new(&header_nonce[0..12]));
 
-        stream_reader
-            .read_slice_into(&mut server_stream, &mut encrypted_header)
-            .await?;
+    if opening_key
+        .open_in_place(Aad::from(&cert_hash), &mut encrypted_header)
+        .is_err()
+    {
+        return Err(std::io::Error::other("failed to open encrypted header"));
+    }
 
-        // TODO: don't unwrap
-        let unbound_key = UnboundKey::new(&AES_128_GCM, &header_aead_key[0..16]).unwrap();
+    encrypted_header.truncate(payload_length as usize);
+    Ok(AeadHeaderReader {
+        server_stream,
+        decrypted_header: encrypted_header,
+        cursor: 0,
+    })
+}
 
-        let mut opening_key =
-            OpeningKey::new(unbound_key, SingleUseNonce::new(&header_nonce[0..12]));
-
-        if opening_key
-            .open_in_place(Aad::from(&cert_hash), &mut encrypted_header)
-            .is_err()
-        {
-            return Err(std::io::Error::other("failed to open encrypted header"));
-        }
-
-        encrypted_header.truncate(payload_length as usize);
-        let mut header_reader = AeadHeaderReader {
+impl VmessTcpServerHandler {
+    async fn server_request(
+        &self,
+        server_stream: Box<dyn AsyncStream>,
+        mut stream_reader: StreamReader,
+        cert_hash: [u8; 16],
+        instruction_key: [u8; 16],
+    ) -> std::io::Result<TcpServerSetupResult> {
+        let mut header_reader = open_request_header(
             server_stream,
-            decrypted_header: encrypted_header,
-            cursor: 0,
-        };
+            &mut stream_reader,
+            cert_hash,
+            instruction_key,
+        )
+        .await?;
 
         let mut fnv_hasher = Fnv1aHasher::new();
 
@@ -1459,14 +1544,10 @@ mod header_tests {
         // Deliver the command and first datagram together in the server's initial read.
         let mut request = Vec::with_capacity(4096);
         wire.read_buf(&mut request).await.unwrap();
-        let mut auth_id: [u8; 16] = request[..16].try_into().unwrap();
-        handler
-            .aead_decrypting_key
-            .decrypt(&mut auth_id, DecryptionContext::None)
-            .unwrap();
+        let auth_id: [u8; 16] = request[..16].try_into().unwrap();
         // Keep the randomized AuthID away from the replay window's edge.
         let timestamp =
-            i64::try_from(u64::from_be_bytes(auth_id[..8].try_into().unwrap())).unwrap();
+            i64::try_from(handler.authentication.static_timestamp(auth_id).unwrap()).unwrap();
         let now = i64::try_from(unix_time_secs(SystemTime::now()).unwrap()).unwrap();
         let _clock_sample = crate::clock::test_offset(&clock, (timestamp - now) * 1_000_000);
         let inbound = PrependStream::new(
@@ -1579,15 +1660,7 @@ mod header_tests {
                 let mut auth_id = [0; 16];
                 wire.read_exact(&mut auth_id).await.unwrap();
                 let after = unix_time_secs(SystemTime::now()).unwrap();
-                server
-                    .aead_decrypting_key
-                    .decrypt(&mut auth_id, DecryptionContext::None)
-                    .unwrap();
-                assert_eq!(
-                    super::super::crc32::crc32c(&auth_id[..12]),
-                    u32::from_be_bytes(auth_id[12..].try_into().unwrap())
-                );
-                let generated = u64::from_be_bytes(auth_id[..8].try_into().unwrap());
+                let generated = server.authentication.static_timestamp(auth_id).unwrap();
                 let earliest = before + 600 - AUTH_ID_TIME_WINDOW_SECS;
                 let latest = after + 600 + AUTH_ID_TIME_WINDOW_SECS;
                 assert!(
@@ -1708,7 +1781,8 @@ mod header_tests {
             let handler = create_tcp_server_handler_for_workers(
                 ResolvedServerProxyConfig::Vmess {
                     cipher: "none".into(),
-                    user_id: uuid.clone(),
+                    user_id: Some(uuid.clone()),
+                    managed_users: false,
                     udp_enabled: false,
                 },
                 &selector,

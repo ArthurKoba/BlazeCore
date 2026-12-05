@@ -23,7 +23,6 @@ use crate::tcp::tcp_handler::TcpServerHandler;
 use crate::tcp::tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared};
 #[cfg(test)]
 use crate::thread_util::WorkerCount;
-use crate::uuid_util::parse_uuid;
 use crate::xhttp::XhttpServer;
 
 async fn start_quic_server(
@@ -275,10 +274,13 @@ pub(crate) async fn start_quic_servers_for_workers(
         }
         ResolvedServerProxyConfig::Hysteria2 {
             password,
+            managed_users,
             udp_enabled,
         } => {
-            // TODO: hash password instead of passing directly
-            let hysteria2_password: Arc<str> = password.into();
+            let authentication = crate::hysteria2_server::Authentication::from_config(
+                password.as_deref(),
+                managed_users,
+            )?;
             let open_udp = routed_association_opener(
                 client_proxy_selector.clone(),
                 resolver.clone(),
@@ -291,7 +293,7 @@ pub(crate) async fn start_quic_servers_for_workers(
                     bind_address,
                     quic_server_config.clone(),
                     crate::hysteria2_server::Hysteria2SessionConfig {
-                        password: hysteria2_password.clone(),
+                        authentication,
                         udp_enabled,
                     },
                     tcp_ingress.clone(),
@@ -306,10 +308,15 @@ pub(crate) async fn start_quic_servers_for_workers(
         ResolvedServerProxyConfig::TuicV5 {
             uuid,
             password,
+            managed_users,
             zero_rtt_handshake,
         } => {
-            let uuid: Arc<[u8]> = parse_uuid(&uuid)?.into();
-            let password: Arc<str> = password.into();
+            let authentication = crate::tuic_server::TuicAuthentication::new(
+                uuid,
+                password,
+                managed_users,
+                zero_rtt_handshake,
+            )?;
             let open_udp = routed_association_opener(
                 client_proxy_selector.clone(),
                 resolver.clone(),
@@ -320,11 +327,7 @@ pub(crate) async fn start_quic_servers_for_workers(
                 let result = crate::tuic_server::start_tuic_server(
                     bind_address,
                     quic_server_config.clone(),
-                    crate::tuic_server::TuicAuthentication {
-                        uuid: uuid.clone(),
-                        password: password.clone(),
-                        zero_rtt_handshake,
-                    },
+                    authentication.clone(),
                     tcp_ingress.clone(),
                     open_udp.clone(),
                     num_endpoints,
@@ -608,7 +611,8 @@ mod tests {
     #[tokio::test]
     async fn partial_hysteria2_startup_releases_earlier_listeners() {
         assert_partial_startup_cleanup(ResolvedServerProxyConfig::Hysteria2 {
-            password: "password".into(),
+            password: Some("password".into()),
+            managed_users: false,
             udp_enabled: true,
         })
         .await;
@@ -617,8 +621,9 @@ mod tests {
     #[tokio::test]
     async fn partial_tuic_startup_releases_earlier_listeners() {
         assert_partial_startup_cleanup(ResolvedServerProxyConfig::TuicV5 {
-            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
-            password: "password".into(),
+            uuid: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+            password: Some("password".into()),
+            managed_users: false,
             zero_rtt_handshake: false,
         })
         .await;

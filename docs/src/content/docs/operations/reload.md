@@ -22,6 +22,12 @@ rotation or ACME renewal. On Unix, SIGHUP still requests a reload. Embedded/FFI
 instances use the same live server-certificate watcher, but have no full config
 reload loop: reload-only PEM changes require restarting the embedded instance.
 
+The [local management API](/operations/management-api/#configuration-and-readiness)
+can request a reload against the current process epoch and configuration generation.
+It remains available with `--no-reload`. When applying a file through the API,
+stage the complete candidate at the configured path before sending the request.
+The runtime reports the published generation together with its readiness.
+
 On Linux, if directory permissions prevent watching a readable configuration's parent, startup falls back to direct file watches and logs a warning. In-place edits remain detectable, but atomic replacements may be missed; use SIGHUP or grant directory read permission when replacing files.
 
 Replacement configurations, certificates, and DNS resolvers are prepared while

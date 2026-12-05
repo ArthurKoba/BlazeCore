@@ -24,3 +24,13 @@ pub use anytls_client_handler::AnyTlsClientHandler;
 pub use anytls_client_pool::PoolOptions;
 pub use anytls_padding::PaddingFactory;
 pub use anytls_server_handler::AnyTlsServerHandler;
+pub(crate) use anytls_server_handler::Authentication;
+
+pub(crate) fn password_hash(password: &str) -> [u8; 32] {
+    use aws_lc_rs::digest::{SHA256, digest};
+
+    digest(&SHA256, password.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA256 length")
+}

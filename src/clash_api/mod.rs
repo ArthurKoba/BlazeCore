@@ -1,6 +1,8 @@
 mod auth;
 pub(crate) mod dto;
+mod inbound_access;
 mod listener;
+mod management;
 pub(crate) mod probes;
 mod router;
 mod streams;
@@ -19,6 +21,7 @@ pub type Body = http_body_util::combinators::UnsyncBoxBody<Bytes, io::Error>;
 
 struct ApiState {
     runtime: Arc<ControlRuntime>,
+    management: Option<management::Management>,
     samples: watch::Receiver<streams::Sample>,
     tasks: TaskTracker,
     cancel: CancellationToken,
@@ -34,12 +37,25 @@ impl ApiService {
     pub async fn start(
         runtime: Arc<ControlRuntime>,
         egress: &crate::socket_util::EgressSockets,
+        resources: &crate::resources::ResourceScope,
+        reload: tokio::sync::mpsc::Sender<crate::process::reload_requests::Request>,
     ) -> io::Result<Self> {
         let binds = listener::bind(&runtime.config.listeners, egress).await?;
+        let management = runtime
+            .config
+            .listeners
+            .iter()
+            .any(|listener| listener.management_api)
+            .then(|| management::Management {
+                access: resources.inbound_access().clone(),
+                reload,
+                inbound_writes: tokio::sync::Semaphore::new(2),
+            });
         let (sender, samples) = watch::channel(streams::Sample::initial());
         let state = Arc::new(ApiState {
             cancel: runtime.shutdown.child_token(),
             runtime,
+            management,
             samples,
             tasks: TaskTracker::new(),
             snapshots: Arc::new(tokio::sync::Semaphore::new(2)),

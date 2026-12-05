@@ -91,6 +91,7 @@ mod tests {
 
     fn config() -> ClashApiConfig {
         ClashApiConfig {
+            management_api: false,
             bind: crate::config::BindLocation::Unspecified {},
             secret: "secret".into(),
             cors_origins: vec!["https://dashboard.example".into()],

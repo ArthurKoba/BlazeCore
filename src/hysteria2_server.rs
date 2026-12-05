@@ -1,9 +1,11 @@
 use std::collections::hash_map::Entry;
+use std::io;
 use std::net::SocketAddr;
 use std::str;
 use std::sync::Arc;
 use std::time::Duration;
 
+use blazecore_domain::inbound_access::Credential;
 use bytes::BytesMut;
 use log::{debug, error};
 use rand::distr::Alphanumeric;
@@ -11,6 +13,7 @@ use rand::{Rng, RngExt};
 use rustc_hash::FxHashMap;
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
+use tokio::task::coop::consume_budget;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +31,7 @@ use crate::async_stream::AsyncStream;
 #[cfg(test)]
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
+use crate::inbound_access::{AccessSession, InboundAccess, hysteria2_key, inherit_accounting};
 use crate::quic_stream::QuicStream;
 #[cfg(test)]
 use crate::resolver::Resolver;
@@ -47,20 +51,51 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
 
+#[derive(Clone, Copy)]
+pub(crate) enum Authentication {
+    Static(Credential),
+    Managed,
+}
+
+impl Authentication {
+    pub(crate) fn from_config(password: Option<&str>, managed: bool) -> io::Result<Self> {
+        match (password, managed) {
+            (Some(password), false) => Ok(Self::Static(hysteria2_key(password.as_bytes()))),
+            (None, true) => Ok(Self::Managed),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Hysteria2 requires exactly one of password or managed_users",
+            )),
+        }
+    }
+
+    fn authenticate(
+        self,
+        password: &[u8],
+        access: &InboundAccess,
+    ) -> io::Result<Option<AccessSession>> {
+        let key = hysteria2_key(password);
+        match self {
+            Self::Static(expected) if bool::from(key.0.ct_eq(&expected.0)) => Ok(None),
+            Self::Static(_) => Err(invalid_password()),
+            Self::Managed => access.login(key).map(Some).ok_or_else(invalid_password),
+        }
+    }
+}
+
+fn invalid_password() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "incorrect auth password")
+}
+
 async fn process_connection(
     tcp_ingress: IngressService,
     open_udp: OpenUdpAssociation,
-    password: Arc<str>,
+    authentication: Authentication,
     conn: quinn::Connecting,
     udp_enabled: bool,
     resources: &Arc<ResourceScope>,
 ) -> std::io::Result<()> {
     let connection = conn.await?;
-
-    // Create a cancellation token for the entire connection lifecycle.
-    // When cancelled, all spawned tasks (UDP sessions) will terminate gracefully.
-    let cancel_token = CancellationToken::new();
-    let _cancel_on_drop = cancel_token.clone().drop_guard();
 
     // we unfortunately need to keep the h3 connection around because it closes the underlying
     // connection on drop, see
@@ -76,13 +111,18 @@ async fn process_connection(
             .map_err(|e| std::io::Error::other(format!("H3 connection setup failed: {e}")))?;
 
     // Per sing-box reference, authentication timeout is 3 seconds
-    match timeout(
+    let access = match timeout(
         AUTH_TIMEOUT,
-        auth_connection(&mut h3_conn, &password, udp_enabled),
+        auth_connection(
+            &mut h3_conn,
+            authentication,
+            udp_enabled,
+            resources.inbound_access(),
+        ),
     )
     .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(access)) => access,
         Ok(Err(e)) => {
             connection.close(CLOSE_ERR_CODE_OK.into(), b"auth failed");
             return Err(e);
@@ -95,19 +135,38 @@ async fn process_connection(
                 "authentication timeout",
             ));
         }
+    };
+
+    let relay =
+        run_authenticated_connection(&connection, tcp_ingress, open_udp, udp_enabled, resources);
+    let result = match access {
+        Some(access) => access.run(relay).await,
+        None => relay.await,
+    };
+    if let Err(ref error) = result {
+        error!("Connection failed: {error}");
+        connection.close(CLOSE_ERR_CODE_OK.into(), b"");
     }
+    result
+}
 
+async fn run_authenticated_connection(
+    connection: &quinn::Connection,
+    tcp_ingress: IngressService,
+    open_udp: OpenUdpAssociation,
+    udp_enabled: bool,
+    resources: &Arc<ResourceScope>,
+) -> io::Result<()> {
+    let cancel_token = CancellationToken::new();
+    let _cancel_on_drop = cancel_token.clone().drop_guard();
     let udp_connection = connection.clone();
-    let udp_cancel_token = cancel_token.clone();
-
     let uni_connection = connection.clone();
 
     // Use try_join! to run all loops concurrently within the same task, like Quinn's perf example.
     // This reduces task count and avoids spawning separate tasks for the main loops.
     let udp_loop = async {
         if udp_enabled {
-            run_udp_local_to_remote_loop(udp_connection, open_udp, udp_cancel_token, resources)
-                .await
+            run_udp_local_to_remote_loop(udp_connection, open_udp, cancel_token, resources).await
         } else {
             Ok(())
         }
@@ -116,6 +175,7 @@ async fn process_connection(
     let uni_loop = async {
         // Depending on the client, unidirectional streams could still be sent, accept and drop.
         loop {
+            consume_budget().await;
             match uni_connection.accept_uni().await {
                 Ok(mut recv_stream) => {
                     let _ = recv_stream.stop(0u32.into());
@@ -135,51 +195,23 @@ async fn process_connection(
     let tcp_connection = connection.clone();
     let tcp_loop = run_tcp_loop(tcp_connection, tcp_ingress, resources);
 
-    let result = tokio::try_join!(udp_loop, uni_loop, tcp_loop);
-
-    cancel_token.cancel();
-
-    // Per sing-box reference (service.go:277-293), close connection on error
-    if let Err(ref e) = result {
-        error!("Connection failed: {e}");
-        connection.close(CLOSE_ERR_CODE_OK.into(), b"");
-    }
-
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    }
+    tokio::try_join!(udp_loop, uni_loop, tcp_loop).map(|_| ())
 }
 
-fn validate_auth_request<T>(req: http::Request<T>, password: &str) -> std::io::Result<()> {
+fn auth_password<T>(req: &http::Request<T>) -> io::Result<&[u8]> {
     if req.uri() != "https://hysteria/auth" {
-        return Err(std::io::Error::other(format!(
-            "unexpected uri: {}",
-            req.uri()
-        )));
+        return Err(io::Error::other("unexpected Hysteria2 auth URI"));
     }
     if req.method() != "POST" {
-        return Err(std::io::Error::other(format!(
-            "unexpected method: {}",
-            req.method()
-        )));
+        return Err(io::Error::other("unexpected Hysteria2 auth method"));
     }
-
     let headers = req.headers();
-    let auth_value = match headers.get("hysteria-auth") {
-        Some(h) => h,
-        None => {
-            return Err(std::io::Error::other("missing auth header"));
-        }
-    };
-    let auth_str = auth_value
+    headers
+        .get("hysteria-auth")
+        .ok_or_else(|| io::Error::other("missing auth header"))?
         .to_str()
-        .map_err(|e| std::io::Error::other(format!("invalid auth header value: {e}")))?;
-    if !bool::from(auth_str.as_bytes().ct_eq(password.as_bytes())) {
-        return Err(std::io::Error::other("incorrect auth password"));
-    }
-
-    Ok(())
+        .map(str::as_bytes)
+        .map_err(|_| io::Error::other("invalid auth header value"))
 }
 
 fn generate_ascii_string() -> String {
@@ -193,63 +225,51 @@ fn generate_ascii_string() -> String {
 
 async fn auth_connection(
     h3_conn: &mut h3::server::Connection<h3_quinn::Connection, bytes::Bytes>,
-    password: &str,
+    authentication: Authentication,
     udp_enabled: bool,
-) -> std::io::Result<()> {
-    loop {
-        match h3_conn
-            .accept()
+    access: &InboundAccess,
+) -> io::Result<Option<AccessSession>> {
+    while let Some(resolver) = h3_conn
+        .accept()
+        .await
+        .map_err(|e| io::Error::other(format!("H3 accept failed: {e}")))?
+    {
+        consume_budget().await;
+        let (req, mut stream) = resolver
+            .resolve_request()
             .await
-            .map_err(|e| std::io::Error::other(format!("H3 accept failed: {e}")))?
-        {
-            Some(resolver) => {
-                let (req, mut stream) = resolver.resolve_request().await.map_err(|err| {
-                    std::io::Error::other(format!("Failed to resolve request: {err}"))
-                })?;
-                match validate_auth_request(req, password) {
-                    Ok(()) => {
-                        let resp = http::Response::builder()
-                            .status(http::status::StatusCode::from_u16(233).unwrap())
-                            .header("Hysteria-UDP", if udp_enabled { "true" } else { "false" })
-                            .header("Hysteria-CC-RX", "auto")
-                            .header("Hysteria-Padding", generate_ascii_string())
-                            .body(())
-                            .unwrap();
-
-                        stream.send_response(resp).await.map_err(|e| {
-                            std::io::Error::other(format!("failed to send auth response: {e}"))
-                        })?;
-
-                        stream.finish().await.map_err(|e| {
-                            std::io::Error::other(format!("failed to finish auth stream: {e}"))
-                        })?;
-
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        error!("Received non-hysteria2 auth http3 request: {e}");
-                        let resp = http::Response::builder()
-                            .status(http::status::StatusCode::NOT_FOUND)
-                            .body(())
-                            .unwrap();
-                        stream.send_response(resp).await.map_err(|e| {
-                            std::io::Error::other(format!("failed to send reject response: {e}"))
-                        })?;
-                        stream.finish().await.map_err(|e| {
-                            std::io::Error::other(format!("failed to finish reject stream: {e}"))
-                        })?;
-                    }
-                }
-            }
-            // indicating no more streams to be received
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "no streams",
-                ));
+            .map_err(|err| io::Error::other(format!("Failed to resolve request: {err}")))?;
+        let admitted =
+            auth_password(&req).and_then(|password| authentication.authenticate(password, access));
+        let response = match &admitted {
+            Ok(_) => http::Response::builder()
+                .status(http::status::StatusCode::from_u16(233).unwrap())
+                .header("Hysteria-UDP", if udp_enabled { "true" } else { "false" })
+                .header("Hysteria-CC-RX", "auto")
+                .header("Hysteria-Padding", generate_ascii_string()),
+            Err(error) => {
+                error!("Received non-hysteria2 auth http3 request: {error}");
+                http::Response::builder().status(http::status::StatusCode::NOT_FOUND)
             }
         }
+        .body(())
+        .unwrap();
+        let send = async {
+            stream
+                .send_response(response)
+                .await
+                .map_err(io::Error::other)?;
+            stream.finish().await.map_err(io::Error::other)
+        };
+        match &admitted {
+            Ok(Some(session)) => session.guard(send).await?,
+            _ => send.await?,
+        }
+        if admitted.is_ok() {
+            return admitted;
+        }
     }
+    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no streams"))
 }
 
 struct UdpSession {
@@ -437,6 +457,8 @@ async fn run_udp_local_to_remote_loop(
     const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
+        // A buffered Quinn datagram can complete without yielding to the lease guard.
+        consume_budget().await;
         let data = tokio::select! {
             _ = cancel_token.cancelled() => return Ok(()),
             _ = cleanup.tick() => {
@@ -508,6 +530,7 @@ async fn run_tcp_loop(
 ) -> std::io::Result<()> {
     let mut tasks = JoinSet::new();
     loop {
+        consume_budget().await;
         let accepted = tokio::select! {
             _result = connection.accept_bi() => _result,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
@@ -539,12 +562,12 @@ async fn run_tcp_loop(
         };
         let tcp_ingress = tcp_ingress.clone();
         let peer = connection.remote_address();
-        tasks.spawn(async move {
+        tasks.spawn(inherit_accounting(async move {
             let _permit = permit;
             if let Err(e) = process_tcp_stream(tcp_ingress, send_stream, recv_stream, peer).await {
                 error!("Failed to process streams: {e}");
             }
-        });
+        }));
     }
     Ok(())
 }
@@ -767,7 +790,7 @@ async fn read_varint(
 }
 
 pub struct Hysteria2SessionConfig {
-    pub password: Arc<str>,
+    pub(crate) authentication: Authentication,
     pub udp_enabled: bool,
 }
 pub async fn start_hysteria2_server(
@@ -781,7 +804,7 @@ pub async fn start_hysteria2_server(
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let resources = factory.resources();
     let Hysteria2SessionConfig {
-        password: hysteria2_password,
+        authentication,
         udp_enabled,
     } = settings;
     let mut join_handles = vec![];
@@ -819,7 +842,6 @@ pub async fn start_hysteria2_server(
     )? {
         let tcp_ingress = tcp_ingress.clone();
         let open_udp = open_udp.clone();
-        let hysteria2_password = hysteria2_password.clone();
         let resources = resources.clone();
         let join_handle = tokio::spawn(async move {
             let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
@@ -843,14 +865,13 @@ pub async fn start_hysteria2_server(
                 };
                 let tcp_ingress = tcp_ingress.clone();
                 let open_udp = open_udp.clone();
-                let hysteria2_password = hysteria2_password.clone();
                 let resources = resources.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     if let Err(e) = process_connection(
                         tcp_ingress,
                         open_udp,
-                        hysteria2_password,
+                        authentication,
                         conn,
                         udp_enabled,
                         &resources,
@@ -1255,8 +1276,14 @@ mod auth_tests {
 
     #[test]
     fn auth_requires_the_auth_endpoint_post_and_the_exact_password() {
+        let authentication = Authentication::from_config(Some("secret"), false).unwrap();
+        let access = InboundAccess::default();
+        let validate = |request| {
+            auth_password(&request)
+                .and_then(|password| authentication.authenticate(password, &access))
+        };
         let valid = auth_request("https://hysteria/auth", "POST", Some(b"secret"));
-        assert!(validate_auth_request(valid, "secret").is_ok());
+        assert!(validate(valid).unwrap().is_none());
         for (uri, method, auth) in [
             ("https://hysteria/auth", "POST", Some(&b"wrong"[..])),
             ("https://hysteria/auth", "POST", Some(b"secre")),
@@ -1269,10 +1296,7 @@ mod auth_tests {
             ("https://example.com/auth", "POST", Some(b"secret")),
         ] {
             let request = auth_request(uri, method, auth);
-            assert!(
-                validate_auth_request(request, "secret").is_err(),
-                "{method} {uri} {auth:?}"
-            );
+            assert!(validate(request).is_err(), "{method} {uri} {auth:?}");
         }
     }
 
@@ -1291,7 +1315,7 @@ mod auth_tests {
                 process_connection(
                     IngressCapability::from(selector).bind(resolver),
                     open_udp,
-                    "secret".into(),
+                    Authentication::from_config(Some("secret"), false).unwrap(),
                     incoming.accept().unwrap(),
                     true,
                     &resources,

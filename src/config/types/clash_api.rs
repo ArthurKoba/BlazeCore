@@ -14,6 +14,7 @@ pub struct ClashApiConfig {
     pub cors_origins: Vec<String>,
     pub allow_private_network: bool,
     pub connection_notes: bool,
+    pub management_api: bool,
 }
 
 impl fmt::Debug for ClashApiConfig {
@@ -24,6 +25,7 @@ impl fmt::Debug for ClashApiConfig {
             .field("cors_origins", &self.cors_origins)
             .field("allow_private_network", &self.allow_private_network)
             .field("connection_notes", &self.connection_notes)
+            .field("management_api", &self.management_api)
             .finish()
     }
 }
@@ -44,6 +46,8 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
             allow_private_network: bool,
             #[serde(default)]
             connection_notes: bool,
+            #[serde(default)]
+            management_api: bool,
         }
 
         let value = serde_yaml::Value::deserialize(deserializer)?;
@@ -99,12 +103,20 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
                 ));
             }
         };
+        if fields.management_api
+            && (!matches!(bind, BindLocation::Path(_)) || !fields.cors_origins.is_empty())
+        {
+            return Err(Error::custom(
+                "management_api requires a Unix socket without CORS origins",
+            ));
+        }
         Ok(Self {
             bind,
             secret: fields.secret,
             cors_origins: fields.cors_origins,
             allow_private_network: fields.allow_private_network,
             connection_notes: fields.connection_notes,
+            management_api: fields.management_api,
         })
     }
 }
@@ -131,6 +143,9 @@ impl Serialize for ClashApiConfig {
         }
         if self.connection_notes {
             map.serialize_entry("connection_notes", &true)?;
+        }
+        if self.management_api {
+            map.serialize_entry("management_api", &true)?;
         }
         map.end()
     }

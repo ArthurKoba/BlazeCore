@@ -22,7 +22,7 @@ export default defineConfig({
       { label: 'Routing', translations: { 'zh-CN': '路由' }, items: ['routing/rules', 'routing/remote-sources', 'routing/chains', 'routing/groups', 'routing/clash-controller'] },
       { label: 'DNS', items: ['dns/configuration', 'dns/native', 'dns/fake'] },
       { label: 'Security', translations: { 'zh-CN': '安全' }, items: ['security/certificates', 'security/named-pems', 'security/tls-key-exchange', 'security/mtls'] },
-      { label: 'Operations', translations: { 'zh-CN': '运维' }, items: ['operations/cli', 'operations/reload', 'operations/tips'] },
+      { label: 'Operations', translations: { 'zh-CN': '运维' }, items: ['operations/cli', 'operations/management-api', 'operations/reload', 'operations/tips'] },
     ],
   })],
 });

@@ -8,6 +8,7 @@
 
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
@@ -17,11 +18,47 @@ use crate::anytls::anytls_server_session::AnyTlsSession;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_bidirectional;
+use crate::inbound_access::{AccessSession, anytls_key, authenticated_setup};
 use crate::resolver::Resolver;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::util::write_all;
-use aws_lc_rs::digest::{SHA256, digest};
+
+pub(crate) enum Authentication {
+    Static {
+        users: HashMap<[u8; 32], String>,
+        prefixes: HashSet<[u8; 8]>,
+    },
+    Managed,
+}
+
+impl Authentication {
+    pub(crate) fn from_passwords(users: impl IntoIterator<Item = (String, String)>) -> Self {
+        let users: HashMap<_, _> = users
+            .into_iter()
+            .map(|(name, password)| (super::password_hash(&password), name))
+            .collect();
+        let prefixes = users
+            .keys()
+            .map(|hash| hash[..8].try_into().expect("AnyTLS hash prefix"))
+            .collect();
+        Self::Static { users, prefixes }
+    }
+}
+
+impl std::fmt::Debug for Authentication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static { .. } => formatter.write_str("Static"),
+            Self::Managed => formatter.write_str("Managed"),
+        }
+    }
+}
+
+struct Authorized {
+    user_name: String,
+    session: Option<AccessSession>,
+}
 
 /// AnyTLS server handler implementing TcpServerHandler
 ///
@@ -31,12 +68,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 #[derive(Debug)]
 pub struct AnyTlsServerHandler {
     egress: crate::socket_util::EgressSockets,
-    /// Authenticated users (password_hash -> user name)
-    users: HashMap<[u8; 32], String>,
-    /// 8-byte prefixes of all user password hashes for quick fallback.
-    /// If incoming data doesn't match any prefix, we can fallback immediately
-    /// without waiting for the full 32-byte hash.
-    hash_prefixes: HashSet<[u8; 8]>,
+    authentication: Authentication,
     /// Padding factory for traffic obfuscation
     padding: Arc<PaddingFactory>,
     /// Resolver for destination addresses
@@ -71,7 +103,7 @@ impl AnyTlsServerHandler {
         resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
         Self::for_runtime(
-            users,
+            Authentication::from_passwords(users),
             padding,
             resolver,
             proxy_provider,
@@ -87,7 +119,7 @@ impl AnyTlsServerHandler {
     }
 
     pub(crate) fn for_runtime(
-        users: Vec<(String, String)>,
+        authentication: Authentication,
         padding: Arc<PaddingFactory>,
         resolver: Arc<dyn Resolver>,
         proxy_provider: Arc<ClientProxySelector>,
@@ -95,25 +127,8 @@ impl AnyTlsServerHandler {
         fallback: Option<NetLocation>,
         factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
     ) -> Self {
-        // Build hash -> name map and collect prefixes
-        let mut user_map = HashMap::with_capacity(users.len());
-        let mut hash_prefixes = HashSet::with_capacity(users.len());
-
-        for (name, password) in users {
-            let hash_result = digest(&SHA256, password.as_bytes());
-            let mut password_hash = [0u8; 32];
-            password_hash.copy_from_slice(hash_result.as_ref());
-
-            // Extract 8-byte prefix for quick fallback lookup
-            let prefix: [u8; 8] = password_hash[..8].try_into().unwrap();
-            hash_prefixes.insert(prefix);
-
-            user_map.insert(password_hash, name);
-        }
-
         Self {
-            users: user_map,
-            hash_prefixes,
+            authentication,
             padding,
             resolver,
             proxy_provider,
@@ -131,53 +146,65 @@ impl TcpServerHandler for AnyTlsServerHandler {
         &self,
         mut server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
-        // Use StreamReader to peek at auth header without consuming
         let mut reader = StreamReader::new();
-
-        // First, peek at the 8-byte prefix for quick fallback.
-        // This allows us to reject non-AnyTLS traffic (e.g., small HTTP requests)
-        // without hanging waiting for the full 32-byte hash.
-        //
-        // Timing side-channel note: This creates a timing difference between prefix
-        // match and mismatch, but is not exploitable since enumerating 2^64 prefixes
-        // is infeasible, and discovering a valid prefix doesn't help recover the
-        // password or the remaining 24 bytes of the SHA256 hash.
-        let prefix_data = reader.peek_slice(&mut server_stream, 8).await?;
-
-        if !self.hash_prefixes.contains(prefix_data) {
-            log::debug!("AnyTLS quick fallback: 8-byte prefix doesn't match any user");
-            if let Some(ref fallback) = self.fallback {
+        let Some(authorized) = self.authenticate(&mut server_stream, &mut reader).await? else {
+            if let (Authentication::Static { .. }, Some(fallback)) =
+                (&self.authentication, &self.fallback)
+            {
                 return self.fallback_to_dest(server_stream, reader, fallback).await;
             }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "authentication failed (prefix mismatch)",
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "AnyTLS authentication failed",
             ));
-        }
-
-        // Prefix matches - now read the full 32-byte hash
-        let auth_data = reader.peek_slice(&mut server_stream, 32).await?;
-
-        let user_name = match self.users.get(auth_data) {
-            Some(name) => {
-                log::debug!("AnyTLS user authenticated: {}", name);
-                // Auth succeeded - consume the header bytes
-                reader.consume(32);
-                name.clone()
-            }
-            None => {
-                log::debug!("AnyTLS authentication failed: unknown password");
-                // If fallback is configured, forward the connection there
-                if let Some(ref fallback) = self.fallback {
-                    return self.fallback_to_dest(server_stream, reader, fallback).await;
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "authentication failed",
-                ));
-            }
         };
+        reader.consume(32);
+        authenticated_setup(
+            authorized.session,
+            self.start_session(server_stream, reader, authorized.user_name),
+        )
+        .await
+    }
+}
 
+impl AnyTlsServerHandler {
+    async fn authenticate(
+        &self,
+        stream: &mut Box<dyn AsyncStream>,
+        reader: &mut StreamReader,
+    ) -> io::Result<Option<Authorized>> {
+        match &self.authentication {
+            Authentication::Static { users, prefixes } => {
+                // Preserve fallback for short non-AnyTLS requests without consuming bytes.
+                if !prefixes.contains(reader.peek_slice(stream, 8).await?) {
+                    return Ok(None);
+                }
+                let hash = reader.peek_slice(stream, 32).await?;
+                Ok(users.get(hash).map(|name| Authorized {
+                    user_name: name.clone(),
+                    session: None,
+                }))
+            }
+            Authentication::Managed => {
+                let key = anytls_key(reader.peek_slice(stream, 32).await?);
+                Ok(self
+                    .resources
+                    .inbound_access()
+                    .login(key)
+                    .map(|session| Authorized {
+                        user_name: "managed".into(),
+                        session: Some(session),
+                    }))
+            }
+        }
+    }
+
+    async fn start_session(
+        &self,
+        mut server_stream: Box<dyn AsyncStream>,
+        mut reader: StreamReader,
+        user_name: String,
+    ) -> io::Result<TcpServerSetupResult> {
         let mut padding_len = reader.read_u16_be(&mut server_stream).await? as usize;
 
         // Skip padding bytes (consume them from the reader)
@@ -211,9 +238,6 @@ impl TcpServerHandler for AnyTlsServerHandler {
             }
         })))
     }
-}
-
-impl AnyTlsServerHandler {
     /// Forward the connection to a fallback destination when authentication fails.
     ///
     /// This makes the server indistinguishable from a legitimate server by transparently
@@ -283,12 +307,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
-    fn compute_password_hash(password: &str) -> [u8; 32] {
-        let hash_result = digest(&SHA256, password.as_bytes());
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(hash_result.as_ref());
-        hash
-    }
+    use crate::anytls::password_hash as compute_password_hash;
 
     fn handler(fallback: Option<NetLocation>) -> AnyTlsServerHandler {
         AnyTlsServerHandler::new(

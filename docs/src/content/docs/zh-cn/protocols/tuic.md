@@ -18,6 +18,8 @@ protocol:
   zero_rtt_handshake: false    # Default: false (enables 0-RTT for lower latency)
 ```
 
+使用 `managed_users: true` 代替 `uuid` 和 `password` 后，此入站通过[本地管理 API](/zh-cn/operations/management-api/)管理。授权验证一个 QUIC 连接，并覆盖其中的 TCP 和 UDP 流。到期、撤销或凭据轮换会关闭受影响主体的连接。
+
 <a id="client"></a>
 ## 客户端
 

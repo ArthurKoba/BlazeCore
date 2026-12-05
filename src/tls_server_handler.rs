@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
-use crate::naiveproxy::UserLookup;
+use crate::naiveproxy::NaiveUsers;
 use crate::reality::{RealityServerTarget, setup_reality_server_stream_at};
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
@@ -21,7 +21,7 @@ use crate::address::NetLocation;
 /// Configuration for Vision VLESS inner protocol
 #[derive(Debug, Clone)]
 pub struct VisionVlessConfig {
-    pub user_id: Box<[u8]>,
+    pub(crate) users: crate::vless::vless_server_handler::VlessUsers,
     pub udp_enabled: bool,
     pub fallback: Option<NetLocation>,
     pub(crate) fixed_udp: crate::routing::ingress::fixed::FixedUdpIngress,
@@ -33,7 +33,7 @@ pub struct VisionVlessConfig {
 #[derive(Debug, Clone)]
 pub struct NaiveConfig {
     pub resources: Arc<crate::resources::ResourceScope>,
-    pub users: Arc<UserLookup>,
+    pub(crate) users: NaiveUsers,
     pub fallback_path: Option<PathBuf>,
     pub udp_enabled: bool,
     pub padding_enabled: bool,

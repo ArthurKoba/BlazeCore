@@ -541,7 +541,7 @@ impl AnyTlsSession {
 
         if let Some(stream) = stream_opt {
             let session = Arc::clone(self);
-            let handle = tokio::spawn(async move {
+            let handle = tokio::spawn(crate::inbound_access::inherit_accounting(async move {
                 let _permit = permit;
                 if let Err(e) = session.handle_new_stream(stream).await {
                     log::debug!("AnyTLS stream {} error: {}", stream_id, e);
@@ -549,7 +549,7 @@ impl AnyTlsSession {
                 let mut tasks = session.stream_tasks.lock();
                 session.streams.write().remove(&stream_id);
                 tasks.remove(&stream_id);
-            });
+            }));
             tasks.insert(stream_id, handle);
         }
 

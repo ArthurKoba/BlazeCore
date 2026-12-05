@@ -9,6 +9,7 @@ use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::inbound_access::{AccessSession, InboundAccess, authenticated_setup, vless_key};
 use crate::resolver::Resolver;
 use crate::routing::ingress::fixed::FixedUdpIngress;
 use crate::routing::ingress::session::SessionUdpIngress;
@@ -30,7 +31,7 @@ use super::vless_util::{
 pub struct VlessTcpServerHandler {
     egress: crate::socket_util::EgressSockets,
     resources: Arc<crate::resources::ResourceScope>,
-    user_id: Box<[u8]>,
+    users: VlessUsers,
     udp_enabled: bool,
     proxy_selector: Arc<ClientProxySelector>,
     fixed_udp: FixedUdpIngress,
@@ -53,10 +54,48 @@ pub(crate) struct VlessSecurity {
     pub vision: bool,
 }
 
+#[derive(Clone)]
+pub(crate) enum VlessUsers {
+    Static(Box<[u8]>),
+    Managed(Arc<InboundAccess>),
+}
+
+impl std::fmt::Debug for VlessUsers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VlessUsers([redacted])")
+    }
+}
+
+impl VlessUsers {
+    pub(crate) fn for_runtime(
+        user_id: Option<&str>,
+        managed: bool,
+        resources: &crate::resources::ResourceScope,
+    ) -> std::io::Result<Self> {
+        match (user_id, managed) {
+            (Some(user_id), false) => Self::single(user_id),
+            (None, true) => Ok(Self::Managed(resources.inbound_access().clone())),
+            _ => Err(std::io::Error::other("invalid VLESS authentication policy")),
+        }
+    }
+
+    fn single(user_id: &str) -> std::io::Result<Self> {
+        parse_uuid(user_id).map(|id| Self::Static(id.into_boxed_slice()))
+    }
+
+    fn authenticate(&self, target_id: &[u8]) -> Result<Option<AccessSession>, ()> {
+        match self {
+            Self::Static(user_id) if user_id.ct_eq(target_id).unwrap_u8() == 1 => Ok(None),
+            Self::Static(_) => Err(()),
+            Self::Managed(access) => access.login(vless_key(target_id)).map(Some).ok_or(()),
+        }
+    }
+}
+
 impl std::fmt::Debug for VlessTcpServerHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VlessTcpServerHandler")
-            .field("user_id", &"[redacted]")
+            .field("users", &self.users)
             .field("udp_enabled", &self.udp_enabled)
             .field("fallback", &self.fallback)
             .finish()
@@ -75,7 +114,7 @@ impl VlessTcpServerHandler {
         resources: &Arc<crate::resources::ResourceScope>,
     ) -> std::io::Result<Self> {
         Self::for_runtime(
-            user_id,
+            VlessUsers::single(user_id)?,
             udp_enabled,
             VlessRoutes {
                 fixed_udp: FixedUdpIngress::new(proxy_selector.clone()),
@@ -95,7 +134,7 @@ impl VlessTcpServerHandler {
     }
 
     pub(crate) fn for_runtime(
-        user_id: &str,
+        users: VlessUsers,
         udp_enabled: bool,
         routes: VlessRoutes,
         resolver: Arc<dyn Resolver>,
@@ -118,7 +157,7 @@ impl VlessTcpServerHandler {
         Ok(Self {
             resources: factory.resources().clone(),
             egress: factory.egress().clone(),
-            user_id: parse_uuid(user_id)?.into_boxed_slice(),
+            users,
             udp_enabled,
             legacy_xudp_resolver: crate::xudp::legacy_resolver(
                 udp_enabled,
@@ -220,7 +259,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
             if self.vision {
                 return setup_vision_vless_server_stream(
                     stream,
-                    &self.user_id,
+                    &self.users,
                     self.udp_enabled,
                     VlessRoutes {
                         selector: self.proxy_selector.clone(),
@@ -260,7 +299,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
         let header = stream_reader.peek_slice(&mut server_stream, 17).await?;
         let target_id = &header[1..17];
 
-        if self.user_id.ct_eq(target_id).unwrap_u8() == 0 {
+        let Ok(session) = self.users.authenticate(target_id) else {
             debug!("VLESS UUID mismatch");
             if let Some(ref fallback) = self.fallback {
                 return vless_fallback_to_dest(
@@ -275,10 +314,19 @@ impl TcpServerHandler for VlessTcpServerHandler {
                 .await;
             }
             return Err(std::io::Error::other("Unknown user id"));
-        }
+        };
 
         stream_reader.consume(17);
+        authenticated_setup(session, self.plain_request(server_stream, stream_reader)).await
+    }
+}
 
+impl VlessTcpServerHandler {
+    async fn plain_request(
+        &self,
+        mut server_stream: Box<dyn AsyncStream>,
+        mut stream_reader: StreamReader,
+    ) -> std::io::Result<TcpServerSetupResult> {
         let addon_length = stream_reader.read_u8(&mut server_stream).await?;
         if addon_length > 0 {
             let message = if self.encryption.is_some() {
@@ -297,9 +345,6 @@ impl TcpServerHandler for VlessTcpServerHandler {
         self.dispatch_plain(instruction, server_stream, stream_reader)
             .await
     }
-}
-
-impl VlessTcpServerHandler {
     async fn dispatch_plain(
         &self,
         instruction: u8,
@@ -442,7 +487,7 @@ pub(crate) async fn setup_custom_tls_vision_vless_server_stream<S: VisionTranspo
     fallback: Option<NetLocation>,
 ) -> std::io::Result<TcpServerSetupResult> {
     let config = crate::tls_server_handler::VisionVlessConfig {
-        user_id: user_id.into(),
+        users: VlessUsers::Static(user_id.into()),
         udp_enabled,
         fallback,
         fixed_udp: FixedUdpIngress::new(proxy_selector.clone()),
@@ -472,7 +517,7 @@ where
 {
     setup_vision_vless_server_stream(
         tls_stream,
-        &config.user_id,
+        &config.users,
         config.udp_enabled,
         VlessRoutes {
             selector: proxy_selector,
@@ -492,7 +537,7 @@ where
 
 async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
     mut tls_stream: S,
-    user_id: &[u8],
+    users: &VlessUsers,
     udp_enabled: bool,
     routes: VlessRoutes,
     fallback: Option<VlessFallback<'_>>,
@@ -521,43 +566,45 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
     let header = stream_reader.peek_slice(&mut tls_stream, 17).await?;
     let target_id = &header[1..17];
 
-    // Verify user ID using constant-time comparison to prevent timing attacks
-    if user_id.ct_eq(target_id).unwrap_u8() == 0 {
+    let Ok(session) = users.authenticate(target_id) else {
         debug!("VLESS/Vision UUID mismatch");
         if let Some(ref fb) = fallback {
             tls_stream.allow_streaming_reads();
             return vless_fallback_to_dest(tls_stream, stream_reader, fb).await;
         }
         return Err(std::io::Error::other("Unknown user id"));
-    }
+    };
 
     // Both checks passed - copy UUID for VisionStream, then consume version + UUID
     let mut user_uuid = [0u8; 16];
     user_uuid.copy_from_slice(target_id);
     stream_reader.consume(17);
 
-    let addon_length = stream_reader.read_u8(&mut tls_stream).await?;
-    let flow = if addon_length > 0 {
-        parse_addons_from_reader(&mut stream_reader, &mut tls_stream, addon_length).await?
-    } else {
-        String::new()
+    let request = async {
+        let addon_length = stream_reader.read_u8(&mut tls_stream).await?;
+        let flow = if addon_length > 0 {
+            parse_addons_from_reader(&mut stream_reader, &mut tls_stream, addon_length).await?
+        } else {
+            String::new()
+        };
+
+        let instruction = stream_reader.read_u8(&mut tls_stream).await?;
+
+        VisionCommand {
+            user_uuid,
+            udp_enabled,
+            proxy_selector: routes.selector,
+            fixed_udp: routes.fixed_udp,
+            session_udp: routes.session_udp,
+            legacy_xudp_resolver,
+            flow,
+            policy,
+            native_encryption,
+        }
+        .dispatch(instruction, tls_stream, stream_reader)
+        .await
     };
-
-    let instruction = stream_reader.read_u8(&mut tls_stream).await?;
-
-    VisionCommand {
-        user_uuid,
-        udp_enabled,
-        proxy_selector: routes.selector,
-        fixed_udp: routes.fixed_udp,
-        session_udp: routes.session_udp,
-        legacy_xudp_resolver,
-        flow,
-        policy,
-        native_encryption,
-    }
-    .dispatch(instruction, tls_stream, stream_reader)
-    .await
+    authenticated_setup(session, request).await
 }
 
 struct VisionCommand {
@@ -769,7 +816,7 @@ mod tests {
         let debug = format!("{handler:?}");
         assert!(debug.contains("[redacted]"));
         assert!(!debug.contains(USER_ID));
-        assert!(!debug.contains(&format!("{:?}", handler.user_id)));
+        assert!(!debug.contains(&format!("{:?}", parse_uuid(USER_ID).unwrap())));
     }
 
     fn probes() -> [(&'static str, Vec<u8>); 2] {
@@ -879,7 +926,7 @@ mod tests {
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let selector = Arc::new(ClientProxySelector::new(Vec::new()));
         let handler = VlessTcpServerHandler::for_runtime(
-            USER_ID,
+            VlessUsers::single(USER_ID).unwrap(),
             true,
             VlessRoutes {
                 session_udp: SessionUdpIngress::new(selector.clone()),
@@ -1034,7 +1081,7 @@ mod tests {
             });
             let selector = Arc::new(ClientProxySelector::new(Vec::new()));
             let handler = VlessTcpServerHandler::for_runtime(
-                USER_ID,
+                VlessUsers::single(USER_ID).unwrap(),
                 true,
                 VlessRoutes {
                     fixed_udp: FixedUdpIngress::new(selector.clone()),

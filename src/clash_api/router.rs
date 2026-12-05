@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::BodyExt;
+use hyper::body::Body as _;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -85,25 +86,25 @@ async fn dispatch(
     if !auth::authenticated(request, config, websocket) {
         return error(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let body = tokio::time::timeout(
-        Duration::from_secs(10),
-        http_body_util::Limited::new(request.body_mut(), 64 * 1024).collect(),
-    )
-    .await;
-    let body = match body {
-        Ok(Ok(body)) => body.to_bytes(),
+    let management = segments
+        .as_ref()
+        .ok()
+        .and_then(|parts| super::management::Endpoint::from_path(parts));
+    let inbound_write = management
+        .as_ref()
+        .is_some_and(|route| route.inbound_write(request.method(), config));
+    let _admission = match management_write_slot(state, inbound_write) {
+        Ok(permit) => permit,
         Err(_) => {
             return error(
-                StatusCode::REQUEST_TIMEOUT,
-                "request body deadline exceeded",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "inbound access write capacity reached",
             );
         }
-        Ok(Err(_)) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds 64 KiB or is incomplete",
-            );
-        }
+    };
+    let body = match read_body(request.body_mut(), inbound_write).await {
+        Ok(body) => body,
+        Err((status, message)) => return error(status, message),
     };
     let query = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -112,6 +113,17 @@ async fn dispatch(
         Ok(parts) => parts,
         Err(()) => return error(StatusCode::BAD_REQUEST, "invalid path encoding"),
     };
+    if let Some(route) = management {
+        return route
+            .handle(
+                request.method(),
+                request.headers().contains_key(hyper::header::ORIGIN),
+                config,
+                state,
+                &body,
+            )
+            .await;
+    }
     let is_subscription = supported_stream
         && request.method() == Method::GET
         && (websocket || parts[0] != "connections");
@@ -166,6 +178,47 @@ async fn dispatch(
             .header("cache-control", "no-cache")
             .body(http_body_util::StreamBody::new(stream).boxed_unsync())
             .unwrap()
+    }
+}
+
+fn management_write_slot(
+    state: &ApiState,
+    inbound_write: bool,
+) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::TryAcquireError> {
+    if inbound_write && let Some(management) = &state.management {
+        return management.inbound_writes.try_acquire().map(Some);
+    }
+    Ok(None)
+}
+
+async fn read_body(
+    body: &mut Incoming,
+    inbound_write: bool,
+) -> Result<bytes::Bytes, (StatusCode, &'static str)> {
+    let (limit, limit_message) = if inbound_write {
+        (
+            4 * 1024 * 1024,
+            "request body exceeds 4 MiB or is incomplete",
+        )
+    } else {
+        (64 * 1024, "request body exceeds 64 KiB or is incomplete")
+    };
+    let too_large = (StatusCode::PAYLOAD_TOO_LARGE, limit_message);
+    if body.size_hint().lower() > limit as u64 {
+        return Err(too_large);
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        http_body_util::Limited::new(body, limit).collect(),
+    )
+    .await
+    {
+        Ok(Ok(body)) => Ok(body.to_bytes()),
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            "request body deadline exceeded",
+        )),
+        Ok(Err(_)) => Err(too_large),
     }
 }
 

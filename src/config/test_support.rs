@@ -215,6 +215,7 @@ impl Inline for ResolvedServerProxyConfig {
             },
             ServerProxyConfig::Vless {
                 user_id,
+                managed_users,
                 decryption,
                 _invalid_encryption,
                 vision,
@@ -223,6 +224,7 @@ impl Inline for ResolvedServerProxyConfig {
                 fallback,
             } => Self::Vless {
                 user_id,
+                managed_users,
                 decryption,
                 _invalid_encryption,
                 vision,
@@ -232,27 +234,33 @@ impl Inline for ResolvedServerProxyConfig {
             },
             ServerProxyConfig::Trojan {
                 password,
+                managed_users,
                 shadowsocks,
             } => Self::Trojan {
                 password,
+                managed_users,
                 shadowsocks,
             },
             ServerProxyConfig::Vmess {
                 cipher,
                 user_id,
+                managed_users,
                 udp_enabled,
             } => Self::Vmess {
                 cipher,
                 user_id,
+                managed_users,
                 udp_enabled,
             },
             ServerProxyConfig::Anytls {
                 users,
+                managed_users,
                 padding_scheme,
                 udp_enabled,
                 fallback,
             } => Self::Anytls {
                 users,
+                managed_users,
                 padding_scheme,
                 udp_enabled,
                 fallback,
@@ -260,18 +268,22 @@ impl Inline for ResolvedServerProxyConfig {
             ServerProxyConfig::PortForward { targets } => Self::PortForward { targets },
             ServerProxyConfig::Hysteria2 {
                 password,
+                managed_users,
                 udp_enabled,
             } => Self::Hysteria2 {
                 password,
+                managed_users,
                 udp_enabled,
             },
             ServerProxyConfig::TuicV5 {
                 uuid,
                 password,
+                managed_users,
                 zero_rtt_handshake,
             } => Self::TuicV5 {
                 uuid,
                 password,
+                managed_users,
                 zero_rtt_handshake,
             },
             ServerProxyConfig::Mixed {
@@ -285,11 +297,13 @@ impl Inline for ResolvedServerProxyConfig {
             },
             ServerProxyConfig::Naiveproxy {
                 users,
+                managed_users,
                 padding,
                 fallback,
                 udp_enabled,
             } => Self::Naiveproxy {
                 users,
+                managed_users,
                 padding,
                 fallback,
                 udp_enabled,

@@ -18,6 +18,7 @@ use super::plan_ops;
 use super::resolved::*;
 
 use super::pem::{embed_optional_pem_from_map, embed_pem_from_map, unprepared_pem_path};
+use super::types::server::{AnyTlsUserConfig, NaiveUserConfig};
 use super::types::{
     BindLocation, ClientChain, ClientConfig, ClientProxyConfig, Config, ConfigSelection,
     DEFAULT_REALITY_SHORT_ID, DnsConfig, DnsConfigGroup, DnsServerSpec, ExpandedDnsGroup,
@@ -240,6 +241,7 @@ pub(super) fn create_server_configs_with_memory(
         }
     }
 
+    validate_managed_inbounds(&control, &server_configs)?;
     let global_limits = global_limits.unwrap_or_default();
 
     let mut client_groups =
@@ -1945,16 +1947,30 @@ fn validate_server_auth(protocol: &ServerProxyConfig) -> std::io::Result<()> {
         }
         ServerProxyConfig::Trojan {
             password,
+            managed_users,
             shadowsocks,
         } => {
-            validate_nonempty_secret(password, "Trojan")?;
+            validate_password_source(password.as_deref(), *managed_users, "Trojan")?;
             if let Some(ShadowsocksConfig::Legacy { password, .. }) = shadowsocks {
                 validate_nonempty_secret(password, "Trojan Shadowsocks")?;
             }
         }
-        ServerProxyConfig::Snell { password, .. }
-        | ServerProxyConfig::Hysteria2 { password, .. }
-        | ServerProxyConfig::TuicV5 { password, .. } => {
+        ServerProxyConfig::Hysteria2 {
+            password,
+            managed_users,
+            ..
+        } => {
+            validate_password_source(password.as_deref(), *managed_users, "Hysteria2")?;
+        }
+        ServerProxyConfig::TuicV5 {
+            uuid,
+            password,
+            managed_users,
+            ..
+        } => {
+            validate_tuic_auth(uuid.as_deref(), password.as_deref(), *managed_users)?;
+        }
+        ServerProxyConfig::Snell { password, .. } => {
             validate_nonempty_secret(password, &protocol.to_string())?;
         }
         ServerProxyConfig::Shadowsocks { config, .. } => {
@@ -1963,19 +1979,169 @@ fn validate_server_auth(protocol: &ServerProxyConfig) -> std::io::Result<()> {
             }
             config.validate_server_key()?;
         }
-        ServerProxyConfig::Anytls { users, .. } => {
-            for user in users.iter() {
-                validate_nonempty_secret(&user.password, "AnyTLS")?;
-            }
-        }
-        ServerProxyConfig::Naiveproxy { users, .. } => {
-            for user in users.iter() {
-                validate_nonempty_secret(&user.password, "NaiveProxy")?;
-            }
-        }
+        ServerProxyConfig::Anytls {
+            users,
+            managed_users,
+            fallback,
+            ..
+        } => validate_anytls_users(users.as_ref(), *managed_users, fallback.is_some())?,
+        ServerProxyConfig::Naiveproxy {
+            users,
+            managed_users,
+            ..
+        } => validate_naive_users(users.as_ref(), *managed_users)?,
         _ => {}
     }
     Ok(())
+}
+
+fn validate_tuic_auth(
+    uuid: Option<&str>,
+    password: Option<&str>,
+    managed: bool,
+) -> std::io::Result<()> {
+    match (uuid, password, managed) {
+        (Some(uuid), Some(password), false) => {
+            parse_uuid(uuid)?;
+            validate_nonempty_secret(password, "TUIC")
+        }
+        (None, None, true) => Ok(()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TUIC requires either uuid and password, or managed_users",
+        )),
+    }
+}
+
+fn validate_password_source(
+    password: Option<&str>,
+    managed: bool,
+    protocol: &str,
+) -> std::io::Result<()> {
+    match (password, managed) {
+        (Some(password), false) => validate_nonempty_secret(password, protocol),
+        (None, true) => Ok(()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{protocol} requires exactly one of password or managed_users"),
+        )),
+    }
+}
+
+fn validate_managed_inbounds(
+    control: &super::ControlConfig,
+    servers: &[ServerConfig],
+) -> std::io::Result<()> {
+    if control
+        .listeners
+        .iter()
+        .any(|listener| listener.management_api)
+        || !servers
+            .iter()
+            .any(|server| has_managed_users(&server.protocol))
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "managed inbounds require management_api on a Unix control socket",
+    ))
+}
+
+fn has_managed_users(protocol: &ServerProxyConfig) -> bool {
+    match protocol {
+        ServerProxyConfig::Vless { managed_users, .. }
+        | ServerProxyConfig::Trojan { managed_users, .. }
+        | ServerProxyConfig::Vmess { managed_users, .. }
+        | ServerProxyConfig::Anytls { managed_users, .. }
+        | ServerProxyConfig::Naiveproxy { managed_users, .. }
+        | ServerProxyConfig::Hysteria2 { managed_users, .. }
+        | ServerProxyConfig::TuicV5 { managed_users, .. } => *managed_users,
+        ServerProxyConfig::Xhttp(config) => has_managed_users(&config.protocol),
+        ServerProxyConfig::SudokuMask(config) => has_managed_users(&config.protocol),
+        ServerProxyConfig::Websocket { targets } => targets
+            .iter()
+            .any(|target| has_managed_users(&target.protocol)),
+        ServerProxyConfig::Tls {
+            tls_targets,
+            default_tls_target,
+            shadowtls_targets,
+            reality_targets,
+            ..
+        } => tls_targets
+            .values()
+            .chain(default_tls_target.iter().map(Box::as_ref))
+            .map(|target| &target.protocol)
+            .chain(shadowtls_targets.values().map(|target| &target.protocol))
+            .chain(reality_targets.values().map(|target| &target.protocol))
+            .any(has_managed_users),
+        _ => false,
+    }
+}
+
+fn validate_naive_users(
+    users: Option<&OneOrSome<NaiveUserConfig>>,
+    managed: bool,
+) -> std::io::Result<()> {
+    match (users, managed) {
+        (None, true) => Ok(()),
+        (Some(users), false) if users.iter().next().is_some() => {
+            for user in users.iter() {
+                validate_nonempty_secret(&user.password, "NaiveProxy")?;
+            }
+            Ok(())
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "NaiveProxy requires exactly one of a nonempty users list or managed_users",
+        )),
+    }
+}
+
+fn validate_anytls_users(
+    users: Option<&OneOrSome<AnyTlsUserConfig>>,
+    managed: bool,
+    fallback: bool,
+) -> std::io::Result<()> {
+    let message = match (users, managed, fallback) {
+        (Some(users), false, _) => {
+            for user in users.iter() {
+                validate_nonempty_secret(&user.password, "AnyTLS")?;
+            }
+            return Ok(());
+        }
+        (None, true, false) => return Ok(()),
+        (None, true, true) => "AnyTLS managed_users does not support authentication fallback",
+        _ => "AnyTLS requires exactly one of users or managed_users",
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message,
+    ))
+}
+
+fn validate_vless_users(
+    user_id: Option<&str>,
+    managed: bool,
+    fallback: bool,
+) -> std::io::Result<()> {
+    match (user_id, managed, fallback) {
+        (Some(user_id), false, _) => parse_uuid(user_id).map(|_| ()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid VLESS user_id UUID",
+            )
+        }),
+        (None, true, false) => Ok(()),
+        (None, true, true) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "VLESS managed_users does not support authentication fallback",
+        )),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "VLESS requires exactly one of user_id or managed_users",
+        )),
+    }
 }
 
 fn validate_server_proxy_scalars(
@@ -2019,13 +2185,14 @@ fn validate_server_proxy_scalars(
         }
         ServerProxyConfig::Vless {
             user_id,
+            managed_users,
             decryption,
             vision,
             encryption_limits,
             fallback,
             ..
         } => {
-            parse_uuid(user_id)?;
+            validate_vless_users(user_id.as_deref(), *managed_users, fallback.is_some())?;
             if decryption.is_disabled() {
                 if *vision || encryption_limits.is_some() {
                     return Err(std::io::Error::new(
@@ -2047,13 +2214,29 @@ fn validate_server_proxy_scalars(
             }
         }
         ServerProxyConfig::Vmess {
-            user_id, cipher, ..
+            user_id,
+            cipher,
+            managed_users,
+            ..
         } => {
-            parse_uuid(user_id)?;
+            match (user_id, managed_users) {
+                (Some(user_id), false) => {
+                    parse_uuid(user_id).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "invalid VMess user_id UUID",
+                        )
+                    })?;
+                }
+                (None, true) => {}
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "VMess requires exactly one of user_id or managed_users",
+                    ));
+                }
+            }
             validate_vmess_cipher(cipher)?;
-        }
-        ServerProxyConfig::TuicV5 { uuid, .. } => {
-            parse_uuid(uuid)?;
         }
         ServerProxyConfig::Trojan { shadowsocks, .. } => {
             if matches!(shadowsocks, Some(ShadowsocksConfig::Aead2022 { .. })) {
@@ -2376,6 +2559,7 @@ fn resolve_server_proxy_config(
         },
         ServerProxyConfig::Vless {
             user_id,
+            managed_users,
             decryption,
             _invalid_encryption,
             vision,
@@ -2384,6 +2568,7 @@ fn resolve_server_proxy_config(
             fallback,
         } => ResolvedServerProxyConfig::Vless {
             user_id,
+            managed_users,
             decryption,
             _invalid_encryption,
             vision,
@@ -2393,27 +2578,33 @@ fn resolve_server_proxy_config(
         },
         ServerProxyConfig::Trojan {
             password,
+            managed_users,
             shadowsocks,
         } => ResolvedServerProxyConfig::Trojan {
             password,
+            managed_users,
             shadowsocks,
         },
         ServerProxyConfig::Vmess {
             cipher,
             user_id,
+            managed_users,
             udp_enabled,
         } => ResolvedServerProxyConfig::Vmess {
             cipher,
             user_id,
+            managed_users,
             udp_enabled,
         },
         ServerProxyConfig::Anytls {
             users,
+            managed_users,
             padding_scheme,
             udp_enabled,
             fallback,
         } => ResolvedServerProxyConfig::Anytls {
             users,
+            managed_users,
             padding_scheme,
             udp_enabled,
             fallback,
@@ -2423,18 +2614,22 @@ fn resolve_server_proxy_config(
         }
         ServerProxyConfig::Hysteria2 {
             password,
+            managed_users,
             udp_enabled,
         } => ResolvedServerProxyConfig::Hysteria2 {
             password,
+            managed_users,
             udp_enabled,
         },
         ServerProxyConfig::TuicV5 {
             uuid,
             password,
+            managed_users,
             zero_rtt_handshake,
         } => ResolvedServerProxyConfig::TuicV5 {
             uuid,
             password,
+            managed_users,
             zero_rtt_handshake,
         },
         ServerProxyConfig::Mixed {
@@ -2448,11 +2643,13 @@ fn resolve_server_proxy_config(
         },
         ServerProxyConfig::Naiveproxy {
             users,
+            managed_users,
             padding,
             fallback,
             udp_enabled,
         } => ResolvedServerProxyConfig::Naiveproxy {
             users,
+            managed_users,
             padding,
             fallback,
             udp_enabled,

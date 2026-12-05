@@ -15,7 +15,7 @@ use crate::config::{
 };
 use crate::http_handler::HttpTcpServerHandler;
 use crate::mixed_handler::MixedTcpServerHandler;
-use crate::naiveproxy::UserLookup;
+use crate::naiveproxy::{NaiveUsers, UserLookup};
 use crate::option_util::{NoneOrSome, OneOrSome};
 use crate::port_forward_handler::PortForwardServerHandler;
 use crate::reality::RealityServerTarget;
@@ -36,7 +36,6 @@ use crate::tls_server_handler::{
     InnerProtocol, TlsServerHandler, TlsServerTarget, VisionVlessConfig,
 };
 use crate::trojan_handler::TrojanTcpHandler;
-use crate::uuid_util::parse_uuid;
 use crate::vless::vless_server_handler::{VlessRoutes, VlessTcpServerHandler};
 use crate::vmess::{VmessRoutes, VmessTcpServerHandler};
 use crate::websocket::{WebsocketServerTarget, WebsocketTcpServerHandler};
@@ -363,6 +362,7 @@ fn create_handler(
         )),
         ResolvedServerProxyConfig::Vless {
             user_id,
+            managed_users,
             udp_enabled,
             fallback,
             decryption,
@@ -391,7 +391,11 @@ fn create_handler(
                 Some(service.clone())
             };
             Box::new(VlessTcpServerHandler::for_runtime(
-                &user_id,
+                crate::vless::vless_server_handler::VlessUsers::for_runtime(
+                    user_id.as_deref(),
+                    managed_users,
+                    &resources,
+                )?,
                 udp_enabled,
                 VlessRoutes {
                     selector: client_proxy_selector.clone(),
@@ -406,14 +410,16 @@ fn create_handler(
         }
         ResolvedServerProxyConfig::Trojan {
             password,
+            managed_users,
             shadowsocks,
-        } => Box::new(TrojanTcpHandler::new_server(
-            &password,
+        } => Box::new(TrojanTcpHandler::for_runtime(
+            password.as_deref(),
+            managed_users,
             &shadowsocks,
             client_proxy_selector.clone(),
             resolver.clone(),
             &resources,
-        )),
+        )?),
         ResolvedServerProxyConfig::Tls {
             tls_targets,
             default_tls_target,
@@ -491,10 +497,15 @@ fn create_handler(
         ResolvedServerProxyConfig::Vmess {
             cipher,
             user_id,
+            managed_users,
             udp_enabled,
-        } => Box::new(VmessTcpServerHandler::with_replay(
+        } => Box::new(VmessTcpServerHandler::for_runtime(
             &cipher,
-            &user_id,
+            crate::vmess::VmessAuthentication::for_runtime(
+                user_id.as_deref(),
+                managed_users,
+                &resources,
+            )?,
             udp_enabled,
             VmessRoutes {
                 selector: client_proxy_selector.clone(),
@@ -531,15 +542,21 @@ fn create_handler(
         }
         ResolvedServerProxyConfig::Anytls {
             users,
+            managed_users,
             padding_scheme,
             udp_enabled,
             fallback,
         } => {
-            let users: Vec<(String, String)> = users
-                .into_vec()
-                .into_iter()
-                .map(|u| (u.name, u.password))
-                .collect();
+            let auth = if managed_users {
+                crate::anytls::Authentication::Managed
+            } else {
+                crate::anytls::Authentication::from_passwords(users.into_iter().flat_map(|users| {
+                    users
+                        .into_vec()
+                        .into_iter()
+                        .map(|user| (user.name, user.password))
+                }))
+            };
 
             let padding = if let Some(scheme_lines) = padding_scheme {
                 let scheme_str = scheme_lines.join("\n");
@@ -551,7 +568,7 @@ fn create_handler(
             // AnyTLS handles its logical streams internally, so it needs the proxy
             // provider directly (it won't inherit from outer handler through TcpForward)
             Box::new(AnyTlsServerHandler::for_runtime(
-                users,
+                auth,
                 padding,
                 resolver.clone(),
                 Arc::clone(client_proxy_selector),
@@ -583,6 +600,7 @@ fn create_vision_vless_config(
     crate::config::validate_resolved_server_vision(true, protocol)?;
     let ResolvedServerProxyConfig::Vless {
         user_id,
+        managed_users,
         udp_enabled,
         fallback,
         ..
@@ -595,13 +613,25 @@ fn create_vision_vless_config(
     };
 
     Ok(VisionVlessConfig {
-        user_id: parse_uuid(user_id)?.into_boxed_slice(),
+        users: crate::vless::vless_server_handler::VlessUsers::for_runtime(
+            user_id.as_deref(),
+            *managed_users,
+            factory.resources(),
+        )?,
         udp_enabled: *udp_enabled,
         fallback: fallback.clone(),
         fixed_udp: FixedUdpIngress::new(selector.clone()),
         session_udp: SessionUdpIngress::new(selector.clone()),
         legacy_xudp_resolver: crate::xudp::legacy_resolver(*udp_enabled, selector, factory),
     })
+}
+
+fn naive_users(managed: bool, users: impl Iterator<Item = (String, String, String)>) -> NaiveUsers {
+    if managed {
+        NaiveUsers::Managed
+    } else {
+        NaiveUsers::Static(Arc::new(UserLookup::new(users.collect())))
+    }
 }
 
 fn create_tls_server_target(
@@ -692,21 +722,21 @@ fn create_tls_server_target(
     // Create inner_protocol based on protocol type
     let inner_protocol = if let ResolvedServerProxyConfig::Naiveproxy {
         users,
+        managed_users,
         padding,
         fallback,
         udp_enabled,
     } = protocol
     {
-        // NaiveProxy uses hyper-based handler
-        let users_vec: Vec<(String, String, String)> = users
-            .into_vec()
-            .into_iter()
-            .map(|u| (u.name, u.username, u.password))
-            .collect();
-
         InnerProtocol::Naive(NaiveConfig {
             resources: scope.services.resources.clone(),
-            users: Arc::new(UserLookup::new(users_vec)),
+            users: naive_users(
+                managed_users,
+                users
+                    .into_iter()
+                    .flat_map(OneOrSome::into_vec)
+                    .map(|user| (user.name, user.username, user.password)),
+            ),
             fallback_path: fallback.map(|f| f.0),
             udp_enabled,
             padding_enabled: padding,
@@ -857,21 +887,21 @@ fn create_reality_server_target(
     // Create inner_protocol based on protocol type
     let inner_protocol = if let ResolvedServerProxyConfig::Naiveproxy {
         users,
+        managed_users,
         padding,
         fallback,
         udp_enabled,
     } = protocol
     {
-        // NaiveProxy uses hyper-based handler
-        let users_vec: Vec<(String, String, String)> = users
-            .into_vec()
-            .into_iter()
-            .map(|u| (u.name, u.username, u.password))
-            .collect();
-
         InnerProtocol::Naive(NaiveConfig {
             resources: scope.services.resources.clone(),
-            users: Arc::new(UserLookup::new(users_vec)),
+            users: naive_users(
+                managed_users,
+                users
+                    .into_iter()
+                    .flat_map(OneOrSome::into_vec)
+                    .map(|user| (user.name, user.username, user.password)),
+            ),
             fallback_path: fallback.map(|f| f.0),
             udp_enabled,
             padding_enabled: padding,

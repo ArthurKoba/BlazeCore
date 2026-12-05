@@ -20,6 +20,7 @@ use crate::tcp::tcp_server::TcpListeners;
 use crate::thread_util::WorkerCount;
 use crate::xhttp::browser::Dialer;
 
+pub(crate) mod reload_requests;
 mod supervisor;
 
 #[cfg(unix)]
@@ -1092,6 +1093,7 @@ impl blazecore_application::runtime::Effects for ReloadEffects<'_> {
                 ActivationEffects {
                     control: self.control,
                     api: None,
+                    api_reload: None,
                     network: None,
                 }
                 .perform(step, prepared, running)
@@ -1145,6 +1147,7 @@ impl blazecore_application::runtime::ReplacementEffects for ReloadEffects<'_> {
 struct ActivationEffects<'a> {
     control: Option<&'a crate::control::runtime::ControlService>,
     api: Option<&'a mut Option<crate::clash_api::ApiService>>,
+    api_reload: Option<&'a tokio::sync::mpsc::Sender<reload_requests::Request>>,
     network: Option<&'a mut crate::desktop::NetworkSession>,
 }
 
@@ -1193,12 +1196,18 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
 impl ActivationEffects<'_> {
     async fn start_api(&mut self, prepared: &PreparedServers) -> io::Result<()> {
         if prepared.generation.is_some()
-            && let (Some(control), Some(api)) = (self.control, self.api.as_mut())
+            && let (Some(control), Some(api), Some(reload)) =
+                (self.control, self.api.as_mut(), self.api_reload)
             && !control.runtime.config.listeners.is_empty()
         {
             **api = Some(
-                crate::clash_api::ApiService::start(control.runtime.clone(), &prepared.egress)
-                    .await?,
+                crate::clash_api::ApiService::start(
+                    control.runtime.clone(),
+                    &prepared.egress,
+                    &prepared.resources,
+                    reload.clone(),
+                )
+                .await?,
             );
         }
         Ok(())

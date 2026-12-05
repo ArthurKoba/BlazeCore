@@ -161,6 +161,15 @@ impl ControlRuntime {
     pub fn generation(&self) -> io::Result<Arc<Generation>> {
         self.active.read().clone().ok_or_else(unavailable)
     }
+
+    pub(crate) fn readiness(&self) -> (Option<u64>, bool) {
+        let active = self.active.read();
+        let ready = active.is_some()
+            && !self.activating.load(Ordering::Acquire)
+            && !self.shutdown.is_cancelled();
+        (active.as_ref().map(|generation| generation.id), ready)
+    }
+
     pub async fn select(&self, generation: u64, group: String, member: String) -> io::Result<()> {
         let permit = self
             .selections
@@ -392,6 +401,37 @@ async fn run_owner(
 mod tests {
     use super::*;
     use crate::control::selection::SelectorDefinition;
+
+    #[tokio::test]
+    async fn readiness_follows_activation_publication_rollback_and_shutdown() {
+        let mut service = ControlService::new(ControlConfig::default()).unwrap();
+        let runtime = service.runtime.clone();
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let initial = generation(1, &resources);
+        let candidate = generation(2, &resources);
+
+        assert_eq!(runtime.readiness(), (None, false));
+        runtime.begin_activation(&initial).await.unwrap();
+        runtime.publish(initial.clone()).await.unwrap();
+        runtime.resume().await.unwrap();
+        assert_eq!(runtime.readiness(), (Some(1), true));
+
+        runtime.begin_activation(&candidate).await.unwrap();
+        assert_eq!(runtime.readiness(), (Some(1), false));
+        runtime.publish(initial).await.unwrap();
+        assert_eq!(runtime.readiness(), (Some(1), false));
+        runtime.resume().await.unwrap();
+        assert_eq!(runtime.readiness(), (Some(1), true));
+
+        runtime.begin_activation(&candidate).await.unwrap();
+        runtime.publish(candidate).await.unwrap();
+        assert_eq!(runtime.readiness(), (Some(2), false));
+        runtime.resume().await.unwrap();
+        assert_eq!(runtime.readiness(), (Some(2), true));
+
+        service.shutdown().await;
+        assert_eq!(runtime.readiness(), (Some(2), false));
+    }
 
     #[tokio::test]
     async fn connection_notes_budget_survives_reload_without_retaining_generation() {

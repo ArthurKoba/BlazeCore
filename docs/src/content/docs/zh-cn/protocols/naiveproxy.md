@@ -24,6 +24,7 @@ protocol:
 
 NaiveProxy 实现 HTTP/2 CONNECT，并带有填充以抵抗审查。应在 TLS 内与 `alpn_protocols: ["h2"]` 一起使用。
 
+如需[实时管理访问权限](/zh-cn/operations/management-api/)，请用 `managed_users: true` 替代 `users`。每条 CONNECT 隧道使用各自的 Basic 凭据进行授权。撤销会关闭该主体的隧道，其他主体仍可使用同一 HTTP/2 连接。可选的 `fallback` 提供只读 HTTP 请求服务。
 
 <a id="client"></a>
 ## 客户端

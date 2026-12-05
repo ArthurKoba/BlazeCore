@@ -112,7 +112,8 @@ fn create_test_server_config_vless() -> ServerConfig {
         )
         .into(),
         protocol: ServerProxyConfig::Vless {
-            user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            user_id: Some("550e8400-e29b-41d4-a716-446655440000".to_string()),
+            managed_users: false,
             decryption: Default::default(),
             _invalid_encryption: (),
             vision: false,
@@ -145,7 +146,8 @@ fn create_test_server_config_trojan() -> ServerConfig {
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 443)
             .into(),
         protocol: ServerProxyConfig::Trojan {
-            password: "trojan_password".to_string(),
+            password: Some("trojan_password".to_string()),
+            managed_users: false,
             shadowsocks: Some(ShadowsocksConfig::Legacy {
                 cipher: "chacha20-poly1305".try_into().unwrap(),
                 password: "ss_password".to_string(),
@@ -226,7 +228,8 @@ fn create_test_server_config_vmess() -> ServerConfig {
             .into(),
         protocol: ServerProxyConfig::Vmess {
             cipher: "aes-128-gcm".to_string(),
-            user_id: "b831381d-6324-4d53-ad4f-8cda48b30811".to_string(),
+            user_id: Some("b831381d-6324-4d53-ad4f-8cda48b30811".to_string()),
+            managed_users: false,
             udp_enabled: false,
         },
         transport: Transport::Tcp,
@@ -292,7 +295,8 @@ fn create_test_server_config_hysteria2() -> ServerConfig {
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443)
             .into(),
         protocol: ServerProxyConfig::Hysteria2 {
-            password: "hysteria_pass".to_string(),
+            password: Some("hysteria_pass".to_string()),
+            managed_users: false,
             udp_enabled: true,
         },
         transport: Transport::Quic,
@@ -320,8 +324,9 @@ fn create_test_server_config_tuic() -> ServerConfig {
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8443)
             .into(),
         protocol: ServerProxyConfig::TuicV5 {
-            uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
-            password: "tuic_password".to_string(),
+            uuid: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+            password: Some("tuic_password".into()),
+            managed_users: false,
             zero_rtt_handshake: false,
         },
         transport: Transport::Quic,

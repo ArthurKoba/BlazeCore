@@ -8,7 +8,7 @@ sidebar:
   label: 概览
 ---
 
-BlazeCore 是使用 Rust 编写的高性能多协议代理服务器。它可以作为本地 HTTP 或 SOCKS5 代理、接收远程客户端连接，也可以通过一个或多个上游代理转发流量。YAML 配置将监听器、协议栈、路由规则和 DNS 设置组合在同一进程中。
+BlazeCore 是使用 Rust 编写的高性能多协议代理服务器。它可以作为本地 HTTP 或 SOCKS5 代理、接收远程客户端连接，也可以通过一个或多个上游代理转发流量。YAML 或 JSON 配置将监听器、协议栈、路由规则和 DNS 设置组合在同一进程中。
 
 ## 开始使用
 
@@ -25,7 +25,7 @@ BlazeCore 是使用 Rust 编写的高性能多协议代理服务器。它可以�
 - **路由与代理链。** 匹配 IP 地址、CIDR 或主机名，构建[多跳代理链](/zh-cn/routing/chains/)，并通过支持负载均衡或健康检查的[可复用配置组](/zh-cn/routing/groups/)选择上游。
 - **管理 TLS 与证书。** 按 SNI 路由、使用证书固定或[双向 TLS](/zh-cn/security/mtls/)，并通过[证书源](/zh-cn/security/certificates/)共享证书，支持文件实时轮换或 ACME 续期。
 - **处理 DNS 与透明代理。** 配置 [DNS 上游](/zh-cn/dns/configuration/)和 [Fake IP 解析](/zh-cn/dns/fake/)，或在 Linux、Android 和 iOS 上使用 [TUN](/zh-cn/config/tun/)。[WireGuard](/zh-cn/protocols/wireguard/)在 Unix 上提供用户态 TCP/UDP 客户端和服务端支持，无需系统 TUN 设备或修改主机路由。
-- **管理运行中的服务。** 共享命名设置、[重新加载配置](/zh-cn/operations/reload/)，并可选用[兼容 Clash 的控制器](/zh-cn/routing/clash-controller/)进行上游选择和连接监控。
+- **管理运行中的服务。** 共享命名设置、[重新加载配置](/zh-cn/operations/reload/)，并可选用[兼容 Clash 的控制器](/zh-cn/routing/clash-controller/)进行上游选择和连接监控。[本地管理 API](/zh-cn/operations/management-api/)通过专用 Unix 套接字管理访问授权、累计流量和配置重载。
 
 ## 支持的协议
 

@@ -111,6 +111,12 @@ enable tendns resolution in BlazeCore; runtime activation is not available yet.
 
 ### Configuration Diagnostics
 
+See the [configuration model](/start/configuration-model/#file-formats) for
+YAML and strict JSON formats, validation, and generation rules.
+
+The [Local Management API](/operations/management-api/) can request reloads on
+an opted-in Unix socket.
+
 Check the same set of files that will be used at startup:
 
 ```bash

@@ -18,6 +18,8 @@ protocol:
   udp_enabled: true            # Default: true (enables XUDP)
 ```
 
+若要通过[本地管理 API](/zh-cn/operations/management-api/)实时管理访问权限，使用 `managed_users: true` 代替 `user_id`。客户端在 `user_id` 中使用获发的 VMess 凭据 UUID。一个进程内的所有监听器共享受管 VMess 凭据上限。
+
 **注意：** VMess AEAD 模式始终启用。旧版 `force_aead` 字段已弃用，并且不再支持非 AEAD 模式。
 
 重放保护使用最多 65,536 个 Auth-ID 的进程范围缓存，在凭据、监听器和重新加载之间共享。条目在其时间戳的 120 秒有效期内仍然受到保护；未来的 ID 可以占用一个槽约四分钟。完整的缓存会拒绝新的身份验证，而不是逐出活动条目。因此，来自一个凭证的大量流量可能会耗尽同一进程中其他 VMess 用户的容量。向后的系统时钟步骤也会暂停身份验证，直到时钟赶上。

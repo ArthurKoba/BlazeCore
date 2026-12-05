@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::http2::stream::H2MultiStream;
+use crate::inbound_access::AccessSession;
 use crate::resources::BudgetPermit;
 use crate::tcp::ingress::PreparedTcp;
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS};
@@ -66,6 +67,7 @@ pub(super) async fn serve(
 
 struct ConnectRequest {
     username: String,
+    access: Option<AccessSession>,
     destination: NetLocation,
     padding: PaddingType,
     tcp: Option<PreparedTcp>,
@@ -86,15 +88,18 @@ impl ConnectRequest {
             debug!("NaiveProxy: missing auth header, returning 400");
             StatusCode::BAD_REQUEST
         })?;
-        let username = auth
+        let (username, access) = auth
             .to_str()
             .ok()
-            .and_then(|value| config.users.validate(value))
+            .and_then(|value| {
+                config
+                    .users
+                    .authenticate(value, config.resources.inbound_access())
+            })
             .ok_or_else(|| {
                 debug!("NaiveProxy: invalid credentials, returning 400");
                 StatusCode::BAD_REQUEST
-            })?
-            .to_string();
+            })?;
         let destination = request
             .uri()
             .authority()
@@ -133,6 +138,7 @@ impl ConnectRequest {
         };
         Ok(Self {
             username,
+            access,
             destination,
             padding,
             tcp,
@@ -159,7 +165,7 @@ async fn serve_request(
         return Ok(());
     }
 
-    let prepared = match ConnectRequest::prepare(&request, &config) {
+    let mut prepared = match ConnectRequest::prepare(&request, &config) {
         Ok(prepared) => prepared,
         Err(status) => {
             let response = Response::builder().status(status).body(()).unwrap();
@@ -169,12 +175,28 @@ async fn serve_request(
             return Ok(());
         }
     };
+    // CONNECT is authenticated per HTTP/2 stream. The carrier may also carry
+    // streams owned by other subjects or stateless HTTP fallback requests.
+    let access = prepared.access.take();
+    let tunnel = serve_connect(request.into_body(), respond, prepared, config);
+    match access {
+        Some(access) => access.run(tunnel).await,
+        None => tunnel.await,
+    }
+}
+
+async fn serve_connect(
+    recv: RecvStream,
+    mut respond: SendResponse<Bytes>,
+    prepared: ConnectRequest,
+    config: Arc<NaiveServiceConfig>,
+) -> io::Result<()> {
     let response = connect_response(prepared.padding);
     let send = respond
         .send_response(response, false)
         .map_err(io::Error::other)?;
     drop(respond);
-    relay(request.into_body(), send, prepared, config).await
+    relay(recv, send, prepared, config).await
 }
 
 fn connect_response(padding: PaddingType) -> Response<()> {
@@ -206,6 +228,7 @@ async fn relay(
     drop(config);
     let ConnectRequest {
         username,
+        access: _,
         destination,
         padding,
         tcp,

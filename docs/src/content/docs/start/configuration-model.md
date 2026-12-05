@@ -1,13 +1,13 @@
 ---
 title: "Configuration model"
-description: How blazecore organizes YAML configuration entries.
+description: How BlazeCore organizes YAML and JSON configuration entries.
 ---
 
 The field-shape snippets in the reference use placeholders such as `string` and
 `...`; they are not complete runnable configurations. Use [complete
 examples](/start/examples/) for files to copy and adapt.
 
-A configuration file is a YAML array containing one or more configuration entries. Each entry can be:
+A configuration file contains a top-level array of entries. Use YAML for direct editing or JSON for generated configurations. Each entry can be:
 
 - [Server](/config/server/): a proxy listener and its protocol stack.
 - [TUN](/config/tun/): an IP packet device for transparent proxying.
@@ -51,3 +51,20 @@ loaded together, so named groups can be referenced across files.
 - pem: my-cert
   path: /path/to/cert.pem
 ```
+
+## File formats
+
+Files with a `.json` extension use strict JSON. Other configuration files use
+YAML. Both formats decode into the same typed configuration and go through the
+same validation. Both reject duplicate mapping keys. The selected entry or
+protocol type determines how unknown fields are handled. For example, the
+VLESS, VMess, Trojan, AnyTLS, NaiveProxy, Hysteria2, and TUIC server protocols
+reject unknown fields.
+
+The file schema follows the installed BlazeCore release and has no separate
+version field. Pin the release used by your generator. Use field names from
+that release's YAML examples and run `blazecore check` with the same binary and
+files you plan to activate. Preserve array and file order, which can affect
+routing and other behavior. For repeatable output, sort JSON object keys and
+use a consistent encoding and whitespace policy. Store generated files with
+credentials, API tokens, or private keys in an owner-only location.

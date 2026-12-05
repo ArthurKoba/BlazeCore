@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::config::GlobalLimits;
+use crate::inbound_access::AccessSession;
 use crate::quic_stream::QuicStream;
 use crate::resources::{Budget, BudgetPermit, ResourceScope};
 
@@ -339,16 +340,14 @@ impl AsyncStream for BufferedStream {
 
 pub(super) async fn authenticate(
     connection: &quinn::Connection,
-    uuid: &[u8],
-    password: &str,
+    verify: impl FnOnce(&[u8; 48]) -> io::Result<Option<AccessSession>>,
     settings: Settings,
     resources: &Arc<ResourceScope>,
-) -> io::Result<Pending> {
+) -> io::Result<(Pending, Option<AccessSession>)> {
     let budget = Arc::new(Budget::new(Some(settings.bytes)));
     collect(
         connection,
-        uuid,
-        password,
+        verify,
         settings,
         budget,
         Arc::new(Mutex::new(Readers::default())),
@@ -359,24 +358,19 @@ pub(super) async fn authenticate(
 
 async fn collect(
     connection: &quinn::Connection,
-    uuid: &[u8],
-    password: &str,
+    verify: impl FnOnce(&[u8; 48]) -> io::Result<Option<AccessSession>>,
     settings: Settings,
     budget: Arc<Budget>,
     readers: Arc<Mutex<Readers>>,
     resources: &Arc<ResourceScope>,
-) -> io::Result<Pending> {
-    use subtle::ConstantTimeEq;
-    let mut token = [0; 32];
-    connection
-        .export_keying_material(&mut token, uuid, password.as_bytes())
-        .map_err(|e| io::Error::other(format!("Failed to export keying material: {e:?}")))?;
+) -> io::Result<(Pending, Option<AccessSession>)> {
     let mut uni_reads: FuturesUnordered<UniReader> = FuturesUnordered::new();
     let mut bi_reads: FuturesUnordered<BiReader> = FuturesUnordered::new();
     let mut uni = Vec::new();
     let mut bi = Vec::new();
     let authenticated = CancellationToken::new();
     loop {
+        tokio::task::coop::consume_budget().await;
         let command = tokio::select! {
             biased;
             Some(_result) = uni_reads.next(), if !uni_reads.is_empty() => _result?,
@@ -411,12 +405,7 @@ async fn collect(
         };
         match command {
             Some(UniCommand::Authenticate(credentials)) => {
-                if !bool::from(credentials[..16].ct_eq(uuid) & credentials[16..].ct_eq(&token)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "incorrect credentials",
-                    ));
-                }
+                let session = verify(&credentials)?;
                 authenticated.cancel();
                 connection.set_max_concurrent_uni_streams((settings.uni_streams as u32).into());
                 let uni = uni
@@ -429,7 +418,7 @@ async fn collect(
                     .map(|stream| futures::future::ready(Ok(Some(stream))).boxed())
                     .chain(bi_reads)
                     .collect();
-                return Ok(Pending { uni, bi });
+                return Ok((Pending { uni, bi }, session));
             }
             Some(command) if uni.len() < settings.uni_streams => uni.push(command),
             _ => {}
@@ -455,9 +444,18 @@ mod tests {
     ) -> io::Result<Pending> {
         let resources = crate::resources::test_support::new_scope(GlobalLimits::default());
         super::collect(
-            connection, uuid, password, settings, budget, readers, &resources,
+            connection,
+            |credentials| {
+                super::super::verify_exporter(connection, uuid, password.as_bytes(), credentials)?;
+                Ok(None)
+            },
+            settings,
+            budget,
+            readers,
+            &resources,
         )
         .await
+        .map(|(pending, _)| pending)
     }
 
     async fn read_bi_fixture(

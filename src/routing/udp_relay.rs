@@ -67,7 +67,7 @@ impl UdpAssociation {
             peer,
         };
         let resources = Arc::clone(resources);
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(crate::inbound_access::inherit_accounting(async move {
             let _ = run_udp_routing(
                 ServerStream::Targeted(Box::new(stream)),
                 selector,
@@ -76,7 +76,7 @@ impl UdpAssociation {
                 &resources,
             )
             .await;
-        })
+        }))
         .abort_handle();
         Ok(Self {
             _permit: permit,

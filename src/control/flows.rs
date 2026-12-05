@@ -14,14 +14,21 @@ use crate::address::{NetLocation, ResolvedLocation};
 pub struct FlowCounters {
     upload: AtomicU64,
     download: AtomicU64,
+    subject: Option<Arc<crate::inbound_access::Accounting>>,
 }
 
 impl FlowCounters {
     pub fn upload(&self, bytes: usize) {
         self.upload.fetch_add(bytes as u64, Ordering::Relaxed);
+        if let Some(subject) = &self.subject {
+            subject.upload(bytes);
+        }
     }
     pub fn download(&self, bytes: usize) {
         self.download.fetch_add(bytes as u64, Ordering::Relaxed);
+        if let Some(subject) = &self.subject {
+            subject.download(bytes);
+        }
     }
     pub fn totals(&self) -> (u64, u64) {
         (
@@ -193,7 +200,10 @@ impl FlowContext {
                 chains
             },
             rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule_payload),
-            counters: FlowCounters::default(),
+            counters: FlowCounters {
+                subject: crate::inbound_access::accounting(),
+                ..FlowCounters::default()
+            },
             cancel: CancellationToken::new(),
             notes: info.notes,
         });

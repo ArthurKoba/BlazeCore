@@ -17,6 +17,9 @@ protocol:
   fallback: string?            # Optional fallback destination for failed auth (e.g., "127.0.0.1:80")
 ```
 
+For live access through the [local management API](/operations/management-api/),
+use `managed_users: true` and omit `user_id` and `fallback`. The client still
+sets `user_id` to its issued VLESS credential UUID.
 
 ## Client
 

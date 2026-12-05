@@ -78,7 +78,9 @@ Linux cache — `target/wsl-linux`; перед запуском его абсо�
 
 ## CI и артефакты
 
-[CI BlazeCore](../.github/workflows/verify.yml) вызывает тот же verify для Windows, Linux и macOS на amd64 и arm64. ExpectedHostTarget сверяет архитектуру с rustc. [Проверка документации](../.github/workflows/docs.yml) собирает сайт и проверяет ссылки и примеры. Оба процесса используют `contents: read`. Унаследованные процессы выпуска и тестов внешней совместимости имеют ограничения на запуск в репозитории Shoes. Выпуск артефактов BlazeCore в публичный реестр требует отдельной настройки.
+[CI BlazeCore](../.github/workflows/verify.yml) вызывает тот же verify для Windows, Linux и macOS на amd64 и arm64. ExpectedHostTarget сверяет архитектуру с rustc. [Проверка документации](../.github/workflows/docs.yml) собирает сайт и проверяет ссылки и примеры. Оба процесса используют `contents: read`.
+
+[Сборка OCI](../.github/workflows/docker-publish.yml) проверяет образ в PR, публикует `:master` по ветке `master` и вызывается из [выпуска BlazeCore](../.github/workflows/build.yml) после публикации Stable. Оба Linux-образа (amd64 и arm64) проходят `check`, проверку проксирования и корректной остановки. Тег `stable-<версия>` создаётся после проверки аттестации digest, а `:latest` следует за последним выпуском Stable в GitHub. Для воспроизводимого развёртывания используйте digest OCI-индекса из итогов задачи выпуска.
 
 [build.ps1](../downstream/scripts/build.ps1) поддерживает native или явный desktop target, debug либо -Release. В ignored downstream/artifacts/<target>/<profile> копируются binary/libs, LICENSE, THIRD_PARTY_NOTICES, licenses и SHA256SUMS. Сборка не означает runtime VPN readiness или выпуск.
 

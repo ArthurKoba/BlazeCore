@@ -10,7 +10,7 @@ sidebar:
 
 BlazeCore is a high-performance multi-protocol proxy server written in Rust.
 Use it as a local HTTP or SOCKS5 proxy, accept connections from remote clients,
-or forward traffic through one or more upstream proxies. YAML configuration
+or forward traffic through one or more upstream proxies. YAML or JSON configuration
 combines listeners, protocol stacks, routing rules, and DNS settings in one
 process.
 
@@ -40,7 +40,8 @@ process.
 - **Manage running services.** Share named settings,
   [reload configuration](/operations/reload/), and optionally use a
   [Clash-compatible controller](/routing/clash-controller/) for upstream selection
-  and connection monitoring.
+  and connection monitoring. The [local management API](/operations/management-api/)
+  manages access leases, traffic totals, and configuration reloads over a private Unix socket.
 
 ## Supported protocols
 

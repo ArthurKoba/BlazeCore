@@ -539,3 +539,61 @@ async fn startup_keeps_configuration_changes_queued_during_initial_read() {
     process.signal(libc::SIGTERM);
     assert!(process.exit().await.success());
 }
+#[test]
+fn json_files_use_the_yaml_config_model_and_reject_non_json_or_duplicate_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let yaml_path = directory.path().join("config.yaml");
+    let valid_json =
+        r#"[{"name":"fixture\uD83D\uDE00","address":"127.0.0.1:0","protocol":{"type":"socks"}}]"#;
+    std::fs::write(
+        &yaml_path,
+        "- address: '127.0.0.1:0'\n  protocol: {type: socks}\n",
+    )
+    .unwrap();
+    for (input, failure) in [
+        (valid_json, None),
+        (
+            r#"[{"address":"127.0.0.1:0","protocol":{"type":"socks",}}]"#,
+            Some("trailing comma"),
+        ),
+        (
+            r#"[{"address":"127.0.0.1:0","protocol":{"type":"socks","type":"http"}}]"#,
+            Some("duplicate"),
+        ),
+        (
+            r#"[{"address":"127.0.0.1:0","protocol":{"type":"unknown"}}]"#,
+            Some("config[0]"),
+        ),
+        (
+            r#"[{"address":"127.0.0.1:0","protocol":{"type":"vless","managed_users":true,"udp_enabeld":false}}]"#,
+            Some("unknown field"),
+        ),
+        (
+            r#"[{"address":"127.0.0.1:0","protocol":{"type":"trojan","password":"fixture","managed_user":true}}]"#,
+            Some("unknown field"),
+        ),
+    ] {
+        std::fs::write(&path, input).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+            .arg("check")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), failure.is_none(), "{stderr}");
+        if let Some(expected) = failure {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .arg("check")
+        .arg(yaml_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

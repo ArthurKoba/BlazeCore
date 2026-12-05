@@ -13,3 +13,4 @@ mod user_lookup;
 pub use naive_client_handler::NaiveProxyTcpClientHandler;
 pub use naive_server_handler::setup_naive_server_stream;
 pub use user_lookup::UserLookup;
+pub(crate) use user_lookup::{NaiveUsers, encode_credentials};

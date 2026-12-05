@@ -20,6 +20,7 @@ description: "blazecore reality 配置。"
 ```yaml
 protocol:
   type: reality
+  fingerprint: firefox         # Optional TCP ClientHello profile
   public_key: string           # Server's X25519 public key (base64url)
   mldsa65_verify: string?      # Optional pinned 1952-byte ML-DSA-65 key (unpadded base64url)
   short_id: string             # Your client ID (hex, 0-16 chars)
@@ -31,9 +32,11 @@ protocol:
 
 **Reality 密码套件：** 有效值为 `TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`、`TLS_CHACHA20_POLY1305_SHA256`。如果未指定，则提供/支持所有三个。
 
-Reality 首先提供 `X25519MLKEM768`，并提供 X25519 后备。服务器跟随伪装目标选择的组；选择 PQ-preferring TLS 1.3 目标来协商混合密钥交换。旧版 X25519 客户端仍受支持。调试日志报告经过身份验证的连接的 `negotiated_group`。
+默认配置和 `firefox-148` 优先提供 `X25519MLKEM768`，并以 X25519 作为后备。`firefox-120` 优先使用 X25519。参见 [ClientHello 配置档](/zh-cn/protocols/tls/#clienthello-profiles-over-tcp)。服务端采用伪装目标所选的密钥交换组。如需协商混合密钥交换，请选择优先使用后量子密钥交换的 TLS 1.3 目标。调试日志会记录已认证连接的 `negotiated_group`。
 
 对于 Xray 服务器，请使用 v25.5.16 或更高版本。 Xray v25.4.30 及更早版本无法合成混合选择的目标握手：当支持 PQ 的目标选择 `X25519MLKEM768` 时，这些服务器转发到真实目标，而 blazecore 拒绝其证书。 X25519 回退不会阻止此故障，因为目标已选择混合组。
+
+Xray v26.11.9 的 REALITY 服务端要求客户端在初始握手中提供 `X25519MLKEM768` 密钥份额。请选择提供该份额的配置档，例如 Chrome 155、Firefox 148 或 Safari 26.3。Firefox 120 客户端只提供 X25519，因此该版本的 Xray 服务端会拒绝它。[REALITY 服务端的密钥份额检查](https://github.com/XTLS/REALITY/blob/4bb46b2afd8b/tls.go#L203-L227)
 
 `mldsa65_seed` 启用可选的服务器签名。具有 `mldsa65_verify` 的客户端需要匹配的签名并拒绝未签名或错误签名的连接。这些字段对应Xray的`mldsa65Seed`和`mldsa65Verify`；两者都不会取代现有的 X25519 密钥。省略字段以禁用此额外身份验证；空值或大小不正确的值无效。
 

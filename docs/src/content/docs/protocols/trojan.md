@@ -18,6 +18,9 @@ protocol:
     password: string
 ```
 
+For live access through the [local management API](/operations/management-api/),
+use `managed_users: true` in place of the outer `password`. Each client uses
+its issued Trojan password. The optional `shadowsocks` layer uses its own settings.
 
 ## Client
 

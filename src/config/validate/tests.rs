@@ -5,6 +5,95 @@ use crate::config::pem::convert_cert_paths;
 use crate::dns::IpStrategy;
 
 #[test]
+fn tuic_requires_either_a_static_pair_or_managed_users() {
+    let uuid = "uuid: 550e8400-e29b-41d4-a716-446655440000";
+    for (fields, valid) in [
+        ("managed_users: true".to_owned(), true),
+        (format!("{uuid}\npassword: fixture"), true),
+        (
+            format!("{uuid}\npassword: fixture\nmanaged_users: true"),
+            false,
+        ),
+        (format!("{uuid}\nmanaged_users: true"), false),
+        (format!("{uuid}\npassword: ''"), false),
+        (uuid.to_owned(), false),
+        ("password: fixture".into(), false),
+        ("managed_users: true\nmanaged_user: true".into(), false),
+    ] {
+        let result = serde_yaml::from_str::<ServerProxyConfig>(&format!("type: tuic\n{fields}"))
+            .map_err(std::io::Error::other)
+            .and_then(|protocol| validate_server_auth(&protocol));
+        assert_eq!(result.is_ok(), valid, "{fields}: {result:?}");
+    }
+}
+
+#[test]
+fn managed_hysteria2_requires_one_source_of_credentials() {
+    for (fields, valid) in [
+        ("managed_users: true", true),
+        ("password: fixture", true),
+        ("managed_users: true\npassword: fixture", false),
+        ("managed_users: false", false),
+        ("password: ''", false),
+        ("managed_users: true\nmanaged_user: true", false),
+    ] {
+        let result =
+            serde_yaml::from_str::<ServerProxyConfig>(&format!("type: hysteria2\n{fields}"))
+                .map_err(std::io::Error::other)
+                .and_then(|protocol| validate_server_auth(&protocol));
+        assert_eq!(result.is_ok(), valid, "{fields}: {result:?}");
+    }
+}
+
+#[test]
+fn managed_naiveproxy_requires_one_source_of_credentials() {
+    for (fields, valid) in [
+        ("managed_users: true\nfallback: /srv/public", true),
+        ("user: {username: fixture, password: fixture}", true),
+        (
+            "users: [{username: fixture, password: fixture}]\nmanaged_users: true",
+            false,
+        ),
+        ("users: []", false),
+        ("managed_users: false", false),
+        ("managed_users: true\nmanaged_user: true", false),
+    ] {
+        let result =
+            serde_yaml::from_str::<ServerProxyConfig>(&format!("type: naiveproxy\n{fields}"))
+                .map_err(std::io::Error::other)
+                .and_then(|protocol| validate_server_auth(&protocol));
+        assert_eq!(result.is_ok(), valid, "{fields}: {result:?}");
+    }
+}
+
+#[test]
+fn managed_anytls_requires_exclusive_authentication() {
+    for (fields, message) in [
+        ("managed_users: true", None),
+        ("user: {password: fixture}", None),
+        (
+            "users: [{password: fixture}]\nmanaged_users: true",
+            Some("requires exactly one of users or managed_users"),
+        ),
+        (
+            "managed_users: false",
+            Some("requires exactly one of users or managed_users"),
+        ),
+        (
+            "managed_users: true\nfallback: '127.0.0.1:8080'",
+            Some("does not support authentication fallback"),
+        ),
+    ] {
+        let protocol = serde_yaml::from_str(&format!("type: anytls\n{fields}")).unwrap();
+        let result = validate_server_auth(&protocol);
+        match message {
+            Some(message) => assert!(result.unwrap_err().to_string().contains(message)),
+            None => result.unwrap(),
+        }
+    }
+}
+
+#[test]
 fn quic_listener_defaults_use_each_runtime_worker_count() {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let configs: Vec<Config> = serde_json::from_value(serde_json::json!([0, 3].map(|count| {

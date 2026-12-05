@@ -37,6 +37,10 @@ impl Replay {
             unix_time_secs(self.clock.now()?)?,
         )
     }
+
+    pub(super) fn now(&self) -> io::Result<u64> {
+        unix_time_secs(self.clock.now()?)
+    }
 }
 
 struct ReplayCache {

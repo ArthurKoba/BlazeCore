@@ -11,6 +11,7 @@ use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::ShadowsocksConfig;
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::inbound_access::{AccessSession, InboundAccess, authenticated_setup, trojan_key};
 use crate::resolver::Resolver;
 use crate::shadowsocks::{
     DefaultKey, ShadowsocksCipher, ShadowsocksKey, ShadowsocksStream, ShadowsocksStreamType,
@@ -105,12 +106,42 @@ struct ShadowsocksData {
 #[derive(Debug)]
 pub struct TrojanTcpHandler {
     resources: Option<Arc<crate::resources::ResourceScope>>,
-    password_hash: Box<[u8]>,
+    authentication: Authentication,
     shadowsocks_data: Option<ShadowsocksData>,
     /// Proxy selector for server handler use. None when used as client handler.
     proxy_selector: Option<Arc<ClientProxySelector>>,
     /// DNS resolver for h2mux sessions. None when used as client handler.
     resolver: Option<Arc<dyn Resolver>>,
+}
+
+enum Authentication {
+    Static(Box<[u8]>),
+    Managed(Arc<InboundAccess>),
+}
+
+impl std::fmt::Debug for Authentication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Authentication([redacted])")
+    }
+}
+
+impl Authentication {
+    fn authenticate(&self, received: &[u8]) -> std::io::Result<Option<AccessSession>> {
+        if received.len() != 56 {
+            return Err(std::io::Error::other(format!(
+                "Invalid password hash length, expected 56, got {}",
+                received.len(),
+            )));
+        }
+        match self {
+            Self::Static(hash) if hash.ct_eq(received).unwrap_u8() == 1 => Ok(None),
+            Self::Static(_) => Err(std::io::Error::other("invalid Trojan password hash")),
+            Self::Managed(access) => access
+                .login(trojan_key(received))
+                .map(Some)
+                .ok_or_else(|| std::io::Error::other("invalid Trojan password hash")),
+        }
+    }
 }
 
 impl TrojanTcpHandler {
@@ -123,7 +154,7 @@ impl TrojanTcpHandler {
         resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
         Self::new_inner(
-            password,
+            Authentication::Static(create_password_hash(password)),
             shadowsocks_config,
             Some(proxy_selector),
             Some(resolver),
@@ -131,19 +162,53 @@ impl TrojanTcpHandler {
         )
     }
 
+    pub(crate) fn for_runtime(
+        password: Option<&str>,
+        managed: bool,
+        shadowsocks: &Option<ShadowsocksConfig>,
+        selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> std::io::Result<Self> {
+        match (password, managed) {
+            (Some(password), false) => Ok(Self::new_server(
+                password,
+                shadowsocks,
+                selector,
+                resolver,
+                resources,
+            )),
+            (None, true) => Ok(Self::new_inner(
+                Authentication::Managed(resources.inbound_access().clone()),
+                shadowsocks,
+                Some(selector),
+                Some(resolver),
+                Some(resources.clone()),
+            )),
+            _ => Err(std::io::Error::other(
+                "invalid Trojan authentication policy",
+            )),
+        }
+    }
+
     /// Create a new handler for client use (no proxy_selector needed)
     pub fn new_client(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
-        Self::new_inner(password, shadowsocks_config, None, None, None)
+        Self::new_inner(
+            Authentication::Static(create_password_hash(password)),
+            shadowsocks_config,
+            None,
+            None,
+            None,
+        )
     }
 
     fn new_inner(
-        password: &str,
+        authentication: Authentication,
         shadowsocks_config: &Option<ShadowsocksConfig>,
         proxy_selector: Option<Arc<ClientProxySelector>>,
         resolver: Option<Arc<dyn Resolver>>,
         resources: Option<Arc<crate::resources::ResourceScope>>,
     ) -> Self {
-        let password_hash = create_password_hash(password);
         let shadowsocks_data = shadowsocks_config.as_ref().map(|config| match config {
             ShadowsocksConfig::Legacy {
                 cipher,
@@ -165,7 +230,7 @@ impl TrojanTcpHandler {
 
         Self {
             resources,
-            password_hash,
+            authentication,
             shadowsocks_data,
             proxy_selector,
             resolver,
@@ -200,19 +265,17 @@ impl TcpServerHandler for TrojanTcpHandler {
         // and handle the request as if it were a HTTP request.
         // TODO: implement http response
         let received_hash = stream_reader.read_line_bytes(&mut server_stream).await?;
-        if received_hash.len() != self.password_hash.len() {
-            return Err(std::io::Error::other(format!(
-                "Invalid password hash length, expected {}, got {}",
-                self.password_hash.len(),
-                received_hash.len()
-            )));
-        }
+        let session = self.authentication.authenticate(received_hash)?;
+        authenticated_setup(session, self.server_request(server_stream, stream_reader)).await
+    }
+}
 
-        // Use constant-time comparison to prevent timing attacks
-        if self.password_hash.ct_eq(received_hash).unwrap_u8() == 0 {
-            return Err(std::io::Error::other("Invalid password hash"));
-        }
-
+impl TrojanTcpHandler {
+    async fn server_request(
+        &self,
+        mut server_stream: Box<dyn AsyncStream>,
+        mut stream_reader: StreamReader,
+    ) -> std::io::Result<TcpServerSetupResult> {
         let command_type = stream_reader.read_u8(&mut server_stream).await?;
 
         if command_type == CMD_UDP_ASSOCIATE {
@@ -313,8 +376,11 @@ impl TcpClientHandler for TrojanTcpHandler {
 
         let location_bytes = write_location_to_vec(remote_location.location())?;
         // Xray's Trojan inbound requires the credentials in its first read.
-        let mut header = Vec::with_capacity(self.password_hash.len() + location_bytes.len() + 5);
-        header.extend_from_slice(&self.password_hash);
+        let Authentication::Static(password_hash) = &self.authentication else {
+            return Err(std::io::Error::other("Trojan client requires a password"));
+        };
+        let mut header = Vec::with_capacity(password_hash.len() + location_bytes.len() + 5);
+        header.extend_from_slice(password_hash);
         header.extend_from_slice(&CRLF_BYTES);
         header.push(CMD_CONNECT);
         header.extend_from_slice(&location_bytes);
@@ -338,7 +404,7 @@ impl TcpClientHandler for TrojanTcpHandler {
     // async fn setup_client_udp_bidirectional(...)
 }
 
-fn create_password_hash(password: &str) -> Box<[u8]> {
+pub(crate) fn create_password_hash(password: &str) -> Box<[u8]> {
     let digest = aws_lc_rs::digest::digest(&SHA224, password.as_bytes());
     let hash_bytes = digest.as_ref();
     let mut hex_str = String::with_capacity(hash_bytes.len() * 2);

@@ -28,7 +28,9 @@ releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | {id
 release=$(jq -sc --arg tag "$RELEASE_TAG" 'map(select(.tag_name == $tag)) | first // empty' <<< "$releases")
 if [[ -n "$release" && "$(jq -r '.draft' <<< "$release")" == false ]]; then
     test "$tagged_commit" = "$GITHUB_SHA"
+    jq -e --argjson stable "$STABLE_RELEASE" '.prerelease == ($stable | not)' <<< "$release" > /dev/null
     echo "Release $RELEASE_TAG already published."
+    echo 'published=true' >> "$GITHUB_OUTPUT"
     exit 0
 fi
 
@@ -65,3 +67,4 @@ else
     gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --draft=false --prerelease --latest=false
 fi
 test "$(tag_commit)" = "$GITHUB_SHA"
+echo 'published=true' >> "$GITHUB_OUTPUT"

@@ -15,6 +15,7 @@ COPY vendor/ vendor/
 
 ARG BLAZECORE_RELEASE_TAG=
 ARG BLAZECORE_BUILD_REVISION=
+ARG BLAZECORE_DISTRIBUTION_VERSION=
 RUN cargo build --locked --release --bin blazecore
 
 FROM debian:bookworm-slim AS runtime

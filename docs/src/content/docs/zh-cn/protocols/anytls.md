@@ -23,6 +23,7 @@ protocol:
 
 AnyTLS是一种基于TLS的具有流量混淆的复用代理协议。应在 TLS 或 Reality 内使用。
 
+如需[实时管理访问权限](/zh-cn/operations/management-api/)，请用 `managed_users: true` 替代 `users` 并省略 `fallback`。客户端继续使用自己的 AnyTLS 密码。撤销权限会关闭主体已认证的会话及其中的 TCP 和 UDP 流。
 
 <a id="client"></a>
 ## 客户端

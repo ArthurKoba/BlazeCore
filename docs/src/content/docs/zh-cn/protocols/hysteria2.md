@@ -17,6 +17,8 @@ protocol:
   udp_enabled: true            # Default: true
 ```
 
+如需[实时管理访问权限](/zh-cn/operations/management-api/)，请用 `managed_users: true` 替代 `password`。每条已认证的 QUIC 连接拥有自己的 TCP 流和 UDP 关联。撤销授权会关闭该连接及其流。
+
 <a id="client"></a>
 ## 客户端
 

@@ -1927,3 +1927,5 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         assert!(server.exit().await.success());
     }
 }
+#[path = "clash_api/inbound_access.rs"]
+mod inbound_access;
