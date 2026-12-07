@@ -54,7 +54,7 @@ fn start(config: &str) -> (Session, mpsc::Receiver<PacketBuffer>) {
     let id = unsafe {
         blazecore_start_packet_flow(
             config.as_ptr(),
-            protect,
+            Some(protect),
             Some(write),
             Some(release),
             Box::into_raw(Box::new(tx)) as usize,

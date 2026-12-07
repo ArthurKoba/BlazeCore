@@ -28,6 +28,25 @@ in place of `users`. Each CONNECT tunnel is authorized by its Basic credentials.
 Revocation closes the subject's tunnels while other subjects can continue using
 the same HTTP/2 connection. The optional `fallback` serves read-only HTTP requests.
 
+The HTTP/2 server allows 1024 concurrent streams per connection by default.
+Set `global_settings.max_streams_per_connection` to choose another limit.
+The HTTP/2 handshake must finish within 60 seconds.
+
+Set `fallback` to a directory. GET and HEAD serve regular files beneath that
+directory, including `index.html` for directories and symbolic links whose
+targets stay within the fallback root. Keep the configured root and its parent
+directories under administrator control.
+
+An HTTP/2 file response that waits 60 seconds for send capacity is reset.
+Each successful write starts a fresh window for the next wait. Other streams on
+the connection can continue independently.
+
+On Linux, fallback requires kernel support for rooted file opening or access
+to `/proc/self/fd` for older kernels. Android requires `/proc/self/fd`. Windows
+and Apple platforms require filesystem support for querying an opened file's
+resolved path. Platforms without a supported verification mechanism cannot
+serve static files.
+
 ## Client
 
 ```yaml

@@ -19,6 +19,9 @@ members = ["tests/support", "src/domain", "src/matching", "src/application"]
 exclude = ["vendor/awgtun", "vendor/rustls", "vendor/aws-lc-tls12-cbc", "vendor/h2", "vendor/quinn-proto"]
 resolver = "3"
 
+[workspace.dependencies]
+smoltcp = { version = "*", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32", "segmentation-offload"] }
+
 [patch.crates-io]
 # Adds the local HPACK encoder budget used by XHTTP's h2Params.
 h2 = { path = "vendor/h2" }
@@ -55,10 +58,11 @@ path = "src/main.rs"
 test = false
 
 [features]
-default = ["wireguard", "amneziawg"]
+default = ["flow-stack", "wireguard", "amneziawg"]
+flow-stack = ["dep:smoltcp"]
 wireguard = ["dep:gotatun"]
 amneziawg = ["dep:awgtun"]
-ffi = []  # Enable FFI module for non-Android builds
+ffi = ["flow-stack"]  # Enable FFI module for non-Android builds
 integration-tests = []
 optional-peer-tests = ["integration-tests"]
 external-network-tests = ["integration-tests"]
@@ -196,7 +200,6 @@ serde = { version = "*", features = ["derive", "std"] }
 serde_json = { version = "*", features = ["preserve_order"] }
 serde_yaml = "*"
 shake = "*"
-smoltcp = { version = "*", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32", "segmentation-offload"] }
 socket2 = { version = "*", features = ["all"] }
 sntpc = { version = "=0.11.0", default-features = false }
 subtle = "*"
@@ -249,7 +252,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 
@@ -263,7 +268,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_ProcessStatus",
 ] }
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+smoltcp.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
+smoltcp = { workspace = true, optional = true }
 rtnetlink = "0.24"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

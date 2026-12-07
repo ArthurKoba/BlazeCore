@@ -1,9 +1,12 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use super::{Entry, Range, State, canonical_hostname, invalid};
@@ -29,8 +32,7 @@ impl Drop for SnapshotStore {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 pub(super) struct Snapshot {
     version: u32,
     owner: String,
@@ -40,6 +42,164 @@ pub(super) struct Snapshot {
     cursor_v4: Option<IpAddr>,
     cursor_v6: Option<IpAddr>,
     entries: Vec<(String, Entry)>,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum SnapshotField {
+    Version,
+    Owner,
+    Ipv4Range,
+    Ipv6Range,
+    MaxEntries,
+    CursorV4,
+    CursorV6,
+    Entries,
+}
+
+struct SnapshotSeed(usize);
+
+impl<'de> DeserializeSeed<'de> for SnapshotSeed {
+    type Value = Snapshot;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<Snapshot, D::Error> {
+        decoder.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SnapshotSeed {
+    type Value = Snapshot;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a fake DNS snapshot")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Snapshot, A::Error> {
+        let (mut version, mut owner, mut ipv4_range, mut ipv6_range) = (None, None, None, None);
+        let (mut max_entries, mut cursor_v4, mut cursor_v6, mut entries) = (None, None, None, None);
+        while let Some(field) = map.next_key()? {
+            match field {
+                SnapshotField::Version => {
+                    read_field(&mut map, "version", &mut version, PhantomData)?
+                }
+                SnapshotField::Owner => read_field(&mut map, "owner", &mut owner, PhantomData)?,
+                SnapshotField::Ipv4Range => {
+                    read_field(&mut map, "ipv4_range", &mut ipv4_range, PhantomData)?
+                }
+                SnapshotField::Ipv6Range => {
+                    read_field(&mut map, "ipv6_range", &mut ipv6_range, PhantomData)?
+                }
+                SnapshotField::MaxEntries => {
+                    read_field(&mut map, "max_entries", &mut max_entries, PhantomData)?
+                }
+                SnapshotField::CursorV4 => {
+                    read_field(&mut map, "cursor_v4", &mut cursor_v4, PhantomData)?
+                }
+                SnapshotField::CursorV6 => {
+                    read_field(&mut map, "cursor_v6", &mut cursor_v6, PhantomData)?
+                }
+                SnapshotField::Entries => {
+                    read_field(&mut map, "entries", &mut entries, EntryLimit(self.0))?
+                }
+            }
+        }
+        Ok(Snapshot {
+            version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+            owner: owner.ok_or_else(|| de::Error::missing_field("owner"))?,
+            ipv4_range: ipv4_range.unwrap_or_default(),
+            ipv6_range: ipv6_range.unwrap_or_default(),
+            max_entries: max_entries.ok_or_else(|| de::Error::missing_field("max_entries"))?,
+            cursor_v4: cursor_v4.unwrap_or_default(),
+            cursor_v6: cursor_v6.unwrap_or_default(),
+            entries: entries.ok_or_else(|| de::Error::missing_field("entries"))?,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Snapshot, A::Error> {
+        Ok(Snapshot {
+            version: read_position(&mut seq, 0, PhantomData)?,
+            owner: read_position(&mut seq, 1, PhantomData)?,
+            ipv4_range: read_position(&mut seq, 2, PhantomData)?,
+            ipv6_range: read_position(&mut seq, 3, PhantomData)?,
+            max_entries: read_position(&mut seq, 4, PhantomData)?,
+            cursor_v4: read_position(&mut seq, 5, PhantomData)?,
+            cursor_v6: read_position(&mut seq, 6, PhantomData)?,
+            entries: read_position(&mut seq, 7, EntryLimit(self.0))?,
+        })
+    }
+}
+
+fn read_field<'de, A: MapAccess<'de>, D: DeserializeSeed<'de>>(
+    map: &mut A,
+    name: &'static str,
+    field: &mut Option<D::Value>,
+    seed: D,
+) -> Result<(), A::Error> {
+    if field.is_some() {
+        return Err(de::Error::duplicate_field(name));
+    }
+    *field = Some(map.next_value_seed(seed)?);
+    Ok(())
+}
+
+fn read_position<'de, A: SeqAccess<'de>, D: DeserializeSeed<'de>>(
+    seq: &mut A,
+    index: usize,
+    seed: D,
+) -> Result<D::Value, A::Error> {
+    seq.next_element_seed(seed)?
+        .ok_or_else(|| de::Error::invalid_length(index, &"eight snapshot fields"))
+}
+
+struct EntryLimit(usize);
+
+impl<'de> DeserializeSeed<'de> for EntryLimit {
+    type Value = Vec<(String, Entry)>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
+        decoder.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for EntryLimit {
+    type Value = Vec<(String, Entry)>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of fake DNS entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Vec::new();
+        while entries.len() < self.0 {
+            let Some(entry) = seq.next_element()? else {
+                return Ok(entries);
+            };
+            entries.push(entry);
+        }
+        seq.next_element_seed(RejectExtraEntry)?;
+        Ok(entries)
+    }
+}
+
+struct RejectExtraEntry;
+
+impl<'de> DeserializeSeed<'de> for RejectExtraEntry {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        Err(de::Error::custom(
+            "fake DNS snapshot exceeds configured entry count",
+        ))
+    }
+}
+
+fn read_snapshot(reader: impl Read, max_entries: usize) -> io::Result<Snapshot> {
+    let mut decoder = serde_json::Deserializer::from_reader(reader);
+    let snapshot = SnapshotSeed(max_entries)
+        .deserialize(&mut decoder)
+        .map_err(invalid_json)?;
+    decoder.end().map_err(invalid_json)?;
+    Ok(snapshot)
 }
 
 fn cursor(range: &Option<Range>) -> Option<IpAddr> {
@@ -163,6 +323,18 @@ fn state_path(path: &Path) -> io::Result<PathBuf> {
     Ok(parent.join(filename))
 }
 
+fn state_read_options() -> OpenOptions {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Check the opened file type without waiting for a FIFO writer.
+        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
+    }
+    options
+}
+
 impl SnapshotStore {
     pub(super) fn matches_path(&self, path: &Path) -> io::Result<bool> {
         Ok(self.path == state_path(path)?)
@@ -191,14 +363,13 @@ impl SnapshotStore {
             "{}.lock",
             path.file_name().unwrap().to_string_lossy()
         ));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let lock = state_read_options()
+            .write(true)
+            .create(true)
+            .open(lock_path)?;
+        if !lock.metadata()?.is_file() {
+            return Err(invalid("fake DNS state lock must be a regular file"));
         }
-        let lock = options.open(lock_path)?;
         lock.try_lock().map_err(|error| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -210,30 +381,39 @@ impl SnapshotStore {
             _lock: lock,
             serial: parking_lot::Mutex::new(()),
         };
-        match File::open(&store.path) {
-            Ok(file) => {
-                if file.metadata()?.len() > limit {
-                    return Err(invalid("fake DNS snapshot exceeds configured bound"));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if file.metadata()?.permissions().mode() & 0o077 != 0 {
-                        return Err(invalid(
-                            "fake DNS snapshot must have private permissions (0600)",
-                        ));
-                    }
-                }
-                let snapshot: Snapshot =
-                    serde_json::from_reader(BufReader::new(file.take(limit + 1)))
-                        .map_err(invalid_json)?;
-                snapshot.restore(state)?;
-                state.checkpoint_revision = Some(state.revision);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
+        store.restore(state, limit)?;
         Ok(store)
+    }
+
+    fn restore(&self, state: &mut State, limit: u64) -> io::Result<()> {
+        let file = match state_read_options().open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(invalid("fake DNS snapshot must be a regular file"));
+        }
+        if metadata.len() > limit {
+            return Err(invalid("fake DNS snapshot exceeds configured bound"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(invalid(
+                    "fake DNS snapshot must have private permissions (0600)",
+                ));
+            }
+        }
+        let snapshot = read_snapshot(
+            BufReader::new(file.take(limit + 1)),
+            state.forward.cap().get(),
+        )?;
+        snapshot.restore(state)?;
+        state.checkpoint_revision = Some(state.revision);
+        Ok(())
     }
 
     pub(super) fn reservation(&self, state: &State, ipv6: bool) -> io::Result<(Snapshot, usize)> {
@@ -315,6 +495,25 @@ mod tests {
         assert!(FakeIpPool::new(&options).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn nonregular_snapshot_is_rejected_and_releases_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let options = options(&path);
+        std::fs::create_dir(&path).unwrap();
+
+        let error = FakeIpPool::new(&options).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("snapshot must be a regular file")
+        );
+
+        std::fs::remove_dir(&path).unwrap();
+        assert!(FakeIpPool::new(&options).is_ok());
+    }
+
     #[test]
     fn long_snapshot_owner_can_reopen_after_checkpoint() {
         let directory = tempfile::tempdir().unwrap();
@@ -350,6 +549,71 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reader_enforces_configured_entry_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let options = FakeIpOptions {
+            max_entries: 2,
+            ..options(&path)
+        };
+        let pool = FakeIpPool::with_seed(&options, 0).unwrap();
+        let first = pool.allocate("first.test", false).unwrap();
+        let second = pool.allocate("second.test", false).unwrap();
+        pool.checkpoint().unwrap();
+        drop(pool);
+
+        let pool = FakeIpPool::with_seed(&options, 0).unwrap();
+        assert_eq!(pool.restore(first).unwrap().as_deref(), Some("first.test"));
+        assert_eq!(
+            pool.restore(second).unwrap().as_deref(),
+            Some("second.test")
+        );
+        drop(pool);
+
+        let mut snapshot = read_snapshot(File::open(&path).unwrap(), options.max_entries).unwrap();
+        snapshot.max_entries += 1;
+        snapshot.entries.push((
+            "third.test".to_owned(),
+            Entry {
+                v4: Some("198.18.1.50".parse().unwrap()),
+                v6: None,
+            },
+        ));
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        let error = FakeIpPool::with_seed(&options, 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exceeds configured entry count"));
+    }
+
+    #[test]
+    fn snapshot_reader_preserves_field_validation() {
+        for json in [
+            r#"{"entries":[],"max_entries":2,"owner":"test","version":2}"#,
+            r#"[2,"test",null,null,2,null,null,[]]"#,
+        ] {
+            assert!(read_snapshot(json.as_bytes(), 2).is_ok());
+        }
+        for (json, expected) in [
+            (
+                r#"{"version":2,"owner":"test","max_entries":2,"entries":[],"extra":null}"#,
+                "unknown field",
+            ),
+            (
+                r#"{"version":2,"owner":"test","max_entries":2,"entries":[],"entries":[]}"#,
+                "duplicate field",
+            ),
+            (
+                r#"{"version":2,"owner":"test","max_entries":2,"entries":[]} {}"#,
+                "trailing characters",
+            ),
+        ] {
+            let error = read_snapshot(json.as_bytes(), 2).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn unchanged_checkpoint_does_not_rewrite_snapshot() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
@@ -382,7 +646,7 @@ mod tests {
             std::fs::metadata(&path).unwrap().modified().unwrap(),
             old_time
         );
-        let snapshot: Snapshot = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+        let snapshot = read_snapshot(File::open(path).unwrap(), options.max_entries).unwrap();
         assert!(snapshot.entries.iter().any(|(name, _)| name == "b.test"));
     }
 

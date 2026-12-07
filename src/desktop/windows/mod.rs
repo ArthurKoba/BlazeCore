@@ -5,6 +5,7 @@ mod events;
 mod routes;
 mod spec;
 mod token;
+pub(super) mod wireguard_nt;
 
 use std::{
     io,

@@ -16,7 +16,7 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::{Method, Request, Version};
+use http::{HeaderValue, Method, Request, Version, header::PROXY_AUTHORIZATION};
 use log::debug;
 use rand::RngExt;
 use tokio::sync::oneshot;
@@ -75,7 +75,7 @@ impl NaiveClientSession {
         let abort_handle = tokio::spawn(async move {
             // Retired sessions must flush queued DATA and END_STREAM before teardown.
             let result = tokio::select! {
-                result = &mut connection => Some(result),
+                _result = &mut connection => Some(_result),
                 _ = drain_rx => tokio::time::timeout(crate::util::SHUTDOWN_TIMEOUT, connection).await.ok(),
             };
             if let Some(Err(e)) = result {
@@ -115,12 +115,15 @@ impl NaiveClientSession {
         padding_enabled: bool,
     ) -> io::Result<Box<dyn AsyncStream>> {
         let authority = format_authority(target);
+        let mut auth = HeaderValue::from_str(auth_header)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        auth.set_sensitive(true);
 
         let mut request = Request::builder()
             .method(Method::CONNECT)
             .uri(&authority)
             .version(Version::HTTP_2)
-            .header("proxy-authorization", auth_header);
+            .header(PROXY_AUTHORIZATION, auth);
 
         if padding_enabled {
             let padding_len = rand::rng().random_range(16..=32);
@@ -145,9 +148,8 @@ impl NaiveClientSession {
             .map_err(|e| self.errors.map_with("CONNECT response error", e))?;
 
         debug!(
-            "NaiveClientSession: CONNECT response: status={}, headers={:?}",
-            response.status(),
-            response.headers()
+            "NaiveClientSession: CONNECT response status={}",
+            response.status()
         );
 
         if response.status() != http::StatusCode::OK {

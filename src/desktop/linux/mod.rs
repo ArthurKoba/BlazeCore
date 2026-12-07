@@ -1,28 +1,36 @@
 mod command;
 mod events;
+#[cfg(feature = "flow-stack")]
 mod ingress;
 mod journal;
 mod nft;
 mod resolved;
 mod routes;
 pub(crate) mod spec;
-#[cfg(test)]
+#[cfg(all(test, feature = "flow-stack"))]
 mod tests;
+pub(super) mod wireguard;
 
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::sync::Arc;
-use std::time::Duration;
+#[cfg(feature = "flow-stack")]
+use std::{sync::Arc, time::Duration};
 
+#[cfg(feature = "flow-stack")]
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use rtnetlink::{Handle, LinkUnspec};
+use rtnetlink::Handle;
+#[cfg(feature = "flow-stack")]
+use rtnetlink::LinkUnspec;
 use tokio_util::task::AbortOnDropHandle;
 
 pub(crate) use events::NetworkEvents;
+#[cfg(feature = "flow-stack")]
 pub(crate) use ingress::Ingress;
 use journal::{Journal, Record};
+#[cfg(feature = "flow-stack")]
 pub(crate) use spec::Spec;
 
+#[cfg(feature = "flow-stack")]
 pub(crate) struct Session {
     journal: Journal,
     record: Record,
@@ -40,6 +48,7 @@ pub(crate) struct Session {
     reconcile_after: tokio::time::Instant,
 }
 
+#[cfg(feature = "flow-stack")]
 impl Session {
     #[cfg(test)]
     pub(crate) async fn prepare(
@@ -343,6 +352,7 @@ impl Session {
     }
 }
 
+#[cfg(feature = "flow-stack")]
 impl Drop for Session {
     fn drop(&mut self) {
         self.retire_policy();
@@ -376,6 +386,7 @@ async fn firewall_exists(
     }))
 }
 
+#[cfg(feature = "flow-stack")]
 async fn check_firewall(
     lease: BorrowedFd<'_>,
     executable: &str,

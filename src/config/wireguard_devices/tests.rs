@@ -591,6 +591,81 @@ fn wireguard_provider_feature_profiles_validate_client_and_server() {
     }
 }
 
+#[test]
+fn wireguard_backend_policy_requires_a_registered_native_adapter() {
+    for (profile, protocol) in [
+        (None, "WireGuard"),
+        (Some(json!({"version": "3.1"})), "AmneziaWG 3.1"),
+    ] {
+        let mut client = client();
+        let mut server = server();
+        for endpoint in [&mut client, &mut server] {
+            endpoint["protocol"]["backend"] = json!("require_native");
+            if let Some(amnezia) = &profile {
+                endpoint["protocol"]["amnezia"] = amnezia.clone();
+            }
+        }
+        for (role, entries) in [
+            (
+                "client",
+                json!([{
+                    "address": "127.0.0.1:0",
+                    "protocol": {"type": "socks"},
+                    "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": [client]}]
+                }]),
+            ),
+            ("server", json!([server])),
+        ] {
+            let error = validate(entries)
+                .err()
+                .expect("native policy must fail closed");
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                error.to_string(),
+                format!("{protocol} {role} native backend unavailable (adapter is not built)")
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "wireguard", feature = "amneziawg"))]
+#[test]
+fn wireguard_backend_policy_preserves_both_providers_in_one_config() {
+    use crate::config::wireguard::WireguardProvider;
+    use blazecore_domain::data_plane::{Plane, Rejection, Unavailable};
+
+    let mut client = client();
+    client["protocol"]["backend"] = json!("prefer_native");
+    let mut server = server();
+    server["protocol"]["amnezia"] = json!({"version": "3.1"});
+    let compiled = validate(json!([
+        {
+            "address": "127.0.0.1:0",
+            "protocol": {"type": "socks"},
+            "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": [client]}]
+        },
+        server
+    ]))
+    .unwrap();
+    let [client, server] = compiled.wireguard_endpoints.as_slice() else {
+        panic!("expected exactly two active endpoints");
+    };
+    assert!(client.inbound.is_none());
+    let client = client.prepare_backend().unwrap();
+    assert_eq!(client.provider, WireguardProvider::GotaTun);
+    assert_eq!(
+        client.fallback_from,
+        Some(Rejection {
+            plane: Plane::Native,
+            reason: Unavailable::AdapterNotBuilt,
+        })
+    );
+    assert!(server.inbound.is_some());
+    let server = server.prepare_backend().unwrap();
+    assert_eq!(server.provider, WireguardProvider::AwgTun);
+    assert_eq!(server.fallback_from, None);
+}
+
 fn validate(values: Value) -> io::Result<ValidatedConfigs> {
     super::super::create_server_configs(
         serde_yaml::from_str(&serde_yaml::to_string(&values).unwrap()).map_err(io::Error::other)?,
@@ -606,6 +681,27 @@ fn copies(second: Value) -> Value {
          "rules": [{"masks": "0.0.0.0/0", "action": "allow",
                     "client_chain": [{"pool": ["one", "two", client()]}]}]},
     ])
+}
+
+#[cfg(feature = "wireguard")]
+#[test]
+fn wireguard_backend_policy_checks_shared_endpoint_intent() {
+    let mut second = client();
+    second["protocol"]["backend"] = json!("auto");
+    assert_eq!(
+        validate(copies(second.clone()))
+            .unwrap()
+            .wireguard_endpoints
+            .len(),
+        1,
+    );
+    second["protocol"]["backend"] = json!("prefer_native");
+    let error = validate(copies(second)).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.to_string(),
+        "conflicting WireGuard client backend policies for a shared endpoint",
+    );
 }
 
 #[cfg(feature = "wireguard")]

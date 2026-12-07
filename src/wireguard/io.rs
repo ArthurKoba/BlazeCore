@@ -12,9 +12,16 @@ const WSAECONNRESET: i32 = 10054;
 
 pub(super) struct IpSink {
     pub sender: mpsc::Sender<PacketBuffer>,
-    pub wake: Wake,
+    pub wake: Option<Wake>,
     pub mtu: u16,
     pub drops: Arc<AtomicU64>,
+}
+impl IpSink {
+    pub fn notify(&self) {
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
+    }
 }
 #[cfg(feature = "amneziawg")]
 impl IpSink {
@@ -24,7 +31,7 @@ impl IpSink {
             return Ok(());
         }
         match self.sender.try_send(PacketBuffer::copy_from_slice(packet)) {
-            Ok(()) => self.wake.notify(),
+            Ok(()) => self.notify(),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.drops.fetch_add(1, Ordering::Relaxed);
             }
@@ -63,11 +70,13 @@ pub(super) struct Factory(Option<(UdpSender, UdpReceiver)>);
 #[derive(Clone)]
 pub(super) enum UdpSender {
     Direct(Udp),
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     Detour(super::detour::Sender),
 }
 
 pub(super) enum UdpReceiver {
     Direct(Udp),
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     Detour(super::detour::Receiver),
 }
 
@@ -102,6 +111,7 @@ impl Factory {
         ))
     }
 
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     pub fn detour(sender: super::detour::Sender, receiver: super::detour::Receiver) -> Self {
         Self(Some((
             UdpSender::Detour(sender),
@@ -124,13 +134,18 @@ impl UdpSender {
     pub async fn send_datagram(&self, packet: &[u8], target: SocketAddr) -> io::Result<()> {
         match self {
             Self::Direct(socket) => socket.send_datagram(packet, target).await,
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Self::Detour(sender) => sender.send_to(packet, target),
         }
     }
 
     #[cfg(feature = "amneziawg")]
     pub fn supports_roaming(&self) -> bool {
-        matches!(self, Self::Direct(_))
+        match self {
+            Self::Direct(_) => true,
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+            Self::Detour(_) => false,
+        }
     }
 }
 
@@ -139,6 +154,7 @@ impl UdpReceiver {
     pub async fn recv_datagram(&mut self, dst: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Direct(socket) => socket.recv_datagram(dst).await,
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Self::Detour(receiver) => {
                 let (datagram, source) = receiver.recv_datagram().await?;
                 dst.get_mut(..datagram.len())
@@ -205,7 +221,7 @@ mod tests {
         let drops = Arc::default();
         let mut sink = IpSink {
             sender,
-            wake,
+            wake: Some(wake),
             mtu: 1408,
             drops: Arc::clone(&drops),
         };

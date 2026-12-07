@@ -4,6 +4,11 @@ use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(target_os = "linux", feature = "amneziawg"))]
+mod native_awg;
+#[cfg(all(target_os = "linux", feature = "amneziawg"))]
+pub(crate) use native_awg::NativeAwgProfile;
+
 #[derive(Clone, Serialize)]
 #[serde(transparent)]
 pub struct AmneziaConfig(AmneziaFields);
@@ -36,7 +41,7 @@ impl<'de> Deserialize<'de> for AmneziaConfig {
     }
 }
 
-pub(super) fn deserialize_optional<'de, D: serde::Deserializer<'de>>(
+pub(in crate::config) fn deserialize_optional<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<AmneziaConfig>, D::Error> {
     AmneziaConfig::deserialize(deserializer).map(Some)

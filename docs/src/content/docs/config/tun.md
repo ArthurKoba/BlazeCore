@@ -37,6 +37,55 @@ rules: [RuleConfig]
   `startWithFd`. The core duplicates it before JNI returns.
 - **iOS**: Connect `NEPacketTunnelFlow` to the packet-flow C ABI.
 
+## Standalone raw IP tunnel on Linux
+
+Set `stack: raw_ip` to forward whole IP packets between one inherited TUN
+and one fixed WireGuard or AmneziaWG peer. The default `stack: flow` retains
+the TCP/UDP proxy stack. In raw mode the Linux launcher configures a single
+queue TUN with `IFF_NO_PI`, assigns the tunnel address, and passes its
+descriptor into `blazecore --inherit-tun-fd <fd> <config>`. The process
+needs `CAP_NET_ADMIN` in the TUN's network namespace to verify descriptor
+ownership. The kernel TUN address must match the one address on the WireGuard
+profile. The configured TUN, kernel TUN and peer profile MTUs must match.
+
+```yaml
+- stack: raw_ip
+  device_fd: 3
+  mtu: 1408
+  rules:
+    - masks: "198.51.100.4/32"
+      action: block
+    - masks: "198.51.100.0/24"
+      action: allow
+      client_chain:
+        address: "203.0.113.10:51820"
+        bind_interface: "eth0"
+        protocol:
+          type: wireguard
+          private_key: "<client-private-key>"
+          public_key: "<peer-public-key>"
+          addresses: ["10.77.0.2/32"]
+          allowed_ips: ["198.51.100.0/24"]
+```
+
+The outer peer address must be a literal IP and port. The required
+`bind_interface` selects a separate Linux interface for the outer UDP socket.
+The host administrator owns the interface, routes, DNS, firewall and any
+fail-closed routing after the process stops. The encrypted peer can initiate
+traffic to the address permitted by the raw policy. The host firewall controls
+which local services accept it.
+
+The first matching IP-only rule decides admission in both directions, using the
+remote packet address. Unmatched addresses are blocked and allowed traffic
+must also fit the peer's `allowed_ips`. Allow rules select the same fixed
+WireGuard leaf directly or through a single-member fixed group. Raw mode
+rejects simultaneous TUN listeners, shared flow use of the same peer, DNS
+hijacking, flow limits, sniffing, proxy detours and TUN framing or offload.
+IPv4 options and fragments, IPv6 extension headers, loopback and mapped
+addresses are rejected. The raw path initializes no TCP/UDP flow stack.
+On Linux, builds for compatible raw or native profiles can omit the default
+`flow-stack` feature and its smoltcp dependency.
+
 ### Mobile packet adapters
 
 For the mobile packet adapters, use a TUN config entry with `device_name` and

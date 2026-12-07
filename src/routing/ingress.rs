@@ -2,9 +2,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+use blazecore_application::datagram_setup::Disposition;
 use blazecore_application::datagram_setup::{
-    self, BufferedTarget, Context, Disposition, Forward, PeekRead, Preparation, Prepared,
-    SelectionResult,
+    self, BufferedTarget, Context, Forward, PeekRead, Preparation, Prepared, SelectionResult,
 };
 use blazecore_domain::datagram_association::{BlockCache, ReplyRoute};
 use blazecore_domain::datagram_setup::{EarlyAction, PeekLimit, ReplyFormat};
@@ -130,6 +131,7 @@ impl<'a> DatagramCapability<'a> {
         Ok(UdpSetup {
             stream: completed.outbound,
             reply_identity: completed.reply_identity,
+            #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
             disposition: completed.disposition,
         })
     }
@@ -291,6 +293,7 @@ impl<'a> Context for AddressedContext<'a> {
 pub(crate) struct UdpSetup {
     pub stream: Box<dyn AsyncMessageStream>,
     pub reply_identity: NetLocation,
+    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
     pub disposition: Disposition,
 }
 

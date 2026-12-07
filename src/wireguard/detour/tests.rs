@@ -128,17 +128,8 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
         Default::default(),
     )
     .unwrap();
-    let connector = |carrier| {
-        Arc::new(crate::wireguard::Connector {
-            name: "demand".into(),
-            active: Mutex::new(Some(crate::wireguard::ActiveEndpoint {
-                handle: stack.handle.clone(),
-                carrier: Some(carrier),
-            })),
-            addresses: vec!["10.0.0.2".parse().unwrap()],
-            routes: vec!["0.0.0.0/0".parse().unwrap()],
-        })
-    };
+    let connector =
+        |carrier| crate::wireguard::flow::test_active_connector(stack.handle.clone(), carrier);
     let outer = connector(chain);
     let nested = connector(Arc::new(ClientProxyChain::new(
         vec![InitialHopEntry::Wireguard(outer)],

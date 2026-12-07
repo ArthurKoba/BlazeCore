@@ -431,7 +431,7 @@ mod tests {
         let (incoming, mut delivered) = mpsc::channel(1);
         let sink = IpSink {
             sender: incoming,
-            wake,
+            wake: Some(wake),
             mtu: 1408,
             drops,
         };

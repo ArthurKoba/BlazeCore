@@ -20,11 +20,17 @@ pub(crate) mod composition;
 #[cfg(test)]
 mod composition_tests;
 mod fake_dns;
+pub(crate) mod input;
+pub(crate) mod linux_wireguard;
+pub use linux_wireguard::{LinuxWireguardConfig, LinuxWireguardInitialState};
+pub(crate) mod windows_wireguard;
+pub use windows_wireguard::{WindowsWireguardConfig, WindowsWireguardPeer};
 mod lower;
 mod outbound_selection;
 mod pem;
 mod plan_ops;
 mod profiled_direct;
+pub(crate) mod raw_tun;
 pub mod resolved;
 pub(crate) mod resolved_visit;
 pub(crate) mod rule_visit;
@@ -42,7 +48,16 @@ pub use anti_dpi::{AntiDpiProfileConfig, AntiDpiProfileRef};
 #[cfg(unix)]
 pub(crate) use fake_dns::source_tun_endpoint_ips;
 pub(crate) use fake_dns::{protects_tun_endpoints, tun_endpoint_ips, validate_tun_endpoints};
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
+pub(crate) use input::MAX_CONFIG_FILE_BYTES;
+pub(crate) use input::read_pem_bytes;
 pub use outbound_selection::AutoProfileConfig;
+pub(crate) use pem::PemExpansionBudget;
 pub use pem::convert_cert_paths;
 pub(crate) use pem::{is_pem_file_path, pem_candidate_dependencies, pem_reload_dependencies};
 pub(crate) use profiled_direct::{
@@ -60,8 +75,9 @@ pub(crate) use validate::{
     validate_resolved_client_vision_protocol, validate_resolved_server_vision,
 };
 
-fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, serde_yaml::Error> {
-    decode_config_list(serde_yaml::Deserializer::from_str(config_str))
+#[cfg(test)]
+fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, String> {
+    parse_config_file(config_str, false, &mut input::YamlBudget::default())
 }
 
 fn decode_config_list<'de, D: serde::Deserializer<'de>>(
@@ -106,9 +122,17 @@ pub async fn load_configs(args: &[String]) -> std::io::Result<Vec<Config>> {
 }
 
 pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Config>> {
+    load_config_files_with_budget(args, input::YamlBudget::default()).await
+}
+
+async fn load_config_files_with_budget(
+    args: &[String],
+    mut yaml_budget: input::YamlBudget,
+) -> std::io::Result<Vec<Config>> {
     let mut all_configs = vec![];
+    let mut remaining = input::MAX_CONFIG_BATCH_BYTES;
     for config_filename in args {
-        let config_bytes = match tokio::fs::read(config_filename).await {
+        let config_bytes = match input::read_config(config_filename, remaining).await {
             Ok(b) => b,
             Err(e) => {
                 return Err(std::io::Error::new(
@@ -117,6 +141,7 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
                 ));
             }
         };
+        remaining -= config_bytes.len() as u64;
 
         let config_str = match String::from_utf8(config_bytes) {
             Ok(s) => s,
@@ -131,9 +156,13 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
         let is_json = std::path::Path::new(config_filename)
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
-        let parsed = tokio::task::spawn_blocking(move || parse_config_file(&config_str, is_json))
-            .await
-            .map_err(std::io::Error::other)?;
+        let (parsed, updated_budget) = tokio::task::spawn_blocking(move || {
+            let parsed = parse_config_file(&config_str, is_json, &mut yaml_budget);
+            (parsed, yaml_budget)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        yaml_budget = updated_budget;
         let mut configs = match parsed {
             Ok(c) => c,
             Err(e) => {
@@ -150,9 +179,15 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
     Ok(all_configs)
 }
 
-fn parse_config_file(input: &str, is_json: bool) -> Result<Vec<Config>, String> {
+fn parse_config_file(
+    input: &str,
+    is_json: bool,
+    yaml_budget: &mut input::YamlBudget,
+) -> Result<Vec<Config>, String> {
     if !is_json {
-        return parse_config_yaml(input).map_err(|error| error.to_string());
+        input::check_yaml(input, yaml_budget)?;
+        return decode_config_list(serde_yaml::Deserializer::from_str(input))
+            .map_err(|error| error.to_string());
     }
     let mut json = serde_json::Deserializer::from_str(input);
     let configs = decode_config_list(&mut json).map_err(|error| error.to_string())?;
@@ -255,14 +290,20 @@ pub(crate) async fn blocking_compile<T: Send + 'static>(
     .map_err(std::io::Error::other)?
 }
 
-/// Load config from a string (used by FFI targets)
-#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
+/// Load config from a string (used by FFI targets).
+#[cfg(any(test, target_os = "android", target_os = "ios", feature = "ffi"))]
 #[cfg_attr(
     all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
     allow(dead_code)
 )]
 pub fn load_config_str(config_str: &str) -> std::io::Result<Vec<Config>> {
-    parse_config_yaml(config_str).map_err(|e| {
+    if config_str.len() as u64 > input::MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "configuration string exceeds 8 MiB",
+        ));
+    }
+    parse_config_file(config_str, false, &mut input::YamlBudget::default()).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("Could not parse config string as config YAML: {e}"),

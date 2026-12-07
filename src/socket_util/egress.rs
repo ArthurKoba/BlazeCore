@@ -17,7 +17,7 @@ use crate::resolver::{Resolver, resolve_addresses};
 pub(crate) enum EgressSockets {
     #[default]
     Standalone,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
     ManagedLinux(std::sync::Arc<crate::socket_policy::LinuxSocketPolicy>),
     #[cfg(windows)]
     ManagedWindows(std::sync::Arc<crate::socket_policy::WindowsSocketPolicy>),
@@ -29,7 +29,7 @@ impl fmt::Debug for EgressSockets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Standalone => f.write_str("EgressSockets::Standalone"),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
             Self::ManagedLinux(_) => f.write_str("EgressSockets::ManagedLinux"),
             #[cfg(windows)]
             Self::ManagedWindows(_) => f.write_str("EgressSockets::ManagedWindows"),
@@ -60,7 +60,7 @@ impl EgressSockets {
     pub(super) fn protect(&self, fd: std::os::fd::RawFd) -> io::Result<()> {
         match self {
             Self::Standalone => Ok(()),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
             Self::ManagedLinux(_) => Ok(()),
             Self::Required(protection) => protection.protect(fd),
         }
@@ -77,7 +77,7 @@ impl EgressSockets {
     pub(crate) fn managed_bootstrap(
         &self,
     ) -> io::Result<Option<std::sync::Arc<dyn crate::resolver::Resolver>>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
         if let Self::ManagedLinux(policy) = self {
             return policy.bootstrap().map(Some);
         }
@@ -90,7 +90,7 @@ impl EgressSockets {
 
     #[cfg(any(unix, test))]
     pub(crate) fn bootstrap_endpoints(&self) -> Option<&[SocketAddr]> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
         if let Self::ManagedLinux(policy) = self {
             return Some(policy.bootstrap_endpoints());
         }
@@ -104,7 +104,7 @@ impl EgressSockets {
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Standalone, Self::Standalone) => true,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
             (Self::ManagedLinux(ours), Self::ManagedLinux(theirs)) => {
                 std::sync::Arc::ptr_eq(ours, theirs)
             }
@@ -116,7 +116,7 @@ impl EgressSockets {
             (Self::Required(ours), Self::Required(theirs)) => Arc::ptr_eq(ours, theirs),
             #[cfg(any(
                 windows,
-                target_os = "linux",
+                all(target_os = "linux", any(feature = "flow-stack", test)),
                 target_os = "android",
                 target_os = "ios",
                 all(unix, feature = "ffi")
@@ -150,7 +150,7 @@ impl EgressSockets {
         socket: socket2::SockRef<'_>,
         interface: Option<&str>,
     ) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
         if let Self::ManagedLinux(policy) = self {
             return policy.apply(socket, interface);
         }
@@ -159,7 +159,13 @@ impl EgressSockets {
     }
 
     pub(crate) fn check_native_hostname(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        if self.requires_protection() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VPN socket protection requires literal listener addresses; native hostname lookup is disabled",
+            ));
+        }
+        #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
         if matches!(self, Self::ManagedLinux(_)) {
             return Err(managed_hostname_error());
         }
@@ -170,8 +176,16 @@ impl EgressSockets {
         Ok(())
     }
 
+    pub(crate) fn requires_protection(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
+            Self::Required(_) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn check_dns_endpoint(&self, address: std::net::IpAddr) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
         if let Self::ManagedLinux(policy) = self {
             return policy.check_dns_endpoint(address);
         }
@@ -184,7 +198,7 @@ impl EgressSockets {
     }
 
     pub(crate) fn check_outbound_address(&self, address: std::net::IpAddr) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
         if let Self::ManagedLinux(policy) = self {
             return policy.check_outbound_address(address);
         }
@@ -389,7 +403,7 @@ async fn resolve_family_candidates(
     Ok(addresses)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, all(target_os = "linux", any(feature = "flow-stack", test))))]
 fn managed_hostname_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

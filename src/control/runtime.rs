@@ -183,7 +183,11 @@ impl ControlRuntime {
         )
     }
 
-    pub(crate) fn commit_readiness(&self, generation: u64) -> io::Result<()> {
+    pub(crate) fn commit_readiness(
+        &self,
+        generation: u64,
+        publish: impl FnOnce(),
+    ) -> io::Result<()> {
         let mut active = self.active.write();
         if self.shutdown.is_cancelled()
             || self.activating.load(Ordering::Acquire)
@@ -194,6 +198,7 @@ impl ControlRuntime {
         {
             return Err(unavailable());
         }
+        publish();
         active.ready = true;
         Ok(())
     }
@@ -449,11 +454,15 @@ mod tests {
         assert_eq!(runtime.readiness(), (None, false));
         runtime.begin_activation(&initial).await.unwrap();
         runtime.publish(initial.clone()).await.unwrap();
-        assert!(runtime.commit_readiness(1).is_err());
+        assert!(
+            runtime
+                .commit_readiness(1, || panic!("unready generation published"))
+                .is_err()
+        );
         runtime.resume().await.unwrap();
         assert!(runtime.with_probe_generation(1, || ()).is_ok());
         assert_eq!(runtime.readiness(), (Some(1), false));
-        runtime.commit_readiness(1).unwrap();
+        runtime.commit_readiness(1, || ()).unwrap();
         assert_eq!(runtime.readiness(), (Some(1), true));
 
         runtime.begin_activation(&candidate).await.unwrap();
@@ -462,22 +471,22 @@ mod tests {
         assert_eq!(runtime.readiness(), (Some(1), false));
         runtime.resume().await.unwrap();
         assert_eq!(runtime.readiness(), (Some(1), false));
-        runtime.commit_readiness(1).unwrap();
+        runtime.commit_readiness(1, || ()).unwrap();
         assert_eq!(runtime.readiness(), (Some(1), true));
 
         runtime.begin_activation(&candidate).await.unwrap();
         runtime.publish(candidate).await.unwrap();
         assert_eq!(runtime.readiness(), (Some(2), false));
         runtime.resume().await.unwrap();
-        assert!(runtime.commit_readiness(1).is_err());
+        assert!(runtime.commit_readiness(1, || ()).is_err());
         assert_eq!(runtime.readiness(), (Some(2), false));
-        runtime.commit_readiness(2).unwrap();
+        runtime.commit_readiness(2, || ()).unwrap();
         assert_eq!(runtime.readiness(), (Some(2), true));
 
         runtime.withdraw_readiness();
         assert_eq!(runtime.readiness(), (Some(2), false));
         service.shutdown().await;
-        assert!(runtime.commit_readiness(2).is_err());
+        assert!(runtime.commit_readiness(2, || ()).is_err());
         assert_eq!(runtime.readiness(), (Some(2), false));
     }
 

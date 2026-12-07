@@ -4,11 +4,9 @@ use std::net::{IpAddr, SocketAddr};
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{
-    Config, ResolvedConfig,
-    tun::TunRecord,
-    tun::{LinuxTunOptions, next_ip_address},
-};
+use crate::config::tun::{LinuxTunOptions, next_ip_address};
+#[cfg(feature = "flow-stack")]
+use crate::config::{Config, ResolvedConfig, tun::TunRecord};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +30,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 impl Spec {
+    #[cfg(feature = "flow-stack")]
     pub(crate) fn from_configs(configs: &[Config]) -> io::Result<Option<Self>> {
         Self::from_tuns(configs.iter().filter_map(|config| match config {
             Config::TunServer(tun) => Some(tun),
@@ -39,6 +38,7 @@ impl Spec {
         }))
     }
 
+    #[cfg(feature = "flow-stack")]
     pub(crate) fn from_resolved_configs(configs: &[ResolvedConfig]) -> io::Result<Option<Self>> {
         Self::from_tuns(configs.iter().filter_map(|config| match config {
             ResolvedConfig::TunServer(tun) => Some(tun),
@@ -46,6 +46,7 @@ impl Spec {
         }))
     }
 
+    #[cfg(feature = "flow-stack")]
     fn from_tuns<'a, R: 'a, D: 'a>(
         tuns: impl IntoIterator<Item = &'a TunRecord<R, D>>,
     ) -> io::Result<Option<Self>> {
@@ -65,6 +66,7 @@ impl Spec {
         Ok(selected)
     }
 
+    #[cfg(feature = "flow-stack")]
     fn new<R, D>(tun: &TunRecord<R, D>) -> io::Result<Self> {
         if tun.address.is_some() || tun.netmask.is_some() || tun.destination.is_some() {
             return Err(invalid(

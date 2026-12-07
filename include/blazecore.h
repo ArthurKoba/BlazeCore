@@ -121,7 +121,7 @@ int blazecore_init(const char *log_level);
  *
  * # Arguments
  * * `config_yaml` - YAML configuration string (must include device_fd in TUN config)
- * * `protect_callback` - Callback function to protect sockets from VPN routing
+ * * `protect_callback` - Required callback to protect sockets from VPN routing. NULL returns -1.
  *
  * # Returns
  * * Handle (> 0) on success
@@ -161,7 +161,7 @@ const char *blazecore_get_version(void);
  * Set the log file path for file-based logging.
  *
  * # Arguments
- * * `path` - Absolute path to the log file
+ * * `path` - Absolute path to a regular log file. Symlinks are followed.
  *
  * # Returns
  * * 0 on success
@@ -175,7 +175,8 @@ int blazecore_set_log_file(const char *path);
 /**
  * Start an Apple packet-flow session. Pass IP packets from NEPacketTunnelFlow.
  * Use one TUN entry in config_yaml with no device_fd. Returns a positive
- * handle on success or -1 on immediate failure.
+ * handle on success or -1 on immediate failure. The protect and write
+ * callbacks are required.
  *
  * A nonzero context requires a release callback. When release is supplied,
  * ownership transfers on entry, including on failure. Write and release

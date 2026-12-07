@@ -55,6 +55,11 @@ listeners without waiting for the TCP reload drain.
 
 `check` and `--dry-run` exit with status 0 for valid configuration and 1 for errors. They do not open listeners, create a file watcher, or perform DNS bootstrap networking. Runtime failures such as unavailable bind addresses remain possible after a successful check.
 
+Set `RUST_LOG=info` to see the static data-plane plan in the log, which goes to
+stderr by default. The plan reports the selected userspace provider for raw IP
+and any backend fallback. For a requested native backend, startup checks whether
+the interface and its kernel module or driver are available.
+
 ### Outbound capabilities
 
 `blazecore outbound-capabilities` writes one JSON object to stdout and exits.

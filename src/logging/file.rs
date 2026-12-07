@@ -2,6 +2,7 @@ use crate::atomic::AtomicU64;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -52,12 +53,10 @@ pub struct FileLogWriter {
 }
 
 impl FileLogWriter {
+    /// Append to a regular file. Symlinks are followed and the opened target is
+    /// checked. New files on Unix are accessible only to their owner by default.
     pub fn new(path: &str) -> io::Result<Self> {
-        Self::from_file(OpenOptions::new().create(true).append(true).open(path)?)
-    }
-
-    pub(crate) fn from_file(file: File) -> io::Result<Self> {
-        Self::with_writer(file)
+        Self::with_writer(open_log_file(Path::new(path))?)
     }
 
     #[cfg(all(test, any(target_os = "ios", all(unix, feature = "ffi"))))]
@@ -201,6 +200,41 @@ impl Drop for FileLogWriter {
         // Dropping a still-running JoinHandle detaches it. It retains at most one
         // bounded record and the OS handle until that blocking call returns.
     }
+}
+
+fn open_log_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // A FIFO can block during open, before we can examine its descriptor.
+        options
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+
+        // SAFETY: The File keeps its handle alive throughout this call.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "log target must be a regular file",
+            ));
+        }
+    }
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log target must be a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn escaped_record(formatted: &str) -> (String, bool) {

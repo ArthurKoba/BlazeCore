@@ -23,6 +23,7 @@ try {
     Assert-ApplicationDependencies -Dependencies @($application[0].dependencies) -DomainRoot $domainRoot -MatchingRoot $matchingRoot
     foreach ($package in @($domain[0], $matching[0], $application[0])) {
         if ($metadata.workspace_members -cnotcontains $package.id) { throw 'Inner layer is not a workspace member.' }
+        Assert-InnerFeatures -Features $package.features -Layer $package.name
         $root = Split-Path -Parent $package.manifest_path
         Assert-InnerTargets -Targets @($package.targets) -LayerRoot $root
         $sources = @(Get-ChildItem -LiteralPath $root -Recurse -Filter '*.rs' -File)

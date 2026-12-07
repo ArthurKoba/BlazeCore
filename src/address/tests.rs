@@ -1,6 +1,31 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
 
+#[cfg(any(unix, windows))]
+#[test]
+fn unicast_classification_preserves_the_supplied_ip_family() {
+    for (literal, unicast) in [
+        ("0.0.0.0", false),
+        ("0.0.0.1", true),
+        ("127.0.0.1", true),
+        ("192.0.2.255", true),
+        ("224.0.0.1", false),
+        ("255.255.255.255", false),
+        ("::", false),
+        ("::1", true),
+        ("fe80::1", true),
+        ("ff02::1", false),
+        ("::ffff:192.0.2.1", true),
+        ("::ffff:255.255.255.255", true),
+    ] {
+        assert_eq!(
+            is_unicast_ip(literal.parse().unwrap()),
+            unicast,
+            "{literal}"
+        );
+    }
+}
+
 #[test]
 fn hostname_masks_serialize_without_cidr_bits() {
     for input in ["example.com", "example.com:443"] {

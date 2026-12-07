@@ -140,7 +140,7 @@ pub(crate) fn create_with_hop_context(
             ))
         }
         ResolvedClientProxyConfig::Socks { username, password } => Box::new(
-            SocksTcpClientHandler::new(create_auth_credentials(username, password)),
+            SocksTcpClientHandler::from_credentials(username.as_deref(), password.as_deref())?,
         ),
         ResolvedClientProxyConfig::Shadowsocks {
             config,

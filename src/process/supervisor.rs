@@ -1,6 +1,7 @@
 //! Process startup and configuration reload orchestration.
 
 use std::{
+    future::Future,
     io,
     path::{Path, PathBuf},
 };
@@ -102,10 +103,10 @@ struct Supervisor<'a> {
     browser: super::Dialer,
 }
 
-enum Change {
+enum WaitOutcome<T> {
     Shutdown,
     TunFailure(io::Error),
-    Reload(ReloadTrigger),
+    Ready(T),
 }
 
 enum ReloadTrigger {
@@ -204,8 +205,16 @@ impl desktop_initial::Effects for Supervisor<'_> {
         &mut self,
         _prepared: &mut PreparedServers,
     ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        self.network
+            .prepare_native_wireguard(_prepared.validated.linux_wireguard.clone())
+            .await?;
+        #[cfg(windows)]
+        self.network
+            .prepare_native_wireguard(_prepared.validated.windows_wireguard.clone())
+            .await?;
         self.network.prepare_network().await?;
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
         {
             _prepared.capture = self.network.capture_attachment();
         }
@@ -280,7 +289,7 @@ impl Supervisor<'_> {
             Ok(true) => {
                 #[cfg(unix)]
                 running.commit_tun_descriptors(prepared);
-                println!("Servers ready");
+                report_ready(io::stdout().lock());
                 Ok(true)
             }
             Ok(false) => {
@@ -318,14 +327,8 @@ impl Supervisor<'_> {
                 continue;
             }
             self.watches.refresh_for_reload(&mut self.changes);
-            let candidate = tokio::select! {
-                biased;
-                _ = self.shutdown.recv() => return running.shutdown_network(&[prepared], self.network, self.control.as_ref()).await,
-                _error = running.tun_failure() => {
-                    let _ = running.shutdown_network(&[prepared], self.network, self.control.as_ref()).await;
-                    return Err(_error);
-                },
-                _result = Box::pin(prepare_reload(&self.paths, &mut self.watches, prepared, self.control, self.network)) => _result,
+            let Some(candidate) = self.prepare_reload_candidate(running, prepared).await? else {
+                return Ok(());
             };
             let mut candidate = match candidate {
                 Ok(candidate) => candidate,
@@ -356,7 +359,7 @@ impl Supervisor<'_> {
             self.watches.activated(&candidate.validated.reload_files);
             let mut retired = std::mem::replace(prepared, candidate);
             retired.certificates.shutdown().await;
-            println!("Servers ready");
+            report_ready(io::stdout().lock());
             if let Some(generation) = &prepared.generation {
                 trigger.notify(ApiReloadOutcome::Applied(generation.id));
             }
@@ -380,59 +383,111 @@ impl Supervisor<'_> {
             ..
         } = self;
         let change = wait_with_reconciliation(
-            async {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.recv() => Change::Shutdown,
-                    _error = running.tun_failure() => Change::TunFailure(_error),
-                    _ = reload.recv() => Change::Reload(ReloadTrigger::Signal),
-                    Some(_request) = api_requests.recv() => Change::Reload(ReloadTrigger::Api(_request)),
-                    _ = remote_rule_change(prepared) => Change::Reload(ReloadTrigger::Signal),
-                    _ = watches.changed(changes) => Change::Reload(ReloadTrigger::Watch),
-                }
-            },
+            reload_work(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = reload.recv() => ReloadTrigger::Signal,
+                        Some(_request) = api_requests.recv() => ReloadTrigger::Api(_request),
+                        _ = remote_rule_change(prepared) => ReloadTrigger::Signal,
+                        _ = watches.changed(changes) => ReloadTrigger::Watch,
+                    }
+                },
+                shutdown.recv(),
+                running.tun_failure(),
+            ),
             network,
         )
         .await;
-        let trigger = match change {
-            Ok(Change::Shutdown) => {
-                running
-                    .shutdown_network(&[prepared], network, control.as_ref())
-                    .await?;
-                return Ok(None);
-            }
-            Ok(Change::TunFailure(error)) => {
-                let _ = running
-                    .shutdown_network(&[prepared], network, control.as_ref())
-                    .await;
-                return Err(error);
-            }
-            Ok(Change::Reload(trigger)) => trigger,
-            Err(error) => {
-                let cleanup = running
-                    .shutdown_network(&[prepared], network, control.as_ref())
-                    .await;
-                return Err(io::Error::other(format!(
-                    "managed network changed: {error}; shutdown: {cleanup:?}"
-                )));
-            }
+        let Some(trigger) =
+            finish_reload_wait(change, running, prepared, network, control.as_ref()).await?
+        else {
+            return Ok(None);
         };
-        if matches!(trigger, ReloadTrigger::Watch) {
-            tokio::select! {
-                biased;
-                _ = shutdown.recv() => {
-                    running.shutdown_network(&[prepared], network, control.as_ref()).await?;
-                    return Ok(None);
-                },
-                _error = running.tun_failure() => {
-                    let _ = running.shutdown_network(&[prepared], network, control.as_ref()).await;
-                    return Err(_error);
-                },
-                _ = reload.recv() => {}
-                _ = watches.debounce(changes) => {}
-            }
+        if !matches!(trigger, ReloadTrigger::Watch) {
+            return Ok(Some(trigger));
         }
-        Ok(Some(trigger))
+        let debounce = wait_with_reconciliation(
+            reload_work(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = reload.recv() => {}
+                        _ = watches.debounce(changes) => {}
+                    }
+                },
+                shutdown.recv(),
+                running.tun_failure(),
+            ),
+            network,
+        )
+        .await;
+        finish_reload_wait(debounce, running, prepared, network, control.as_ref())
+            .await
+            .map(|complete| complete.map(|()| trigger))
+    }
+
+    async fn prepare_reload_candidate(
+        &mut self,
+        running: &mut RunningServers,
+        prepared: &PreparedServers,
+    ) -> io::Result<Option<io::Result<PreparedServers>>> {
+        // Reading a FIFO can outlive network changes. Validate against the session after reading.
+        let read = wait_with_reconciliation(
+            reload_work(
+                config::load_config_files(&self.paths),
+                self.shutdown.recv(),
+                running.tun_failure(),
+            ),
+            self.network,
+        )
+        .await;
+        let configs =
+            match finish_reload_wait(read, running, prepared, self.network, self.control.as_ref())
+                .await?
+            {
+                Some(Ok(configs)) => configs,
+                Some(Err(error)) => return Ok(Some(Err(error))),
+                None => return Ok(None),
+            };
+        let candidate = reload_work(
+            Box::pin(prepare_reload(
+                &self.paths,
+                configs,
+                &mut self.watches,
+                prepared,
+                self.control,
+                self.network,
+            )),
+            self.shutdown.recv(),
+            running.tun_failure(),
+        )
+        .await;
+        let candidate = finish_reload_wait(
+            Ok(candidate),
+            running,
+            prepared,
+            self.network,
+            self.control.as_ref(),
+        )
+        .await?;
+        #[cfg(target_os = "linux")]
+        let candidate = candidate.map(|result| {
+            result.and_then(|candidate| {
+                self.network
+                    .validate_native_wireguard(candidate.validated.linux_wireguard.as_ref())?;
+                Ok(candidate)
+            })
+        });
+        #[cfg(windows)]
+        let candidate = candidate.map(|result| {
+            result.and_then(|candidate| {
+                self.network
+                    .validate_native_wireguard(candidate.validated.windows_wireguard.as_ref())?;
+                Ok(candidate)
+            })
+        });
+        Ok(candidate)
     }
 
     async fn activate_reload(
@@ -445,6 +500,8 @@ impl Supervisor<'_> {
             &mut super::CancellableReplacement {
                 effects: super::ReloadEffects {
                     control: self.control.as_ref(),
+                    #[cfg(any(target_os = "linux", windows))]
+                    network: Some(self.network),
                 },
                 shutdown: self.shutdown,
             },
@@ -487,8 +544,54 @@ impl Supervisor<'_> {
     }
 }
 
+async fn reload_work<T>(
+    work: impl Future<Output = T>,
+    shutdown: impl Future<Output = ()>,
+    tun_failure: impl Future<Output = io::Error>,
+) -> WaitOutcome<T> {
+    tokio::select! {
+        biased;
+        _ = shutdown => WaitOutcome::Shutdown,
+        _error = tun_failure => WaitOutcome::TunFailure(_error),
+        _result = work => WaitOutcome::Ready(_result),
+    }
+}
+
+async fn finish_reload_wait<T>(
+    outcome: io::Result<WaitOutcome<T>>,
+    running: &mut RunningServers,
+    prepared: &PreparedServers,
+    network: &mut NetworkSession,
+    control: Option<&ControlService>,
+) -> io::Result<Option<T>> {
+    match outcome {
+        Ok(WaitOutcome::Shutdown) => {
+            running
+                .shutdown_network(&[prepared], network, control)
+                .await?;
+            Ok(None)
+        }
+        Ok(WaitOutcome::TunFailure(error)) => {
+            let _ = running
+                .shutdown_network(&[prepared], network, control)
+                .await;
+            Err(error)
+        }
+        Ok(WaitOutcome::Ready(result)) => Ok(Some(result)),
+        Err(error) => {
+            let cleanup = running
+                .shutdown_network(&[prepared], network, control)
+                .await;
+            Err(io::Error::other(format!(
+                "managed network changed: {error}; shutdown: {cleanup:?}"
+            )))
+        }
+    }
+}
+
 async fn prepare_reload(
     paths: &[String],
+    configs: Vec<config::Config>,
     watches: &mut ConfigWatches,
     prepared: &PreparedServers,
     control: &mut Option<ControlService>,
@@ -497,7 +600,6 @@ async fn prepare_reload(
     let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
         watches.discovered(paths, recovery, root)
     };
-    let configs = config::load_config_files(paths).await?;
     prepare_tracking(
         paths,
         configs,
@@ -523,10 +625,140 @@ async fn reserve_reload(
     control: Option<&ControlService>,
 ) -> io::Result<()> {
     blazecore_application::runtime::reserve(
-        &mut super::ReloadEffects { control },
+        &mut super::ReloadEffects {
+            control,
+            #[cfg(any(target_os = "linux", windows))]
+            network: None,
+        },
         prepared,
         candidate,
         &mut RunningServers::default(),
     )
     .await
+}
+
+fn report_ready(mut output: impl io::Write) {
+    if let Err(error) = output.write_all(b"Servers ready\n") {
+        log::warn!("Could not report server readiness: {error}");
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    struct ClosedPipe;
+
+    impl io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ready_status_keeps_running_with_closed_stdout() {
+        report_ready(ClosedPipe);
+
+        let mut output = Vec::new();
+        report_ready(&mut output);
+        assert_eq!(output, b"Servers ready\n");
+    }
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use std::{future, time::Duration};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn reconciliation_keeps_pending_reload_input_open() {
+        let (change, changes) = mpsc::channel(1);
+        let (reconciled, mut acknowledgements) = mpsc::channel(1);
+        let mut network = NetworkSession::with_test_events(changes, reconciled);
+        let (started, mut start) = oneshot::channel();
+        let (loaded, input) = oneshot::channel();
+        let read = wait_with_reconciliation(
+            reload_work(
+                async {
+                    started.send(()).unwrap();
+                    input.await.unwrap()
+                },
+                future::pending(),
+                future::pending(),
+            ),
+            &mut network,
+        );
+        tokio::pin!(read);
+        assert!(read.as_mut().now_or_never().is_none());
+        start.try_recv().unwrap();
+
+        for _ in 0..2 {
+            change.try_send(()).unwrap();
+            assert!(read.as_mut().now_or_never().is_none());
+            acknowledgements.try_recv().unwrap();
+        }
+
+        loaded.send("config").unwrap();
+        assert!(matches!(read.await.unwrap(), WaitOutcome::Ready("config")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_preserves_watch_debounce_deadline() {
+        let (change, changes) = mpsc::channel(1);
+        let (reconciled, mut acknowledgements) = mpsc::channel(1);
+        let mut network = NetworkSession::with_test_events(changes, reconciled);
+        let (watch, mut watches) = mpsc::channel(1);
+        let mut config_watches = ConfigWatches::new(&[], watch, true).unwrap();
+        let debounce = wait_with_reconciliation(
+            reload_work(
+                config_watches.debounce(&mut watches),
+                future::pending(),
+                future::pending(),
+            ),
+            &mut network,
+        );
+        tokio::pin!(debounce);
+        assert!(debounce.as_mut().now_or_never().is_none());
+
+        let half_delay = super::super::RELOAD_DEBOUNCE / 2;
+        tokio::time::advance(half_delay).await;
+        change.try_send(()).unwrap();
+        assert!(debounce.as_mut().now_or_never().is_none());
+        acknowledgements.try_recv().unwrap();
+
+        tokio::time::advance(half_delay + Duration::from_millis(1)).await;
+        assert!(matches!(
+            debounce.as_mut().now_or_never(),
+            Some(Ok(WaitOutcome::Ready(())))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reload_work_prefers_shutdown_and_tun_failure_over_ready_input() {
+        let failure = || io::Error::other("TUN stopped");
+        assert!(matches!(
+            reload_work(
+                future::ready(()),
+                future::ready(()),
+                future::ready(failure()),
+            )
+            .await,
+            WaitOutcome::Shutdown
+        ));
+        assert!(matches!(
+            reload_work(
+                future::ready(()),
+                future::pending(),
+                future::ready(failure()),
+            )
+            .await,
+            WaitOutcome::TunFailure(_)
+        ));
+    }
 }

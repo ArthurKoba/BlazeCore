@@ -7,6 +7,148 @@ description: "blazecore wireguard 配置。"
 
 WireGuard 在普通客户端和服务器配置中使用 `protocol: {type: wireguard}`。在 Unix 和 Windows 上，默认启用的 `wireguard` Cargo 特性通过用户态 GotaTun 设备和 smoltcp 协议栈提供标准 WireGuard。添加 `amnezia` 映射会选择独立的 `amneziawg` 特性。如果所选后端未启用，配置验证将返回 `Unsupported`。
 
+在客户端和服务器的 `protocol` 中，可以通过 `backend` 为每个端点指定策略。
+默认值 `auto` 为 WireGuard 选择 GotaTun，为 AmneziaWG 3.1 选择 awgtun。
+当前构建中的 `prefer_userspace` 和 `require_userspace` 均使用对应的用户态后端。
+`prefer_native` 会回退到当前协议配置对应的用户态后端，并在准备配置时记录原因。
+普通客户端或服务器的 `protocol` 项使用 `require_native` 会返回 `Unsupported`。
+指向同一出站端点的配置必须使用相同的后端策略。
+
+## Linux 预配置 WireGuard 接口
+
+`global_settings.linux_wireguard` 连接到一个已存在的 Linux WireGuard 接口，
+仅支持单个固定的标准 WireGuard 对端。运行时要求内核已注册 WireGuard family，
+且进程在接口所属网络命名空间中具备 `CAP_NET_ADMIN`。
+默认的 `initial_state: down_empty` 要求接口在启动前处于关闭状态，且 WireGuard 配置为空。
+名称、别名、地址、MTU 和路由须与预设一致。
+
+```yaml
+- global_settings:
+    linux_wireguard:
+      device_name: "wg-operator"
+      device_alias: "operator-managed-wg"
+      backend: require_native
+      private_key: "<client-private-key>"
+      listen_port: 51820
+      mtu: 1408
+      addresses: ["10.77.0.2/32"]
+      routes: ["198.51.100.0/24"]
+      underlay_device: "eth0"
+      underlay_prefix: "192.0.2.0/30"
+      underlay_mark: 0x4262
+      underlay_table: 177
+      peer:
+        public_key: "<peer-public-key>"
+        endpoint: "192.0.2.2:51820"
+        allowed_ips: ["198.51.100.0/24"]
+```
+
+请在 BlazeCore 将要运行的独立网络命名空间中创建 WireGuard 或 AmneziaWG 接口，并将接口
+保留在该命名空间。内核将 UDP 套接字绑定到接口创建时的命名空间。RTNetlink 返回的是接口
+当前所在的命名空间。
+
+在该命名空间内，为 IPv4 和 IPv6 分别安装匹配完整 `underlay_mark` 掩码的规则。
+规则必须在本地查询之前，且是标记流量可匹配的第一条规则。所选表在两个地址族中均须包含
+不可达默认路由，并在相应地址族中包含一条经 `underlay_device` 直达 `underlay_prefix` 的路由。
+这将认证对端漫游后的外层 UDP 流量限制在指定网段内。`routes` 描述 WireGuard 接口上已经配置的主路由表路由。
+
+对每个受保护的地址族，标记为 0 且未绑定出站接口的流量必须依次进行无条件的
+`local` 和 `main` 查询。`main` 表应保留配置中指定的 WireGuard 路由，移除与受保护
+前缀同样具体或更具体的竞争路由。`local` 表只允许分配给操作员隧道接口的地址所对应
+的内核主机路由与受保护前缀重叠。BlazeCore 会重新检查此范围，发现偏离时清除
+自身配置的隧道身份。请使用独立的防火墙，在两次检查之间阻止受保护前缀的明文流量外泄。
+
+在 `down_empty` 模式下，IPv4 直连单播路由应设置 `scope host`，以便在接口关闭时添加，
+并在停止后保留在主路由表中。
+为 `wg-operator` 分配 `10.77.0.2/32` 后，在独立网络命名空间中添加示例路由。
+
+```sh
+ip -4 route add unicast 198.51.100.0/24 dev wg-operator scope host src 10.77.0.2 table main
+```
+
+模块注册、接口创建、地址、路由、DNS 和防火墙均由管理员管理。在 `down_empty` 模式下，
+BlazeCore 验证范围、写入 WireGuard 配置并启用接口。停止时停用同一接口并清除其配置。
+命名空间的私有日志记录归属信息。日志中没有密钥。重载可保留原配置，新增、删除或修改
+该配置需重启。`prefer_native` 仍要求相同的预配置接口，原生路径不可用时返回错误。
+
+### 通过 IPv4 底层网络传输受保护的 IPv6 流量
+
+标准 WireGuard 可设置 `initial_state: up_keyless`，使用管理员已启用且未配置私钥和对端的接口。
+沿用示例中的 IPv4 底层网络和流量标记规则。将 `addresses` 设为 `["fd77::2/128"]`，
+将 `routes` 和 `peer.allowed_ips` 均设为 `["fd77::1/128"]`。
+
+在独立网络命名空间中，为空接口配置与预设完全一致的监听端口和标记，再启用接口并添加
+受保护的地址和主路由表中的直连路由。
+
+```sh
+ip link set dev wg-operator addrgenmode none
+wg set wg-operator listen-port 51820 fwmark 0x4262
+ip link set dev wg-operator up
+ip -6 addr add fd77::2/128 dev wg-operator nodad noprefixroute
+ip -6 route add fd77::1/128 dev wg-operator src fd77::2 table main
+```
+
+BlazeCore 只配置自己的私钥和对端。停止时清除自己的私钥并移除其对端，保留接口的启用状态、
+UDP 套接字、标记、地址及路由。BlazeCore 核实管理员的原有预设仍然有效，并确认私钥和对端已清除后，
+删除第 2 版日志。若接口标识、监听端口、标记或已配置的设备或对端身份与日志不符，恢复过程保留接口和日志。
+若仅启动预设发生变化，恢复过程会移除 BlazeCore 所拥有的密钥和对端，保留日志并拒绝启用。
+恢复管理员原先配置的接口范围，并使用原预设启动，以完成恢复。
+
+若要使用原生 AmneziaWG，请在此配置中加入 `version: "3.1"` 的 `amnezia` 映射。
+需要启用 `amneziawg` 特性，由管理员预先创建 `amneziawg` 接口，并注册支持
+[AmneziaWG 3.1 ABI](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/tree/63ed35de3d3f135b17e8eae0b84949e7700303be)
+的 Generic Netlink v3 family。在关闭的接口上预配置整形参数，私钥、对端、监听端口和标记留空。
+BlazeCore 在启用前和运行期间核对整形参数，关闭时清除自己应用的配置并保留管理员配置的整形参数。
+
+原生 AmneziaWG 的范围受内核 ABI 位宽限制，`reject_after_time` 只能使用默认值或固定 180 秒。
+随机尾部要求 `s1` 至 `s4` 偏移相等。启用且上下限不等的垃圾包长度范围在内核中使用
+`jmax - 1` 作为包含上限。原生配置中的 `i1` 至 `i5` 必须留空。
+内核返回的是初始包的描述，配置更新失败后，描述可能与实际生成的包不一致。
+
+## Windows 预配置 WireGuardNT 适配器
+
+`global_settings.windows_wireguard` 在专用 Windows 环境中借用一个已配置且关闭的
+WireGuardNT 适配器。管理员须在受保护的 Windows 系统目录安装官方 1.1 版
+`wireguard.dll` 和独立运行的 `blazecore.exe`，并预先加载 1.1 版驱动，随后以提升权限运行。
+SDK 打开和关闭适配器时可能安排清理整个系统中遗留的 WireGuardNT 设备。管理员须控制
+该系统内所有 WireGuardNT 设备，并允许 SDK 执行这类清理。
+
+```yaml
+- global_settings:
+    windows_wireguard:
+      backend: require_native
+      adapter_name: "OperatorWireGuard"
+      adapter_guid: "{005b00fe-2861-4aba-8a4c-9a6447ef3c9f}"
+      underlay_guid: "{b719f24c-60a3-4f75-b3b8-d6a9cdbef5df}"
+      underlay_prefix: "192.0.2.0/30"
+      mtu: 1408
+      addresses: ["10.77.0.2/32"]
+      routes: ["198.51.100.0/24"]
+      listen_port: 51820
+      public_key: "<adapter-public-key>"
+      peer:
+        public_key: "<peer-public-key>"
+        endpoint: "192.0.2.2:51820"
+        allowed_ips: ["198.51.100.0/24"]
+        persistent_keepalive: 25
+```
+
+私钥由管理员在外部配置。此模式支持单个无预共享密钥的标准 WireGuard 对端，
+其端点必须是固定的 IP 地址和端口，每个启用的地址族配置一个本地地址。
+通过独立底层接口为对端安装唯一最佳的直连主机路由。使用外部路由和防火墙策略，
+确保适配器运行期间外层 UDP 始终限定于该端点和接口。BlazeCore 在启用前、启用后
+及运行期间核对可见路由和配置。请使用 Windows 主网络隔离区。此模式与托管 TUN 捕获不兼容。
+
+BlazeCore 管理适配器的启用和关闭状态，并以受保护的日志记录归属信息。日志中没有密钥。
+每次租用都会创建新的易失性注册表标记，租用的恢复期限限于本次系统注册表配置单元加载期间。
+恢复要求标记、适配器标识和静态配置全部匹配。若任一检查失败，BlazeCore 会保留日志供管理员恢复。
+租用日志存在期间，请确保仅由 BlazeCore 控制所选适配器。SDK 无法在改变适配器状态的同时原子地检查归属。
+驱动在关闭后可能保留学习到的端点。端点发生变化时，BlazeCore 会关闭适配器，下次
+启用前须由管理员恢复预期端点。未变更的配置可以继续运行，新增、删除或修改配置
+需要重启。两种原生策略都要求此预配置适配器，适配器不可用时返回错误。
+
+## 用户态客户端和服务器
+
 请参阅[服务器](/zh-cn/examples/wireguard_server/)和[客户端](/zh-cn/examples/wireguard_client/)示例。部署前必须更换其演示密钥。使用 `wg genkey` 生成私钥，并使用 `wg pubkey` 导出其公钥。切勿共享私钥。
 
 | 字段 | 含义 |

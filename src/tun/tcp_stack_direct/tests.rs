@@ -739,7 +739,7 @@ fn time_wait_cleanup_does_not_depend_on_egress_progress() {
     socket_set.get_mut::<TcpSocket>(handle).close();
     control.set_send_state(TcpSocketState::Closing);
     drop(connection);
-    crate::ip_stack::pump_tcp(
+    stack::pump_tcp(
         handle,
         socket_set.get_mut::<TcpSocket>(handle),
         &control,

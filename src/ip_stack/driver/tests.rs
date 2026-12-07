@@ -7,7 +7,13 @@ use super::{
     frame::packet_info,
 };
 use crate::{
-    ip_stack::{TCP_HANDSHAKE_TIMEOUT, tcp_conn::TcpConnectionControl, udp::UdpControl},
+    ip_stack::{
+        tcp_conn::{
+            TcpConnectionControl,
+            stack::{TCP_HANDSHAKE_TIMEOUT, TCP_PEER_SILENCE_TIMEOUT},
+        },
+        udp::UdpControl,
+    },
     resources::Budget,
 };
 use parking_lot::Mutex;
@@ -568,7 +574,7 @@ async fn accept_receiver_dropped_during_handshake_resets_the_connection() {
 
 #[test]
 fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
-    use super::super::{TCP_ORPHAN_TIMEOUT, tcp_conn::TcpSocketState, tcp_poll_delay};
+    use super::super::tcp_conn::{TCP_ORPHAN_TIMEOUT, TcpSocketState, stack::tcp_poll_delay};
     use smoltcp::time::Duration as SmolDuration;
 
     for live_peer in [false, true] {
@@ -850,10 +856,7 @@ fn inbound_handshake_timeout_is_lifted_only_after_establishment() {
             let socket = sockets.get_mut::<TcpSocket>(handle);
             entry.pump(handle, socket, start);
             assert!(entry.established);
-            assert_eq!(
-                socket.timeout(),
-                Some(super::super::TCP_PEER_SILENCE_TIMEOUT)
-            );
+            assert_eq!(socket.timeout(), Some(TCP_PEER_SILENCE_TIMEOUT));
         }
         iface.poll(
             start + TCP_HANDSHAKE_TIMEOUT + smoltcp::time::Duration::from_secs(1),

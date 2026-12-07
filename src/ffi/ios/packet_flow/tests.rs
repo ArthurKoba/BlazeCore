@@ -34,6 +34,30 @@ extern "C" fn release(_: usize) {
 }
 
 #[test]
+fn start_rejects_missing_protector_and_releases_transferred_packet_context() {
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn release_context(_: usize) {
+        RELEASES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let config = c"- device_name: PacketFlow\n  rules: block-all\n";
+    // SAFETY: config is NUL-terminated and the fake callbacks use no pointer context.
+    let fd_start = unsafe { super::super::blazecore_start(config.as_ptr(), None) };
+    assert_eq!(fd_start, -1);
+    let flow_start = unsafe {
+        blazecore_start_packet_flow(
+            config.as_ptr(),
+            None,
+            Some(write_packet),
+            Some(release_context),
+            42,
+        )
+    };
+    assert_eq!(flow_start, -1);
+    assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn packet_flow_handles_and_callback_ownership_follow_the_service_generation() {
     const CHILD: &str = "BLAZECORE_IOS_PACKET_FLOW_CHILD";
     const NAME: &str = "ffi::ios::packet_flow::tests::packet_flow_handles_and_callback_ownership_follow_the_service_generation";
@@ -50,7 +74,7 @@ fn packet_flow_handles_and_callback_ownership_follow_the_service_generation() {
     let start = || unsafe {
         blazecore_start_packet_flow(
             config.as_ptr(),
-            accept_socket,
+            Some(accept_socket),
             Some(write_packet),
             Some(release),
             42,
@@ -167,7 +191,7 @@ fn start_traffic_session(
     let handle = unsafe {
         blazecore_start_packet_flow(
             config.as_ptr(),
-            accept_socket,
+            Some(accept_socket),
             Some(store_packet),
             Some(release_output),
             context,

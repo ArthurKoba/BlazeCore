@@ -648,7 +648,7 @@ async fn open_socks_tcp(
 ) -> io::Result<TcpClientSetupResult> {
     let stream = MeasuredTcp::connect(address, traffic).await?;
     connected();
-    SocksTcpClientHandler::new(None)
+    SocksTcpClientHandler::new(None)?
         .setup_client_tcp_stream(Box::new(stream), target.clone().into())
         .await
 }

@@ -479,6 +479,13 @@ impl ClientProxySelector {
         Ok(selector)
     }
 
+    #[cfg(any(
+        test,
+        all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        )
+    ))]
     pub(crate) fn with_dns_interception(
         mut self,
         resolver: Arc<dyn Resolver>,

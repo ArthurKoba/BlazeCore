@@ -137,7 +137,7 @@ impl RawDnsExchange {
             timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
         });
         let setups = parking_lot::Mutex::new(Vec::new());
-        // A validated UDP partial must survive cancellation of its TCP retry.
+        // A validated partial must survive cancellation of the remaining attempts.
         let partial = parking_lot::Mutex::new(None);
         let result =
             tokio::time::timeout(timeout, self.exchange_inner(&request, &setups, &partial))
@@ -205,7 +205,8 @@ impl RawDnsExchange {
             let mut answers = jobs.buffer_unordered(concurrency);
             while let Some(result) = answers.next().await {
                 match result {
-                    Ok(answer) => return Ok(answer),
+                    Ok(Some(answer)) => return Ok(answer),
+                    Ok(None) => {}
                     Err(failure) => error = failure,
                 }
             }
@@ -220,7 +221,7 @@ impl RawDnsExchange {
         timeout: std::time::Duration,
         setups: &'a SetupWaits,
         partial: &'a PartialAnswer,
-    ) -> BoxFuture<'a, io::Result<Message>> {
+    ) -> BoxFuture<'a, io::Result<Option<Message>>> {
         Box::pin(async move {
             tokio::time::timeout(
                 timeout,
@@ -242,24 +243,28 @@ impl RawDnsExchange {
         message: Message,
         setups: &SetupWaits,
         partial: &PartialAnswer,
-    ) -> io::Result<Message> {
+    ) -> io::Result<Option<Message>> {
         let answer = self
             .send_upstream(upstream, message.clone(), setups)
             .await?;
         check_answer(&answer, &message)?;
-        if answer.metadata.truncation && matches!(upstream.config.protocol, ProtocolConfig::Udp) {
-            // Only use explicitly configured TCP, including system-discovered UDP+TCP pairs.
-            if let Some(tcp) = self.upstreams.iter().find(|candidate| {
-                candidate.same_endpoint(upstream)
-                    && matches!(candidate.config.protocol, ProtocolConfig::Tcp)
-            }) {
-                partial.lock().get_or_insert_with(|| answer.clone());
-                let answer = self.send_upstream(tcp, message.clone(), setups).await?;
-                check_answer(&answer, &message)?;
-                return Ok(answer);
-            }
+        if !answer.metadata.truncation {
+            return Ok(Some(answer));
         }
-        Ok(answer)
+        partial.lock().get_or_insert(answer);
+        if !matches!(upstream.config.protocol, ProtocolConfig::Udp) {
+            return Ok(None);
+        }
+        // Only use explicitly configured TCP, including system-discovered UDP+TCP pairs.
+        let Some(tcp) = self.upstreams.iter().find(|candidate| {
+            candidate.same_endpoint(upstream)
+                && matches!(candidate.config.protocol, ProtocolConfig::Tcp)
+        }) else {
+            return Ok(None);
+        };
+        let answer = self.send_upstream(tcp, message.clone(), setups).await?;
+        check_answer(&answer, &message)?;
+        Ok((!answer.metadata.truncation).then_some(answer))
     }
 
     async fn send_upstream(

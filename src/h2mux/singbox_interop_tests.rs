@@ -19,7 +19,7 @@ async fn open_stream(
     destination: &NetLocation,
 ) -> io::Result<Box<dyn AsyncStream>> {
     let transport = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, socks_port)).await?;
-    let result = SocksTcpClientHandler::new(None)
+    let result = SocksTcpClientHandler::new(None)?
         .setup_client_tcp_stream(Box::new(transport), destination.clone().into())
         .await?;
     assert!(result.early_data.is_none());

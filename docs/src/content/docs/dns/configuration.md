@@ -52,6 +52,13 @@ cannot set `native_cache_secs`, even to zero. `bootstrap_url` must not itself
 contain a hostname; named groups may be used for multi-step bootstrap, but
 cycles are rejected.
 
+Android and iOS sessions with required socket protection use literal listener
+addresses and disable native hostname lookup. For hostname resolution, configure
+a resolver with a literal-IP upstream. If a DNS upstream or its proxy uses a
+hostname, set `bootstrap_url` to a literal-IP DNS URL or a named DNS group that
+can resolve the hostname without native lookup. Static `hosts` entries still
+supply their configured addresses.
+
 TCP and TLS keep processing buffered replies after discarding responses for
 inactive queries. This does not add retries or extend configured deadlines.
 

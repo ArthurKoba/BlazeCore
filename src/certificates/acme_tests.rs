@@ -2374,6 +2374,33 @@ fn cached_identity_validation_is_read_only() {
 
 #[cfg(unix)]
 #[test]
+fn nonregular_acme_state_is_rejected_by_check_and_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = AcmeConfig {
+        domains: vec!["proxy.test".into()],
+        directory_url: "http://127.0.0.1:9/directory".into(),
+        state_dir: directory.path().join("state"),
+        terms_of_service: None,
+        contacts: vec![],
+        challenge: ChallengeConfig::TlsAlpn01,
+        ca_cert: None,
+    };
+    let _lock = lock_state(&config).unwrap();
+    std::fs::create_dir(config.state_dir.join("state.json")).unwrap();
+
+    let check_error = validate_state(&config).unwrap_err();
+    let load_error = load(&config).err().unwrap();
+    for error in [check_error, load_error] {
+        assert!(
+            error
+                .to_string()
+                .contains("state files must be regular files")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 #[ignore = "requires root to create state owned by the service user"]
 fn root_config_check_accepts_service_owned_state_without_relaxing_runtime_checks() {
     assert_eq!(unsafe { libc::geteuid() }, 0);

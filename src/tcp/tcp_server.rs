@@ -27,7 +27,10 @@ use crate::tcp::chain_builder::ClientTransportFactory;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 #[cfg(test)]
 use crate::thread_util::WorkerCount;
-#[cfg(any(unix, windows))]
+#[cfg(all(
+    any(unix, windows),
+    any(not(target_os = "linux"), feature = "flow-stack")
+))]
 use crate::tun::start_tun_server_for_workers;
 
 async fn run_tcp_server(
@@ -551,7 +554,10 @@ pub(crate) async fn start_servers_with_listeners(
     security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     match config {
-        #[cfg(any(unix, windows))]
+        #[cfg(all(
+            any(unix, windows),
+            any(not(target_os = "linux"), feature = "flow-stack")
+        ))]
         ResolvedConfig::TunServer(tun_config) => {
             let task = start_tun_server_for_workers(tun_config, resolver, factory).await?;
             Ok(vec![tokio::spawn(async move {
@@ -563,6 +569,14 @@ pub(crate) async fn start_servers_with_listeners(
                     error!("TUN server error: {error}");
                 }
             })])
+        }
+        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+        ResolvedConfig::TunServer(tun) => {
+            tun.stack.validate_compiled_support()?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "stack: raw_ip requires a prepared standalone Linux TUN",
+            ))
         }
         #[cfg(not(any(unix, windows)))]
         ResolvedConfig::TunServer(_) => Err(std::io::Error::new(

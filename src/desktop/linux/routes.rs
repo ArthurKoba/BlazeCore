@@ -2,20 +2,30 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures::TryStreamExt;
+#[cfg(feature = "flow-stack")]
 use ipnetwork::IpNetwork;
+#[cfg(feature = "flow-stack")]
+use rtnetlink::LinkUnspec;
 use rtnetlink::packet_route::{
     AddressFamily,
-    address::{AddressAttribute, AddressFlags, AddressHeaderFlags},
-    link::{LinkAttribute, LinkFlags, LinkMessage},
+    link::{LinkAttribute, LinkMessage},
     route::{
         RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RoutePreference, RouteProtocol,
-        RouteScope, RouteType, RouteVia,
+        RouteScope,
     },
     rule::{RuleAction, RuleAttribute, RuleMessage},
 };
-use rtnetlink::{Handle, IpVersion, LinkUnspec, RouteMessageBuilder};
+#[cfg(feature = "flow-stack")]
+use rtnetlink::packet_route::{
+    address::{AddressAttribute, AddressFlags, AddressHeaderFlags},
+    link::LinkFlags,
+    route::{RouteType, RouteVia},
+};
+use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
 
-use super::spec::{Spec, invalid};
+use super::spec::Spec;
+#[cfg(feature = "flow-stack")]
+use super::spec::invalid;
 
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(233);
 const FALLBACK_PRIORITY: u32 = 32768;
@@ -142,6 +152,7 @@ fn has_fallback(spec: &Spec, ipv6: bool) -> bool {
     spec.routes.iter().any(|route| route.is_ipv6() == ipv6)
 }
 
+#[cfg(feature = "flow-stack")]
 fn configured_rules(spec: &Spec, ipv6: bool) -> Vec<RuleMessage> {
     let mut rules = vec![rule(spec, ipv6)];
     if has_fallback(spec, ipv6) {
@@ -175,6 +186,7 @@ pub(super) fn same_rule(actual: &RuleMessage, expected: &RuleMessage) -> bool {
             .all(|attribute| actual.attributes.contains(attribute))
 }
 
+#[cfg(feature = "flow-stack")]
 pub(super) async fn preflight(handle: &Handle, spec: &Spec) -> io::Result<()> {
     if link(handle, &spec.name).await?.is_some() {
         return Err(invalid(
@@ -231,6 +243,7 @@ pub(super) async fn preflight(handle: &Handle, spec: &Spec) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "flow-stack")]
 pub(super) fn check_mark_reservation(rule: &RuleMessage, spec: &Spec) -> io::Result<()> {
     let mark = rule
         .attributes
@@ -270,6 +283,7 @@ fn references_reservation(rule: &RuleMessage, spec: &Spec) -> bool {
         || u32::from(rule.header.table) == spec.linux.table
 }
 
+#[cfg(feature = "flow-stack")]
 fn destinations(route: &RouteMessage) -> impl Iterator<Item = io::Result<IpNetwork>> + '_ {
     route.attributes.iter().filter_map(|attribute| {
         let address = match attribute {
@@ -284,6 +298,7 @@ fn destinations(route: &RouteMessage) -> impl Iterator<Item = io::Result<IpNetwo
     })
 }
 
+#[cfg(feature = "flow-stack")]
 fn has_next_hop(route: &RouteMessage) -> bool {
     route.attributes.iter().any(|attribute| {
         matches!(
@@ -296,6 +311,7 @@ fn has_next_hop(route: &RouteMessage) -> bool {
     })
 }
 
+#[cfg(feature = "flow-stack")]
 pub(super) fn check_redirect_gateways(routes: &[RouteMessage], spec: &Spec) -> io::Result<()> {
     fn conflicts(attributes: &[RouteAttribute], spec: &Spec) -> bool {
         attributes.iter().any(|attribute| {
@@ -326,6 +342,7 @@ pub(super) fn check_redirect_gateways(routes: &[RouteMessage], spec: &Spec) -> i
     Ok(())
 }
 
+#[cfg(feature = "flow-stack")]
 fn check_precedence(rule: &RuleMessage, spec: &Spec) -> io::Result<()> {
     let priority = rule
         .attributes
@@ -437,6 +454,7 @@ pub(super) async fn check_cleanup_routes(
     Ok(())
 }
 
+#[cfg(feature = "flow-stack")]
 pub(super) async fn configure(
     handle: &Handle,
     spec: &Spec,
@@ -526,6 +544,7 @@ pub(super) async fn remove_rules(handle: &Handle, spec: &Spec) -> io::Result<()>
     Ok(())
 }
 
+#[cfg(feature = "flow-stack")]
 pub(super) async fn check(handle: &Handle, spec: &Spec, index: u32, alias: &str) -> io::Result<()> {
     if !link(handle, &spec.name).await?.is_some_and(|link| {
         owned_link(&link, index, &spec.name, alias)
@@ -610,6 +629,7 @@ pub(super) async fn check(handle: &Handle, spec: &Spec, index: u32, alias: &str)
     Ok(())
 }
 
+#[cfg(feature = "flow-stack")]
 pub(super) async fn on_link(handle: &Handle, index: u32) -> io::Result<Vec<IpNetwork>> {
     let mut networks = Vec::new();
     for ipv6 in [false, true] {

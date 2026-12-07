@@ -251,6 +251,7 @@ pub(crate) async fn setup_fixed<I: FixedInbound + ?Sized>(
         outbound: UdpSetup {
             stream: result.outbound,
             reply_identity: result.reply_identity,
+            #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
             disposition: result.disposition,
         },
         reply: result.reply,

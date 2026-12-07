@@ -13,6 +13,15 @@ pub use codec::parse_address;
 #[cfg(test)]
 pub use codec::parse_address_mask;
 
+/// Classifies an IP address within its supplied family.
+#[cfg(any(unix, windows))]
+pub(crate) fn is_unicast_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => !(ip.is_broadcast() || ip.is_multicast() || ip.is_unspecified()),
+        IpAddr::V6(ip) => !(ip.is_multicast() || ip.is_unspecified()),
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct NetLocation(Endpoint);
 

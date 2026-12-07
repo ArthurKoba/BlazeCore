@@ -1,9 +1,14 @@
 //! Parsing and construction of IPv4 and IPv6 UDP packets.
 
-use std::{io, net::SocketAddr, ops::Range};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    ops::Range,
+};
 
-use etherparse::PacketBuilder;
-use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket};
+use etherparse::{
+    IpNumber, Ipv4HeaderSlice, Ipv6HeaderSlice, PacketBuilder, UdpHeader, UdpHeaderSlice,
+};
 
 use super::packet::PacketBuffer;
 
@@ -22,79 +27,49 @@ pub(crate) fn parse_udp_packet(mut packet: PacketBuffer) -> Option<UdpMessage> {
 }
 
 fn parse_ipv4_udp(packet: &[u8]) -> Option<(Range<usize>, SocketAddr, SocketAddr)> {
-    let ip_packet = Ipv4Packet::new_checked(packet).ok()?;
-
-    if ip_packet.next_header() != IpProtocol::Udp
-        || ip_packet.more_frags()
-        || ip_packet.frag_offset() != 0
-    {
+    let header = Ipv4HeaderSlice::from_slice(packet).ok()?;
+    if header.protocol() != IpNumber::UDP || header.is_fragmenting_payload() {
         return None;
     }
-
-    let src_ip = ip_packet.src_addr();
-    let dst_ip = ip_packet.dst_addr();
-    let payload = ip_packet.payload();
-
-    let udp_packet = UdpPacket::new_checked(payload).ok()?;
-    let src_port = udp_packet.src_port();
-    let dst_port = udp_packet.dst_port();
-
-    let src_addr = SocketAddr::new(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-            src_ip.octets()[0],
-            src_ip.octets()[1],
-            src_ip.octets()[2],
-            src_ip.octets()[3],
-        )),
-        src_port,
-    );
-    let dst_addr = SocketAddr::new(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-            dst_ip.octets()[0],
-            dst_ip.octets()[1],
-            dst_ip.octets()[2],
-            dst_ip.octets()[3],
-        )),
-        dst_port,
-    );
-
-    let start = usize::from(ip_packet.header_len()) + 8;
-    Some((
-        start..start + udp_packet.payload().len(),
-        src_addr,
-        dst_addr,
-    ))
+    let header_len = header.slice().len();
+    parse_udp_payload(
+        packet.get(header_len..usize::from(header.total_len()))?,
+        header_len,
+        header.source_addr().into(),
+        header.destination_addr().into(),
+    )
 }
 
 fn parse_ipv6_udp(packet: &[u8]) -> Option<(Range<usize>, SocketAddr, SocketAddr)> {
-    let ip_packet = Ipv6Packet::new_checked(packet).ok()?;
-
-    if ip_packet.next_header() != IpProtocol::Udp {
+    let header = Ipv6HeaderSlice::from_slice(packet).ok()?;
+    if header.next_header() != IpNumber::UDP {
         return None;
     }
+    let header_len = header.header_len();
+    let total_len = header_len + usize::from(header.payload_length());
+    parse_udp_payload(
+        packet.get(header_len..total_len)?,
+        header_len,
+        header.source_addr().into(),
+        header.destination_addr().into(),
+    )
+}
 
-    let src_ip = ip_packet.src_addr();
-    let dst_ip = ip_packet.dst_addr();
-    let payload = ip_packet.payload();
-
-    let udp_packet = UdpPacket::new_checked(payload).ok()?;
-    let src_port = udp_packet.src_port();
-    let dst_port = udp_packet.dst_port();
-
-    let src_addr = SocketAddr::new(
-        std::net::IpAddr::V6(std::net::Ipv6Addr::from(src_ip.octets())),
-        src_port,
-    );
-    let dst_addr = SocketAddr::new(
-        std::net::IpAddr::V6(std::net::Ipv6Addr::from(dst_ip.octets())),
-        dst_port,
-    );
-
-    let start = 40 + 8;
+fn parse_udp_payload(
+    ip_payload: &[u8],
+    ip_header_len: usize,
+    source: IpAddr,
+    destination: IpAddr,
+) -> Option<(Range<usize>, SocketAddr, SocketAddr)> {
+    let udp = UdpHeaderSlice::from_slice(ip_payload).ok()?;
+    let udp_len = usize::from(udp.length());
+    if !(UdpHeader::LEN..=ip_payload.len()).contains(&udp_len) {
+        return None;
+    }
     Some((
-        start..start + udp_packet.payload().len(),
-        src_addr,
-        dst_addr,
+        ip_header_len + UdpHeader::LEN..ip_header_len + udp_len,
+        SocketAddr::new(source, udp.source_port()),
+        SocketAddr::new(destination, udp.destination_port()),
     ))
 }
 
@@ -139,18 +114,15 @@ mod tests {
 
     #[test]
     fn ipv4_udp_fragments_are_not_standalone_datagrams() {
-        for (more, offset, accepted) in [(false, 0, true), (true, 0, false), (false, 8, false)] {
+        for (more, offset, accepted) in [(false, 0, true), (true, 0, false), (false, 1, false)] {
             let mut packet = build_udp_packet(
                 b"payload",
                 "192.0.2.1:1234".parse().unwrap(),
                 "198.51.100.1:53".parse().unwrap(),
             )
             .unwrap();
-            let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
-            ip.set_dont_frag(false);
-            ip.set_more_frags(more);
-            ip.set_frag_offset(offset);
-            ip.fill_checksum();
+            packet[6] = u8::from(more) << 5;
+            packet[7] = offset;
             assert_eq!(parse_udp_packet(packet).is_some(), accepted);
         }
     }
@@ -165,9 +137,9 @@ mod tests {
                 build_udp_packet(b"data", source.parse().unwrap(), target.parse().unwrap())
                     .unwrap();
             let hop_limit = if packet[0] >> 4 == 4 {
-                Ipv4Packet::new_checked(&*packet).unwrap().hop_limit()
+                Ipv4HeaderSlice::from_slice(&packet).unwrap().ttl()
             } else {
-                Ipv6Packet::new_checked(&*packet).unwrap().hop_limit()
+                Ipv6HeaderSlice::from_slice(&packet).unwrap().hop_limit()
             };
             assert_eq!(hop_limit, 64);
         }
@@ -181,10 +153,8 @@ mod tests {
         bytes.splice(20..20, [0; 4]);
         bytes.extend_from_slice(b"padding");
         let length = bytes.len();
-        let mut ip = Ipv4Packet::new_unchecked(&mut bytes);
-        ip.set_header_len(24);
-        ip.set_total_len(length as u16);
-        ip.fill_checksum();
+        bytes[0] = 0x46;
+        bytes[2..4].copy_from_slice(&(length as u16).to_be_bytes());
         let packet = PacketBuffer::copy_from_slice(&bytes);
         let pointer = packet.as_ptr();
         let (payload, actual_src, actual_dst) = parse_udp_packet(packet).unwrap();
@@ -208,14 +178,37 @@ mod tests {
     }
 
     #[test]
-    fn malformed_udp_lengths_do_not_create_payload_views() {
-        let src = "192.0.2.1:1234".parse().unwrap();
-        let dst = "198.51.100.1:53".parse().unwrap();
-        for length in [7, 12] {
-            let mut packet = build_udp_packet(b"abc", src, dst).unwrap();
-            UdpPacket::new_unchecked(&mut packet[20..]).set_len(length);
+    fn udp_lengths_are_bounded_by_the_ip_payload() {
+        for (src, dst, ip_header_len) in [
+            ("192.0.2.1:1234", "198.51.100.1:53", 20),
+            ("[2001:db8::1]:1234", "[2001:db8::2]:53", 40),
+        ] {
+            let (src, dst) = (src.parse().unwrap(), dst.parse().unwrap());
+            for length in [0u16, 7, 12] {
+                let mut packet = build_udp_packet(b"abc", src, dst).unwrap();
+                packet[ip_header_len + 4..ip_header_len + 6].copy_from_slice(&length.to_be_bytes());
+                assert!(parse_udp_packet(packet).is_none());
+            }
+            let mut bytes = build_udp_packet(b"abc", src, dst).unwrap().to_vec();
+            bytes.extend_from_slice(b"trailer");
+            let (payload, _, _) = parse_udp_packet(PacketBuffer::copy_from_slice(&bytes)).unwrap();
+            assert_eq!(&*payload, b"abc");
+            bytes[ip_header_len + 4..ip_header_len + 6].copy_from_slice(&12u16.to_be_bytes());
+            let packet = PacketBuffer::copy_from_slice(&bytes);
             assert!(parse_udp_packet(packet).is_none());
         }
+    }
+
+    #[test]
+    fn ipv6_udp_requires_udp_in_the_base_header() {
+        let src = "[2001:db8::1]:1234".parse().unwrap();
+        let dst = "[2001:db8::2]:53".parse().unwrap();
+        let mut bytes = build_udp_packet(b"data", src, dst).unwrap().to_vec();
+        bytes.splice(40..40, [IpNumber::UDP.0, 0, 0, 0, 0, 0, 0, 0]);
+        let payload_len = (bytes.len() - 40) as u16;
+        bytes[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        bytes[6] = 0; // Hop-by-Hop Options header.
+        assert!(parse_udp_packet(PacketBuffer::copy_from_slice(&bytes)).is_none());
     }
 
     #[test]

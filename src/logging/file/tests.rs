@@ -278,6 +278,55 @@ fn open_failure_is_explicit() {
     assert!(FileLogWriter::new(directory.path().to_str().unwrap()).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn log_file_open_follows_regular_links_and_creates_private_files() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("blazecore.log");
+    let file = open_log_file(&target).unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+    // SAFETY: The live File owns a valid descriptor for this read-only query.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_ne!(flags & libc::O_NONBLOCK, 0);
+    drop(file);
+
+    let link = directory.path().join("current.log");
+    symlink(&target, &link).unwrap();
+    let writer = FileLogWriter::new(link.to_str().unwrap()).unwrap();
+    emit(&writer, "via link");
+    writer.flush_timeout(FILE_LOG_FLUSH_TIMEOUT).unwrap();
+    assert_eq!(std::fs::read(target).unwrap(), b"via link\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn log_file_open_rejects_an_open_fifo_target() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, symlink};
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("pipe");
+    let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: The CString is NUL-terminated and lives through mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let _reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let link = directory.path().join("current.log");
+    symlink(&fifo, &link).unwrap();
+
+    let error = open_log_file(&link).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "log target must be a regular file");
+}
+
 struct GatedBufferedWriter {
     entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
@@ -436,32 +485,51 @@ fn finished_sink_flush_succeeds_after_clean_shutdown() {
     assert_eq!(writer.shared.state.lock().flushed_through, Some(1));
 }
 
+fn emit_concurrent_producers(writer: &Arc<FileLogWriter>, large: bool) {
+    let start = Arc::new(std::sync::Barrier::new(4));
+    let mut producers = Vec::new();
+    for producer in 0..4 {
+        let writer = writer.clone();
+        let start = start.clone();
+        producers.push(std::thread::spawn(move || {
+            let payload = if large {
+                "peer\u{1b}\n".repeat(1300)
+            } else {
+                String::new()
+            };
+            start.wait();
+            for sequence in 0..128 {
+                emit(&writer, &format!("{producer}:{sequence}:{payload}"));
+            }
+        }));
+    }
+    for producer in producers {
+        producer.join().unwrap();
+    }
+}
+
+fn assert_output_matches_admissions(output: &Output, pending: FileLogStats) {
+    let contents = String::from_utf8(output.0.lock().clone()).unwrap();
+    assert_eq!(contents.len(), pending.pending_bytes);
+    assert_eq!(contents.lines().count() as u64, pending.accepted_records);
+    let mut previous = [None; 4];
+    for line in contents.lines().skip(1) {
+        let mut fields = line.splitn(3, ':');
+        let producer: usize = fields.next().unwrap().parse().unwrap();
+        let sequence: usize = fields.next().unwrap().parse().unwrap();
+        assert!(sequence < 128);
+        assert!(previous[producer].is_none_or(|last| last < sequence));
+        previous[producer] = Some(sequence);
+    }
+}
+
 #[test]
 fn concurrent_producers_preserve_bounds_and_each_producers_order() {
     for large in [false, true] {
         let (writer, entered, release, output) = stalled(false);
         emit(&writer, "prime");
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
-        let start = Arc::new(std::sync::Barrier::new(4));
-        let mut producers = Vec::new();
-        for producer in 0..4 {
-            let writer = writer.clone();
-            let start = start.clone();
-            producers.push(std::thread::spawn(move || {
-                let payload = if large {
-                    "peer\u{1b}\n".repeat(1300)
-                } else {
-                    String::new()
-                };
-                start.wait();
-                for sequence in 0..128 {
-                    emit(&writer, &format!("{producer}:{sequence}:{payload}"));
-                }
-            }));
-        }
-        for producer in producers {
-            producer.join().unwrap();
-        }
+        emit_concurrent_producers(&writer, large);
         let pending = writer.stats();
         drop(release);
         writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
@@ -472,18 +540,7 @@ fn concurrent_producers_preserve_bounds_and_each_producers_order() {
         assert!(pending.pending_bytes <= MAX_BYTES);
         assert!(pending.dropped_records > 0);
 
-        let contents = String::from_utf8(output.0.lock().clone()).unwrap();
-        assert_eq!(contents.len(), pending.pending_bytes);
-        assert_eq!(contents.lines().count() as u64, pending.accepted_records);
-        let mut previous = [None; 4];
-        for line in contents.lines().skip(1) {
-            let mut fields = line.splitn(3, ':');
-            let producer: usize = fields.next().unwrap().parse().unwrap();
-            let sequence: usize = fields.next().unwrap().parse().unwrap();
-            assert!(sequence < 128);
-            assert!(previous[producer].is_none_or(|last| last < sequence));
-            previous[producer] = Some(sequence);
-        }
+        assert_output_matches_admissions(&output, pending);
         let finished = writer.stats();
         assert_eq!(finished.written_records, pending.accepted_records);
         assert_eq!(finished.pending_records, 0);

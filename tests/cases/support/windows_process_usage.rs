@@ -1,3 +1,5 @@
+//! Read-only process usage sampling for owned test children.
+
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsHandle, AsRawHandle};

@@ -20,6 +20,7 @@ and derive its public key with `wg pubkey`. Never share the private key.
 | --- | --- |
 | `private_key` | Base64-encoded 32-byte private key |
 | `addresses` | Nonempty local tunnel CIDRs; at most one address per family |
+| `backend` | Per-endpoint backend policy. Accepted values are `auto`, `prefer_userspace`, `require_userspace`, `prefer_native`, and `require_native` |
 | `peer_client_chain` | Optional client chain carrying encrypted UDP packets to peers; accepts normal group, inline, and pool syntax |
 | `mtu` | Inner IP MTU, default 1408; supported range 1280-1420 |
 | `resource_limits` | [Same fields as TUN](/config/tun/#resource-limits-and-device-framing), with bounded WireGuard defaults |
@@ -31,6 +32,189 @@ defaults; the TUN limit constraints still apply.
 
 These fields live inside `protocol`. WireGuard implies UDP; `transport: udp`
 is optional. TCP/QUIC transports and their socket settings are rejected.
+
+The default `backend: auto` uses GotaTun for WireGuard or awgtun for AmneziaWG
+3.1. Current builds use the same userspace backend for `prefer_userspace` and
+`require_userspace`. A `prefer_native` endpoint falls back to the userspace
+backend for its configured profile and reports the reason while preparing the
+configuration.
+`require_native` returns `Unsupported` on an ordinary client or server
+`protocol` entry. Shared outbound endpoints require the same backend
+policy across references.
+
+## Operator-provisioned Linux WireGuard
+
+`global_settings.linux_wireguard` attaches to one existing Linux WireGuard
+link. It supports a fixed plain WireGuard peer and requires a registered
+kernel family and `CAP_NET_ADMIN` in the link's network namespace. The
+default `initial_state: down_empty` requires a down link with an empty
+WireGuard configuration. Its name, operator alias, addresses, MTU and
+routes must match the preset.
+
+```yaml
+- global_settings:
+    linux_wireguard:
+      device_name: "wg-operator"
+      device_alias: "operator-managed-wg"
+      backend: require_native
+      private_key: "<client-private-key>"
+      listen_port: 51820
+      mtu: 1408
+      addresses: ["10.77.0.2/32"]
+      routes: ["198.51.100.0/24"]
+      underlay_device: "eth0"
+      underlay_prefix: "192.0.2.0/30"
+      underlay_mark: 0x4262
+      underlay_table: 177
+      peer:
+        public_key: "<peer-public-key>"
+        endpoint: "192.0.2.2:51820"
+        allowed_ips: ["198.51.100.0/24"]
+```
+
+Create the WireGuard or AmneziaWG link in the dedicated namespace where
+BlazeCore will run and keep it there. The kernel binds its UDP sockets to
+the link's original namespace. The link namespace observed through
+RTNetlink gives its current location.
+
+In that namespace, install a rule for the full `underlay_mark`
+mask in both IP families. It must be the first rule that can match the
+marked traffic, ahead of the local lookup. The selected table must contain
+an unreachable default in both families and one direct route for
+`underlay_prefix` via `underlay_device` in its family. This bounds outer UDP
+traffic even when the authenticated peer roams. The configured
+`routes` describe the existing main-table routes on the WireGuard link.
+
+For each protected address family, traffic with mark 0 and no forced output
+interface must reach unconditional `local` and then `main` lookups. Keep the
+exact WireGuard routes in `main` and remove competing routes of equal or
+greater specificity. The `local` table may overlap a protected prefix only
+with a kernel host route for an address assigned to the operator's tunnel.
+BlazeCore rechecks this scope and clears its tunnel identity after detecting
+drift. Use an independent firewall to block plaintext egress for protected
+prefixes between those checks.
+
+With `down_empty`, configure direct IPv4 unicast routes with `scope host` so they
+can be installed while the link is down and remain in the main table after
+shutdown. After assigning `10.77.0.2/32` to `wg-operator`, add the route
+from the example in the dedicated namespace.
+
+```sh
+ip -4 route add unicast 198.51.100.0/24 dev wg-operator scope host src 10.77.0.2 table main
+```
+
+The operator owns module registration, interface provisioning, addresses,
+routes, DNS and firewall policy. With `down_empty`, BlazeCore verifies
+the scope, sets the WireGuard configuration and brings the link up.
+At shutdown it brings the same link down and clears its configuration.
+The private namespace journal records ownership without secret keys. An unchanged
+preset survives reload. Changing, adding or removing it requires a restart.
+`prefer_native` requires the same operator link and fails when the native
+path is unavailable.
+
+### Protected IPv6 over an IPv4 underlay
+
+For plain WireGuard, set `initial_state: up_keyless` to use an interface
+the operator has brought up without a private key or peers. Keep the
+IPv4 underlay and marked routing rules from the example. Set `addresses`
+to `["fd77::2/128"]` and both `routes` and `peer.allowed_ips` to
+`["fd77::1/128"]`.
+
+In the dedicated namespace, prepare the empty link with the exact port
+and mark from the preset, then bring it up and add the protected address
+and direct main-table route.
+
+```sh
+ip link set dev wg-operator addrgenmode none
+wg set wg-operator listen-port 51820 fwmark 0x4262
+ip link set dev wg-operator up
+ip -6 addr add fd77::2/128 dev wg-operator nodad noprefixroute
+ip -6 route add fd77::1/128 dev wg-operator src fd77::2 table main
+```
+
+BlazeCore sets only its private key and peer. On shutdown it clears its
+key and removes its peer, preserving the up link, UDP socket, mark,
+addresses and routes. The version 2 journal is removed after BlazeCore
+verifies the original operator preset and the empty key and peer state.
+If the interface identity, socket port, mark, or configured device or
+peer identity differs from the journal, recovery leaves the interface
+and journal untouched.
+If only the startup preset has changed, recovery removes the owned
+identity, retains the journal and rejects activation. Restore the
+operator scope and start with the original preset to finish recovery.
+
+For native AmneziaWG, add the same `amnezia` mapping with `version: "3.1"`
+to this preset. This requires the `amneziawg` feature, an operator-provisioned
+`amneziawg` link and the registered Generic Netlink v3 family with the
+[supported AmneziaWG 3.1 ABI](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/tree/63ed35de3d3f135b17e8eae0b84949e7700303be).
+Provision the shaping profile on the down link and leave its private key,
+peers, listen port and mark empty. BlazeCore verifies the shaping profile
+before activation and during operation. Shutdown clears the configuration
+BlazeCore applied and preserves the operator's shaping profile.
+
+Native AmneziaWG restricts ranged values to the kernel ABI widths and
+`reject_after_time` to the default or a fixed 180 seconds. Random trailers
+require equal `s1` through `s4` offsets. An active unequal junk interval uses
+an inclusive kernel maximum of `jmax - 1`. Leave `i1` through `i5` unset
+in the native profile. The kernel reports their descriptions, which can
+diverge from the generated packets after a failed configuration update.
+
+## Operator-provisioned Windows WireGuardNT
+
+`global_settings.windows_wireguard` borrows an already configured, down
+WireGuardNT adapter on dedicated Windows installations. The preset is for
+an elevated standalone `blazecore.exe` in the protected Windows system
+directory, with the matching official 1.1 `wireguard.dll` installed there
+by the operator and the 1.1 driver already loaded. The SDK's open and close
+operations may schedule system-wide cleanup of orphaned WireGuardNT
+devices. Use a qualifying environment where the operator controls every
+WireGuardNT device and allows that SDK behavior.
+
+```yaml
+- global_settings:
+    windows_wireguard:
+      backend: require_native
+      adapter_name: "OperatorWireGuard"
+      adapter_guid: "{005b00fe-2861-4aba-8a4c-9a6447ef3c9f}"
+      underlay_guid: "{b719f24c-60a3-4f75-b3b8-d6a9cdbef5df}"
+      underlay_prefix: "192.0.2.0/30"
+      mtu: 1408
+      addresses: ["10.77.0.2/32"]
+      routes: ["198.51.100.0/24"]
+      listen_port: 51820
+      public_key: "<adapter-public-key>"
+      peer:
+        public_key: "<peer-public-key>"
+        endpoint: "192.0.2.2:51820"
+        allowed_ips: ["198.51.100.0/24"]
+        persistent_keepalive: 25
+```
+
+Configure the private key externally. The preset supports a single plain
+WireGuard peer without a preshared key, with a fixed literal endpoint and
+one local address per active IP family. Install a unique best on-link host
+route to the peer through the distinct underlay interface. Configure
+external routing and firewall policy to confine outer UDP to that endpoint
+and interface for the adapter's lifetime. BlazeCore verifies the visible
+routes and configuration before activation, after bringing the adapter up,
+and while active. Use the primary Windows network compartment. Managed
+TUN capture is incompatible with this preset.
+
+BlazeCore changes the adapter's UP/DOWN state and keeps a protected
+ownership record without secret keys. A new volatile Windows registry
+marker binds each lease to the lifetime of the system registry hive.
+Recovery requires the exact marker and the same adapter identity and
+static profile. If any check fails, BlazeCore keeps the record for
+operator recovery. Keep the selected adapter under BlazeCore's exclusive
+control while its lease record exists. The SDK cannot atomically check
+ownership while changing the adapter state. The driver can retain a
+learned endpoint after shutdown. If the endpoint drifts, BlazeCore returns the
+adapter to DOWN, and the operator must restore the expected endpoint before
+the next activation. An unchanged preset survives reload. Changing, adding
+or removing it requires a restart. Both native policies require this
+operator-provisioned adapter and fail when it is unavailable.
+
+## Userspace client and server
 
 A client has one remote peer. Its ordinary `address` identifies that peer;
 `public_key`, optional `pre_shared_key`, `allowed_ips`, and

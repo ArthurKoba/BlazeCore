@@ -3,7 +3,10 @@ mod gotatun_io;
 
 use std::io;
 
-#[cfg(feature = "wireguard")]
+#[cfg(all(
+    feature = "wireguard",
+    any(feature = "flow-stack", not(target_os = "linux"))
+))]
 use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(feature = "wireguard")]
 use gotatun::{
@@ -15,9 +18,9 @@ use tokio::task::JoinSet;
 
 #[cfg(feature = "amneziawg")]
 use super::amnezia;
-use crate::config::wireguard::WireguardDeviceConfig;
 #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
 use crate::config::wireguard::backend_unavailable;
+use crate::config::wireguard::{WireguardDeviceConfig, WireguardProvider};
 
 use super::{
     PeerSettings,
@@ -43,15 +46,16 @@ pub(super) enum Backend {
 
 impl Backend {
     pub async fn start(
+        provider: WireguardProvider,
         config: &WireguardDeviceConfig,
         peers: Vec<PeerSettings>,
         udp: Factory,
         sink: IpSink,
         source: IpSource,
     ) -> io::Result<Self> {
-        match &config.amnezia {
+        let backend = match (provider, &config.amnezia) {
             #[cfg(feature = "amneziawg")]
-            Some(profile) => {
+            (WireguardProvider::AwgTun, Some(profile)) => {
                 let device = amnezia::Device::new(
                     profile.provider_config(config.mtu)?,
                     config.private_key.0,
@@ -68,7 +72,7 @@ impl Backend {
                 Ok(Self::Amnezia(tasks))
             }
             #[cfg(feature = "wireguard")]
-            None => DeviceBuilder::new()
+            (WireguardProvider::GotaTun, None) => DeviceBuilder::new()
                 .with_udp(udp)
                 .with_private_key(StaticSecret::from(config.private_key.0))
                 .with_peers(peers.into_iter().map(gotatun_peer))
@@ -79,9 +83,21 @@ impl Backend {
                 .map_err(|error| {
                     io::Error::other(format!("WireGuard device startup failed: {error}"))
                 }),
+            (WireguardProvider::GotaTun, Some(_)) | (WireguardProvider::AwgTun, None) => Err(
+                io::Error::other("prepared tunnel backend and protocol profile differ"),
+            ),
             #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
-            _ => Err(backend_unavailable(config.amnezia.is_some())),
-        }
+            _ => Err(backend_unavailable(provider == WireguardProvider::AwgTun)),
+        }?;
+        let (protocol, provider) = match provider {
+            WireguardProvider::GotaTun => ("WireGuard", "GotaTun"),
+            WireguardProvider::AwgTun => ("AmneziaWG 3.1", "awgtun"),
+        };
+        log::info!(
+            "{protocol} backend {provider} started, plane=userspace, policy={:?}",
+            config.backend,
+        );
+        Ok(backend)
     }
 
     pub async fn wait(&mut self) {
@@ -95,6 +111,7 @@ impl Backend {
         }
     }
 
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     pub async fn report(&self, name: &str) {
         #[cfg(feature = "wireguard")]
         match self {

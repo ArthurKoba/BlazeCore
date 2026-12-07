@@ -1,7 +1,9 @@
 //! PEM file handling - loading certificates and converting file paths to inline data.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::Path;
 
 use log::debug;
 
@@ -21,17 +23,37 @@ use crate::config::ConfigSelection;
 /// Returns the converted configs and the count of PEM files loaded.
 /// Requires a Tokio runtime.
 pub async fn convert_cert_paths(configs: Vec<Config>) -> std::io::Result<(Vec<Config>, usize)> {
-    // Configuring live certificate sources can read identity files and ACME trust roots.
-    let mut configs = tokio::task::spawn_blocking(move || plan_cert_paths(configs))
+    // Both live certificate configuration and named PEM expansion read disk files.
+    tokio::task::spawn_blocking(move || load_pem_files(configs))
         .await
-        .map_err(io::Error::other)??;
+        .map_err(io::Error::other)?
+}
+
+pub(super) fn convert_cert_paths_blocking(configs: Vec<Config>) -> io::Result<Vec<Config>> {
+    load_pem_files(configs).map(|(configs, _)| configs)
+}
+
+fn load_pem_files(configs: Vec<Config>) -> io::Result<(Vec<Config>, usize)> {
+    let configs = plan_cert_paths(configs)?;
+    read_named_pems(configs, super::input::MAX_NAMED_PEM_BYTES)
+}
+
+fn read_named_pems(mut configs: Vec<Config>, limit: usize) -> io::Result<(Vec<Config>, usize)> {
+    let mut remaining = limit;
+    for pem in named_pems_mut(&mut configs) {
+        if let PemSource::Data(data) = &pem.source {
+            remaining = remaining
+                .checked_sub(data.len())
+                .ok_or_else(named_pem_limit_error)?;
+        }
+    }
     let mut loaded = 0;
     for pem in named_pems_mut(&mut configs) {
         if let PemSource::Path(path) = &pem.source {
             debug!("Reading PEM file: {path}");
-            let data = tokio::fs::read_to_string(path)
-                .await
+            let data = super::input::read_named_pem_file(Path::new(path), remaining)
                 .map_err(|error| pem_read_error(path, error))?;
+            remaining -= data.len();
             pem.source = PemSource::Data(data);
             loaded += 1;
         }
@@ -39,17 +61,11 @@ pub async fn convert_cert_paths(configs: Vec<Config>) -> std::io::Result<(Vec<Co
     Ok((configs, loaded))
 }
 
-pub(super) fn convert_cert_paths_blocking(configs: Vec<Config>) -> io::Result<Vec<Config>> {
-    let mut configs = plan_cert_paths(configs)?;
-    for pem in named_pems_mut(&mut configs) {
-        if let PemSource::Path(path) = &pem.source {
-            debug!("Reading PEM file: {path}");
-            let data =
-                std::fs::read_to_string(path).map_err(|error| pem_read_error(path, error))?;
-            pem.source = PemSource::Data(data);
-        }
-    }
-    Ok(configs)
+fn named_pem_limit_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        super::input::NAMED_PEM_LIMIT_MESSAGE,
+    )
 }
 
 fn named_pems_mut(configs: &mut [Config]) -> impl Iterator<Item = &mut NamedPem> {
@@ -163,16 +179,16 @@ fn pem_dependencies(
             let Config::NamedPem(pem) = config else {
                 return None;
             };
-            Some((pem.pem.clone(), pem.source.clone()))
+            let path = match &pem.source {
+                PemSource::Path(path) => Some(std::path::PathBuf::from(path)),
+                PemSource::Data(_) => None,
+            };
+            Some((pem.pem.clone(), path))
         })
         .collect();
     let mut paths = std::collections::BTreeSet::new();
     if include_server_identities {
-        for source in named.values() {
-            if let PemSource::Path(path) = source {
-                paths.insert(std::path::PathBuf::from(path));
-            }
-        }
+        paths.extend(named.values().flatten().cloned());
     }
     for config in configs {
         if let Config::CertificateSource(source) = config {
@@ -194,10 +210,10 @@ fn pem_dependencies(
                 return;
             }
             match named.get(pem) {
-                Some(PemSource::Path(path)) => {
-                    paths.insert(std::path::PathBuf::from(path));
+                Some(Some(path)) => {
+                    paths.insert(path.clone());
                 }
-                Some(PemSource::Data(_)) => {}
+                Some(None) => {}
                 None if is_pem_file_path(pem) => {
                     paths.insert(std::path::PathBuf::from(pem.as_str()));
                 }
@@ -617,12 +633,10 @@ fn visit_optional_pem(pem: &mut Option<String>, visitor: &mut PemVisitor<'_>) {
     }
 }
 
-pub(super) fn embed_pem_from_map(
-    pem: &mut String,
-    named_pems: &HashMap<String, String>,
-) -> io::Result<()> {
+pub(super) fn embed_pem_from_map(pem: &mut String, named_pems: &NamedPems) -> io::Result<()> {
     if let Some(pem_data) = named_pems.get(pem) {
-        *pem = pem_data.clone();
+        named_pems.charge_expansion(pem_data.len())?;
+        pem.clone_from(pem_data);
     } else if is_pem_file_path(pem) {
         return Err(unprepared_pem_path(pem));
     }
@@ -631,12 +645,70 @@ pub(super) fn embed_pem_from_map(
 
 pub(super) fn embed_optional_pem_from_map(
     pem: &mut Option<String>,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
 ) -> io::Result<()> {
     if let Some(pem) = pem {
         embed_pem_from_map(pem, named_pems)?;
     }
     Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct PemExpansionBudget(Cell<usize>);
+
+impl Default for PemExpansionBudget {
+    fn default() -> Self {
+        Self(Cell::new(64 * 1024 * 1024))
+    }
+}
+
+impl PemExpansionBudget {
+    pub(crate) fn charge(&self, bytes: usize) -> io::Result<()> {
+        let remaining = self.remaining().checked_sub(bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expanded named PEM data exceeds 64 MiB",
+            )
+        })?;
+        self.0.set(remaining);
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        self.0.get()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NamedPems {
+    data: HashMap<String, String>,
+    expansion: PemExpansionBudget,
+}
+
+impl NamedPems {
+    #[cfg(test)]
+    pub(super) fn with_expansion_limit(bytes: usize) -> Self {
+        Self {
+            expansion: PemExpansionBudget(Cell::new(bytes)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn insert(&mut self, name: String, data: String) -> Option<String> {
+        self.data.insert(name, data)
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<&String> {
+        self.data.get(name)
+    }
+
+    pub(super) fn charge_expansion(&self, bytes: usize) -> io::Result<()> {
+        self.expansion.charge(bytes)
+    }
+
+    pub(super) fn expansion_remaining(&self) -> usize {
+        self.expansion.remaining()
+    }
 }
 
 pub(super) fn unprepared_pem_path(path: &str) -> io::Error {
@@ -651,6 +723,45 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn named_pem_read_budget_counts_inline_and_duplicate_path_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.pem");
+        std::fs::write(&path, "four").unwrap();
+        let configs: Vec<Config> = serde_json::from_value(json!([
+            {"pem": "first", "path": path},
+            {"pem": "second", "path": path},
+            {"pem": "inline", "data": "two"}
+        ]))
+        .unwrap();
+        // The inline entry's actual contents are three bytes.
+        assert_eq!(read_named_pems(configs.clone(), 11).unwrap().1, 2);
+        let error = read_named_pems(configs, 10).unwrap_err();
+        assert!(
+            error.to_string().contains("combined named PEM data"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("shared.pem"), "{error}");
+    }
+
+    #[test]
+    fn named_pem_expansion_budget_rejects_before_replacing_a_reference() {
+        let mut pems = NamedPems::with_expansion_limit(5);
+        pems.insert("shared".into(), "data".into());
+        let mut first = "shared".into();
+        embed_pem_from_map(&mut first, &pems).unwrap();
+        let mut second = "shared".into();
+        assert!(
+            embed_pem_from_map(&mut second, &pems)
+                .unwrap_err()
+                .to_string()
+                .contains("expanded named PEM")
+        );
+        assert_eq!(first, "data");
+        assert_eq!(second, "shared");
+        assert_eq!(pems.expansion_remaining(), 1);
+    }
 
     #[test]
     fn pem_path_classification_preserves_legacy_rules() {
@@ -725,6 +836,74 @@ mod tests {
             assert_eq!(tls.cert.as_deref(), Some(cert.as_str()));
             assert_eq!(tls.key.as_deref(), Some(key.as_str()));
         }
+    }
+
+    #[tokio::test]
+    async fn named_pem_files_accept_exact_limit_and_reject_larger_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bounded.pem");
+        let configs: Vec<Config> =
+            serde_json::from_value(json!([{"pem": "bounded", "path": path}])).unwrap();
+        let mut bytes = vec![b'X'; super::super::input::MAX_PEM_BYTES as usize];
+        std::fs::write(&path, &bytes).unwrap();
+        let (loaded, count) = convert_cert_paths(configs.clone()).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(matches!(&loaded[0], Config::NamedPem(pem)
+            if matches!(&pem.source, PemSource::Data(data) if data.as_bytes() == bytes)));
+        bytes.push(b'X');
+        std::fs::write(&path, bytes).unwrap();
+        let async_error = convert_cert_paths(configs.clone()).await.unwrap_err();
+        let blocking_error = super::convert_cert_paths_blocking(configs).unwrap_err();
+        for error in [async_error, blocking_error] {
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("PEM file exceeds 1 MiB"));
+            assert!(error.to_string().contains("bounded.pem"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn named_pem_follows_symlinks_and_rejects_fifo_targets_without_waiting() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{OpenOptionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.pem");
+        let target = dir.path().join("first.pem");
+        std::fs::write(&target, "fixture").unwrap();
+        symlink(&target, &path).unwrap();
+        let configs: Vec<Config> =
+            serde_json::from_value(json!([{"pem": "current", "path": path}])).unwrap();
+        assert_eq!(convert_cert_paths(configs.clone()).await.unwrap().1, 1);
+
+        let pipe = dir.path().join("pipe.pem");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let replacement = dir.path().join("replacement.pem");
+        symlink(&pipe, &replacement).unwrap();
+        std::fs::rename(replacement, path).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            convert_cert_paths(configs),
+        )
+        .await;
+        if result.is_err() {
+            // Release a reader left behind if blocking FIFO I/O regresses.
+            drop(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&pipe),
+            );
+        }
+        let error = result
+            .expect("reject a FIFO without waiting for a writer")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("PEM source must be a regular file")
+        );
     }
 
     #[tokio::test]

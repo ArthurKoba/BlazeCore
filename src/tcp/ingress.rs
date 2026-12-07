@@ -47,6 +47,7 @@ pub(crate) struct RoutedTcp {
     pub is_local_dns: bool,
     pub setup: Option<TcpClientSetupResult>,
     pub prefix: Vec<u8>,
+    direct_bound_addr: Option<std::net::SocketAddr>,
 }
 
 pub(crate) struct TcpRoute<'a> {
@@ -77,16 +78,19 @@ impl TcpRoute<'_> {
     pub(crate) async fn connect(self, resolver: &Arc<dyn Resolver>) -> io::Result<RoutedTcp> {
         let is_local_dns = matches!(&self.target, TcpRouteTarget::LocalDns(_));
         let mut prefix = self.prefix;
-        let setup = match self.target {
-            TcpRouteTarget::LocalDns(context) => Some(TcpClientSetupResult {
-                client_stream: context.tcp_stream(),
-                early_data: None,
-            }),
+        let (setup, direct_bound_addr) = match self.target {
+            TcpRouteTarget::LocalDns(context) => (
+                Some(TcpClientSetupResult {
+                    client_stream: context.tcp_stream(),
+                    early_data: None,
+                }),
+                None,
+            ),
             TcpRouteTarget::Forward(ConnectDecision::Allow {
                 chain_group,
                 remote_location,
-            }) => Some(
-                chain_group
+            }) => {
+                let connected = chain_group
                     .connect_tcp_with_info(
                         remote_location,
                         resolver,
@@ -98,15 +102,17 @@ impl TcpRoute<'_> {
                             protocol: self.protocol,
                         }),
                     )
-                    .await?,
-            ),
-            TcpRouteTarget::Forward(ConnectDecision::Block) => None,
+                    .await?;
+                (Some(connected.setup), connected.direct_bound_addr)
+            }
+            TcpRouteTarget::Forward(ConnectDecision::Block) => (None, None),
         };
         Ok(RoutedTcp {
             wire_destination: self.wire_destination,
             is_local_dns,
             setup,
             prefix,
+            direct_bound_addr,
         })
     }
 }

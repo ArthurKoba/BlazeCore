@@ -32,9 +32,9 @@ impl LeafCompiler for Compiler {
         }
         Ok(id)
     }
-    fn fork(&mut self, id: SourceLeafId) -> SourceLeafId {
+    fn fork(&mut self, id: SourceLeafId) -> Result<SourceLeafId, Self::Error> {
         self.events.push(Event::Fork(id.0));
-        id
+        Ok(id)
     }
     fn ready(&mut self, value: usize) -> SourceLeafId {
         self.events.push(Event::Ready(value));
@@ -176,6 +176,44 @@ fn reference_is_charged_before_any_binding_clone() {
     assert!(matches!(error, CompileError::Plan(PlanError::NodeLimit)));
     assert!(compiler.events.is_empty());
     assert_eq!(budget.cloned_nodes(), 0);
+}
+
+#[test]
+fn named_group_budget_is_shared_before_forking_across_the_catalog() {
+    let group = |name: &str, kind, value| {
+        let key = GroupKey(name.into());
+        (
+            key.clone(),
+            Group {
+                key,
+                kind,
+                labels: vec!["member".into()],
+                members: vec![program(vec![Stage::Single(value)])],
+                annotate_origin: false,
+            },
+        )
+    };
+    let groups = HashMap::from([
+        group("a", ChoiceKind::RoundRobin, source(0, None)),
+        group("b", ChoiceKind::Manual, reference("a")),
+        group("c", ChoiceKind::RoundRobin, reference("b")),
+    ]);
+    let mut compiler = Compiler::default();
+    let error = expand_groups_with_limit(groups.clone(), &mut compiler, 4).unwrap_err();
+    assert!(matches!(
+        error,
+        CompileError::Plan(PlanError::NamedGroupNodeLimit)
+    ));
+    assert_eq!(
+        compiler
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Fork(_)))
+            .count(),
+        1,
+    );
+    let plans = expand_groups_with_limit(groups, &mut Compiler::default(), 5).unwrap();
+    assert_eq!(plans.plans().len(), 3);
 }
 #[test]
 fn all_named_expansion_precedes_leaf_lowering() {

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use http_body_util::BodyExt;
 use hyper::body::Body as _;
+use hyper::header::{HeaderValue, WWW_AUTHENTICATE};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -84,7 +85,11 @@ async fn dispatch(
         && supported_stream
         && hyper_tungstenite::is_upgrade_request(request);
     if !auth::authenticated(request, config, websocket) {
-        return error(StatusCode::UNAUTHORIZED, "Unauthorized");
+        let mut response = error(StatusCode::UNAUTHORIZED, "Unauthorized");
+        response
+            .headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
     }
     let management = segments
         .as_ref()

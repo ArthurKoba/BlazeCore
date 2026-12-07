@@ -74,6 +74,11 @@ impl ProcessGuard {
         self.process.as_ref().unwrap().id()
     }
 
+    #[cfg(windows)]
+    pub fn child(&self) -> &Child {
+        self.process.as_ref().expect("process guard has no child")
+    }
+
     pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child_mut().try_wait()
     }

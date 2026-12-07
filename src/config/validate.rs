@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use blazecore_domain::source_plan::{NodeBudget, PlanError};
 
 use crate::dns::ParsedDnsUrl;
 use crate::option_util::{NoneOrOne, NoneOrSome, OneOrSome};
@@ -17,7 +18,7 @@ use super::compiler;
 use super::plan_ops;
 use super::resolved::*;
 
-use super::pem::{embed_optional_pem_from_map, embed_pem_from_map, unprepared_pem_path};
+use super::pem::{NamedPems, embed_optional_pem_from_map, embed_pem_from_map, unprepared_pem_path};
 use super::types::server::{AnyTlsUserConfig, NaiveUserConfig};
 use super::types::{
     BindLocation, ClientChain, ClientConfig, ClientProxyConfig, Config, ConfigSelection,
@@ -26,6 +27,8 @@ use super::types::{
     ServerProxyConfig, ServerQuicConfig, ShadowTlsServerHandshakeConfig, ShadowsocksConfig,
     TlsServerConfig, Transport, TunConfig, direct_allow_rule,
 };
+
+mod diagnostics;
 
 const MIN_TLS_BUFFER_SIZE: usize = 16 * 1024;
 
@@ -42,6 +45,12 @@ pub struct ValidatedConfigs {
     /// Expanded DNS groups in topological order (bootstrap deps first).
     pub dns_groups: Vec<ExpandedDnsGroup>,
     pub wireguard_endpoints: Vec<super::types::wireguard::WireguardDeviceConfig>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_wireguard: Option<super::linux_wireguard::LinuxWireguardPlan>,
+    #[cfg(windows)]
+    pub(crate) windows_wireguard: Option<super::windows_wireguard::WindowsWireguardPlan>,
+    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+    pub(crate) raw_tun: Option<super::raw_tun::RawTunnelPlan>,
     pub(crate) remote_rules: Vec<crate::rule_set::ResolvedRuleSource>,
     pub(crate) rule_cache_dir: Option<std::path::PathBuf>,
 }
@@ -54,6 +63,19 @@ impl ValidatedConfigs {
         test
     ))]
     pub(crate) fn validate_ffi_support(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        require_native_process(
+            self.windows_wireguard.is_some(),
+            false,
+            WINDOWS_NATIVE_PROCESS,
+        )?;
+        #[cfg(target_os = "linux")]
+        if self.linux_wireguard.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "global_settings.linux_wireguard requires the standalone Linux process",
+            ));
+        }
         if self
             .configs
             .iter()
@@ -113,6 +135,8 @@ pub(super) fn create_server_configs_with_memory(
     crate::rule_set::load(&mut all_configs, &mut compiler)?;
     super::rule_visit::compile(&mut all_configs, &mut compiler)?;
     let mut global_limits = None;
+    let mut linux_wireguard = None;
+    let mut windows_wireguard = None;
     let mut global_default_dns = None;
     let mut anti_dpi_profiles = Default::default();
     let mut profiled_direct = Vec::new();
@@ -153,7 +177,7 @@ pub(super) fn create_server_configs_with_memory(
 
     let mut server_configs: Vec<ServerConfig> = vec![];
     let mut tun_configs: Vec<TunConfig> = vec![];
-    let mut named_pems: HashMap<String, String> = HashMap::new();
+    let mut named_pems = NamedPems::default();
     let mut dns_groups: HashMap<String, DnsConfigGroup> = HashMap::new();
 
     for config in all_configs.into_iter() {
@@ -185,6 +209,8 @@ pub(super) fn create_server_configs_with_memory(
                     config.validate()?;
                 }
                 ntp = settings.ntp;
+                linux_wireguard = settings.linux_wireguard;
+                windows_wireguard = settings.windows_wireguard;
                 global_default_dns = settings.default_dns;
                 anti_dpi_profiles = settings.anti_dpi_profiles;
             }
@@ -247,6 +273,24 @@ pub(super) fn create_server_configs_with_memory(
 
     validate_managed_inbounds(&control, &server_configs)?;
     let global_limits = global_limits.unwrap_or_default();
+    require_native_process(
+        windows_wireguard.is_some(),
+        cfg!(windows) && !attached_tun,
+        WINDOWS_NATIVE_PROCESS,
+    )?;
+    #[cfg(windows)]
+    let windows_wireguard = windows_wireguard
+        .map(|config| super::windows_wireguard::compile(config, global_limits))
+        .transpose()?;
+    require_native_process(
+        linux_wireguard.is_some(),
+        cfg!(target_os = "linux") && !attached_tun,
+        "global_settings.linux_wireguard requires the standalone Linux process",
+    )?;
+    #[cfg(target_os = "linux")]
+    let linux_wireguard = linux_wireguard
+        .map(|config| super::linux_wireguard::compile(config, global_limits))
+        .transpose()?;
 
     let mut client_groups =
         compiler::compile_groups(raw_client_groups, &named_pems, global_limits, browser)?;
@@ -328,6 +372,7 @@ pub(super) fn create_server_configs_with_memory(
         "global_settings.default_dns",
     )?;
 
+    let mut remaining_client_nodes = MAX_DNS_CLIENT_NODES;
     for name in dns_group_order {
         let group = expanded_dns_groups.get(&name).unwrap();
         let expanded_specs = expand_dns_specs(
@@ -336,6 +381,7 @@ pub(super) fn create_server_configs_with_memory(
             &named_pems,
             &group_names,
             global_limits,
+            &mut remaining_client_nodes,
         )?;
         final_dns_groups.push(ExpandedDnsGroup {
             hosts: group.hosts.clone(),
@@ -382,6 +428,18 @@ pub(super) fn create_server_configs_with_memory(
         result.push(ResolvedConfig::TunServer(config));
     }
     crate::desktop::validate_config(&result)?;
+    #[cfg(windows)]
+    validate_windows_wireguard_capture(windows_wireguard.is_some(), &result)?;
+    #[cfg(target_os = "linux")]
+    if linux_wireguard.is_some()
+        && result
+            .iter()
+            .any(|config| matches!(config, ResolvedConfig::TunServer(tun) if tun.auto_route))
+    {
+        return Err(super::wireguard::invalid(
+            "Linux WireGuard cannot coexist with managed TUN capture",
+        ));
+    }
     if result
         .iter()
         .any(|config| matches!(config, ResolvedConfig::TunServer(tun) if tun.auto_route))
@@ -427,15 +485,23 @@ pub(super) fn create_server_configs_with_memory(
         certificates,
         reload_files,
         global_limits,
+        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+        raw_tun: super::raw_tun::prepare(&result, global_limits)?,
         configs: result,
         dns_groups: final_dns_groups,
         wireguard_endpoints: Vec::new(),
+        #[cfg(target_os = "linux")]
+        linux_wireguard,
+        #[cfg(windows)]
+        windows_wireguard,
         remote_rules,
         rule_cache_dir,
     };
     validate_wireguard_dns(&validated)?;
     #[cfg(any(unix, windows))]
     super::wireguard_devices::collect_devices(&mut validated, &mut client_groups, &mut catalog)?;
+    #[cfg(any(target_os = "linux", windows))]
+    validate_native_flow_conflicts(&validated)?;
     super::fake_dns::validate(
         &mut validated,
         catalog.as_ref().map(|catalog| catalog.selection.as_ref()),
@@ -454,13 +520,96 @@ pub(super) fn create_server_configs_with_memory(
             })
         })
         .transpose()?;
+    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+    super::wireguard_devices::reject_raw_catalog_conflicts(&mut validated)?;
+    #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+    reject_unavailable_wireguard_flows(&mut validated)?;
     Ok(validated)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+fn reject_unavailable_wireguard_flows(validated: &mut ValidatedConfigs) -> std::io::Result<()> {
+    use super::wireguard::flow_stack_unavailable;
+    use crate::control::catalog::CatalogNode;
+
+    if !validated.wireguard_endpoints.is_empty() {
+        return Err(flow_stack_unavailable());
+    }
+    if let Some(catalog) = &mut validated.catalog {
+        for node in catalog.nodes.values_mut() {
+            if let CatalogNode::Leaf(client) = node {
+                super::resolved_visit::visit_client(client, &mut |client| {
+                    if client.protocol.is_wireguard() {
+                        return Err(flow_stack_unavailable());
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn validate_native_flow_conflicts(validated: &ValidatedConfigs) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Some(native) = &validated.windows_wireguard {
+        validated
+            .wireguard_endpoints
+            .iter()
+            .try_for_each(|device| native.check_flow(device))?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(native) = &validated.linux_wireguard {
+        for device in &validated.wireguard_endpoints {
+            native.check_flow(device)?;
+        }
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+        if let Some(raw) = &validated.raw_tun {
+            native.check_flow(&raw.device)?;
+        }
+    }
+    Ok(())
+}
+
+const WINDOWS_NATIVE_PROCESS: &str =
+    "global_settings.windows_wireguard requires the standalone Windows process";
+
+fn require_native_process(
+    requested: bool,
+    supported: bool,
+    message: &'static str,
+) -> std::io::Result<()> {
+    if requested && !supported {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            message,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_windows_wireguard_capture(
+    requested: bool,
+    configs: &[ResolvedConfig],
+) -> std::io::Result<()> {
+    if requested
+        && configs
+            .iter()
+            .any(|config| matches!(config, ResolvedConfig::TunServer(tun) if tun.auto_route))
+    {
+        return Err(super::wireguard::invalid(
+            "Windows WireGuardNT cannot coexist with managed TUN capture",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_rule_downloads(
     sources: Vec<crate::rule_set::RuleSource>,
     clients: &compiler::Groups,
-    pems: &HashMap<String, String>,
+    pems: &NamedPems,
     dns_names: &HashSet<&str>,
     limits: GlobalLimits,
 ) -> std::io::Result<Vec<crate::rule_set::ResolvedRuleSource>> {
@@ -506,7 +655,7 @@ pub(crate) fn validate_rule_bootstrap_with_browser(
     use crate::rules::invalid;
 
     let mut limits = None;
-    let mut pems = HashMap::new();
+    let mut pems = NamedPems::default();
     let mut dns_names = HashSet::new();
     for config in configs {
         match config {
@@ -670,11 +819,80 @@ fn topological_sort(dependencies: &HashMap<String, Vec<String>>) -> std::io::Res
 struct ComposedDnsGroup {
     specs: Vec<DnsServerSpec>,
     hosts: crate::dns::StaticHosts,
+    upstream_cost: DnsExpansionCost,
+    host_cost: DnsExpansionCost,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DnsExpansionCost {
+    entries: usize,
+    bytes: usize,
+}
+
+impl DnsExpansionCost {
+    const LIMIT: Self = Self {
+        entries: 65_536,
+        bytes: 64 * 1024 * 1024,
+    };
+
+    fn upstream(spec: &DnsServerSpec) -> std::io::Result<Self> {
+        // Meter nested client settings without allocating a serialized copy.
+        let mut bytes = DnsEncodedBytes(std::mem::size_of_val(spec));
+        serde_json::to_writer(&mut bytes, spec)
+            .map_err(|_| super::composition::invalid("could not measure DNS upstream settings"))?;
+        Ok(Self {
+            entries: 1,
+            bytes: bytes.0,
+        })
+    }
+
+    fn hosts(hosts: &crate::dns::StaticHosts) -> Self {
+        let (entries, bytes) = hosts.expansion_cost();
+        Self { entries, bytes }
+    }
+
+    fn sum(self, other: Self) -> Self {
+        Self {
+            entries: self.entries.saturating_add(other.entries),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+
+    fn charge(&mut self, cost: Self) -> std::io::Result<()> {
+        let entries = self.entries.checked_sub(cost.entries).ok_or_else(|| {
+            super::composition::invalid("combined DNS group expansion exceeds 65536 entries")
+        })?;
+        let bytes = self.bytes.checked_sub(cost.bytes).ok_or_else(|| {
+            super::composition::invalid("combined DNS group expansion exceeds 64 MiB")
+        })?;
+        *self = Self { entries, bytes };
+        Ok(())
+    }
+}
+
+struct DnsEncodedBytes(usize);
+
+impl std::io::Write for DnsEncodedBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Expands DNS group references and inherits static hosts in reference order.
 fn expand_dns_groups_composition(
     dns_groups: HashMap<String, DnsConfigGroup>,
+) -> std::io::Result<HashMap<String, ComposedDnsGroup>> {
+    expand_dns_groups_with_budget(dns_groups, DnsExpansionCost::LIMIT)
+}
+
+fn expand_dns_groups_with_budget(
+    mut dns_groups: HashMap<String, DnsConfigGroup>,
+    mut budget: DnsExpansionCost,
 ) -> std::io::Result<HashMap<String, ComposedDnsGroup>> {
     // Build composition dependency graph and validate references
     let mut dependencies: HashMap<String, Vec<String>> = HashMap::new();
@@ -712,26 +930,50 @@ fn expand_dns_groups_composition(
     })?;
 
     // Expand in topological order
-    let mut expanded: HashMap<String, ComposedDnsGroup> = HashMap::new();
-
+    let mut expanded = HashMap::new();
     for name in order {
-        let group = dns_groups.get(&name).unwrap();
-        let mut hosts = group.hosts.clone();
-        let mut specs = Vec::new();
-        for spec in group.dns_servers.iter() {
-            match spec.as_group_ref() {
-                Some(ref_name) => {
-                    let referenced = expanded.get(ref_name).unwrap();
-                    hosts.inherit(&referenced.hosts);
-                    specs.extend_from_slice(&referenced.specs);
-                }
-                None => specs.push(spec.clone()),
-            }
-        }
-        expanded.insert(name, ComposedDnsGroup { specs, hosts });
+        let group = dns_groups.remove(&name).expect("sorted DNS group exists");
+        let group = compose_dns_group(group, &expanded, &mut budget)?;
+        expanded.insert(name, group);
     }
 
     Ok(expanded)
+}
+
+fn compose_dns_group(
+    group: DnsConfigGroup,
+    expanded: &HashMap<String, ComposedDnsGroup>,
+    budget: &mut DnsExpansionCost,
+) -> std::io::Result<ComposedDnsGroup> {
+    let mut hosts = group.hosts;
+    budget.charge(DnsExpansionCost::hosts(&hosts).sum(DnsExpansionCost {
+        entries: 1,
+        bytes: group.dns_group.len(),
+    }))?;
+    let mut specs = Vec::new();
+    let mut upstream_cost = DnsExpansionCost::default();
+    for spec in group.dns_servers.into_vec() {
+        if let Some(name) = spec.as_group_ref() {
+            let referenced = &expanded[name];
+            // Charge all candidates, including hosts shadowed by earlier entries.
+            budget.charge(referenced.upstream_cost.sum(referenced.host_cost))?;
+            hosts.inherit(&referenced.hosts);
+            specs.extend_from_slice(&referenced.specs);
+            upstream_cost = upstream_cost.sum(referenced.upstream_cost);
+        } else {
+            let cost = DnsExpansionCost::upstream(&spec)?;
+            budget.charge(cost)?;
+            upstream_cost = upstream_cost.sum(cost);
+            specs.push(spec);
+        }
+    }
+    let host_cost = DnsExpansionCost::hosts(&hosts);
+    Ok(ComposedDnsGroup {
+        specs,
+        hosts,
+        upstream_cost,
+        host_cost,
+    })
 }
 
 /// Phase 2: Topological sort on expanded DNS groups based on bootstrap_url dependencies.
@@ -943,6 +1185,8 @@ fn validate_dns_group_ref(
     ))
 }
 
+const MAX_DNS_CLIENT_NODES: usize = 65_536;
+
 /// Expand and validate DNS specs.
 ///
 /// Expands client chains (resolves group refs to configs) and validates:
@@ -953,9 +1197,10 @@ fn validate_dns_group_ref(
 fn expand_dns_specs(
     specs: &[DnsServerSpec],
     client_groups: &compiler::Groups,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     dns_group_names: &HashSet<&str>,
     global_limits: GlobalLimits,
+    remaining_client_nodes: &mut usize,
 ) -> std::io::Result<Vec<ExpandedDnsSpec>> {
     let mut result = Vec::new();
 
@@ -978,12 +1223,19 @@ fn expand_dns_specs(
         let mut expanded_chains: Vec<ResolvedClientChain> = Vec::new();
 
         for chain in client_chains_raw.iter() {
-            expanded_chains.push(compiler::compile_chain(
+            let mut budget = NodeBudget::with_aggregate_limit(
+                *remaining_client_nodes,
+                PlanError::DnsClientNodeLimit,
+            );
+            let expanded = compiler::compile_chain_with_budget(
                 chain.hops.clone(),
                 client_groups,
                 named_pems,
                 global_limits,
-            )?);
+                &mut budget,
+            )?;
+            *remaining_client_nodes -= budget.nodes();
+            expanded_chains.push(expanded);
         }
 
         // Validate protocol compatibility with chains
@@ -1072,7 +1324,7 @@ fn resolve_server_config(
     mut server_config: ServerConfig,
     client_groups: &compiler::Groups,
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     global_limits: GlobalLimits,
     workers: WorkerCount,
 ) -> std::io::Result<ResolvedServerConfig> {
@@ -1119,6 +1371,7 @@ fn resolve_server_config(
         })?;
         let protocol =
             ResolvedServerProxyConfig::Wireguard(Box::new(ResolvedWireguardServerConfig {
+                backend: config.backend,
                 wireguard_name: config.wireguard_name,
                 private_key: config.private_key,
                 addresses: config.addresses,
@@ -1268,15 +1521,17 @@ fn resolve_server_config(
     })
 }
 
-pub(super) fn source_contains_xhttp(protocol: &ClientProxyConfig) -> bool {
+pub(super) fn source_xhttp(
+    protocol: &ClientProxyConfig,
+) -> Option<&super::types::xhttp::XhttpClientConfig> {
     match protocol {
-        ClientProxyConfig::Xhttp(_) => true,
-        ClientProxyConfig::Tls(config) => source_contains_xhttp(&config.protocol),
+        ClientProxyConfig::Xhttp(config) => Some(config),
+        ClientProxyConfig::Tls(config) => source_xhttp(&config.protocol),
         ClientProxyConfig::Reality { protocol, .. }
-        | ClientProxyConfig::ShadowTls { protocol, .. } => source_contains_xhttp(protocol),
-        ClientProxyConfig::Websocket(config) => source_contains_xhttp(&config.protocol),
-        ClientProxyConfig::SudokuMask(config) => source_contains_xhttp(&config.protocol),
-        _ => false,
+        | ClientProxyConfig::ShadowTls { protocol, .. } => source_xhttp(protocol),
+        ClientProxyConfig::Websocket(config) => source_xhttp(&config.protocol),
+        ClientProxyConfig::SudokuMask(config) => source_xhttp(&config.protocol),
+        _ => None,
     }
 }
 
@@ -1535,7 +1790,7 @@ pub(super) fn prepare_client_config(
 pub(super) fn finish_client_config(
     mut client_config: ClientConfig,
     carrier: Option<ResolvedClientChain>,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     global_limits: GlobalLimits,
     browser: &Dialer,
 ) -> std::io::Result<ResolvedClientConfig> {
@@ -1618,7 +1873,7 @@ pub(super) fn finish_client_config(
 fn resolve_client_config(
     client: ClientConfig,
     carrier: Option<ResolvedClientChain>,
-    pems: &HashMap<String, String>,
+    pems: &NamedPems,
     limits: GlobalLimits,
 ) -> std::io::Result<ResolvedClientConfig> {
     let has_carrier = matches!(&client.protocol,ClientProxyConfig::Wireguard(config) if config.peer_client_chain.is_some());
@@ -1633,11 +1888,19 @@ fn resolve_client_config(
 
 fn validate_client_proxy_config(
     client_proxy_config: &mut ClientProxyConfig,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     hop_address: &NetLocation,
     default_sni: Option<&str>,
 ) -> std::io::Result<()> {
     match client_proxy_config {
+        ClientProxyConfig::Socks {
+            username, password, ..
+        } => {
+            crate::socks_handler::validate_socks_client_credentials(
+                username.as_deref(),
+                password.as_deref(),
+            )?;
+        }
         ClientProxyConfig::SudokuMask(config) => {
             config.prepare()?;
             validate_client_proxy_config(
@@ -1788,7 +2051,7 @@ fn validate_client_proxy_config(
 
 fn validate_xhttp_download_security(
     download: &mut super::types::xhttp::XhttpDownloadSettings<ClientProxyConfig>,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
 ) -> std::io::Result<()> {
     if let Some(security) = &mut download.security {
         validate_client_proxy_config(
@@ -2279,7 +2542,7 @@ fn resolve_server_proxy_config(
     mut source: ServerProxyConfig,
     groups: &compiler::Groups,
     rules: &HashMap<String, Vec<RuleConfig>>,
-    pems: &HashMap<String, String>,
+    pems: &NamedPems,
     limits: GlobalLimits,
     context: ServerProtocolContext,
 ) -> std::io::Result<ResolvedServerProxyConfig> {
@@ -2676,7 +2939,7 @@ fn resolve_tls_server(
     mut config: TlsServerConfig,
     groups: &compiler::Groups,
     rules: &HashMap<String, Vec<RuleConfig>>,
-    pems: &HashMap<String, String>,
+    pems: &NamedPems,
     limits: GlobalLimits,
 ) -> std::io::Result<ResolvedTlsServerConfig> {
     config.key_exchange_groups.validate_vision(config.vision)?;
@@ -2731,10 +2994,14 @@ fn resolve_tun_config(
     config: TunConfig,
     client_groups: &compiler::Groups,
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     global_limits: GlobalLimits,
     attached: bool,
 ) -> std::io::Result<ResolvedTunConfig> {
+    config.stack.validate_compiled_support()?;
+    if config.stack == super::tun::TunStack::RawIp {
+        super::raw_tun::validate_source(&config, attached)?;
+    }
     config.resource_limits.validate()?;
     if config.segmentation_offload == Some(true)
         && (!cfg!(target_os = "linux")
@@ -2765,6 +3032,7 @@ fn resolve_tun_config(
         global_limits,
     )?;
     Ok(ResolvedTunConfig {
+        stack: config.stack,
         auto_route: config.auto_route,
         auto_redirect: config.auto_redirect,
         auto_dns: config.auto_dns,
@@ -2827,7 +3095,7 @@ fn validate_tun_device(config: &TunConfig, attached: bool) -> std::io::Result<()
 pub(super) fn resolve_rule_config(
     mut rule: RuleConfig,
     client_groups: &compiler::Groups,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     global_limits: GlobalLimits,
 ) -> std::io::Result<ResolvedRuleConfig> {
     rule.compile(&mut crate::rules::Compiler::default())?;
@@ -2880,7 +3148,7 @@ pub(super) fn resolve_rule_config(
 fn resolve_rule_profiles(
     criteria: &mut super::types::rules::RuleCriteria,
     chains: &NoneOrSome<super::ResolvedClientChain>,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     override_address: Option<&NetLocation>,
     profiles: &BTreeMap<String, super::AntiDpiProfileConfig>,
 ) -> std::io::Result<Option<Box<ResolvedAutoProfileConfig>>> {
@@ -2909,7 +3177,7 @@ pub(super) fn resolve_rules(
     mut rules: NoneOrSome<ConfigSelection<RuleConfig>>,
     client_groups: &compiler::Groups,
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
-    named_pems: &HashMap<String, String>,
+    named_pems: &NamedPems,
     global_limits: GlobalLimits,
 ) -> std::io::Result<NoneOrSome<ResolvedRuleConfig>> {
     ConfigSelection::replace_none_or_some_groups(&mut rules, rule_groups)?;

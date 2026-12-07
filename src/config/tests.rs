@@ -2,11 +2,261 @@ use std::path::Path;
 
 use serde_json::json;
 
+use super::input::YamlBudget;
 use super::{
     Config, ResolvedClientHop, ResolvedClientProxyConfig, ResolvedConfig, ResolvedRuleActionConfig,
     ValidatedConfigs, compile_configs, convert_cert_paths, create_server_configs, load_configs,
     parse_config_yaml,
 };
+
+fn parse_config_json(text: &str) -> Result<Vec<Config>, String> {
+    super::parse_config_file(text, true, &mut YamlBudget::default())
+}
+
+#[test]
+fn malformed_proxy_passwords_are_redacted_when_decoding_yaml_and_json() {
+    let marker = 7315802492301441u64;
+    for (client, protocol) in [
+        (false, "socks"),
+        (false, "http"),
+        (false, "mixed"),
+        (true, "socks"),
+        (true, "http"),
+    ] {
+        let server = |protocol| json!({"address": "127.0.0.1:1080", "protocol": protocol});
+        let entry = |protocol| {
+            if client {
+                json!({"client_group": "outbound", "client_chains": server(protocol)})
+            } else {
+                server(protocol)
+            }
+        };
+        let invalid = json!([entry(json!({"type": protocol, "password": marker}))]);
+        let yaml = serde_yaml::to_string(&invalid).unwrap();
+        let yaml_error = parse_config_yaml(&yaml).unwrap_err().to_string();
+        let json_error = parse_config_json(&invalid.to_string()).unwrap_err();
+        for error in [yaml_error, json_error] {
+            assert!(error.contains("config[0]"), "{error}");
+            if !client {
+                assert!(
+                    error.contains("password must be a string or null"),
+                    "{error}"
+                );
+            }
+            assert!(!error.contains(&marker.to_string()), "{error}");
+        }
+        for valid in [
+            json!({"type": protocol}),
+            json!({"type": protocol, "password": null}),
+            json!({"type": protocol, "password": marker.to_string()}),
+        ] {
+            let config = json!([entry(valid)]);
+            assert!(parse_config_json(&config.to_string()).is_ok());
+            assert!(parse_config_yaml(&serde_yaml::to_string(&config).unwrap()).is_ok());
+        }
+    }
+}
+
+#[test]
+fn malformed_shadowsocks_and_hysteria2_passwords_are_redacted() {
+    let marker = 7315802492301441u64;
+    let cipher = "2022-blake3-aes-128-gcm";
+    for (client, protocol, diagnostic) in [
+        (
+            false,
+            json!({"type": "shadowsocks", "cipher": cipher, "password": marker}),
+            "password",
+        ),
+        (
+            true,
+            json!({"type": "shadowsocks", "cipher": cipher, "password": marker}),
+            "",
+        ),
+        (
+            false,
+            json!({"type": "shadowsocks", "cipher": cipher, "password": "AAAAAAAAAAAAAAAAAAAAA_=="}),
+            "base64",
+        ),
+        (
+            false,
+            json!({"type": "hysteria2", "password": marker}),
+            "password",
+        ),
+        (true, json!({"type": "hy2", "password": marker}), ""),
+        (
+            true,
+            json!({"type": "hy2", "password": "valid", "obfs": {"type": "salamander", "password": marker}}),
+            "",
+        ),
+    ] {
+        let entry = |protocol| {
+            let endpoint = json!({"address": "127.0.0.1:1080", "protocol": protocol});
+            if client {
+                json!([{"client_group": "outbound", "client_chains": endpoint}])
+            } else {
+                json!([endpoint])
+            }
+        };
+        let config = entry(protocol.clone());
+        for error in [
+            parse_config_yaml(&serde_yaml::to_string(&config).unwrap()).unwrap_err(),
+            parse_config_json(&config.to_string()).unwrap_err(),
+        ] {
+            assert!(error.contains("config[0]"), "{error}");
+            assert!(error.contains(diagnostic), "{error}");
+            assert!(!error.contains(&marker.to_string()), "{error}");
+            assert!(!error.contains("symbol 95"), "{error}");
+        }
+
+        if client {
+            // An untagged client group can collapse a field error. Check the
+            // client protocol's diagnostic as well as the production loader.
+            let error = serde_yaml::from_value::<super::ClientProxyConfig>(
+                serde_yaml::to_value(&protocol).unwrap(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("password must be a string"), "{error}");
+            assert!(!error.contains(&marker.to_string()), "{error}");
+        }
+
+        let mut valid = protocol;
+        if let Some(password) = valid.pointer_mut("/obfs/password") {
+            *password = "valid".into();
+        } else {
+            valid["password"] = "AAAAAAAAAAAAAAAAAAAAAA==".into();
+        }
+        let valid = entry(valid);
+        assert!(parse_config_yaml(&serde_yaml::to_string(&valid).unwrap()).is_ok());
+        assert!(parse_config_json(&valid.to_string()).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn configuration_yaml_budget_is_shared_across_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.yaml");
+    let second = dir.path().join("second.yaml");
+    std::fs::write(&first, "[]").unwrap();
+    std::fs::write(&second, "[]").unwrap();
+    let paths = [first, second].map(|path| path.to_str().unwrap().to_owned());
+    let budget = YamlBudget { nodes: 2, bytes: 0 };
+    assert!(
+        super::load_config_files_with_budget(&paths, budget)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let error = super::load_config_files_with_budget(&paths, YamlBudget { nodes: 1, ..budget })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("second.yaml"), "{error}");
+    assert!(error.contains("node budget"), "{error}");
+}
+
+#[test]
+fn configuration_yaml_preserves_protocol_aliases() {
+    let config = parse_config_yaml(
+        "- address: '127.0.0.1:1080'\n  protocol: &proxy {type: socks}\n\
+         - address: '127.0.0.1:1081'\n  protocol: *proxy\n",
+    )
+    .unwrap();
+    assert_eq!(config.len(), 2);
+}
+
+#[test]
+fn socks_client_configuration_requires_both_credentials() {
+    for (fields, valid) in [
+        (json!({}), true),
+        (
+            json!({"username": "credential-marker", "password": "valid"}),
+            true,
+        ),
+        (json!({"username": "credential-marker"}), false),
+        (json!({"password": "credential-marker"}), false),
+        (
+            json!({"username": "", "password": "credential-marker"}),
+            false,
+        ),
+    ] {
+        let mut protocol = fields;
+        protocol["type"] = "socks".into();
+        let configs = serde_json::from_value(json!([{
+            "client_group": "outbound",
+            "client_chains": {"address": "127.0.0.1:1080", "protocol": protocol}
+        }]))
+        .unwrap();
+        let result = create_server_configs(configs);
+        assert_eq!(result.is_ok(), valid);
+        if let Err(error) = result {
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!error.to_string().contains("credential-marker"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn configuration_file_and_batch_byte_limits_are_inclusive() {
+    use super::input::{MAX_CONFIG_BATCH_BYTES, MAX_CONFIG_FILE_BYTES};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded.yaml");
+    let path_str = path.to_str().unwrap().to_owned();
+    let mut bytes = vec![b' '; MAX_CONFIG_FILE_BYTES as usize];
+    bytes[..3].copy_from_slice(b"[]\n");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut paths =
+        vec![path_str.clone(); (MAX_CONFIG_BATCH_BYTES / MAX_CONFIG_FILE_BYTES) as usize];
+    assert!(load_configs(&paths).await.unwrap().is_empty());
+
+    let extra = dir.path().join("extra.yaml");
+    std::fs::write(&extra, "[]\n").unwrap();
+    paths.push(extra.to_str().unwrap().into());
+    let error = load_configs(&paths).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("combined configuration files exceed 32 MiB")
+    );
+    assert!(error.to_string().contains("extra.yaml"));
+
+    bytes.push(b' ');
+    std::fs::write(path, bytes).unwrap();
+    let error = load_configs(&[path_str]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("configuration file exceeds 8 MiB")
+    );
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
+#[test]
+fn mobile_configuration_uses_the_same_password_decoding_and_byte_limit() {
+    let mut config = "[]\n".to_string();
+    config.extend(std::iter::repeat_n(
+        ' ',
+        super::input::MAX_CONFIG_FILE_BYTES as usize - config.len(),
+    ));
+    assert!(super::load_config_str(&config).unwrap().is_empty());
+    config.push(' ');
+    let error = super::load_config_str(&config).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("configuration string exceeds 8 MiB")
+    );
+
+    let error = super::load_config_str(
+        "- address: '127.0.0.1:1080'\n  protocol: {type: mixed, password: 7315802492301441}\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("config[0]"));
+    assert!(error.contains("password must be a string or null"));
+    assert!(!error.contains("7315802492301441"));
+}
 
 #[tokio::test]
 async fn nested_parse_errors_include_source_and_field_context_without_credentials() {
@@ -139,11 +389,15 @@ fn loader_preserves_yaml_error_locations() {
             let Err(error) = parse_config_yaml(&yaml) else {
                 panic!("invalid YAML must reject");
             };
-            assert_eq!(error.to_string(), expected.to_string());
             let expected = expected.location().unwrap();
-            let actual = error.location().unwrap();
-            assert_eq!(actual.line(), expected.line());
-            assert_eq!(actual.column(), expected.column());
+            assert!(
+                error.contains(&format!("line {}", expected.line())),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("column {}", expected.column())),
+                "{error}"
+            );
         }
     }
 }

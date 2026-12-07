@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use super::pem::NamedPems;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -59,7 +60,7 @@ impl AutoProfileConfig {
     pub(super) fn resolve(
         self,
         chains: &NoneOrSome<ResolvedClientChain>,
-        named_pems: &HashMap<String, String>,
+        named_pems: &NamedPems,
         predicate: &Predicate,
         profiles: &BTreeMap<String, AntiDpiProfileConfig>,
     ) -> io::Result<ResolvedAutoProfileConfig> {
@@ -116,7 +117,7 @@ impl AutoProfileOptions {
     fn build_plan(
         &self,
         chains: &NoneOrSome<ResolvedClientChain>,
-        named_pems: &HashMap<String, String>,
+        named_pems: &NamedPems,
         predicate: &Predicate,
         candidates: Vec<NamedProfile>,
         fallback: Option<NamedProfile>,
@@ -140,10 +141,11 @@ impl AutoProfileOptions {
             .ca_pem
             .as_ref()
             .map(|name| {
-                named_pems
+                let pem = named_pems
                     .get(name)
-                    .map(String::as_bytes)
-                    .ok_or_else(|| invalid(format!("unknown anti_dpi_auto CA PEM: {name:?}")))
+                    .ok_or_else(|| invalid(format!("unknown anti_dpi_auto CA PEM: {name:?}")))?;
+                named_pems.charge_expansion(pem.len())?;
+                Ok::<_, io::Error>(pem.as_bytes())
             })
             .transpose()?;
         let tls = crate::anti_dpi_probe::probe_tls_config(pem)?;

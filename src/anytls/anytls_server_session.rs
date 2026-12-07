@@ -440,10 +440,11 @@ impl AnyTlsSession {
             }
 
             Command::Alert => {
-                // Alert - fatal error
-                let msg = String::from_utf8_lossy(&frame.data);
-                log::error!("Received alert: {}", msg);
-                return Err(io::Error::other(msg.to_string()));
+                return Err(io::Error::other(format!(
+                    "AnyTLS client sent ALERT (stream {}, {} bytes)",
+                    frame.stream_id,
+                    frame.data.len()
+                )));
             }
 
             Command::HeartRequest => {

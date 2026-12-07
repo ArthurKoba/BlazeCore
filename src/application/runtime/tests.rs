@@ -136,6 +136,7 @@ fn initial_publication_and_api_precede_workers_and_network_precedes_readiness() 
             Step::StartCertificates,
             Step::AdmitConnections,
             Step::ActivateNetwork,
+            Step::CheckNativeNetwork,
             Step::CheckTunWorkers,
             Step::CommitReadiness,
         ])
@@ -160,6 +161,7 @@ fn initial_activation_recipes_stop_at_each_failed_stage() {
         Step::StartCertificates,
         Step::AdmitConnections,
         Step::ActivateNetwork,
+        Step::CheckNativeNetwork,
         Step::CheckTunWorkers,
         Step::CommitReadiness,
     ];
@@ -189,6 +191,31 @@ fn shutdown_at_network_activation_completion_prevents_initial_readiness() {
                 Step::ActivateNetwork,
             ],
         ),
+    );
+}
+
+#[test]
+fn shutdown_after_native_scope_check_prevents_initial_readiness() {
+    struct Monitor(bool);
+    impl StartupMonitor for Monitor {
+        async fn shutdown_requested(&mut self) -> bool {
+            std::mem::replace(&mut self.0, true)
+        }
+    }
+
+    let mut fake = Fake::default();
+    assert!(
+        !run(finish_initial(
+            &mut fake,
+            &mut 1,
+            &mut (),
+            &mut Monitor(false)
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        fake.trace.last(),
+        Some(&Event::Stage(1, Step::CheckNativeNetwork))
     );
 }
 
@@ -335,6 +362,7 @@ fn reservation_fences_before_old_runtime_retirement() {
         2,
         &[
             Step::AdmitConnections,
+            Step::CheckNativeNetwork,
             Step::CheckTunWorkers,
             Step::CommitReadiness
         ],
@@ -378,6 +406,7 @@ fn every_candidate_activation_failure_restores_previous_generation() {
             Step::ResumeControl,
             Step::StartCertificates,
             Step::AdmitConnections,
+            Step::CheckNativeNetwork,
             Step::CheckTunWorkers,
             Step::CommitReadiness,
         ]
@@ -398,6 +427,7 @@ fn every_candidate_activation_failure_restores_previous_generation() {
                 Step::ResumeControl,
                 Step::StartCertificates,
                 Step::AdmitConnections,
+                Step::CheckNativeNetwork,
                 Step::CheckTunWorkers,
                 Step::CommitReadiness,
             ]

@@ -1249,6 +1249,9 @@ impl AsyncWrite for ShadowsocksStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if self.write_cache_end_offset > 0 && !self.do_write_cache(cx)? {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -1506,6 +1509,49 @@ mod flush_tests {
     #[tokio::test]
     async fn empty_response_never_emits_a_salt() {
         check_response_flushes(b"").await;
+    }
+
+    fn aead_over_duplex(stream: tokio::io::DuplexStream) -> ShadowsocksStream {
+        let algorithm = &AES_128_GCM;
+        let salt_len = algorithm.key_len();
+        ShadowsocksStream::new(
+            Box::new(stream),
+            ShadowsocksStreamType::Aead,
+            algorithm,
+            salt_len,
+            Arc::new(Box::new(super::super::DefaultKey::new("secret", salt_len))),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_accepted_ciphertext_before_transport_eof() {
+        let (transport, peer) = tokio::io::duplex(1);
+        let mut writer = aead_over_duplex(transport);
+        let mut reader = aead_over_duplex(peer);
+        let payload = b"final payload";
+        writer.write_all(payload).await.unwrap();
+
+        let mut shutdown = std::pin::pin!(writer.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        let mut received = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::try_join!(shutdown, reader.read_to_end(&mut received)).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, payload);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_accepted_ciphertext_and_reports_write_failure() {
+        let (transport, peer) = tokio::io::duplex(1);
+        let mut writer = aead_over_duplex(transport);
+        writer.write_all(b"final payload").await.unwrap();
+        drop(peer);
+
+        let error = writer.shutdown().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }
 

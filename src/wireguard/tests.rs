@@ -1,4 +1,4 @@
-use super::test_support as config;
+use super::super::test_support as config;
 use super::*;
 use crate::async_stream::{AsyncReadMessage, AsyncWriteMessage};
 use crate::resolver::NativeResolver;
@@ -1083,7 +1083,7 @@ async fn wireguard_nested_outer_chain_and_reload() {
     // Concurrent harness forks can retain even CLOEXEC sockets until exec completes.
     if std::env::var_os("BLAZECORE_WIREGUARD_NESTED_RELOAD_CHILD").is_none() {
         blazecore_test_support::isolated::run_isolated(
-            "wireguard::tests::wireguard_nested_outer_chain_and_reload",
+            "wireguard::flow::tests::wireguard_nested_outer_chain_and_reload",
             "BLAZECORE_WIREGUARD_NESTED_RELOAD_CHILD",
             "1",
         );

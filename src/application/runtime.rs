@@ -108,6 +108,10 @@ pub async fn finish_initial<E: Effects>(
     if monitor.shutdown_requested().await {
         return Ok(false);
     }
+    sequence(effects, prepared, running, &[Step::CheckNativeNetwork]).await?;
+    if monitor.shutdown_requested().await {
+        return Ok(false);
+    }
     sequence(
         effects,
         prepared,
@@ -365,6 +369,7 @@ pub async fn activate_replacement<E: ReplacementEffects>(
             Step::ResumeControl,
             Step::StartCertificates,
             Step::AdmitConnections,
+            Step::CheckNativeNetwork,
             Step::CheckTunWorkers,
             Step::CommitReadiness,
         ],

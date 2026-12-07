@@ -117,6 +117,17 @@ impl Predicate {
         matches!(self.kind, Kind::Constant(false))
     }
 
+    pub fn supports_address_only(&self) -> bool {
+        match &self.kind {
+            Kind::Constant(_) | Kind::Ips(..) => true,
+            Kind::Any(children) | Kind::All(children) => children
+                .iter()
+                .all(|predicate| predicate.supports_address_only()),
+            Kind::Not(predicate) => predicate.supports_address_only(),
+            _ => false,
+        }
+    }
+
     pub fn retained_bytes(&self) -> usize {
         core::mem::size_of::<Self>()
             + 32

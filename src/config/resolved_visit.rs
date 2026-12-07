@@ -189,7 +189,11 @@ impl ValidatedConfigs {
                     visit_rules(&mut server.rules, visitor)?;
                     visit_protocol(&mut server.protocol, visitor)?;
                 }
-                Config::TunServer(tun) => visit_rules(&mut tun.rules, visitor)?,
+                Config::TunServer(tun) => {
+                    if tun.stack == super::tun::TunStack::Flow {
+                        visit_rules(&mut tun.rules, visitor)?;
+                    }
+                }
             }
         }
         for endpoint in &mut self.wireguard_endpoints {

@@ -8,7 +8,8 @@ use crate::address::NetLocation;
 use crate::option_util::{NoneOrSome, OneOrSome};
 
 use super::common::{
-    default_reality_server_short_ids, default_reality_time_diff, default_true, is_false,
+    default_reality_server_short_ids, default_reality_time_diff, default_true,
+    deserialize_proxy_password, deserialize_required_proxy_password, is_false,
 };
 use super::dns::DnsConfig;
 use super::rules::{ClientChainHop, RuleConfig};
@@ -85,6 +86,7 @@ where
     #[serde(deny_unknown_fields)]
     struct ShadowsocksServerTemp {
         cipher: String,
+        #[serde(deserialize_with = "deserialize_required_proxy_password")]
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
@@ -122,6 +124,7 @@ fn deserialize_hysteria2_server<'de, D: serde::Deserializer<'de>>(
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Fields {
+        #[serde(default, deserialize_with = "deserialize_proxy_password")]
         password: Option<String>,
         #[serde(default)]
         managed_users: bool,
@@ -880,14 +883,22 @@ pub enum ServerProxyConfig {
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_proxy_password",
+            skip_serializing_if = "Option::is_none"
+        )]
         password: Option<String>,
     },
     #[serde(alias = "socks5")]
     Socks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_proxy_password",
+            skip_serializing_if = "Option::is_none"
+        )]
         password: Option<String>,
         /// Enable UDP functionality (UDP ASSOCIATE and UDP-over-TCP).
         /// When false (default), UDP ASSOCIATE returns "command not supported".
@@ -1019,7 +1030,11 @@ pub enum ServerProxyConfig {
     Mixed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_proxy_password",
+            skip_serializing_if = "Option::is_none"
+        )]
         password: Option<String>,
         /// Enable UDP functionality for SOCKS5 (UDP ASSOCIATE and UDP-over-TCP)
         #[serde(default = "default_true")]

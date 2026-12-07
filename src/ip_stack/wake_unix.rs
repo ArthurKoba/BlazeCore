@@ -1,14 +1,16 @@
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 use std::{
-    io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::net::UnixStream,
-    },
+    io::Read,
+    os::fd::{AsRawFd, RawFd},
+    time::Duration,
+};
+use std::{
+    io::{self, Write},
+    os::unix::net::UnixStream,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 #[derive(Clone)]
@@ -19,16 +21,18 @@ struct WakeInner {
     pending: AtomicBool,
 }
 
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 pub(crate) struct WakeReceiver {
     reader: UnixStream,
     wake: Wake,
     #[cfg(test)]
     pub before_clear: Option<crate::ip_stack::test_gate::TestGate>,
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "flow-stack", not(target_os = "linux"))))]
     pub before_wait: Option<crate::ip_stack::test_gate::TestGate>,
 }
 
 impl Wake {
+    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
     pub fn new() -> io::Result<(Self, WakeReceiver)> {
         let (reader, writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
@@ -42,7 +46,7 @@ impl Wake {
             wake: wake.clone(),
             #[cfg(test)]
             before_clear: None,
-            #[cfg(test)]
+            #[cfg(all(test, any(feature = "flow-stack", not(target_os = "linux"))))]
             before_wait: None,
         };
         Ok((wake, receiver))
@@ -74,6 +78,7 @@ impl Wake {
     }
 }
 
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 impl WakeReceiver {
     /// Acknowledges notifications before the caller consumes shared work, never before waiting.
     pub fn drain(&mut self) -> io::Result<()> {

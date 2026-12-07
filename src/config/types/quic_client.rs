@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct Secret(pub String);
 
+impl Secret {
+    fn deserialize_password<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        super::common::deserialize_required_proxy_password(deserializer).map(Self)
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[redacted]")
@@ -15,6 +23,7 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hysteria2ClientConfig {
+    #[serde(deserialize_with = "Secret::deserialize_password")]
     pub password: Secret,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs: Option<Obfuscation>,
@@ -49,7 +58,10 @@ impl Hysteria2ClientConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Obfuscation {
-    Salamander { password: Secret },
+    Salamander {
+        #[serde(deserialize_with = "Secret::deserialize_password")]
+        password: Secret,
+    },
 }
 
 impl Obfuscation {

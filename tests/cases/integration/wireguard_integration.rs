@@ -11,13 +11,11 @@ mod datagrams;
 #[cfg(all(unix, feature = "wireguard"))]
 #[path = "wireguard/impairment.rs"]
 mod impairment;
-#[cfg(all(unix, feature = "wireguard"))]
 #[path = "wireguard/load.rs"]
 mod load;
 #[cfg(all(unix, feature = "wireguard"))]
 #[path = "wireguard/policy.rs"]
 mod policy;
-#[cfg(all(unix, feature = "wireguard"))]
 #[path = "wireguard/support.rs"]
 mod support;
 #[cfg(all(unix, feature = "wireguard"))]

@@ -89,6 +89,19 @@ fn forwarding_session<IO: crate::async_stream::AsyncStream + 'static>(
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::time::{Duration, timeout};
 
+#[tokio::test]
+async fn alert_payload_is_redacted_from_server_error() {
+    let (transport, _peer) = duplex(64);
+    let session = framing_session(transport, PaddingFactory::default_factory());
+    let frame = Frame::with_data(Command::Alert, 17, Bytes::from_static(b"peer marker"));
+    let error = session.handle_frame(frame).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(
+        error.to_string(),
+        "AnyTLS client sent ALERT (stream 17, 11 bytes)"
+    );
+}
+
 async fn read_frame(stream: &mut tokio::io::DuplexStream) -> Frame {
     timeout(Duration::from_secs(5), async {
         let mut header = [0; FRAME_HEADER_SIZE];

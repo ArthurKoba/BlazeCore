@@ -1,4 +1,194 @@
 use super::*;
+
+#[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+#[test]
+fn reduced_linux_rejects_flow_tun_during_config_validation() {
+    for profile in [
+        serde_json::json!({"device_fd": 7}),
+        serde_json::json!({"stack": "flow", "device_name": "bc-test", "auto_route": true}),
+    ] {
+        let config = serde_yaml::to_value(profile).unwrap();
+        let configs = vec![serde_yaml::from_value(config).unwrap()];
+        let error = create_server_configs(configs).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("flow-stack Cargo feature"));
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(feature = "flow-stack"),
+    feature = "wireguard"
+))]
+#[test]
+fn reduced_linux_rejects_wireguard_flow_consumer_during_config_validation() {
+    let client = crate::wireguard::test_support::client(51820)["client_chains"][0].clone();
+    let config = serde_yaml::to_value(serde_json::json!({
+        "address": "127.0.0.1:0",
+        "protocol": {"type": "socks"},
+        "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": client}],
+    }))
+    .unwrap();
+    let configs = vec![serde_yaml::from_value(config).unwrap()];
+    let error = create_server_configs(configs).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("flow-stack Cargo feature"));
+}
+
+fn dns_expansion_fixture() -> HashMap<String, DnsConfigGroup> {
+    serde_json::from_value(serde_json::json!({
+        "first": {
+            "dns_group": "first",
+            "hosts": {"overridden.test": "192.0.2.1", "inherited.test": "192.0.2.2"},
+            "dns_servers": "udp://192.0.2.53:53"
+        },
+        "second": {
+            "dns_group": "second",
+            "hosts": {"inherited.test": "192.0.2.3"},
+            "dns_servers": "udp://192.0.2.54:53"
+        },
+        "combined": {
+            "dns_group": "combined",
+            "hosts": {"overridden.test": "192.0.2.4"},
+            "dns_servers": ["first", "udp://192.0.2.55:53", "second", "first"]
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn dns_expansion_budget_preserves_reference_order_and_host_precedence() {
+    let budget = DnsExpansionCost {
+        // Groups, upstream occurrences and candidate host entries are charged.
+        entries: 18,
+        ..DnsExpansionCost::LIMIT
+    };
+    let groups = expand_dns_groups_with_budget(dns_expansion_fixture(), budget).unwrap();
+    let combined = &groups["combined"];
+    assert_eq!(
+        combined
+            .specs
+            .iter()
+            .map(DnsServerSpec::url)
+            .collect::<Vec<_>>(),
+        [
+            "udp://192.0.2.53:53",
+            "udp://192.0.2.55:53",
+            "udp://192.0.2.54:53",
+            "udp://192.0.2.53:53"
+        ]
+    );
+    for (name, expected) in [
+        ("overridden.test", "192.0.2.4"),
+        ("inherited.test", "192.0.2.2"),
+    ] {
+        assert_eq!(
+            combined.hosts.lookup(name).unwrap(),
+            [expected.parse::<std::net::IpAddr>().unwrap()]
+        );
+    }
+    let error = expand_dns_groups_with_budget(
+        dns_expansion_fixture(),
+        DnsExpansionCost {
+            entries: budget.entries - 1,
+            ..budget
+        },
+    )
+    .err()
+    .expect("aggregate count must reject");
+    assert!(
+        error.to_string().contains("exceeds 65536 entries"),
+        "{error}"
+    );
+}
+
+#[test]
+fn dns_expansion_recharges_nested_upstream_payloads_for_each_inherited_copy() {
+    let mut groups = dns_expansion_fixture();
+    let nested = serde_json::from_value(serde_json::json!({
+        "url": "udp://192.0.2.53:53",
+        "client_chain": {
+            "address": "127.0.0.1:1080",
+            "protocol": {"type": "socks", "username": "name", "password": "payload".repeat(16)}
+        }
+    }))
+    .unwrap();
+    let cost = DnsExpansionCost::upstream(&nested).unwrap();
+    groups.get_mut("first").unwrap().dns_servers = crate::option_util::NoneOrSome::One(nested);
+    let mut combined = groups.remove("combined").unwrap();
+    combined.hosts = Default::default();
+    combined.dns_servers = crate::option_util::NoneOrSome::Some(vec![
+        DnsServerSpec::Simple("first".into()),
+        DnsServerSpec::Simple("first".into()),
+    ]);
+    let mut first = groups.remove("first").unwrap();
+    first.hosts = Default::default();
+    let bytes = first.dns_group.len() + combined.dns_group.len() + 3 * cost.bytes;
+    let groups = HashMap::from([("first".into(), first), ("combined".into(), combined)]);
+    let budget = DnsExpansionCost {
+        bytes,
+        ..DnsExpansionCost::LIMIT
+    };
+    assert!(expand_dns_groups_with_budget(groups.clone(), budget).is_ok());
+    let error = expand_dns_groups_with_budget(
+        groups,
+        DnsExpansionCost {
+            bytes: bytes - 1,
+            ..budget
+        },
+    )
+    .err()
+    .expect("aggregate byte budget must reject");
+    assert!(error.to_string().contains("exceeds 64 MiB"), "{error}");
+}
+
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+#[test]
+fn dns_client_budget_charges_group_carriers_before_fork_across_upstreams() {
+    let mut source = crate::wireguard::test_support::client(51820)["client_chains"][0].clone();
+    source["protocol"]["peer_client_chain"] = serde_json::json!([{
+        "address": "192.0.2.2:443",
+        "protocol": blazecore_test_support::test_fixture::vless_protocol()
+    }]);
+    let client = crate::config::test_support::client(serde_json::from_value(source).unwrap());
+    let clients = compiler::Groups::from_ready_client("wg", client);
+    let dns = expand_dns_groups_composition(
+        serde_json::from_value(serde_json::json!({
+            "first": {
+                "dns_group": "first",
+                "dns_servers": {"url": "https://192.0.2.53/dns-query", "client_chain": "wg"}
+            },
+            "inherited": {"dns_group": "inherited", "dns_servers": "first"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    compiler::CLONED_NODES.set(0);
+    let mut remaining = 3;
+    let mut expand = |specs: &[DnsServerSpec]| {
+        expand_dns_specs(
+            specs,
+            &clients,
+            &NamedPems::default(),
+            &HashSet::new(),
+            GlobalLimits::default(),
+            &mut remaining,
+        )
+    };
+    assert_eq!(
+        expand(&dns["first"].specs).unwrap()[0].client_chains.len(),
+        1
+    );
+    assert_eq!(compiler::CLONED_NODES.get(), 2);
+    let error = expand(&dns["inherited"].specs).expect_err("second use would need two more nodes");
+    assert!(
+        error.to_string().contains("combined DNS client chains"),
+        "{error}"
+    );
+    assert_eq!(compiler::CLONED_NODES.get(), 2);
+    assert_eq!(remaining, 1);
+}
 use crate::config::ClientChainHop;
 use crate::config::composition;
 use crate::config::pem::convert_cert_paths;
@@ -384,7 +574,7 @@ fn sudoku_mask_rejects_non_tcp_transports_even_inside_xhttp() {
             )
             .unwrap();
             let error =
-                resolve_client_config(config, None, &HashMap::new(), GlobalLimits::default())
+                resolve_client_config(config, None, &NamedPems::default(), GlobalLimits::default())
                     .unwrap_err();
             assert!(
                 error.to_string().contains("sudoku_mask requires TCP"),
@@ -408,7 +598,7 @@ fn sudoku_mask_rejects_non_tcp_transports_even_inside_xhttp() {
                 config,
                 &compiler::Groups::default(),
                 &HashMap::new(),
-                &HashMap::new(),
+                &NamedPems::default(),
                 GlobalLimits::default(),
                 WorkerCount::STANDALONE,
             )
@@ -431,7 +621,7 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
     let hop = NetLocation::from_str("origin.example:443", None).unwrap();
     validate_client_proxy_config(
         &mut reality,
-        &HashMap::new(),
+        &NamedPems::default(),
         &hop,
         hop.address().hostname(),
     )
@@ -464,7 +654,7 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
         protocol,
         &compiler::Groups::default(),
         &HashMap::new(),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
         ServerProtocolContext::Tls,
     )
@@ -505,7 +695,7 @@ fn sudoku_mask_rejects_inner_client_placements() {
             }))
             .unwrap();
             let error =
-                resolve_client_config(config, None, &HashMap::new(), GlobalLimits::default())
+                resolve_client_config(config, None, &NamedPems::default(), GlobalLimits::default())
                     .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
             assert!(
@@ -546,7 +736,7 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
                 config,
                 &compiler::Groups::default(),
                 &HashMap::new(),
-                &HashMap::new(),
+                &NamedPems::default(),
                 GlobalLimits::default(),
                 WorkerCount::STANDALONE,
             )
@@ -572,7 +762,8 @@ fn sudoku_mask_accepts_consecutive_outer_prefixes() {
             "address":"localhost:1080","protocol":protocol
         }))
         .unwrap();
-        resolve_client_config(client, None, &HashMap::new(), GlobalLimits::default()).unwrap();
+        resolve_client_config(client, None, &NamedPems::default(), GlobalLimits::default())
+            .unwrap();
         let configs = serde_json::from_value(json!([{
             "address":"0.0.0.0:1080","protocol":protocol
         }]))
@@ -633,7 +824,8 @@ fn tls_verification_fallback_is_checked_when_wire_sni_is_disabled() {
             "address":"invalid/name:443","protocol":protocol
         }))
         .unwrap();
-        let result = resolve_client_config(client, None, &HashMap::new(), GlobalLimits::default());
+        let result =
+            resolve_client_config(client, None, &NamedPems::default(), GlobalLimits::default());
         assert!(result.is_err(), "{protocol}");
     }
 }
@@ -713,7 +905,7 @@ fn review_nested_carrier_validation_visits_each_client_once() {
         compiler::compile_chain(
             chain.hops,
             &compiler::Groups::default(),
-            &HashMap::new(),
+            &NamedPems::default(),
             GlobalLimits::default(),
         )
         .unwrap();
@@ -781,7 +973,7 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         "decryption": format!("mlkem768x25519plus.native.600s.{KEY}"), "vision": true,
     });
     let mut client_config = serde_json::from_value(client.clone()).unwrap();
-    validate_client_proxy_config(&mut client_config, &HashMap::new(), &hop, None).unwrap();
+    validate_client_proxy_config(&mut client_config, &NamedPems::default(), &hop, None).unwrap();
     for outer in ["TLS", "REALITY"] {
         let error = validate_client_vision_protocol(true, &client_config, outer).unwrap_err();
         assert!(
@@ -798,7 +990,7 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
             config,
             &compiler::Groups::default(),
             &HashMap::new(),
-            &HashMap::new(),
+            &NamedPems::default(),
             GlobalLimits::default(),
             ServerProtocolContext::Stream,
         )?;
@@ -820,8 +1012,8 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         let mut value_config = client.clone();
         value_config[key] = value;
         let mut config = serde_json::from_value(value_config).unwrap();
-        let error =
-            validate_client_proxy_config(&mut config, &HashMap::new(), &hop, None).unwrap_err();
+        let error = validate_client_proxy_config(&mut config, &NamedPems::default(), &hop, None)
+            .unwrap_err();
         assert!(!error.to_string().contains("do-not-log"));
         assert!(!format!("{config:?}").contains("do-not-log"));
     }
@@ -841,7 +1033,7 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         config["encryption"] = json!(disabled);
         config["vision"] = json!(false);
         let mut config = serde_json::from_value(config).unwrap();
-        validate_client_proxy_config(&mut config, &HashMap::new(), &hop, None).unwrap();
+        validate_client_proxy_config(&mut config, &NamedPems::default(), &hop, None).unwrap();
         validate_client_vision_protocol(true, &config, "TLS").unwrap();
         let mut config = server.clone();
         config["decryption"] = json!(disabled);
@@ -939,7 +1131,8 @@ fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() 
                 udp_enabled: true,
             };
             assert_eq!(
-                validate_client_proxy_config(&mut client, &HashMap::new(), &hop, None).is_ok(),
+                validate_client_proxy_config(&mut client, &NamedPems::default(), &hop, None)
+                    .is_ok(),
                 user_len == required
                     && identity_len == required
                     && matches!(cipher.name(), "aes-128-gcm" | "aes-256-gcm")
@@ -1035,7 +1228,7 @@ fn server_protocol_context_enforces_transport_and_termination() {
                 protocol,
                 &compiler::Groups::default(),
                 &HashMap::new(),
-                &HashMap::new(),
+                &NamedPems::default(),
                 GlobalLimits::default(),
                 context,
             );
@@ -1070,8 +1263,8 @@ fn nested_structure_errors_precede_protocol_field_errors() {
         }
     }))
     .unwrap();
-    let error =
-        resolve_client_config(config, None, &HashMap::new(), GlobalLimits::default()).unwrap_err();
+    let error = resolve_client_config(config, None, &NamedPems::default(), GlobalLimits::default())
+        .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
         error.to_string(),
@@ -1099,7 +1292,7 @@ fn tls_sni_distinguishes_inheritance_disable_and_override() {
         assert_eq!(
             validate_client_proxy_config(
                 &mut protocol,
-                &HashMap::new(),
+                &NamedPems::default(),
                 &hop,
                 Some("invalid name")
             )
@@ -1129,7 +1322,8 @@ fn reality_sni_defaults_only_at_the_outer_client_layer() {
         }))
         .unwrap();
         assert_eq!(
-            resolve_client_config(config, None, &HashMap::new(), GlobalLimits::default()).is_ok(),
+            resolve_client_config(config, None, &NamedPems::default(), GlobalLimits::default())
+                .is_ok(),
             valid
         );
     }
@@ -1156,7 +1350,8 @@ fn reality_mldsa_client_key_validation() {
         }
         let config: ClientConfig = serde_json::from_value(value).unwrap();
         assert_eq!(
-            resolve_client_config(config, None, &HashMap::new(), GlobalLimits::default()).is_ok(),
+            resolve_client_config(config, None, &NamedPems::default(), GlobalLimits::default())
+                .is_ok(),
             expected
         );
     }
@@ -1265,7 +1460,7 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
             server,
             &compiler::Groups::default(),
             &HashMap::new(),
-            &HashMap::new(),
+            &NamedPems::default(),
             GlobalLimits::default(),
             ServerProtocolContext::Stream,
         )
@@ -1293,7 +1488,7 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
             server,
             &compiler::Groups::default(),
             &HashMap::new(),
-            &HashMap::new(),
+            &NamedPems::default(),
             GlobalLimits::default(),
             WorkerCount::STANDALONE,
         )
@@ -1318,7 +1513,8 @@ fn quic_allowlists_cannot_be_ignored_by_direct_or_later_hops() {
         let direct =
             json!({"protocol": {"type": "direct"}, "transport": "quic", "quic_settings": settings});
         let config: ClientConfig = serde_json::from_value(direct).unwrap();
-        let result = resolve_client_config(config, None, &HashMap::new(), GlobalLimits::default());
+        let result =
+            resolve_client_config(config, None, &NamedPems::default(), GlobalLimits::default());
         assert_eq!(result.is_err(), groups.is_some());
 
         let proxy = json!({"address": "127.0.0.1:443", "protocol": {"type": "socks"}, "transport": "quic", "quic_settings": settings});
@@ -1341,7 +1537,7 @@ fn quic_allowlists_cannot_be_ignored_by_direct_or_later_hops() {
                 let result = compiler::compile_chain(
                     parsed.hops,
                     &group_configs,
-                    &HashMap::new(),
+                    &NamedPems::default(),
                     GlobalLimits::default(),
                 );
                 assert_eq!(result.is_err(), later_hop && groups.is_some(), "{chain}");
@@ -1352,12 +1548,14 @@ fn quic_allowlists_cannot_be_ignored_by_direct_or_later_hops() {
                     "url": "https://1.1.1.1/dns-query", "client_chain": {"chain": chain}
                 }))
                 .unwrap();
+                let mut remaining = MAX_DNS_CLIENT_NODES;
                 let result = expand_dns_specs(
                     &[spec],
                     &group_configs,
-                    &HashMap::new(),
+                    &NamedPems::default(),
                     &HashSet::new(),
                     GlobalLimits::default(),
+                    &mut remaining,
                 );
                 assert_eq!(result.is_err(), later_hop && groups.is_some());
                 if let Err(error) = result {
@@ -2005,6 +2203,7 @@ async fn test_tun_config_defaults() {
 async fn test_tun_icmp_requires_tcp() {
     // ICMP requires TCP to be enabled
     let tun_config = TunConfig {
+        stack: Default::default(),
         auto_route: false,
         auto_redirect: false,
         auto_dns: None,

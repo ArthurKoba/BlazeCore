@@ -180,6 +180,7 @@ pub(super) fn validate(
         .map(|range| range.parse())
         .collect();
     let pool_ranges = pool_ranges.map_err(io::Error::other)?;
+    config.protect_packet_tunnels_from_synthetic(&pool_ranges)?;
     if let Some(ntp) = &config.ntp {
         target(&pool_ranges, &ntp.server, "NTP server")?;
         if protects_tun_endpoints(&config.configs) {
@@ -211,6 +212,44 @@ pub(super) fn validate(
 }
 
 impl ValidatedConfigs {
+    pub(crate) fn protect_packet_tunnels_from_synthetic(
+        &mut self,
+        _pools: &[IpNetwork],
+    ) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+        if let Some(raw) = &mut self.raw_tun {
+            reject(_pools, raw.local, "raw IP local address")?;
+            reject(_pools, raw.endpoint.ip(), "raw IP peer endpoint")?;
+            raw.policy.exclude_dns(_pools);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &self.linux_wireguard {
+            protect_native_scope(
+                _pools,
+                native
+                    .scope
+                    .addresses
+                    .iter()
+                    .chain(&native.scope.routes)
+                    .chain(&native.peer.allowed_ips)
+                    .chain(std::iter::once(&native.scope.underlay_prefix)),
+            )?;
+        }
+        #[cfg(windows)]
+        if let Some(native) = &self.windows_wireguard {
+            protect_native_scope(
+                _pools,
+                native
+                    .addresses
+                    .iter()
+                    .chain(&native.routes)
+                    .chain(&native.allowed_ips)
+                    .chain(std::iter::once(&native.underlay_prefix)),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_network_endpoints(&mut self, ranges: &[IpNetwork]) -> io::Result<()> {
         let selection = self
             .catalog
@@ -303,6 +342,24 @@ impl ValidatedConfigs {
         }
         Ok(())
     }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn protect_native_scope<'a>(
+    pools: &[IpNetwork],
+    scope: impl Iterator<Item = &'a IpNetwork>,
+) -> io::Result<()> {
+    if scope.into_iter().any(|prefix| {
+        pools
+            .iter()
+            .any(|pool| prefix.contains(pool.network()) || pool.contains(prefix.network()))
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "native WireGuard scope overlaps an active or retained fake IP pool",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_probe_endpoints(

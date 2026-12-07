@@ -254,7 +254,11 @@ impl ClientProxyChain {
 
     #[cfg(any(
         test,
-        all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg"))
+        all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )
     ))]
     pub(crate) fn record_carrier_demand(&self) {
         if crate::control::url_test::is_background() {
@@ -361,6 +365,14 @@ impl ClientProxyChain {
             .await
     }
 
+    #[cfg(any(
+        test,
+        all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )
+    ))]
     pub async fn connect_udp_bidirectional(
         &self,
         resolver: &Arc<dyn Resolver>,
@@ -369,6 +381,14 @@ impl ClientProxyChain {
         self.connect_udp_observed(resolver, target, None).await
     }
 
+    #[cfg(any(
+        test,
+        all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )
+    ))]
     async fn connect_udp_observed(
         &self,
         resolver: &Arc<dyn Resolver>,
@@ -992,6 +1012,7 @@ impl ClientChainGroup {
     ) -> std::io::Result<TcpClientSetupResult> {
         self.connect_tcp_with_info(remote_location, resolver, Default::default(), None)
             .await
+            .map(|connected| connected.setup)
     }
 
     pub(crate) async fn connect_tcp_with_info(
@@ -1000,7 +1021,7 @@ impl ClientChainGroup {
         resolver: &Arc<dyn Resolver>,
         info: FlowInfo,
         prefix: Option<TcpPrefix<'_>>,
-    ) -> std::io::Result<TcpClientSetupResult> {
+    ) -> std::io::Result<ConnectedTcp> {
         let path = self.select_tcp_path(&info)?;
         if let Some(auto) = self.anti_dpi_auto.as_deref() {
             let prefix = prefix.ok_or_else(auto_requires_tls)?;
@@ -1018,7 +1039,7 @@ impl ClientChainGroup {
             if let Some(registration) = dialed.registration.as_mut() {
                 registration.info.auto_selection = Some(selected.selection.for_tracking());
             }
-            return Ok(dialed.finish(Some(*selected.strategy), prepared));
+            return Ok(dialed.finish_with_bound_addr(Some(*selected.strategy), prepared));
         }
         let protocol = prefix.as_ref().and_then(|prefix| prefix.protocol);
         let strategy = select_tcp_profile(self.anti_dpi.as_deref(), protocol, |reason| {
@@ -1032,7 +1053,7 @@ impl ClientChainGroup {
         let dialed = self
             .dial_tcp_path(&path, remote_location, resolver, info)
             .await?;
-        Ok(dialed.finish(strategy.copied(), prepared))
+        Ok(dialed.finish_with_bound_addr(strategy.copied(), prepared))
     }
 
     pub(crate) async fn dial_tcp(
@@ -1253,6 +1274,11 @@ impl ClientChainGroup {
     }
 }
 
+pub(crate) struct ConnectedTcp {
+    pub setup: TcpClientSetupResult,
+    pub direct_bound_addr: Option<std::net::SocketAddr>,
+}
+
 pub(crate) struct DialedTcp<'a> {
     result: TcpClientSetupResult,
     registration: Option<TcpRegistration<'a>>,
@@ -1300,6 +1326,25 @@ fn select_tcp_profile(
 }
 
 impl DialedTcp<'_> {
+    pub(crate) fn direct_bound_addr(&self) -> Option<std::net::SocketAddr> {
+        if self.direct {
+            self.result.client_stream.local_addr()
+        } else {
+            None
+        }
+    }
+
+    fn finish_with_bound_addr(
+        self,
+        strategy: Option<Strategy>,
+        prepared: PreparedSplits,
+    ) -> ConnectedTcp {
+        ConnectedTcp {
+            direct_bound_addr: self.direct_bound_addr(),
+            setup: self.finish(strategy, prepared),
+        }
+    }
+
     pub(crate) fn finish_profile(
         mut self,
         prefix: TcpPrefix<'_>,

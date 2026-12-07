@@ -7,6 +7,10 @@ mod offload_failure;
 #[path = "tun_kernel/clash_api.rs"]
 mod clash_api;
 
+#[cfg(feature = "wireguard")]
+#[path = "tun_kernel/raw_forward.rs"]
+mod raw_forward;
+
 use blazecore_test_support::test_fixture::{
     ProcessGuard, RouteGuard, add_route_via_device, start_blazecore_server_with_sudo,
 };

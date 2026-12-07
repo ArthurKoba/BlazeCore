@@ -205,7 +205,12 @@ pub(crate) fn build_initial_hop(
     factory: &ClientTransportFactory<'_>,
 ) -> std::io::Result<InitialHopEntry> {
     if let crate::config::ResolvedClientProxyConfig::Wireguard(reference) = &config.protocol {
-        crate::config::wireguard::require_backend(reference.amnezia.is_some())?;
+        crate::config::wireguard::resolve_backend(
+            reference.backend,
+            reference.amnezia.is_some(),
+            reference.peer_client_chain.is_some(),
+            blazecore_domain::data_plane::Role::Client,
+        )?;
         let connector = reference.connector.clone().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -245,7 +250,7 @@ fn fixed_layout(hops: &[ResolvedClientConfig]) -> std::io::Result<blazecore_doma
         .map(|(index, config)| {
             Node::leaf(
                 LeafKey(index),
-                crate::config::composition::position_restrictions(config, true),
+                crate::config::composition::position_restrictions(config),
             )
         })
         .collect();
@@ -262,25 +267,7 @@ fn fixed_layout_error(
             "client composition exceeds 16384 nodes or 64 hops",
         );
     };
-    position_error(&hops[leaf.0], offset)
-}
-
-pub(crate) fn position_error(config: &ResolvedClientConfig, offset: usize) -> std::io::Error {
-    let message = if config.transport == crate::config::Transport::Quic
-        && crate::xhttp::connector::contains(&config.protocol)
-    {
-        "XHTTP H3 is only supported at hop 0".to_owned()
-    } else if crate::xhttp::connector::download_needs_native_socket(config) {
-        "XHTTP download transport or socket overrides are only supported at hop 0".to_owned()
-    } else if config.protocol.is_direct() {
-        format!(
-            "protocol: direct is only valid at hop 0. Found direct at hop {offset} with address {}",
-            config.address
-        )
-    } else {
-        "WireGuard is only supported at hop 0; configure peer_client_chain in the protocol for preceding proxies".to_owned()
-    };
-    crate::config::composition::invalid(message)
+    crate::config::composition::position_error(&hops[leaf.0], offset)
 }
 
 /// Find the first proxy address in the chain (for socket connector target).
@@ -588,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn native_download_position_keeps_flat_and_composed_profiles_distinct() {
+    fn xhttp_native_download_is_first_hop_only_for_flat_and_composed_builders() {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let config: ResolvedClientConfig =
             crate::config::test_support::from_json(serde_json::json!({
@@ -603,29 +590,24 @@ mod tests {
         assert!(crate::xhttp::connector::download_needs_native_socket(
             &config
         ));
-        let flat = try_build_client_proxy_chain(
-            OneOrSome::Some(vec![
-                ResolvedClientHop::Single(direct_config()),
-                ResolvedClientHop::Single(config.clone()),
-            ]),
-            mock_resolver(),
-            &resources,
-        )
-        .unwrap_err();
-        assert_eq!(flat.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(
-            flat.to_string(),
-            "XHTTP download transport or socket overrides are only supported at hop 0"
-        );
-        let composed = try_build_client_proxy_chain(
-            OneOrSome::Some(vec![
-                ResolvedClientHop::Single(direct_config()),
-                pool(vec![config]),
-            ]),
-            mock_resolver(),
-            &resources,
-        );
-        assert!(composed.is_ok(), "{composed:?}");
+        for hop in [
+            ResolvedClientHop::Single(config.clone()),
+            pool(vec![config, socks_config(1080)]),
+        ] {
+            try_build_client_proxy_chain(OneOrSome::One(hop.clone()), mock_resolver(), &resources)
+                .unwrap();
+            let error = try_build_client_proxy_chain(
+                OneOrSome::Some(vec![ResolvedClientHop::Single(direct_config()), hop]),
+                mock_resolver(),
+                &resources,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "XHTTP download transport or socket overrides are only supported at hop 0"
+            );
+        }
     }
 
     #[test]

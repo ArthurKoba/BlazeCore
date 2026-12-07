@@ -1,23 +1,31 @@
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+use std::time::Duration;
 use std::{
     io,
     num::NonZeroU16,
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    time::Duration,
 };
 
 use log::trace;
 
-use crate::{
-    ip_stack::{packet::PacketBuffer, packet_io::PacketIo, wake::WakeReceiver},
-    tun::offload,
-};
+use crate::ip_stack::{packet::PacketBuffer, packet_io::PacketIo};
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+use crate::{ip_stack::wake::WakeReceiver, tun::offload};
 
 pub(in crate::tun) struct UnixPacketIo {
     fd: OwnedFd,
     mtu: usize,
     receive_buffer: Option<PacketBuffer>,
     packet_information: bool,
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     offload: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl AsRawFd for UnixPacketIo {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
 }
 
 impl UnixPacketIo {
@@ -27,35 +35,50 @@ impl UnixPacketIo {
         packet_information: bool,
         offload: bool,
     ) -> io::Result<Self> {
+        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+        if offload {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TUN offload requires the flow stack",
+            ));
+        }
         set_nonblocking(fd.as_raw_fd())?;
-        Ok(Self::new(fd, usize::from(mtu), packet_information, offload))
+        Ok(Self::new(
+            fd,
+            usize::from(mtu),
+            packet_information,
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+            offload,
+        ))
     }
 
     pub(in crate::tun) fn new(
         fd: OwnedFd,
         mtu: usize,
         packet_information: bool,
-        offload: bool,
+        #[cfg(any(feature = "flow-stack", not(target_os = "linux")))] offload: bool,
     ) -> Self {
         Self {
             fd,
             mtu,
             receive_buffer: None,
             packet_information,
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             offload,
         }
     }
 
     fn framing_bytes(&self) -> usize {
+        #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
         if self.offload {
-            offload::HEADER_LEN + 1
-        } else {
-            4
+            return offload::HEADER_LEN + 1;
         }
+        4
     }
 
     fn strip_framing(&self, packet: &mut PacketBuffer, len: usize) -> io::Result<()> {
         packet.truncate(len);
+        #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
         if self.offload {
             offload::validate_rx(packet, self.mtu)?;
             packet.retain_range(offload::HEADER_LEN..len);
@@ -99,27 +122,32 @@ impl PacketIo for UnixPacketIo {
         }
     }
 
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     fn send_ip(&self, packet: &[u8]) -> io::Result<()> {
         if self.offload {
-            write_framed_packet(self.fd.as_raw_fd(), packet, &[0; offload::HEADER_LEN]).map(|_| ())
-        } else {
-            write_packet(self.fd.as_raw_fd(), packet, self.packet_information).map(|_| ())
+            return write_framed_packet(self.fd.as_raw_fd(), packet, &[0; offload::HEADER_LEN])
+                .map(|_| ());
         }
+        write_packet(self.fd.as_raw_fd(), packet, self.packet_information).map(|_| ())
     }
 
     fn send_stack(&self, packet: &mut [u8], segment_size: Option<NonZeroU16>) -> io::Result<bool> {
+        #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
         if self.offload {
-            offload::tx_header(packet, segment_size)
-                .and_then(|header| write_framed_packet(self.fd.as_raw_fd(), packet, &header))
-        } else {
-            write_packet(self.fd.as_raw_fd(), packet, self.packet_information)
+            return offload::tx_header(packet, segment_size)
+                .and_then(|header| write_framed_packet(self.fd.as_raw_fd(), packet, &header));
         }
+        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+        let _ = segment_size;
+        write_packet(self.fd.as_raw_fd(), packet, self.packet_information)
     }
 
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     fn max_ipv4_tcp_segmented_packet(&self) -> Option<usize> {
         self.offload.then_some(offload::MAX_PACKET_LEN)
     }
 
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     fn wait(&self, wake: &WakeReceiver, delay: Option<Duration>) -> io::Result<bool> {
         wake.wait(self.fd.as_raw_fd(), delay)
     }
@@ -211,7 +239,7 @@ fn read_nonblocking(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "flow-stack", not(target_os = "linux"))))]
 pub(in crate::tun) fn write_packet_with(
     data: &[u8],
     packet_information: bool,

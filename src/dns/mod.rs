@@ -10,7 +10,7 @@
 //! TCP-based protocols (tcp://, tls://, https://) support routing through
 //! proxy chains via the ProxyRuntimeProvider.
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", any(feature = "flow-stack", test))))]
 mod bootstrap;
 mod builder;
 mod composite_resolver;
@@ -29,7 +29,7 @@ mod system;
 #[cfg(test)]
 mod tendns_resolver;
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", any(feature = "flow-stack", test))))]
 pub(crate) use bootstrap::controlled_for as controlled_bootstrap_for;
 pub(crate) use builder::check_interception;
 pub use context::{DnsContext, FakeDnsResolver};
@@ -57,7 +57,7 @@ pub(crate) fn canonical_hostname(name: &str) -> Option<String> {
 pub(crate) use guard::{SyntheticDnsAnswer, real_only};
 
 pub(crate) use builder::TunProtection;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "flow-stack"))]
 pub(crate) use builder::build_dns_registry_for_workers;
 #[allow(unused_imports)]
 pub use builder::{
@@ -65,7 +65,12 @@ pub use builder::{
     build_dns_registry_reusing, build_dns_registry_with_limits,
 };
 pub use parsed::{IpStrategy, ParsedDnsUrl};
-#[cfg(all(test, any(unix, windows), feature = "wireguard"))]
+#[cfg(all(
+    test,
+    any(unix, windows),
+    feature = "wireguard",
+    any(feature = "flow-stack", not(target_os = "linux"))
+))]
 pub(crate) use proxy_runtime::ProxyRuntimeProvider;
 pub(crate) use runtime::{RuntimeDns, scoped_native_resolver};
 

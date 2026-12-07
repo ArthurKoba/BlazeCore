@@ -395,6 +395,15 @@ async fn assert_managed_transport(server: Value, client: Value) {
     let (tcp, _, _echo) = echoes().await;
     drop(udp_reservation);
     let mut core = fixture.start().await;
+    grant_managed_transport_subjects(&fixture).await;
+    let (proxy, mut client) =
+        start_proxy_client(fixture.directory.path(), fixture.entry, client).await;
+    let (mut first, mut second, mut unrelated) =
+        connect_managed_transport_subjects(&fixture, proxy, tcp, &mut core, &mut client).await;
+    assert_managed_transport_revocation(&fixture, &mut first, &mut second, &mut unrelated).await;
+}
+
+async fn grant_managed_transport_subjects(fixture: &Fixture) {
     let add = mutation(
         &fixture.get().await,
         json!({"op":"replace","grants":[
@@ -403,8 +412,15 @@ async fn assert_managed_transport(server: Value, client: Value) {
         ]}),
     );
     assert_eq!(fixture.post(add).await.0, 200);
-    let (proxy, mut client) =
-        start_proxy_client(fixture.directory.path(), fixture.entry, client).await;
+}
+
+async fn connect_managed_transport_subjects(
+    fixture: &Fixture,
+    proxy: SocketAddr,
+    tcp: SocketAddr,
+    core: &mut Process,
+    client: &mut Process,
+) -> (TcpStream, TcpStream, TcpStream) {
     let Some(mut first) = socks_attempt(proxy, tcp).await else {
         let server = std::iter::from_fn(|| core.lines.try_recv().ok()).collect::<Vec<_>>();
         let client = std::iter::from_fn(|| client.lines.try_recv().ok()).collect::<Vec<_>>();
@@ -415,7 +431,10 @@ async fn assert_managed_transport(server: Value, client: Value) {
     exchange(&mut second, b"two", b"two").await;
     let mut unrelated = trojan(fixture.trojan, tcp, "other-secret").await;
     exchange(&mut unrelated, b"other", b"other").await;
+    (first, second, unrelated)
+}
 
+async fn revoke_managed_transport_subject(fixture: &Fixture) {
     let before = fixture.get().await;
     let subject = &before["subjects"][0];
     assert_eq!(subject["subject"], FIRST);
@@ -424,9 +443,18 @@ async fn assert_managed_transport(server: Value, client: Value) {
     assert_eq!(subject["active_sessions"], 2);
     let revoke = mutation(&before, json!({"op":"revoke","subject":FIRST}));
     assert_eq!(fixture.post(revoke).await.0, 200);
-    closed(&mut first).await;
-    closed(&mut second).await;
-    exchange(&mut unrelated, b"ok", b"ok").await;
+}
+
+async fn assert_managed_transport_revocation(
+    fixture: &Fixture,
+    first: &mut TcpStream,
+    second: &mut TcpStream,
+    unrelated: &mut TcpStream,
+) {
+    revoke_managed_transport_subject(fixture).await;
+    closed(first).await;
+    closed(second).await;
+    exchange(unrelated, b"ok", b"ok").await;
     let after = fixture.get().await;
     assert_eq!(after["subjects"][0]["upload"], "6");
     assert_eq!(after["subjects"][0]["download"], "6");

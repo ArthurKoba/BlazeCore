@@ -19,6 +19,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::wake::Wake;
 
+pub(crate) mod stack;
+
+// Bounds orphaned FIN exchanges independently of traffic refreshing smoltcp's silence timer.
+pub(super) const TCP_ORPHAN_TIMEOUT: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(60);
+
 /// TCP socket state machine.
 ///
 /// Follows shadowsocks-rust patterns for proper connection lifecycle management.
@@ -79,7 +85,7 @@ impl TcpConnectionControl {
         self.inner
             .lock()
             .abandoned_at
-            .map(|at| at + super::TCP_ORPHAN_TIMEOUT)
+            .map(|at| at + TCP_ORPHAN_TIMEOUT)
     }
 
     pub fn should_abort(&self) -> bool {

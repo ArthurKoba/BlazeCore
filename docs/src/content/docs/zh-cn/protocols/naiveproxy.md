@@ -26,6 +26,19 @@ NaiveProxy 实现 HTTP/2 CONNECT，并带有填充以抵抗审查。应在 TLS �
 
 如需[实时管理访问权限](/zh-cn/operations/management-api/)，请用 `managed_users: true` 替代 `users`。每条 CONNECT 隧道使用各自的 Basic 凭据进行授权。撤销会关闭该主体的隧道，其他主体仍可使用同一 HTTP/2 连接。可选的 `fallback` 提供只读 HTTP 请求服务。
 
+HTTP/2 服务端默认每条连接最多允许 1024 个并发流。可通过
+`global_settings.max_streams_per_connection` 设置其他上限。HTTP/2 握手须在 60 秒内完成。
+
+将 `fallback` 设置为目录。GET 和 HEAD 提供该目录下的普通文件，包括目录中的
+`index.html`，并支持目标仍在根目录内的符号链接。请由管理员控制配置的根目录及其父目录。
+
+HTTP/2 文件响应等待可用发送窗口达到 60 秒时会被重置。每次成功写入后，
+下一次等待重新计时。同一连接的其他流可以继续传输。
+
+Linux 需要内核支持以指定目录为根打开文件，较旧内核则需要能够访问
+`/proc/self/fd`。Android 需要 `/proc/self/fd`。Windows 和 Apple 平台需要文件系统
+支持查询已打开文件的解析路径。缺少受支持的验证机制的平台无法提供静态文件。
+
 <a id="client"></a>
 ## 客户端
 

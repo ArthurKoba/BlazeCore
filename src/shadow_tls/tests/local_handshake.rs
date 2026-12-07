@@ -59,7 +59,7 @@ async fn socks_inside_local_handshake_completes_over_flush_gated_transport() {
             PASSWORD.to_string(),
             client_config.clone(),
             "localhost".try_into().unwrap(),
-            Box::new(SocksTcpClientHandler::new(auth_info)),
+            Box::new(SocksTcpClientHandler::new(auth_info).unwrap()),
         );
 
         let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);

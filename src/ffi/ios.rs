@@ -8,12 +8,14 @@
 //! that already have a packet descriptor.
 
 use std::ffi::{CStr, c_char, c_int, c_long};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use log::{error, info};
 use parking_lot::Mutex;
 
+use crate::config::MAX_CONFIG_FILE_BYTES;
 use crate::logging::{DynamicFileLogWriter, LogWriter};
 
 use super::common::{
@@ -28,9 +30,9 @@ pub use packet_flow::*;
 /// Socket protector callback type.
 /// Called from Rust to protect sockets from VPN routing.
 /// The callback receives a file descriptor and should return true if protected successfully.
-pub type ProtectSocketCallback = extern "C" fn(fd: c_int) -> bool;
+pub type ProtectSocketCallback = Option<extern "C" fn(fd: c_int) -> bool>;
 
-struct AppleSocketProtector(ProtectSocketCallback);
+struct AppleSocketProtector(extern "C" fn(fd: c_int) -> bool);
 
 impl crate::tun::SocketProtector for AppleSocketProtector {
     fn protect(&self, fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
@@ -96,7 +98,7 @@ pub unsafe extern "C" fn blazecore_init(log_level: *const c_char) -> c_int {
 ///
 /// # Arguments
 /// * `config_yaml` - YAML configuration string (must include device_fd in TUN config)
-/// * `protect_callback` - Callback function to protect sockets from VPN routing
+/// * `protect_callback` - Required callback to protect sockets from VPN routing. NULL returns -1.
 ///
 /// # Returns
 /// * Handle (> 0) on success
@@ -109,10 +111,13 @@ pub unsafe extern "C" fn blazecore_start(
     config_yaml: *const c_char,
     protect_callback: ProtectSocketCallback,
 ) -> c_long {
+    let Some(protect_callback) = protect_callback else {
+        return -1;
+    };
     unsafe {
         start_apple(
             config_yaml,
-            protect_callback,
+            AppleSocketProtector(protect_callback),
             TunnelSource::ConfiguredFd,
             None,
         )
@@ -121,7 +126,7 @@ pub unsafe extern "C" fn blazecore_start(
 
 unsafe fn start_apple(
     config_yaml: *const c_char,
-    protect_callback: ProtectSocketCallback,
+    protector: AppleSocketProtector,
     source: TunnelSource,
     packet_flow: Option<crate::tun::PacketFlowInput>,
 ) -> c_long {
@@ -131,15 +136,11 @@ unsafe fn start_apple(
     let Some(start) = ServiceStart::acquire() else {
         return -1;
     };
-    if config_yaml.is_null() {
-        error!("blazecore_start: config_yaml is null");
-        return -1;
-    }
-
-    let config_str = match unsafe { CStr::from_ptr(config_yaml) }.to_str() {
-        Ok(s) => s.to_string(),
-        Err(e) => {
-            error!("blazecore_start: invalid UTF-8 in config_yaml: {}", e);
+    // SAFETY: Both Apple start entry points require a valid NUL-terminated string.
+    let config_str = match unsafe { copy_config_yaml(config_yaml) } {
+        Ok(config) => config,
+        Err(error) => {
+            error!("blazecore_start: {error}");
             return -1;
         }
     };
@@ -150,17 +151,42 @@ unsafe fn start_apple(
     );
 
     let id = start.id();
-    if let Err(error) = start.start(
-        config_str,
-        source,
-        Arc::new(AppleSocketProtector(protect_callback)),
-        packet_flow,
-    ) {
+    if let Err(error) = start.start(config_str, source, Arc::new(protector), packet_flow) {
         error!("blazecore_start: failed to create runtime: {error}");
         return -1;
     }
 
     id
+}
+
+/// # Safety
+/// A non-null pointer must point to a valid NUL-terminated C string.
+unsafe fn copy_config_yaml(config: *const c_char) -> io::Result<String> {
+    if config.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "config_yaml is null",
+        ));
+    }
+
+    let length = (0..=MAX_CONFIG_FILE_BYTES as usize)
+        .find(|&offset| {
+            // SAFETY: The caller guarantees readable bytes through the first NUL.
+            // Earlier iterations found no NUL, so this byte is within the string.
+            unsafe { config.add(offset).read() == 0 }
+        })
+        .ok_or_else(common::config_too_large)?;
+    // SAFETY: The preceding scan read these initialized bytes in the same
+    // allocation, which the caller keeps valid for the duration of this call.
+    let bytes = unsafe { std::slice::from_raw_parts(config.cast::<u8>(), length) };
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid UTF-8 in config_yaml: {error}"),
+            )
+        })
 }
 
 /// Stop the blazecore VPN service.
@@ -196,7 +222,7 @@ pub extern "C" fn blazecore_get_version() -> *const c_char {
 /// Set the log file path for file-based logging.
 ///
 /// # Arguments
-/// * `path` - Absolute path to the log file
+/// * `path` - Absolute path to a regular log file. Symlinks are followed.
 ///
 /// # Returns
 /// * 0 on success
@@ -222,6 +248,22 @@ pub unsafe extern "C" fn blazecore_set_log_file(path: *const c_char) -> c_int {
 mod tests {
     use super::*;
     use crate::tun::SocketProtector;
+
+    #[test]
+    fn configuration_scan_checks_the_terminator_at_the_byte_limit() {
+        let limit = MAX_CONFIG_FILE_BYTES as usize;
+        let mut yaml = vec![b'x'; limit + 2];
+        yaml[limit] = 0;
+        yaml[limit + 1] = 0;
+        // SAFETY: The byte buffer contains a NUL and lives through both calls.
+        let config = unsafe { copy_config_yaml(yaml.as_ptr().cast()) }.unwrap();
+        assert_eq!(config.len(), limit);
+        drop(config);
+        yaml[limit] = b'x';
+        let error = unsafe { copy_config_yaml(yaml.as_ptr().cast()) }.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("exceeds 8 MiB"));
+    }
 
     // Logger installation is process-global, so these cases need isolated children.
     fn run_in_subprocess(test_name: &str, marker: &str) -> bool {

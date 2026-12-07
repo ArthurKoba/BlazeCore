@@ -151,6 +151,7 @@ impl Inline for ResolvedServerProxyConfig {
             }
             ServerProxyConfig::Wireguard(config) => {
                 Self::Wireguard(Box::new(ResolvedWireguardServerConfig {
+                    backend: config.backend,
                     wireguard_name: config.wireguard_name,
                     private_key: config.private_key,
                     addresses: config.addresses,
@@ -337,6 +338,7 @@ impl Inline for ResolvedTunConfig {
     type Source = super::TunConfig;
     fn inline(source: Self::Source) -> Self {
         Self {
+            stack: source.stack,
             auto_route: source.auto_route,
             auto_redirect: source.auto_redirect,
             auto_dns: source.auto_dns,

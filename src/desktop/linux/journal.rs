@@ -4,7 +4,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::spec::Spec;
 
@@ -52,6 +52,14 @@ impl Journal {
     }
 
     pub(super) fn lock() -> io::Result<Self> {
+        Self::lock_scoped("", "managed TUN")
+    }
+
+    pub(super) fn lock_wireguard() -> io::Result<Self> {
+        Self::lock_scoped("-wireguard", "native WireGuard")
+    }
+
+    fn lock_scoped(suffix: &str, owner: &str) -> io::Result<Self> {
         let metadata = std::fs::metadata("/proc/self/ns/net")?;
         let namespace = format!("{}-{}", metadata.dev(), metadata.ino());
         let root = PathBuf::from(crate::desktop::MANAGED_STATE_DIRECTORY);
@@ -79,18 +87,32 @@ impl Journal {
         }
         lock.try_lock().map_err(|error| {
             io::Error::other(format!(
-                "managed TUN is already active in this namespace: {error}"
+                "{owner} is already active in this namespace: {error}"
             ))
         })?;
         Ok(Self {
             lock,
             directory,
-            path: root.join(format!("netns-{namespace}.json")),
+            path: root.join(format!("netns-{namespace}{suffix}.json")),
             namespace,
         })
     }
 
     pub(super) fn load(&self) -> io::Result<Option<Record>> {
+        let Some(record) = self.load_record::<Record>()? else {
+            return Ok(None);
+        };
+        if record.version != 1
+            || record.namespace != self.namespace
+            || record.token.len() != 32
+            || !record.token.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(io::Error::other("managed TUN journal identity is invalid"));
+        }
+        Ok(Some(record))
+    }
+
+    pub(super) fn load_record<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -105,19 +127,17 @@ impl Journal {
         if !metadata.is_file() {
             return Err(io::Error::other("invalid managed TUN journal"));
         }
-        let record: Record =
-            serde_json::from_reader(BufReader::new(file)).map_err(io::Error::other)?;
-        if record.version != 1
-            || record.namespace != self.namespace
-            || record.token.len() != 32
-            || !record.token.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(io::Error::other("managed TUN journal identity is invalid"));
-        }
-        Ok(Some(record))
+        serde_json::from_reader(BufReader::new(file))
+            .map(Some)
+            .map_err(io::Error::other)
     }
 
+    #[cfg(feature = "flow-stack")]
     pub(super) fn save(&self, record: &Record) -> io::Result<()> {
+        self.save_record(record)
+    }
+
+    pub(super) fn save_record<T: Serialize>(&self, record: &T) -> io::Result<()> {
         let path = self.path.with_extension("pending");
         let mut file = OpenOptions::new()
             .write(true)

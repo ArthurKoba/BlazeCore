@@ -244,7 +244,7 @@ struct PreparedServers {
     resources: std::sync::Arc<resources::ResourceScope>,
     workers: WorkerCount,
     ntp: crate::ntp::Prepared,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
     capture: Option<crate::desktop::CaptureAttachment>,
     cache_lease: Option<std::sync::Arc<CacheLease>>,
     #[cfg(unix)]
@@ -543,7 +543,8 @@ async fn prepare_tracking(
     };
     if let Some(previous) = previous {
         validated
-            .validate_network_endpoints(previous.forbidden_ranges())
+            .protect_packet_tunnels_from_synthetic(previous.synthetic_ranges())
+            .and_then(|_| validated.validate_network_endpoints(previous.forbidden_ranges()))
             .map_err(|error| {
                 io::Error::new(
                     error.kind(),
@@ -566,6 +567,9 @@ async fn prepare_tracking(
     .await?;
     #[cfg(not(any(unix, windows)))]
     let _ = wireguard;
+    if let Some(previous) = previous {
+        dns.stage_new_fake_pools(previous);
+    }
     let generation = if let (Some((id, rules)), Some(catalog)) =
         (control_generation, validated.catalog.take())
     {
@@ -608,7 +612,7 @@ async fn prepare_tracking(
             validated.ntp.clone(),
             previous_servers.map(|previous| &previous.ntp),
         ),
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
         capture: network.capture_attachment(),
         cache_lease: cache_lease.clone(),
         #[cfg(unix)]
@@ -675,6 +679,48 @@ impl InheritedTunFds {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn has_native_wireguard(prepared: &PreparedServers) -> bool {
+    #[cfg(target_os = "linux")]
+    let active = prepared.validated.linux_wireguard.is_some();
+    #[cfg(windows)]
+    let active = prepared.validated.windows_wireguard.is_some();
+    active
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Default, PartialEq)]
+enum NativeReadiness {
+    #[default]
+    Unchecked,
+    Verified(resources::NetworkCheckpoint),
+    Failed,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl NativeReadiness {
+    fn commit(
+        &mut self,
+        revision: &resources::NetworkRevision,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Self::Verified(checkpoint) = std::mem::replace(self, Self::Failed) else {
+            return Err(io::Error::other(
+                "native WireGuard readiness has no verified scope",
+            ));
+        };
+        let result = revision.if_current(checkpoint, publish).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "native WireGuard scope changed before publishing readiness",
+            )
+        })?;
+        // A controller-only failure can still restore after another live scope check.
+        *self = Self::Unchecked;
+        result
+    }
+}
+
 #[derive(Default)]
 struct RunningServers {
     #[cfg(unix)]
@@ -688,6 +734,8 @@ struct RunningServers {
     quic_retirements: crate::listener_tasks::QuicRetirements,
     #[cfg(any(unix, windows))]
     wireguard: crate::wireguard::Running,
+    #[cfg(any(target_os = "linux", windows))]
+    native_readiness: NativeReadiness,
 }
 
 impl RunningServers {
@@ -841,6 +889,50 @@ impl RunningServers {
 
     #[cfg(any(unix, windows))]
     async fn start_tun(
+        &mut self,
+        config: crate::config::ResolvedTunConfig,
+        prepared: &mut PreparedServers,
+    ) -> io::Result<()> {
+        config.stack.validate_compiled_support()?;
+        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+        if config.stack == crate::config::tun::TunStack::RawIp {
+            let fd = match config.device_fd {
+                Some(fd) => self
+                    .inherited_tun_fds
+                    .worker_fd(&mut prepared.tun_fds, fd)?,
+                None => None,
+            }
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stack: raw_ip requires an explicitly inherited TUN descriptor",
+                )
+            })?;
+            let plan =
+                prepared.validated.raw_tun.clone().ok_or_else(|| {
+                    io::Error::other("stack: raw_ip requires a prepared tunnel plan")
+                })?;
+            let task = crate::tun::start_raw_tun(fd, plan, prepared.egress.clone()).await?;
+            self.tun.push(task);
+            return Ok(());
+        }
+        #[cfg(any(not(target_os = "linux"), feature = "flow-stack"))]
+        return self.start_flow_tun(config, prepared).await;
+        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+        {
+            let _ = prepared;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "stack: raw_ip requires the wireguard or amneziawg Cargo feature",
+            ))
+        }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(not(target_os = "linux"), feature = "flow-stack")
+    ))]
+    async fn start_flow_tun(
         &mut self,
         config: crate::config::ResolvedTunConfig,
         prepared: &mut PreparedServers,
@@ -1032,8 +1124,17 @@ impl blazecore_application::runtime::ReplacementEffects for CancellableReplaceme
         tokio::select! {
             biased;
             _ = self.shutdown.recv() => PhaseResult::Cancelled,
-            _result = replacement_phase(phase, &mut self.effects, previous, candidate, running) =>
-                PhaseResult::Completed(_result),
+            _result = async {
+                #[cfg(any(target_os = "linux", windows))]
+                if phase == blazecore_domain::runtime::Phase::Restoring
+                    && running.native_readiness == NativeReadiness::Failed
+                {
+                    return Err(io::Error::other(
+                        "cannot restore while the shared native WireGuard lease is unverified",
+                    ));
+                }
+                replacement_phase(phase, &mut self.effects, previous, candidate, running).await
+            } => PhaseResult::Completed(_result),
         }
     }
 
@@ -1061,8 +1162,11 @@ impl blazecore_application::runtime::ReplacementEffects for CancellableReplaceme
     }
 }
 
+#[derive(Default)]
 struct ReloadEffects<'a> {
     control: Option<&'a crate::control::runtime::ControlService>,
+    #[cfg(any(target_os = "linux", windows))]
+    network: Option<&'a mut crate::desktop::NetworkSession>,
 }
 
 impl blazecore_application::runtime::Effects for ReloadEffects<'_> {
@@ -1108,6 +1212,9 @@ impl blazecore_application::runtime::Effects for ReloadEffects<'_> {
                     control: self.control,
                     api: None,
                     api_reload: None,
+                    #[cfg(any(target_os = "linux", windows))]
+                    network: self.network.as_deref_mut(),
+                    #[cfg(not(any(target_os = "linux", windows)))]
                     network: None,
                 }
                 .perform(step, prepared, running)
@@ -1201,6 +1308,10 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
                     network.activate().await?;
                 }
             }
+            Step::CheckNativeNetwork => {
+                #[cfg(any(target_os = "linux", windows))]
+                self.check_native_network(prepared, running).await?;
+            }
             Step::CheckTunWorkers => {
                 use futures::FutureExt;
                 // A completed task must be observed even if this poll exhausted its task budget.
@@ -1211,9 +1322,15 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
                 }
             }
             Step::CommitReadiness => {
-                if let (Some(control), Some(generation)) = (self.control, &prepared.generation) {
-                    control.runtime.commit_readiness(generation.id)?;
+                #[cfg(any(target_os = "linux", windows))]
+                if has_native_wireguard(prepared) {
+                    return running
+                        .native_readiness
+                        .commit(prepared.resources.network_revision(), || {
+                            self.commit_readiness(prepared)
+                        });
                 }
+                self.commit_readiness(prepared)?;
             }
             _ => return Err(io::Error::other("unsupported activation lifecycle stage")),
         }
@@ -1222,6 +1339,35 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
 }
 
 impl ActivationEffects<'_> {
+    #[cfg(any(target_os = "linux", windows))]
+    async fn check_native_network(
+        &mut self,
+        prepared: &PreparedServers,
+        running: &mut RunningServers,
+    ) -> io::Result<()> {
+        if !has_native_wireguard(prepared) {
+            return Ok(());
+        }
+        running.native_readiness = NativeReadiness::Failed;
+        let network = self.network.as_deref().ok_or_else(|| {
+            io::Error::other("native WireGuard readiness requires the process network session")
+        })?;
+        let checkpoint = network
+            .check_native_readiness(prepared.resources.network_revision())
+            .await?;
+        running.native_readiness = NativeReadiness::Verified(checkpoint);
+        Ok(())
+    }
+
+    fn commit_readiness(&self, prepared: &PreparedServers) -> io::Result<()> {
+        let publish = || prepared.dns.publish_fake_pools();
+        if let (Some(control), Some(generation)) = (self.control, &prepared.generation) {
+            return control.runtime.commit_readiness(generation.id, publish);
+        }
+        publish();
+        Ok(())
+    }
+
     async fn start_api(&mut self, prepared: &PreparedServers) -> io::Result<()> {
         if prepared.generation.is_some()
             && let (Some(control), Some(api), Some(reload)) =
@@ -1521,7 +1667,9 @@ pub(crate) async fn run_with_inherited_tun(
 ) -> io::Result<()> {
     if dry_run {
         let configs = config::load_config_files(&paths).await?;
-        validate_configs(&paths, configs, &mut |_, _, _| {}, workers, &browser).await?;
+        let validated =
+            validate_configs(&paths, configs, &mut |_, _, _| {}, workers, &browser).await?;
+        validated.log_data_plane_plan();
         println!("Configuration valid");
         return Ok(());
     }

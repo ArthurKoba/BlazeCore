@@ -10,7 +10,8 @@ use crate::{
     address::NetLocation,
     async_stream::AsyncStream,
     config::xhttp::{
-        ResolvedXhttpClientConfig, XhttpDownloadSettings, XhttpMode, XhttpVersion, invalid,
+        ResolvedXhttpClientConfig, XhttpClientRecord, XhttpDownloadSettings, XhttpMode,
+        XhttpVersion, invalid,
     },
     config::{
         GlobalLimits, ResolvedClientConfig, ResolvedClientProxyConfig, ResolvedTlsClientConfig,
@@ -575,9 +576,7 @@ fn validate_split_capacity(
     Ok(())
 }
 
-type DownloadSettings = XhttpDownloadSettings<ResolvedClientProxyConfig>;
-
-fn download_transport(upload: &Transport, settings: &DownloadSettings) -> Transport {
+fn download_transport<P>(upload: &Transport, settings: &XhttpDownloadSettings<P>) -> Transport {
     settings
         .transport
         .clone()
@@ -589,18 +588,24 @@ fn download_transport(upload: &Transport, settings: &DownloadSettings) -> Transp
 }
 
 pub(crate) fn download_needs_native_socket(hop: &ResolvedClientConfig) -> bool {
-    xhttp_config(&hop.protocol).is_some_and(|xhttp| {
-        xhttp
-            .download_settings
-            .as_ref()
-            .is_some_and(|settings| needs_socket(&hop.transport, xhttp, settings))
-    })
+    xhttp_config(&hop.protocol)
+        .is_some_and(|xhttp| download_needs_native_socket_for(&hop.transport, &xhttp.settings))
 }
 
-fn needs_socket(
+pub(crate) fn download_needs_native_socket_for<P>(
     upload: &Transport,
-    xhttp: &ResolvedXhttpClientConfig,
-    settings: &DownloadSettings,
+    xhttp: &XhttpClientRecord<P>,
+) -> bool {
+    xhttp
+        .download_settings
+        .as_ref()
+        .is_some_and(|settings| needs_socket(upload, xhttp, settings))
+}
+
+fn needs_socket<P>(
+    upload: &Transport,
+    xhttp: &XhttpClientRecord<P>,
+    settings: &XhttpDownloadSettings<P>,
 ) -> bool {
     use crate::config::xhttp::XhttpXmux;
     let transport = download_transport(upload, settings);
@@ -624,7 +629,7 @@ fn prepare_download(
     let Some(settings) = xhttp.download_settings.as_ref() else {
         return Ok(None);
     };
-    let native_socket = needs_socket(&upload.transport, xhttp, settings);
+    let native_socket = needs_socket(&upload.transport, &xhttp.settings, settings);
     if !native_socket && settings.http_version.is_none() && settings.security.is_none() {
         return Ok(None);
     }

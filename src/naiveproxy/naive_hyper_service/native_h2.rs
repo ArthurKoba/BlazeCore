@@ -3,6 +3,7 @@
 use std::future::poll_fn;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use h2::{Reason, RecvStream, SendStream, server::SendResponse};
@@ -26,12 +27,21 @@ use super::super::naive_padding_stream::{
 };
 use super::{NaiveFlowRoute, NaiveServiceConfig, fallback_service, run_naive_tunnel};
 
+const DEFAULT_CONCURRENT_STREAMS: usize = 1024;
+const FALLBACK_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub(super) async fn serve(
     stream: impl AsyncStream + 'static,
     config: Arc<NaiveServiceConfig>,
 ) -> io::Result<()> {
     // Keep the settings used by the Hyper HTTP/2 adapter.
     const WINDOW_SIZE: u32 = 256 * 1024;
+    let stream_limit = config
+        .resources
+        .limits()
+        .max_streams_per_connection
+        .unwrap_or(DEFAULT_CONCURRENT_STREAMS)
+        .min(u32::MAX as usize);
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(WINDOW_SIZE)
@@ -39,21 +49,28 @@ pub(super) async fn serve(
         .max_frame_size(16 * 1024)
         .max_header_list_size(16 * 1024)
         .max_send_buffer_size(400 * 1024)
+        .max_concurrent_streams(stream_limit as u32)
         .max_local_error_reset_streams(Some(1024));
-    if let Some(limit) = config.resources.limits().max_streams_per_connection {
-        builder.max_concurrent_streams(limit as u32);
-    }
-    let mut connection = builder
-        .handshake::<_, Bytes>(stream)
-        .await
-        .map_err(io::Error::other)?;
+    let mut connection = crate::util::timeout_stream_setup(async {
+        builder
+            .handshake::<_, Bytes>(stream)
+            .await
+            .map_err(io::Error::other)
+    })
+    .await?;
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
+            biased;
             _ = streams.join_next(), if !streams.is_empty() => {}
             _accepted = connection.accept() => {
                 let Some(accepted) = _accepted else { return Ok(()) };
-                let (request, respond) = accepted.map_err(io::Error::other)?;
+                let (request, mut respond) = accepted.map_err(io::Error::other)?;
+                // A reset can close the transport stream before its task exits.
+                if streams.len() >= stream_limit {
+                    respond.send_reset(Reason::REFUSED_STREAM);
+                    continue;
+                }
                 let config = config.clone();
                 streams.spawn(async move {
                     if let Err(error) = serve_request(request, respond, config).await {
@@ -297,41 +314,99 @@ async fn send_body(
 async fn send_chunk(send: &mut SendStream<Bytes>, mut bytes: Bytes) -> io::Result<()> {
     while !bytes.is_empty() {
         send.reserve_capacity(bytes.len());
-        let available = send.capacity();
-        if available == 0 {
-            poll_fn(|cx| send.poll_capacity(cx))
-                .await
-                .ok_or(io::ErrorKind::BrokenPipe)?
-                .map_err(io::Error::other)?;
-            continue;
-        }
+        let available = match send.capacity() {
+            0 => wait_for_write_capacity(send).await?,
+            available => available,
+        };
         send.send_data(bytes.split_to(available.min(bytes.len())), false)
             .map_err(io::Error::other)?;
     }
     Ok(())
 }
 
+async fn wait_for_write_capacity(send: &mut SendStream<Bytes>) -> io::Result<usize> {
+    // Start a fresh deadline on each wait after sending data.
+    tokio::time::timeout(
+        FALLBACK_WRITE_IDLE_TIMEOUT,
+        poll_fn(|cx| send.poll_capacity(cx)),
+    )
+    .await
+    .map_err(|error| {
+        send.send_reset(Reason::CANCEL);
+        io::Error::new(io::ErrorKind::TimedOut, error)
+    })?
+    .ok_or(io::ErrorKind::BrokenPipe)?
+    .map_err(io::Error::other)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::FileBody;
+    use super::super::fallback_file::FileBody;
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use crate::client_proxy_selector::ClientProxySelector;
+    use crate::config::GlobalLimits;
+    use crate::resources::{Budget, test_support::new_scope};
     use tokio::sync::oneshot;
     use tokio_util::task::AbortOnDropHandle;
+
+    fn test_config(max_streams_per_connection: Option<usize>) -> Arc<NaiveServiceConfig> {
+        Arc::new(NaiveServiceConfig {
+            peer: None,
+            users: super::super::fixture_users(),
+            fallback_path: None,
+            resolver: Arc::new(crate::resolver::NativeResolver::new()),
+            proxy_selector: Arc::new(ClientProxySelector::new(Vec::new())),
+            udp_enabled: false,
+            padding_enabled: false,
+            slots: Arc::new(Budget::new(max_streams_per_connection)),
+            resources: new_scope(GlobalLimits {
+                max_streams_per_connection,
+                ..Default::default()
+            }),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_without_client_preface_times_out() {
+        let (_client, server) = tokio::io::duplex(8192);
+        let start = tokio::time::Instant::now();
+        let error = serve(server, test_config(None)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= crate::util::STREAM_SETUP_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn advertises_default_and_configured_concurrent_stream_limits() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (limit, expected) in [(None, 1024), (Some(2), 2), (Some(2048), 2048)] {
+                let (client, server) = tokio::io::duplex(8192);
+                let _server =
+                    AbortOnDropHandle::new(tokio::spawn(serve(server, test_config(limit))));
+                let (requests, driver) = h2::client::handshake(client).await.unwrap();
+                let _client = AbortOnDropHandle::new(tokio::spawn(driver));
+                let mut requests = requests.ready().await.unwrap();
+                let (response, _) = requests
+                    .send_request(
+                        Request::options("https://localhost/").body(()).unwrap(),
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+                assert_eq!(requests.current_max_send_streams(), expected);
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn truncated_fallback_body_resets_h2_with_internal_error() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let resources = crate::resources::test_support::new_scope(Default::default());
             // Make the file's captured size larger than its contents without racing a truncate.
-            let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+            let file = tempfile::tempfile().unwrap();
             let length = 4;
-            let body = FileBody {
-                reader: tokio_util::io::ReaderStream::new(file.take(length)),
-                remaining: length,
-                _permit: resources.try_stream().unwrap(),
-            }
-            .boxed();
+            let body = FileBody::from_file(file, length, resources.try_stream().unwrap()).boxed();
             let (client, server) = tokio::io::duplex(8192);
             let (send_tx, send_rx) = oneshot::channel();
             let _server = AbortOnDropHandle::new(tokio::spawn(async move {

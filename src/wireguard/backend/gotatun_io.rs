@@ -22,7 +22,7 @@ impl IpSend for IpSink {
             .send(PacketBuffer::copy_from_slice(&packet))
             .await
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        self.wake.notify();
+        self.notify();
         Ok(())
     }
 }
@@ -73,6 +73,7 @@ impl UdpSend for UdpSender {
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         match self {
             Self::Direct(socket) => socket.local_addr(),
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Self::Detour(_) => Ok(None),
         }
     }
@@ -88,6 +89,7 @@ impl UdpRecv for UdpReceiver {
                 packet.truncate(len);
                 Ok((packet, source))
             }
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Self::Detour(receiver) => {
                 let (packet, source) = receiver.recv_datagram().await?;
                 Ok((pool.get().overwrite_with(packet.as_slice()), source))

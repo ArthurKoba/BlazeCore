@@ -1,23 +1,19 @@
 //! NaiveProxy server transports and shared flow handling.
 
+mod fallback_file;
 mod native_h2;
 
 use crate::resources::ResourceScope;
 use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use futures::Stream;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, combinators::BoxBody};
-use hyper::body::{Body, Frame, SizeHint};
 use hyper_util::rt::TokioIo;
 use log::debug;
-use tokio_util::io::ReaderStream;
 
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
@@ -90,6 +86,67 @@ mod h2_test_peer {
 #[cfg(test)]
 mod fallback_tests {
     use super::*;
+    use hyper::body::Body;
+
+    async fn hold_blocking_worker() -> std::sync::mpsc::Sender<()> {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        running.await.unwrap();
+        release
+    }
+
+    async fn assert_stream_released(resources: &ResourceScope) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while resources.snapshot().streams.active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn fallback_cancellation_keeps_permit_until_file_io_completes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("page.txt"), b"page").unwrap();
+            let root = Some(dir.path().to_path_buf());
+            let resources =
+                crate::resources::test_support::new_scope(crate::config::GlobalLimits {
+                    max_streams: Some(1),
+                    ..Default::default()
+                });
+
+            let release = hold_blocking_worker().await;
+            let mut opening = Box::pin(serve_fallback("/page.txt", &root, false, &resources));
+            assert!(futures::poll!(&mut opening).is_pending());
+            drop(opening);
+            assert!(resources.try_stream().is_none());
+            drop(release);
+            assert_stream_released(&resources).await;
+
+            let mut response = serve_fallback("/page.txt", &root, false, &resources)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(resources.try_stream().is_none());
+            let release = hold_blocking_worker().await;
+            assert!(futures::poll!(response.body_mut().frame()).is_pending());
+            drop(response);
+            assert!(resources.try_stream().is_none());
+            drop(release);
+            assert_stream_released(&resources).await;
+        });
+    }
 
     #[tokio::test]
     async fn large_get_is_chunked_and_head_has_no_body() {
@@ -127,6 +184,49 @@ mod fallback_tests {
         assert_eq!(
             get.body().size_hint().exact(),
             Some(64 * 1024 * 1024 - 16 * 1024)
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_serves_regular_index_and_rejects_nonregular_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Some(dir.path().to_path_buf());
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let index = dir.path().join("index.html");
+        std::fs::write(&index, b"index").unwrap();
+
+        let response = serve_fallback("/", &root, false, &resources).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-length"], "5");
+        assert_eq!(response.headers()["content-type"], "text/html");
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from_static(b"index")
+        );
+
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        let response = serve_fallback("/", &root, true, &resources).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fallback_serves_internal_symlink_from_the_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("article.txt"), b"article").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("article.txt"), dir.path().join("page.txt"))
+            .unwrap();
+        let root = Some(dir.path().to_path_buf());
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let response = serve_fallback("/page.txt", &root, false, &resources)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-length"], "7");
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from_static(b"article")
         );
     }
 
@@ -215,41 +315,6 @@ fn empty_body() -> BoxBody<Bytes, io::Error> {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed()
-}
-
-struct FileBody {
-    reader: ReaderStream<tokio::io::Take<tokio::fs::File>>,
-    remaining: u64,
-    _permit: crate::resources::BudgetPermit,
-}
-
-impl Body for FileBody {
-    type Data = Bytes;
-    type Error = io::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        match std::task::ready!(Pin::new(&mut self.reader).poll_next(cx)) {
-            Some(Ok(bytes)) => {
-                self.remaining -= bytes.len() as u64;
-                Poll::Ready(Some(Ok(Frame::data(bytes))))
-            }
-            None if self.remaining != 0 => {
-                self.remaining = 0;
-                Poll::Ready(Some(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "fallback file truncated",
-                ))))
-            }
-            result => Poll::Ready(result.map(|r| r.map(Frame::data))),
-        }
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.remaining)
-    }
 }
 
 /// Select the NaiveProxy transport after TLS or REALITY termination.
@@ -350,55 +415,11 @@ async fn serve_fallback(
             .unwrap());
     };
 
-    // Sanitize path to prevent directory traversal
-    let request_path = uri_path.trim_start_matches('/');
-    let mut file_path = base_path.clone();
-
-    for component in std::path::Path::new(request_path).components() {
-        match component {
-            std::path::Component::Normal(c) => file_path.push(c),
-            std::path::Component::ParentDir => {
-                return Ok(Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body(empty_body())
-                    .unwrap());
-            }
-            _ => {}
-        }
-    }
-
-    if tokio::fs::metadata(&file_path)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
-        file_path.push("index.html");
-    }
-
-    let open = async {
-        let root = tokio::fs::canonicalize(base_path).await?;
-        let path = tokio::fs::canonicalize(&file_path).await?;
-        if !path.starts_with(&root) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "fallback path escapes root",
-            ));
-        }
-        let metadata = tokio::fs::metadata(&path).await?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "not a regular file",
-            ));
-        }
-        let file = if is_head {
-            None
-        } else {
-            Some(tokio::fs::File::open(path).await?)
-        };
-        Ok((file, metadata.len()))
-    };
-    match open.await {
-        Ok((file, length)) => {
+    let request_path = uri_path.trim_start_matches('/').to_owned();
+    let root = base_path.clone();
+    let open = fallback_file::open(root, request_path, permit).await;
+    match open {
+        Ok((file_body, file_path, length)) => {
             let mime = mime_guess::from_path(&file_path)
                 .first_or_octet_stream()
                 .to_string();
@@ -406,12 +427,7 @@ async fn serve_fallback(
             let body = if is_head {
                 empty_body()
             } else {
-                FileBody {
-                    reader: ReaderStream::with_capacity(file.unwrap().take(length), 16 * 1024),
-                    remaining: length,
-                    _permit: permit,
-                }
-                .boxed()
+                file_body.boxed()
             };
 
             Ok(Response::builder()
@@ -1160,5 +1176,72 @@ mod h2_lifecycle_tests {
         })
         .await
         .expect("stream reset should cancel its dial and leave the H2 carrier usable");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_fallback_releases_only_its_permit_and_keeps_connect_alive() {
+        timeout(Duration::from_secs(180), async {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("page.txt"), b"page").unwrap();
+            let (upstream, mut target) = tokio::io::duplex(64);
+            let (config, selector, _) = connect_lifecycle_fixture(2, [upstream]);
+            let resources = config.resources.clone();
+            let mut builder = h2::client::Builder::new();
+            builder.initial_window_size(1);
+            let mut peer = h2_test_peer::Peer::new(
+                Arc::new(NaiveServiceConfig {
+                    resources: resources.clone(),
+                    peer: None,
+                    users: config.users,
+                    fallback_path: Some(dir.path().to_path_buf()),
+                    resolver: Arc::new(NoDns),
+                    proxy_selector: selector,
+                    udp_enabled: false,
+                    padding_enabled: false,
+                    slots: Arc::new(crate::resources::Budget::new(Some(2))),
+                }),
+                &builder,
+            )
+            .await;
+
+            let connect = Request::builder()
+                .method(Method::CONNECT)
+                .uri(READY_TARGET)
+                .header("proxy-authorization", "Basic dXNlcjpwYXNz")
+                .body(())
+                .unwrap();
+            let (connected, send) = peer.request(connect, false).await;
+            assert_eq!(connected.status(), StatusCode::OK);
+            let mut tunnel = H2MultiStream::new(send, connected.into_body());
+            target.write_u8(b'L').await.unwrap();
+            assert_eq!(tunnel.read_u8().await.unwrap(), b'L');
+
+            let (response, _) = peer
+                .request(
+                    Request::get("https://localhost/page.txt").body(()).unwrap(),
+                    true,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body();
+            assert_eq!(body.data().await.unwrap().unwrap().as_ref(), b"p");
+            assert_eq!(resources.snapshot().streams.active, 2);
+
+            tokio::time::advance(Duration::from_secs(59)).await;
+            assert!(futures::poll!(std::pin::pin!(body.data())).is_pending());
+            body.flow_control().release_capacity(1).unwrap();
+            assert_eq!(body.data().await.unwrap().unwrap().as_ref(), b"a");
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(futures::poll!(std::pin::pin!(body.data())).is_pending());
+            tokio::time::advance(Duration::from_secs(59)).await;
+            let error = body.data().await.unwrap().unwrap_err();
+            assert_eq!(error.reason(), Some(h2::Reason::CANCEL));
+            assert_eq!(resources.snapshot().streams.active, 1);
+
+            target.write_u8(b'R').await.unwrap();
+            assert_eq!(tunnel.read_u8().await.unwrap(), b'R');
+        })
+        .await
+        .expect("stalled fallback timed out without closing its sibling CONNECT");
     }
 }

@@ -75,7 +75,15 @@ impl FakeDnsResponder {
                 }
             };
         }
-        let address = match self.pool.allocate(&name, ipv6) {
+        self.synthetic_answer(request, &name, ipv6)
+    }
+
+    fn synthetic_answer(&self, request: &Message, name: &str, ipv6: bool) -> DnsDecision {
+        if self.pool.is_staged() {
+            return DnsDecision::Answer(response(request, ResponseCode::ServFail));
+        }
+        let query = &request.queries[0];
+        let address = match self.pool.allocate(name, ipv6) {
             Ok(address) => address,
             Err(error) => {
                 log::warn!("Fake DNS allocation failed: {error}");

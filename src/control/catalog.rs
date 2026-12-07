@@ -270,6 +270,10 @@ impl CatalogDraft {
                 }
                 _ => {}
             }
+            if matches!(config, Config::TunServer(tun) if tun.stack == crate::config::tun::TunStack::RawIp)
+            {
+                continue;
+            }
             let mut ordinal = 0;
             crate::config::client_visit::visit_source_configs(
                 std::slice::from_mut(config),

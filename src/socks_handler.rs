@@ -274,7 +274,7 @@ pub async fn setup_socks_server_stream_inner(
         connection_success_response: Some(connection_success_response.to_vec().into_boxed_slice()),
         connection_failure_response: Some(connect_failure_response),
         initial_remote_data: stream_reader.unparsed_data_owned(),
-        ingress: routing.tcp(),
+        ingress: routing.tcp().with_bound_reply(connect_bound_response),
     })
 }
 
@@ -449,16 +449,14 @@ async fn validate_connect_command(
 fn connect_success_response() -> &'static [u8] {
     static SUCCESS_RESPONSE: OnceLock<Box<[u8]>> = OnceLock::new();
 
-    SUCCESS_RESPONSE.get_or_init(|| {
-        let mut response_bytes = vec![VER_SOCKS5, RESULT_SUCCESS, 0];
-        let mut location_vec = write_location_to_vec(&NetLocation::new(
-            Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1)),
-            65535,
-        ))
-        .expect("fixed IP address");
-        response_bytes.append(&mut location_vec);
-        response_bytes.into_boxed_slice()
-    })
+    SUCCESS_RESPONSE.get_or_init(|| connect_bound_response((Ipv4Addr::LOCALHOST, 65535).into()))
+}
+
+fn connect_bound_response(bound: SocketAddr) -> Box<[u8]> {
+    let mut response = vec![VER_SOCKS5, RESULT_SUCCESS, 0];
+    let location = NetLocation::from_ip_addr(bound.ip(), bound.port());
+    response.extend(write_location_to_vec(&location).expect("socket address is an IP address"));
+    response.into_boxed_slice()
 }
 async fn setup_uot(
     version_one: bool,
@@ -712,8 +710,19 @@ pub struct SocksTcpClientHandler {
 }
 
 impl SocksTcpClientHandler {
-    pub fn new(auth_info: Option<(String, String)>) -> Self {
-        let auth_request = auth_info.map(|(username, password)| {
+    pub fn new(auth_info: Option<(String, String)>) -> std::io::Result<Self> {
+        match auth_info.as_ref() {
+            Some((username, password)) => Self::from_credentials(Some(username), Some(password)),
+            None => Self::from_credentials(None, None),
+        }
+    }
+
+    pub(crate) fn from_credentials(
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> std::io::Result<Self> {
+        validate_socks_client_credentials(username, password)?;
+        let auth_request = username.zip(password).map(|(username, password)| {
             let mut request = vec![VER_AUTH, username.len() as u8];
             request.extend_from_slice(username.as_bytes());
             request.push(password.len() as u8);
@@ -721,14 +730,39 @@ impl SocksTcpClientHandler {
             request
         });
 
-        Self {
+        Ok(Self {
             method: if auth_request.is_some() {
                 METHOD_USERNAME
             } else {
                 METHOD_NONE
             },
             auth_request,
+        })
+    }
+}
+
+pub(crate) fn validate_socks_client_credentials(
+    username: Option<&str>,
+    password: Option<&str>,
+) -> std::io::Result<()> {
+    match (username, password) {
+        (None, None) => Ok(()),
+        (Some(username), Some(password)) => {
+            if [username, password]
+                .iter()
+                .all(|credential| (1..=usize::from(u8::MAX)).contains(&credential.len()))
+            {
+                return Ok(());
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "SOCKS5 client username and password must each contain 1 to 255 bytes",
+            ))
         }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SOCKS5 client username and password must both be provided",
+        )),
     }
 }
 
@@ -1226,6 +1260,45 @@ mod tests {
         Some(("user".to_string(), "pass".to_string()))
     }
 
+    #[test]
+    fn socks_client_credentials_encode_byte_boundaries() {
+        let unauthenticated = SocksTcpClientHandler::from_credentials(None, None).unwrap();
+        assert_eq!(unauthenticated.method, METHOD_NONE);
+        assert!(unauthenticated.auth_request.is_none());
+
+        let maximum = format!("{}x", "é".repeat(127));
+        for (username, password) in [("u", "p"), (maximum.as_str(), maximum.as_str())] {
+            let client =
+                SocksTcpClientHandler::from_credentials(Some(username), Some(password)).unwrap();
+            assert_eq!(client.method, METHOD_USERNAME);
+            let request = client.auth_request.unwrap();
+            let password_offset = 2 + username.len();
+            assert_eq!(request[..2], [VER_AUTH, username.len() as u8]);
+            assert_eq!(&request[2..password_offset], username.as_bytes());
+            assert_eq!(request[password_offset], password.len() as u8);
+            assert_eq!(&request[password_offset + 1..], password.as_bytes());
+        }
+    }
+
+    #[test]
+    fn socks_client_credentials_reject_invalid_pairs_before_encoding() {
+        let oversized = "é".repeat(128);
+        let partial = "SOCKS5 client username and password must both be provided";
+        let length = "SOCKS5 client username and password must each contain 1 to 255 bytes";
+        for (username, password, expected) in [
+            (None, Some("password"), partial),
+            (Some("username"), None, partial),
+            (Some(""), Some("password"), length),
+            (Some("username"), Some(""), length),
+            (Some(oversized.as_str()), Some("password"), length),
+            (Some("username"), Some(oversized.as_str()), length),
+        ] {
+            let error = SocksTcpClientHandler::from_credentials(username, password).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
     fn destination() -> NetLocation {
         NetLocation::from_str("example.com:443", None).unwrap()
     }
@@ -1424,7 +1497,7 @@ mod tests {
         stream: Box<dyn AsyncStream>,
     ) -> tokio::task::JoinHandle<io::Result<TcpClientSetupResult>> {
         tokio::spawn(async move {
-            SocksTcpClientHandler::new(auth_info)
+            SocksTcpClientHandler::new(auth_info)?
                 .setup_client_tcp_stream(stream, destination().into())
                 .await
         })

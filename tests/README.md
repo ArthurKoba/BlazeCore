@@ -312,8 +312,11 @@ Important remaining limitations:
   Their enabled reply-first cases still require exact payloads and clean TLS EOF.
   A passing non-injected run is not proof that the timing-sensitive Mihomo issue
   is fixed; see the fixture guide.
-- WebSocket Close frames are skipped rather than answered as RFC 6455 requires.
-  Xray, sing-box and mihomo close the TCP connection right after sending Close,
-  so reads still end at EOF.
+- The WebSocket adapter acknowledges a valid incoming Close once, echoes its
+  status code, and delivers EOF after flushing the reply within the stream
+  shutdown budget. Local write shutdown still half-closes the transport for
+  proxy byte streams. A Close arriving after that half-close reaches EOF
+  without a reply. Reply delivery also depends on the peer keeping its read
+  side open through the handshake.
 - Internet-dependent failures and manual native Naive prerequisites require
   separate investigation; they are not covered by a local-only test run.

@@ -1014,6 +1014,7 @@ async fn auth_errors_rules_providers_and_outbound_probes() {
             headers["access-control-allow-origin"],
             "https://dashboard.example"
         );
+        assert_eq!(headers["www-authenticate"], "Bearer");
         assert_eq!(body["message"], "Unauthorized");
     }
     let (status, headers, _) = request_io(

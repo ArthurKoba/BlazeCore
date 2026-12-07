@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_long};
 
 use crate::tun::{PacketFlowDevice, PacketFlowInput};
 
-use super::{ProtectSocketCallback, TUN_SERVICE, TunnelSource, start_apple};
+use super::{AppleSocketProtector, ProtectSocketCallback, TUN_SERVICE, TunnelSource, start_apple};
 
 pub(super) fn in_callback() -> bool {
     super::common::in_callback()
@@ -50,7 +50,8 @@ impl Drop for Callbacks {
 
 /// Start an Apple packet-flow session. Pass IP packets from NEPacketTunnelFlow.
 /// Use one TUN entry in config_yaml with no device_fd. Returns a positive
-/// handle on success or -1 on immediate failure.
+/// handle on success or -1 on immediate failure. The protect and write
+/// callbacks are required.
 ///
 /// A nonzero context requires a release callback. When release is supplied,
 /// ownership transfers on entry, including on failure. Write and release
@@ -72,6 +73,9 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
         release,
         context,
     };
+    let Some(protect_callback) = protect_callback else {
+        return -1;
+    };
     if write.is_none() || in_callback() {
         return -1;
     }
@@ -88,7 +92,7 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
     unsafe {
         start_apple(
             config_yaml,
-            protect_callback,
+            AppleSocketProtector(protect_callback),
             TunnelSource::PacketFlow(device),
             Some(input),
         )

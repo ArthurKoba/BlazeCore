@@ -33,7 +33,7 @@
 //! - **macOS/iOS descriptor embedding**: Supports an existing tunnel FD,
 //!   using `TunServerConfig::packet_information` to select its framing.
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod descriptor;
 #[cfg(any(unix, windows))]
 mod device;
@@ -44,37 +44,44 @@ mod device;
     all(test, unix, feature = "ffi")
 ))]
 mod mobile;
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod offload;
 #[cfg(all(test, any(unix, windows), feature = "ffi"))]
 mod packet_profile_tests;
 #[cfg(all(test, windows, feature = "ffi"))]
 pub(crate) use packet_profile_tests::udp::quinn_initial as test_quinn_initial;
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+mod raw_linux;
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod retained;
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use crate::ip_stack::tcp_conn;
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use crate::ip_stack::{packet, wake};
 #[cfg(all(test, windows))]
 use crate::thread_util::WorkerCount;
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 use descriptor::resolve_tun_fd;
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+pub(crate) use raw_linux::start_raw_tun;
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 pub(crate) use retained::RetainedDevice;
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 mod runtime;
-#[cfg(any(unix, windows))]
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 mod tcp_stack_direct;
-#[cfg(all(unix, test))]
+#[cfg(all(unix, test, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod tcp_tests;
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod tun_server;
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(all(unix, test))]
+#[cfg(all(unix, test, any(feature = "flow-stack", not(target_os = "linux"))))]
 use crate::ip_stack::test_gate;
-#[cfg(all(unix, test))]
+#[cfg(all(unix, test, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod udp_tests;
 
 // Platform module only needed for mobile FFI targets
@@ -94,7 +101,7 @@ pub use platform::{
     PlatformInterface, SocketProtector,
 };
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 pub use tun_server::TunServerConfig;
 #[cfg(any(
     target_os = "android",
@@ -103,44 +110,49 @@ pub use tun_server::TunServerConfig;
     all(test, unix, feature = "ffi")
 ))]
 pub(crate) use unix::run_tun_from_config_for_workers;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "flow-stack"))]
 pub(crate) use unix::start_tun_server_retained;
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 pub use unix::{
     run_tun_from_config, run_tun_from_config_with_owned_fd, run_tun_server,
     run_tun_server_with_owned_fd, start_tun_server, start_tun_server_with_owned_fd,
 };
 #[cfg(all(unix, any(target_os = "android", target_os = "ios", feature = "ffi")))]
 pub use unix::{run_tun_from_config_protected, run_tun_from_config_protected_with_owned_fd};
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 pub(crate) use unix::{start_tun_server_for_workers, start_tun_server_with_fd};
 #[cfg(windows)]
 pub(crate) use windows::{start_tun_server_for_workers, start_windows_tun};
 
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use std::sync::Arc;
 
 #[cfg(any(unix, windows))]
 use tokio::sync::oneshot;
-#[cfg(any(unix, windows))]
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 use tokio::task::JoinError;
-#[cfg(any(target_os = "linux", all(test, any(unix, windows))))]
+#[cfg(any(all(target_os = "linux", feature = "flow-stack"), test))]
 use tokio::task::JoinHandle;
 #[cfg(any(unix, windows))]
 use tokio_util::task::AbortOnDropHandle;
 
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use crate::client_proxy_selector::ClientProxySelector;
 #[cfg(all(test, windows))]
 use crate::clock::RuntimeClock;
-#[cfg(any(unix, windows))]
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use crate::config::ResolvedTunConfig;
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use crate::resolver::Resolver;
-#[cfg(any(unix, windows))]
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use crate::tcp::{
     chain_builder::ClientTransportFactory,
     tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers,
 };
 
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use runtime::relay_tun;
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use tcp_stack_direct::{StackConfig, TcpStackDirect};
 
 #[cfg(any(
@@ -183,14 +195,14 @@ pub(crate) struct TunTask {
 
 #[cfg(any(unix, windows))]
 enum TunStop {
-    #[cfg(unix)]
+    #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
     Abort,
     Signal(Option<oneshot::Sender<()>>),
 }
 
 #[cfg(any(unix, windows))]
 impl TunTask {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(all(target_os = "linux", feature = "flow-stack"), test))]
     pub(crate) fn cooperative(
         shutdown: oneshot::Sender<()>,
         task: JoinHandle<std::io::Result<()>>,
@@ -203,7 +215,7 @@ impl TunTask {
 
     pub(crate) fn request_stop(&mut self) {
         match &mut self.stop {
-            #[cfg(unix)]
+            #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
             TunStop::Abort => self.task.abort(),
             TunStop::Signal(shutdown) => {
                 if let Some(shutdown) = shutdown.take() {
@@ -217,6 +229,7 @@ impl TunTask {
         &mut self.task
     }
 
+    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
     pub(crate) async fn wait(self) -> Result<std::io::Result<()>, JoinError> {
         self.task.await
     }
@@ -224,7 +237,7 @@ impl TunTask {
 
 #[cfg(any(unix, windows))]
 enum TunShutdown {
-    #[cfg(unix)]
+    #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
     RawHandle,
     Managed,
 }
@@ -240,7 +253,7 @@ where
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let (stop, keep_alive): (_, Option<oneshot::Sender<()>>) = match mode {
-        #[cfg(unix)]
+        #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
         TunShutdown::RawHandle => (TunStop::Abort, Some(shutdown_tx)),
         TunShutdown::Managed => (TunStop::Signal(Some(shutdown_tx)), None),
     };
@@ -299,14 +312,14 @@ pub(crate) fn proxy_selector(
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 #[derive(Clone)]
 pub(crate) struct TunClientFactory<'a> {
     pub(crate) resolver: Arc<dyn Resolver>,
     transport: &'a ClientTransportFactory<'a>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 impl<'a> TunClientFactory<'a> {
     pub(crate) fn new(
         resolver: Arc<dyn Resolver>,
@@ -330,12 +343,18 @@ impl<'a> TunClientFactory<'a> {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 pub(crate) fn proxy_selector_for_workers(
     config: &ResolvedTunConfig,
     resolver: Arc<dyn Resolver>,
     transport: &ClientTransportFactory<'_>,
 ) -> std::io::Result<Arc<ClientProxySelector>> {
+    if config.stack == crate::config::tun::TunStack::RawIp {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "stack: raw_ip requires a prepared standalone Linux TUN",
+        ));
+    }
     let rules = config.rules.clone().into_vec();
     let mut selector =
         create_tcp_client_proxy_selector_for_workers(rules, resolver.clone(), transport)?
@@ -346,7 +365,7 @@ pub(crate) fn proxy_selector_for_workers(
     Ok(Arc::new(selector))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod tests {
     use super::*;
     use crate::{address::NetLocation, routing::packet_tcp::handle_tcp_connection};

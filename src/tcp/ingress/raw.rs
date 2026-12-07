@@ -209,6 +209,7 @@ impl<'a> Context for Raw<'a> {
         let routed = if let Some(profile) = &mut self.deferred_profile {
             let (wire_destination, outbound) =
                 deadline.run(route.dial_for_profile(resolver)).await?;
+            let direct_bound_addr = outbound.direct_bound_addr();
             profile.outbound = Some(outbound);
             // The owned stream is finalized after the successful SOCKS reply.
             RoutedTcp {
@@ -216,6 +217,7 @@ impl<'a> Context for Raw<'a> {
                 is_local_dns: false,
                 setup: None,
                 prefix: Vec::new(),
+                direct_bound_addr,
             }
         } else {
             deadline.run(route.connect(resolver)).await?
@@ -225,13 +227,19 @@ impl<'a> Context for Raw<'a> {
         self.track(&routed);
         Ok(routed)
     }
-    async fn final_ack(&mut self, _: &mut RoutedTcp) -> io::Result<()> {
+    async fn final_ack(&mut self, routed: &mut RoutedTcp) -> io::Result<()> {
         let deadline = self.prelude();
         let flush = self.deferred_profile.is_some();
+        let response = self.request.success.take().map(|fallback| {
+            self.service
+                .bound_reply()
+                .zip(routed.direct_bound_addr)
+                .map_or_else(|| fallback, |(format, bound)| format(bound))
+        });
         crate::control::tracked_stream::during_flow(
             self.flow.as_deref(),
             deadline.run(async {
-                if let Some(response) = self.request.success.take() {
+                if let Some(response) = response {
                     let stream = self.stream.as_mut().unwrap();
                     crate::util::write_all(stream, &response).await?;
                     if flush {

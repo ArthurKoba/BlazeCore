@@ -1,4 +1,6 @@
-use std::{future::Future, io, net::SocketAddr, time::Duration};
+use std::io::{self, Write};
+use std::path::Path;
+use std::{future::Future, net::SocketAddr, time::Duration};
 
 use crate::anti_dpi_probe::{
     AttemptTimeout, DiscordDiscoveryProbeRequest, DiscordDiscoveryReport,
@@ -39,27 +41,39 @@ pub(super) fn command(args: &[String], dry_run: bool) -> Option<i32> {
     if command != "probe-anti-dpi" {
         return None;
     }
-    if dry_run {
-        eprintln!("Anti-DPI probe: --dry-run can only validate a configuration");
-        return Some(2);
-    }
-    Some(match run(args) {
+    let result = if dry_run {
+        Err(invalid("--dry-run can only validate a configuration"))
+    } else {
+        run(args)
+    };
+    Some(write_result(
+        result,
+        io::stdout().lock(),
+        io::stderr().lock(),
+    ))
+}
+
+fn write_result(
+    result: io::Result<Option<ProbeReport>>,
+    mut stdout: impl Write,
+    mut stderr: impl Write,
+) -> i32 {
+    let (status, diagnostic) = match result {
         Ok(Some(report)) => {
-            println!(
-                "{}",
-                serde_json::to_string(&report).expect("probe report is JSON")
-            );
-            i32::from(!report.reachable())
+            let written = serde_json::to_writer(&mut stdout, &report)
+                .map_err(io::Error::other)
+                .and_then(|()| writeln!(stdout))
+                .and_then(|()| stdout.flush());
+            if written.is_ok() {
+                return i32::from(!report.reachable());
+            }
+            (2, "could not write report".to_owned())
         }
-        Ok(None) => {
-            eprintln!("Anti-DPI probe: interrupted");
-            130
-        }
-        Err(error) => {
-            eprintln!("Anti-DPI probe: {error}");
-            2
-        }
-    })
+        Ok(None) => (130, "interrupted".to_owned()),
+        Err(error) => (2, error.to_string()),
+    };
+    let _ = writeln!(stderr, "Anti-DPI probe: {diagnostic}").and_then(|()| stderr.flush());
+    status
 }
 
 fn run(args: &[String]) -> io::Result<Option<ProbeReport>> {
@@ -243,7 +257,11 @@ fn run_discord_gateway(
 fn read_ca(paths: &[String]) -> io::Result<Option<Vec<u8>>> {
     match paths {
         [] => Ok(None),
-        [path] => std::fs::read(path).map(Some),
+        [path] => crate::config::read_pem_bytes(Path::new(path))
+            .map(Some)
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("could not read CA PEM: {error}"))
+            }),
         _ => Err(invalid("expected at most one CA PEM path")),
     }
 }
@@ -362,6 +380,104 @@ fn parse_listener(value: &str) -> io::Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BrokenOutput {
+        fail_on_write: bool,
+    }
+
+    impl Write for BrokenOutput {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_on_write {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    fn discovery_report(reachable: bool) -> ProbeReport {
+        ProbeReport::SingleDiscordDiscovery(SingleDiscordDiscoveryReport {
+            transport: "discord_discovery",
+            sample: crate::anti_dpi_probe::DiscordDiscoverySample {
+                reachable,
+                elapsed_ms: 0,
+                error: None,
+                failed_phase: None,
+                failure_reason: None,
+                socks_traffic: Default::default(),
+            },
+        })
+    }
+
+    #[test]
+    fn probe_report_write_and_flush_errors_use_error_status() {
+        for fail_on_write in [true, false] {
+            let mut diagnostic = Vec::new();
+            let status = write_result(
+                Ok(Some(discovery_report(true))),
+                BrokenOutput { fail_on_write },
+                &mut diagnostic,
+            );
+            assert_eq!(status, 2);
+            assert_eq!(diagnostic, b"Anti-DPI probe: could not write report\n");
+        }
+    }
+
+    #[test]
+    fn probe_status_survives_diagnostic_io_errors() {
+        let mut output = Vec::new();
+        for fail_on_write in [true, false] {
+            let interrupted = write_result(Ok(None), &mut output, BrokenOutput { fail_on_write });
+            assert_eq!(interrupted, 130);
+            let invalid = write_result(
+                Err(invalid("invalid option")),
+                &mut output,
+                BrokenOutput { fail_on_write },
+            );
+            assert_eq!(invalid, 2);
+        }
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn probe_report_preserves_reachability_status_and_json_line() {
+        for (reachable, expected_status) in [(true, 0), (false, 1)] {
+            let mut output = Vec::new();
+            let mut diagnostic = Vec::new();
+            let status = write_result(
+                Ok(Some(discovery_report(reachable))),
+                &mut output,
+                &mut diagnostic,
+            );
+            assert_eq!(status, expected_status);
+            assert!(diagnostic.is_empty());
+            let json_line = output.strip_suffix(b"\n").unwrap();
+            assert!(!json_line.contains(&b'\n'));
+            let report: serde_json::Value = serde_json::from_slice(json_line).unwrap();
+            assert_eq!(report["sample"]["reachable"], reachable);
+        }
+    }
+
+    #[test]
+    fn probe_ca_rejects_an_oversized_file_without_exposing_its_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("private-ca.pem");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(crate::config::input::MAX_PEM_BYTES + 1)
+            .unwrap();
+
+        let error = read_ca(&[path.into_os_string().into_string().unwrap()]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "could not read CA PEM: PEM file exceeds 1 MiB"
+        );
+    }
 
     #[test]
     fn probe_timeout_and_mode_options_can_appear_in_either_prefix_order() {

@@ -174,10 +174,10 @@ fn default_candidate(
     ))
 }
 
-struct RouteTable(Option<NonNull<MIB_IPFORWARD_TABLE2>>);
+pub(super) struct RouteTable(Option<NonNull<MIB_IPFORWARD_TABLE2>>);
 
 impl RouteTable {
-    fn read() -> io::Result<Self> {
+    pub(super) fn read() -> io::Result<Self> {
         let mut pointer = std::ptr::null_mut();
         let result = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut pointer) };
         if !missing(result) {
@@ -186,7 +186,7 @@ impl RouteTable {
         Ok(Self(NonNull::new(pointer)))
     }
 
-    fn rows(&self) -> &[MIB_IPFORWARD_ROW2] {
+    pub(super) fn rows(&self) -> &[MIB_IPFORWARD_ROW2] {
         let Some(table) = self.0 else { return &[] };
         // This API allocates a variable-length table with NumEntries initialized rows.
         unsafe {

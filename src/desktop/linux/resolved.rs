@@ -12,6 +12,7 @@ pub(super) struct Resolved {
     owner: String,
 }
 
+#[cfg(feature = "flow-stack")]
 const LINK_MODES: [&str; 4] = [
     "SetLinkDNSOverTLS",
     "SetLinkDNSSEC",
@@ -134,6 +135,7 @@ impl Resolved {
         Ok(Some(index))
     }
 
+    #[cfg(feature = "flow-stack")]
     pub(super) async fn activate(
         &self,
         handle: &rtnetlink::Handle,

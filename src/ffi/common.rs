@@ -1,6 +1,7 @@
 //! Shared FFI service lifecycle for Android and Apple platforms.
 
-use std::fs::OpenOptions;
+use std::borrow::Cow;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -11,7 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::clock::RuntimeClock;
 use crate::config::ResolvedConfig;
-use crate::config::{Config, convert_cert_paths, load_config_str};
+use crate::config::{Config, MAX_CONFIG_FILE_BYTES, convert_cert_paths, load_config_str};
 use crate::dns::DnsRegistry;
 use crate::logging::{FILE_LOG_FLUSH_TIMEOUT, FileLogWriter, LogWriter};
 use crate::socket_util::EgressSockets;
@@ -128,6 +129,20 @@ pub(super) struct ServiceStart {
     _lifecycle: parking_lot::MutexGuard<'static, ()>,
 }
 
+pub(super) fn check_config_size(size: usize) -> io::Result<()> {
+    if size as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(config_too_large());
+    }
+    Ok(())
+}
+
+pub(super) fn config_too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "configuration string exceeds 8 MiB",
+    )
+}
+
 #[cfg(unix)]
 impl ServiceStart {
     pub(super) fn id(&self) -> std::ffi::c_long {
@@ -171,6 +186,7 @@ impl ServiceStart {
         ))]
         packet_flow: Option<crate::tun::PacketFlowInput>,
     ) -> std::io::Result<std::ffi::c_long> {
+        check_config_size(config.len())?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(MOBILE_WORKERS.get())
             .enable_all()
@@ -243,7 +259,7 @@ fn spawn_service_with_source(
     };
     runtime.spawn(async move {
         let _guard = guard;
-        let result = run_with_selection(&config, shutdown, source, selection, egress).await;
+        let result = run_with_selection(config.into(), shutdown, source, selection, egress).await;
         if let Err(e) = &result {
             log::error!("BlazeCore service failed: {e}");
         }
@@ -278,8 +294,8 @@ impl Drop for ServerTasks {
 pub fn setup_log_file(path_str: &str) -> i32 {
     let _setup = LOG_FILE_SETUP.lock();
     let file_mutex = LOG_FILE.get_or_init(|| parking_lot::Mutex::new(None));
-    let file = match OpenOptions::new().create(true).append(true).open(path_str) {
-        Ok(file) => file,
+    let writer = match FileLogWriter::new(path_str) {
+        Ok(writer) => Arc::new(writer),
         Err(_) => return -1,
     };
     let previous = file_mutex.lock().clone();
@@ -290,10 +306,6 @@ pub fn setup_log_file(path_str: &str) -> i32 {
             return -1;
         }
     }
-    let writer = match FileLogWriter::from_file(file) {
-        Ok(writer) => Arc::new(writer),
-        Err(_) => return -1,
-    };
     *file_mutex.lock() = Some(writer);
     info!("Log file set to: {}", path_str);
     0
@@ -412,7 +424,7 @@ async fn start_from_source(
     source: TunnelSource,
 ) -> std::io::Result<()> {
     run_with_selection(
-        config_yaml,
+        config_yaml.into(),
         shutdown_rx,
         source,
         super::selection::SessionSelection::new(),
@@ -424,12 +436,13 @@ async fn start_from_source(
 const MOBILE_WORKERS: WorkerCount = WorkerCount::new(2);
 
 async fn prepare_config(
-    config_yaml: &str,
+    config_yaml: Cow<'_, str>,
     attached_tun: bool,
 ) -> std::io::Result<crate::config::ValidatedConfigs> {
     info!("Parsing config for TUN server");
 
-    let config_yaml = config_yaml.to_owned();
+    check_config_size(config_yaml.len())?;
+    let config_yaml = config_yaml.into_owned();
     let mut configs: Vec<Config> =
         tokio::task::spawn_blocking(move || load_config_str(&config_yaml))
             .await
@@ -575,7 +588,7 @@ struct PreparedRuntime {
 }
 
 async fn prepare_runtime(
-    config_yaml: &str,
+    config_yaml: Cow<'_, str>,
     attached_tun: bool,
     transport: &ClientTransportFactory<'_>,
 ) -> std::io::Result<PreparedRuntime> {
@@ -811,7 +824,7 @@ fn interrupted_worker_failure_is_not_clock_cancellation() {
 }
 
 async fn run_with_selection(
-    config_yaml: &str,
+    config_yaml: Cow<'_, str>,
     shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
     selection: Arc<super::selection::SessionSelection>,
@@ -831,8 +844,8 @@ async fn run_with_selection(
     .await
 }
 
-async fn run_with_security(
-    config_yaml: &str,
+async fn run_with_security<'a>(
+    config_yaml: impl Into<Cow<'a, str>>,
     mut shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
     selection: Arc<super::selection::SessionSelection>,
@@ -855,7 +868,7 @@ async fn run_with_security(
     } = {
         let transport =
             ClientTransportFactory::new(&runtime_scope, MOBILE_WORKERS, security.clock(), &egress);
-        prepare_runtime(config_yaml, attached_tun, &transport).await?
+        prepare_runtime(config_yaml.into(), attached_tun, &transport).await?
     };
     drop(runtime_scope);
     let crate::config::ValidatedConfigs {

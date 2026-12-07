@@ -147,7 +147,7 @@ fn start_blazecore_server_internal(
     Ok((guard, config_file))
 }
 
-fn find_blazecore_binary() -> std::io::Result<PathBuf> {
+pub fn find_blazecore_binary() -> std::io::Result<PathBuf> {
     for variable in ["BLAZECORE_TEST_BLAZECORE_BIN", "CARGO_BIN_EXE_blazecore"] {
         if let Some(path) = std::env::var_os(variable) {
             return Ok(path.into());

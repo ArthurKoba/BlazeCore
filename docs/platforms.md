@@ -8,13 +8,13 @@ Build, локальный runtime, data path и продуктовый VPN-сц�
 | Windows arm64 | aarch64-pc-windows-msvc | Настроена native CI matrix, не запущена | Build/link и runtime на устройстве, exact host/ABI, crypto capabilities |
 | Linux amd64/arm64 | x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu | На amd64 в изолированном сетевом пространстве WSL подтверждены TCP/UDP через ядро Linux для IPv4 и IPv6 и пересоздание TUN при reload | Сборка и runtime на arm64, управляемые маршруты и DNS, замеры ресурсов |
 | macOS amd64/arm64 | x86_64-apple-darwin / aarch64-apple-darwin | Общие тесты Apple Packet Flow и проверка C-заголовка в WSL | Нативная сборка, Developer ID и сетевой прогон встроенного Packet Tunnel |
-| Android | `arm64-v8a`, `armeabi-v7a`, API 21 | Release-сборки на Rust 1.99.1 и Android NDK r30. ELF подтверждает ABI и API. Обе библиотеки экспортируют JNI-входы `startWithFd`, `isRunning` и `stop`. | Обмен пакетами через `VpnService` на устройстве, socket protection, остановка, замеры памяти и расхода батареи |
+| Android | `arm64-v8a`, `armeabi-v7a` (API 21), `x86_64` AVD (Android 15, API 35) | Release-сборки ARM на Rust 1.99.1 и NDK r30 с проверкой ABI, API и JNI-экспортов `startWithFd`, `isRunning` и `stop`. На AVD подтверждены TCP и UDP через TUN/`VpnService`, остановка и повторный запуск через JNI, переключение `leastPing` и сохранение открытого соединения. ARM64 JNI прошёл отдельный прогон TCP/UDP и перезапуска через NativeBridge. | Прогон на физическом ARM64-устройстве, замеры памяти и расхода батареи |
 | iOS | Device/simulator ABI выбираются | C ABI принимает пакеты `NEPacketTunnelFlow` через ограниченную очередь | Подписанный Packet Tunnel, сетевой обмен на устройстве, lifecycle и battery/memory |
 | Router/OpenWrt | ARM/MIPS/другие по устройству; glibc/musl и kernel ABI | Source-level upstream ARM/MIPS paths, own profile не принят | Устройство/ISA/атомики/CPU crypto/libc/kernel, storage/память, real traffic и reboot recovery |
 
 Первый local gate относится к Windows amd64. Upstream README заявляет userspace WireGuard через GotaTun для Unix и TUN для Linux/Android/iOS. Не следует переносить эти утверждения на Windows TUN или объявлять macOS/Windows system VPN готовым по успешному proxy build. В исходном bootstrap протоколы и платформенный network stack сохранялись без изменений.
 
-WireGuard и AmneziaWG для Windows используют userspace proxy. GotaTun или awgtun обрабатывают протокол, smoltcp обрабатывает IP внутри BlazeCore, а транспорт использует обычные UDP-сокеты. На Windows x64 подтверждены нативная сборка и TCP/UDP через SOCKS между двумя процессами BlazeCore для обоих протоколов. Для AmneziaWG дополнительно проверены несовпадающий профиль без перехода на Direct и запуск сервера после первой отправки клиента.
+Обычные маршрутизируемые WireGuard и AmneziaWG на Windows используют userspace proxy. GotaTun или awgtun обрабатывают протокол, smoltcp обрабатывает IP внутри BlazeCore, а транспорт использует обычные UDP-сокеты. Для обычного WireGuard на Windows также доступен отдельный нативный профиль WireGuardNT с явно подготовленным оператором IP-адаптером. На Windows x64 подтверждены нативная сборка и TCP/UDP через SOCKS между двумя процессами BlazeCore для обоих протоколов. Для AmneziaWG дополнительно проверены несовпадающий профиль без перехода на Direct и запуск сервера после первой отправки клиента.
 
 [Linux TUN workflow](../.github/workflows/tun-kernel.yml) включает тесты
 с интерфейсом ядра, управляемым захватом и восстановлением при сбое.
@@ -51,6 +51,29 @@ Packet Tunnel и кладёт `libblazecore.a` и `blazecore.h` в один ка
 и освобождение контекста обратных вызовов.
 [Проверка macOS](../.github/workflows/verify.yml) ·
 [Сборки Android и iOS](../.github/workflows/mobile.yml)
+
+В изолированном инструментальном тесте на Android 15 x86_64 прошла
+последовательность `leastPing` A → B → резервный C → A и подтверждено отклонение
+устаревшего поколения. Release ELF для этого прогона собран с NDK 27.2 под API 26. SHA-256 ELF
+`318fbfe61ceb75912877ee1e53991c2e650116ae8bf2256bd2ec5cde11080ac4`,
+SHA-256 APK `7c6a9146693f69052ccdb92b84452f3feddcff6563565f8a7f338dbc658131c4`.
+
+Отдельный прогон UDP на Android 15 (API 35, x86_64 AVD) с тем же ELF
+подтвердил через `VpnService` и TUN точный двусторонний обмен шестью
+датаграммами размером от 32 до 1200 байт. Вызовы `VpnService.protect`
+прошли успешно, а незащищённая контрольная датаграмма к адресу хоста
+эмулятора не достигла UDP-сервера. После остановки ядра через JNI
+подтверждены закрытие TUN-дескрипторов и удаление VPN.
+SHA-256 UDP APK `d3830c7c793cabe6fc0b821346498cd11da37fb8d3463ca590db9163626f428d`.
+
+На том же Android 15 (API 35, x86_64 AVD) подписанный APK с единственной
+JNI-библиотекой ARM64 установился с `primaryCpuAbi=arm64-v8a` и запустился
+через `libndk_translation.so`. Через `VpnService` и TUN проверены шесть точных
+UDP-обменов и два TCP-обмена, включая TCP после перезапуска ядра через JNI.
+Зафиксированы восемь успешных вызовов `VpnService.protect`, отсутствие
+контрольных пакетов на сервере и очистка VPN и TUN-дескрипторов после остановки.
+SHA-256 ARM64 ELF `3c60d2130a5f2b1759e3ed532bba36d6a0e5d65d3727a526f9e9d6f304dcd3e6`,
+SHA-256 ARM64 APK `8e139de20bf4c550d2e6ad74c9ddbce557e25814fe5534b3e0731e04477331b6`.
 
 Cargo selective modules и resource budgets — ранняя цель для всех профилей. У desktop могут быть достаточны process/native adapters; выбор для mobile/роутеров определяется SDK, размером, энергией и background limits. Загружаемые modules — отдельное [исследование](research.md), mobile native code сначала включается в подписанную поставку.
 

@@ -3,6 +3,42 @@ use super::*;
 use blazecore_domain::source_plan::MAX_NODES;
 use serde_json::json;
 
+#[test]
+fn named_pem_budget_charges_each_group_materialization() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = cert.signing_key.serialize_pem();
+    let cert = cert.cert.pem();
+    let mut pems = NamedPems::with_expansion_limit(2 * (key.len() + cert.len()));
+    pems.insert("shared-cert".into(), cert);
+    pems.insert("shared-key".into(), key);
+    let member = serde_json::from_value(json!({
+        "address": "127.0.0.1:443",
+        "protocol": {"type": "tls", "cert": "shared-cert", "key": "shared-key",
+                     "protocol": {"type": "socks"}}
+    }))
+    .unwrap();
+    let limits = GlobalLimits::default();
+    let groups = compile_groups(
+        HashMap::from([(
+            "proxy".into(),
+            (GroupType::RoundRobin, OneOrSome::One(member)),
+        )]),
+        &pems,
+        limits,
+        &Dialer::Native,
+    )
+    .unwrap();
+    let hop = || {
+        OneOrSome::One(ClientChainHop::Single(ConfigSelection::GroupName(
+            "proxy".into(),
+        )))
+    };
+    compile_chain(hop(), &groups, &pems, limits).unwrap();
+    assert_eq!(pems.expansion_remaining(), 0);
+    let error = compile_chain(hop(), &groups, &pems, limits).unwrap_err();
+    assert!(error.to_string().contains("expanded named PEM"), "{error}");
+}
+
 fn dependency_names(hop: ClientChainHop) -> Vec<String> {
     let mut catalog = Catalog {
         base: &[],
@@ -42,9 +78,6 @@ fn hop_dependencies_preserve_pool_order_duplicates_and_nested_carriers() {
     );
 }
 
-thread_local! {
-    pub(super) static CLONED_NODES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
-}
 #[cfg(feature = "wireguard")]
 #[test]
 fn inline_carriers_share_the_containing_materialization_budget() {
@@ -59,7 +92,7 @@ fn inline_carriers_share_the_containing_materialization_budget() {
     );
     let groups = compile_groups(
         HashMap::from([("large".into(), (GroupType::Selector, members))]),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
         &Dialer::Native,
     )
@@ -78,7 +111,7 @@ fn inline_carriers_share_the_containing_materialization_budget() {
             vec![ConfigSelection::Config(client); 3],
         ))),
         &groups,
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
     )
     .unwrap_err();
@@ -96,7 +129,7 @@ fn wire_shape_preserves_one_and_forced_singleton_sequence() {
         compile_chain(
             hops,
             &Groups::default(),
-            &HashMap::new(),
+            &NamedPems::default(),
             GlobalLimits::default(),
         )
         .unwrap()
@@ -109,13 +142,22 @@ fn wire_shape_preserves_one_and_forced_singleton_sequence() {
 }
 #[test]
 fn materializer_keeps_false_multi_and_true_singleton() {
-    let node = || Node::Leaf(Leaf::new(ResolvedClientConfig::default(), None));
+    let node = || {
+        Node::Leaf(Leaf::new(
+            ClientBinding {
+                client: ResolvedClientConfig::default(),
+                pem_bytes: 0,
+            },
+            None,
+        ))
+    };
     let multiple = encode_chain(
         Chain {
             stages: vec![node(), node()],
             is_list: false,
         },
         &HashMap::new(),
+        &mut 0,
     );
     let value = serde_json::to_value(multiple).unwrap();
     assert_eq!(value["chain"].as_array().unwrap().len(), 2);
@@ -125,6 +167,7 @@ fn materializer_keeps_false_multi_and_true_singleton() {
             is_list: true,
         },
         &HashMap::new(),
+        &mut 0,
     );
     let value = serde_json::to_value(singleton).unwrap();
     assert_eq!(value["chain"].as_array().unwrap().len(), 1);
@@ -143,7 +186,7 @@ fn invalid_parent_device_precedes_carrier_settings() {
     let error = compile_client(
         client,
         &Groups::default(),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
     )
     .unwrap_err();
@@ -173,7 +216,7 @@ fn extracted_carrier_keeps_parent_bind_interface_conflict_before_carrier_setting
     let error = compile_client(
         conflicting_carrier_client(None),
         &Groups::default(),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
     )
     .unwrap_err();
@@ -188,7 +231,7 @@ fn mtu_validation_still_precedes_extracted_carrier_bind_interface_conflict() {
     let error = compile_client(
         conflicting_carrier_client(Some(1279)),
         &Groups::default(),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
     )
     .unwrap_err();
@@ -207,7 +250,7 @@ fn named_compiler_retains_a_dense_ready_catalog() {
     ]);
     let groups = compile_groups(
         HashMap::from([("a".into(), (GroupType::RoundRobin, members))]),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
         &Dialer::Native,
     )
@@ -244,7 +287,7 @@ fn named_carrier_lowering_discards_source_and_carrier_catalog_tombstones() {
     ));
     let groups = compile_groups(
         HashMap::from([("a".into(), (GroupType::RoundRobin, members))]),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
         &Dialer::Native,
     )
@@ -254,9 +297,7 @@ fn named_carrier_lowering_discards_source_and_carrier_catalog_tombstones() {
         1,
         "the concrete carrier is owned inside its ready parent"
     );
-    let DraftClient::Ready(client) = groups.leaves[0].as_ref().unwrap() else {
-        panic!("not ready")
-    };
+    let client = groups.leaves[0].as_ref().unwrap().resolved();
     let super::super::ResolvedClientProxyConfig::Wireguard(config) = &client.protocol else {
         panic!("not WireGuard")
     };
@@ -304,7 +345,7 @@ fn named_wireguard_with_fixed_two_stage_alias() -> Groups {
             ),
             ("wg".into(), (GroupType::RoundRobin, OneOrSome::One(member))),
         ]),
-        &HashMap::new(),
+        &NamedPems::default(),
         GlobalLimits::default(),
         &Dialer::Native,
     )
@@ -336,7 +377,7 @@ fn real_wireguard_normalization_refreshes_ready_metrics_before_reference_budget(
         node.metrics().extra_depth(),
         blazecore_domain::source_plan::leaf_metrics(binding).extra_depth()
     );
-    let pems = HashMap::new();
+    let pems = NamedPems::default();
     let mut compiler = Compiler {
         catalog: Catalog {
             base: &groups.leaves,

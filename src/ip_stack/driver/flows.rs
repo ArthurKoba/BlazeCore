@@ -3,11 +3,13 @@
 use super::{AcceptedTcp, Command, FlowCounts, device::QueueDevice, frame::PacketInfo, now};
 use crate::{
     ip_stack::{
-        TCP_HANDSHAKE_TIMEOUT, TCP_PEER_SILENCE_TIMEOUT,
         packet::PacketBuffer,
-        pump_tcp,
-        tcp_conn::{TcpConnection, TcpConnectionControl},
-        tcp_poll_delay,
+        tcp_conn::{
+            TcpConnection, TcpConnectionControl,
+            stack::{
+                self, TCP_HANDSHAKE_TIMEOUT, TCP_PEER_SILENCE_TIMEOUT, pump_tcp, tcp_poll_delay,
+            },
+        },
         udp::{UdpConnection, UdpControl},
         wake::Wake,
     },
@@ -31,7 +33,7 @@ pub(super) const FIRST_EPHEMERAL_PORT: u16 = 49152;
 pub(super) const LAST_EPHEMERAL_PORT: u16 = 65535;
 
 pub(super) fn tcp_socket(buffer_size: usize) -> TcpSocket<'static> {
-    let mut socket = crate::ip_stack::tcp_socket(buffer_size);
+    let mut socket = stack::tcp_socket(buffer_size);
     socket.set_timeout(Some(TCP_HANDSHAKE_TIMEOUT));
     socket
 }

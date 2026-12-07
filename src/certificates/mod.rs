@@ -6,7 +6,7 @@ mod runtime;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,13 +15,14 @@ use rustls::pki_types::pem::PemObject;
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, PemSource, ServerProxyConfig, Transport};
+use crate::config::input::{
+    MAX_NAMED_PEM_BYTES, MAX_PEM_BYTES, NAMED_PEM_LIMIT_MESSAGE, read_pem_file as read_text,
+};
+use crate::config::{Config, PemExpansionBudget, PemSource, ServerProxyConfig, Transport};
 
 pub(crate) use quic::quic_config;
 #[allow(unused_imports)]
 pub(crate) use runtime::Registry;
-
-const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NamedSource {
@@ -150,17 +151,6 @@ fn now() -> i64 {
 
 pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-fn read_text(path: &Path) -> io::Result<String> {
-    let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(MAX_PEM_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_PEM_BYTES {
-        return Err(invalid("certificate state exceeds 1 MiB"));
-    }
-    Ok(text)
 }
 
 impl Material {
@@ -621,6 +611,25 @@ fn visit_resolved(
     Ok(())
 }
 
+fn collect_named_pems(configs: &[Config]) -> io::Result<HashMap<String, PemSource>> {
+    let mut pems = HashMap::new();
+    let mut remaining = MAX_NAMED_PEM_BYTES;
+    for config in configs {
+        let Config::NamedPem(pem) = config else {
+            continue;
+        };
+        if let PemSource::Data(data) = &pem.source {
+            remaining = remaining
+                .checked_sub(data.len())
+                .ok_or_else(|| invalid(NAMED_PEM_LIMIT_MESSAGE))?;
+        }
+        if pems.insert(pem.pem.clone(), pem.source.clone()).is_some() {
+            return Err(invalid(&format!("named pem already exists: {}", pem.pem)));
+        }
+    }
+    Ok(pems)
+}
+
 /// Attach resolvers before legacy PEM expansion erases file identity. Also called by
 /// synchronous validation, so inline-only and managed configurations need no async setup.
 pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> {
@@ -632,61 +641,50 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
         Ok(())
     })?;
     let mut names = HashSet::new();
-    let mut pems = HashMap::new();
+    let pems = collect_named_pems(configs)?;
     let mut http_addresses = Vec::new();
     let mut state_dirs = HashSet::new();
     for config in configs.iter() {
-        match config {
-            Config::NamedPem(pem) => {
-                if pems.insert(pem.pem.clone(), pem.source.clone()).is_some() {
-                    return Err(invalid(&format!("named pem already exists: {}", pem.pem)));
-                }
+        if let Config::CertificateSource(named) = config {
+            named.validate_file_paths()?;
+            let name = &named.certificate_source;
+            if name.is_empty()
+                || name.len() > 128
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || !names.insert(name.clone())
+            {
+                return Err(invalid(&format!(
+                    "invalid or duplicate certificate_source name: {name}"
+                )));
             }
-            Config::CertificateSource(named) => {
-                named.validate_file_paths()?;
-                let name = &named.certificate_source;
-                if name.is_empty()
-                    || name.len() > 128
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                    || !names.insert(name.clone())
-                {
-                    return Err(invalid(&format!(
-                        "invalid or duplicate certificate_source name: {name}"
-                    )));
-                }
-                let spec = match &named.source {
-                    SourceConfig::Files { cert, key } => {
-                        if cert.as_os_str().is_empty() || key.as_os_str().is_empty() {
-                            return Err(invalid("file source requires cert/key paths"));
-                        }
-                        Spec::Files {
-                            cert: Input::File(cert.clone()),
-                            key: Input::File(key.clone()),
-                        }
+            let spec = match &named.source {
+                SourceConfig::Files { cert, key } => {
+                    if cert.as_os_str().is_empty() || key.as_os_str().is_empty() {
+                        return Err(invalid("file source requires cert/key paths"));
                     }
-                    SourceConfig::Acme(acme) => {
-                        validate_acme(acme).map_err(|error| {
-                            io::Error::new(
-                                error.kind(),
-                                format!("certificate source {name}: {error}"),
-                            )
-                        })?;
-                        if !state_dirs.insert(acme.state_dir.clone()) {
-                            return Err(invalid("ACME sources must have distinct state_dir paths"));
-                        }
-                        if let ChallengeConfig::Http01 { listen } = &acme.challenge {
-                            http_addresses.extend(listen);
-                        }
-                        Spec::Acme(acme.clone())
+                    Spec::Files {
+                        cert: Input::File(cert.clone()),
+                        key: Input::File(key.clone()),
                     }
-                };
-                if !sources.contains_key(name) {
-                    sources.insert(name.clone(), Source::new(name.clone(), spec)?);
                 }
+                SourceConfig::Acme(acme) => {
+                    validate_acme(acme).map_err(|error| {
+                        io::Error::new(error.kind(), format!("certificate source {name}: {error}"))
+                    })?;
+                    if !state_dirs.insert(acme.state_dir.clone()) {
+                        return Err(invalid("ACME sources must have distinct state_dir paths"));
+                    }
+                    if let ChallengeConfig::Http01 { listen } = &acme.challenge {
+                        http_addresses.extend(listen);
+                    }
+                    Spec::Acme(acme.clone())
+                }
+            };
+            if !sources.contains_key(name) {
+                sources.insert(name.clone(), Source::new(name.clone(), spec)?);
             }
-            _ => {}
         }
     }
     for (i, address) in http_addresses.iter().enumerate() {
@@ -709,13 +707,21 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
             }
         }
     }
-    let resolve = |value: &str| -> Input {
-        match pems.get(value) {
+    let expansion = PemExpansionBudget::default();
+    let is_file = |value: &str| match pems.get(value) {
+        Some(source) => matches!(source, PemSource::Path(_)),
+        None => crate::config::is_pem_file_path(value),
+    };
+    let resolve = |value: &str| -> io::Result<Input> {
+        Ok(match pems.get(value) {
             Some(PemSource::Path(path)) => Input::File(path.into()),
-            Some(PemSource::Data(data)) => Input::Inline(data.clone()),
+            Some(PemSource::Data(data)) => {
+                expansion.charge(data.len())?;
+                Input::Inline(data.clone())
+            }
             None if crate::config::is_pem_file_path(value) => Input::File(value.into()),
             None => Input::Inline(value.into()),
-        }
+        })
     };
     visit(configs, &mut |binding, name, cert, key, sni| {
         if let Some(name) = name {
@@ -738,10 +744,11 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
                     "TLS/QUIC requires both cert and key, or certificate_source",
                 ));
             }
-            let cert = resolve(cert);
-            let key = resolve(key);
-            if matches!(cert, Input::File(_)) || matches!(key, Input::File(_)) {
-                let spec = Spec::Files { cert, key };
+            if is_file(cert) || is_file(key) {
+                let spec = Spec::Files {
+                    cert: resolve(cert)?,
+                    key: resolve(key)?,
+                };
                 let source = sources.values().find(|source| source.spec == spec).cloned();
                 let source = match source {
                     Some(source) => source,

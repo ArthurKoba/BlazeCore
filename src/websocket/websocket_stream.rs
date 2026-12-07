@@ -1,7 +1,11 @@
+use std::future::Future;
+use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use futures::ready;
+use futures::task::{ArcWake, AtomicWaker, waker_ref};
 use log::warn;
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -17,7 +21,7 @@ pub struct WebsocketStream {
     stream: Box<dyn AsyncStream>,
     is_client: bool,
     ping_type: WebsocketPingType,
-    pending_initial_data: bool,
+    process_buffered: bool,
 
     read_state: ReadState,
     read_frame_masked: bool,
@@ -33,6 +37,9 @@ pub struct WebsocketStream {
     write_frame: Box<[u8]>,
     write_frame_start_offset: usize,
     write_frame_end_offset: usize,
+    write_shutdown: bool,
+    write_waiter: Option<Waker>,
+    close_reply: Option<CloseReply>,
 
     ping_data: Box<[u8]>,
     ping_data_size: usize,
@@ -46,7 +53,34 @@ enum ReadState {
     ReadMask,
     ReadBinaryContent,
     ReadPingContent,
+    ReadCloseContent,
     SkipContent,
+    Closed(Option<io::ErrorKind>),
+}
+
+struct CloseReply {
+    stage: CloseStage,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    wake: Arc<CloseWake>,
+}
+
+enum CloseStage {
+    Queue(Option<[u8; 2]>),
+    Flush,
+    Shutdown,
+}
+
+#[derive(Default)]
+struct CloseWake {
+    reader: AtomicWaker,
+    writer: AtomicWaker,
+}
+
+impl ArcWake for CloseWake {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.reader.wake();
+        this.writer.wake();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,7 +129,7 @@ impl WebsocketStream {
         let write_frame = allocate_vec(32768).into_boxed_slice();
         let ping_data = allocate_vec(MAX_CONTROL_PAYLOAD_LEN).into_boxed_slice();
 
-        let pending_initial_data = if !unprocessed_data.is_empty() {
+        let process_buffered = if !unprocessed_data.is_empty() {
             unprocessed_buf[0..unprocessed_data.len()].copy_from_slice(unprocessed_data);
             unprocessed_end_offset = unprocessed_data.len();
             true
@@ -107,7 +141,7 @@ impl WebsocketStream {
             stream,
             is_client,
             ping_type,
-            pending_initial_data,
+            process_buffered,
             read_state: ReadState::Init,
             read_frame_masked: false,
             read_frame_opcode: OpCode::Unknown(99),
@@ -120,6 +154,9 @@ impl WebsocketStream {
             write_frame,
             write_frame_start_offset: 0,
             write_frame_end_offset: 0,
+            write_shutdown: false,
+            write_waiter: None,
+            close_reply: None,
             ping_data,
             ping_data_size: 0,
             pending_write_pong: false,
@@ -187,6 +224,10 @@ impl WebsocketStream {
         // }
 
         self.read_frame_opcode = OpCode::from(first & 0x0f);
+        let length = second & 0x7f;
+        if self.read_frame_opcode == OpCode::Close {
+            self.validate_close_header(first, length)?;
+        }
 
         if !read_frame_final
             && self.read_frame_opcode != OpCode::Binary
@@ -197,8 +238,6 @@ impl WebsocketStream {
                 self.read_frame_opcode
             )));
         }
-
-        let length = second & 0x7f;
 
         // We don't bother checking max length when it's <= 125,
         // so we do the check in ReadLength.
@@ -295,7 +334,8 @@ impl WebsocketStream {
                     self.step_init(cx, buf)
                 } else {
                     self.read_state = ReadState::ReadBinaryContent;
-                    self.step_read_binary_content(cx, buf)
+                    self.step_read_binary_content(buf);
+                    Ok(())
                 }
             }
             OpCode::Ping => {
@@ -335,11 +375,10 @@ impl WebsocketStream {
                     self.step_skip_content(cx, buf)
                 }
             }
-            // Close frames are skipped like unknown frames, without the reply RFC 6455
-            // requires. Xray, sing-box and mihomo close TCP right after sending Close, so
-            // reads end at EOF anyway. Replying from this read path would need a deadline
-            // for peers that stop reading and wakeups shared by split read and write halves,
-            // which is more complexity than the reply is worth.
+            OpCode::Close => {
+                self.read_state = ReadState::ReadCloseContent;
+                self.step_read_close_content()
+            }
             _ => {
                 warn!("Ignoring unknown frame type: {:?}", self.read_frame_opcode);
                 if self.read_frame_length == 0 {
@@ -351,6 +390,45 @@ impl WebsocketStream {
                 }
             }
         }
+    }
+
+    fn validate_close_header(&mut self, first: u8, length: u8) -> io::Result<()> {
+        if first & 0xf0 != 0x80
+            || length == 1
+            || usize::from(length) > MAX_CONTROL_PAYLOAD_LEN
+            || self.read_frame_masked == self.is_client
+        {
+            self.read_state = ReadState::Closed(None);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid WebSocket Close header",
+            ));
+        }
+        Ok(())
+    }
+
+    fn step_read_close_content(&mut self) -> io::Result<()> {
+        let length = self.read_frame_length as usize;
+        if self.unprocessed_len() < length {
+            return Ok(());
+        }
+
+        self.read_state = ReadState::Closed(None);
+        let payload = self.unmask_payload(length);
+        let status = close_status(&self.unprocessed_buf[payload])?;
+        self.consume_payload(length);
+        if !self.write_shutdown {
+            let wake = Arc::<CloseWake>::default();
+            if let Some(waiter) = self.write_waiter.take() {
+                wake.writer.register(&waiter);
+            }
+            self.close_reply = Some(CloseReply {
+                stage: CloseStage::Queue(status),
+                deadline: Box::pin(tokio::time::sleep(crate::util::SHUTDOWN_TIMEOUT)),
+                wake,
+            });
+        }
+        Ok(())
     }
 
     fn step_skip_content(
@@ -396,21 +474,17 @@ impl WebsocketStream {
         Ok(())
     }
 
-    fn step_read_binary_content(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> std::io::Result<()> {
+    fn step_read_binary_content(&mut self, buf: &mut ReadBuf<'_>) {
         let available_space = buf.remaining();
         if available_space == 0 {
             // it's possible that we looped through all the steps and ended up in read content
             // with no space.
-            return Ok(());
+            return;
         }
 
         let read_amount = std::cmp::min(self.buffered_payload_len(), available_space);
         if read_amount == 0 {
-            return Ok(());
+            return;
         }
 
         let payload = self.unmask_payload(read_amount);
@@ -419,10 +493,8 @@ impl WebsocketStream {
 
         if self.read_frame_length == 0 {
             self.read_state = ReadState::Init;
-            return self.step_init(cx, buf);
+            self.process_buffered = self.unprocessed_len() > 0;
         }
-
-        Ok(())
     }
 
     fn pack_write_ping_frame(&mut self) -> bool {
@@ -534,6 +606,142 @@ impl WebsocketStream {
         Ok(())
     }
 
+    fn poll_write_buffer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_frame_end_offset > 0 {
+            self.do_write_frame(cx)?;
+            if self.write_frame_end_offset > 0 {
+                return Poll::Pending;
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn wait_for_write<T>(&mut self, cx: &Context<'_>) -> Poll<io::Result<T>> {
+        // The Close reply may replace the lower transport's write waker.
+        self.write_waiter = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn poll_flush_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_write_buffer(cx))?;
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_finish_close(
+        &mut self,
+        cx: &mut Context<'_>,
+        stage: &mut CloseStage,
+    ) -> Poll<io::Result<()>> {
+        if let CloseStage::Queue(status) = stage {
+            ready!(self.poll_write_buffer(cx))?;
+            let payload = status.as_ref().map_or(&[][..], |bytes| bytes.as_slice());
+            self.write_frame_end_offset =
+                pack_frame(0x08, self.is_client, payload, &mut self.write_frame);
+            *stage = CloseStage::Flush;
+        }
+        if matches!(stage, CloseStage::Flush) {
+            ready!(self.poll_write_buffer(cx))?;
+            ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+            *stage = CloseStage::Shutdown;
+        }
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>, read: bool) -> Poll<io::Result<()>> {
+        let Some(mut reply) = self.close_reply.take() else {
+            return Poll::Ready(self.close_result());
+        };
+        if read {
+            reply.wake.reader.register(cx.waker());
+        } else {
+            reply.wake.writer.register(cx.waker());
+        }
+        let progress = {
+            let waker = waker_ref(&reply.wake);
+            let mut close_cx = Context::from_waker(&waker);
+            match self.poll_finish_close(&mut close_cx, &mut reply.stage) {
+                Poll::Pending if reply.deadline.as_mut().poll(&mut close_cx).is_ready() => {
+                    Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)))
+                }
+                progress => progress,
+            }
+        };
+        let Poll::Ready(result) = progress else {
+            self.close_reply = Some(reply);
+            return Poll::Pending;
+        };
+        // A peer may close its transport before it can read the reply. The read side
+        // still reaches EOF, and further writes would violate the Close handshake.
+        self.read_state = ReadState::Closed(result.err().map(|error| error.kind()));
+        CloseWake::wake_by_ref(&reply.wake);
+        Poll::Ready(self.close_result())
+    }
+
+    fn close_result(&self) -> io::Result<()> {
+        match self.read_state {
+            ReadState::Closed(Some(kind)) => {
+                Err(io::Error::new(kind, "WebSocket Close reply failed"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if std::mem::take(&mut self.process_buffered) {
+            return Poll::Ready(Ok(true));
+        }
+        if self.unprocessed_start_offset * 2 > self.unprocessed_buf.len() {
+            self.reset_unprocessed_buf_offset();
+        }
+        let mut read_buf = ReadBuf::new(&mut self.unprocessed_buf[self.unprocessed_end_offset..]);
+        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))?;
+        let length = read_buf.filled().len();
+        self.unprocessed_end_offset += length;
+        if length == 0
+            && self.read_frame_opcode == OpCode::Close
+            && self.read_state != ReadState::Init
+        {
+            self.read_state = ReadState::Closed(None);
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated WebSocket Close",
+            )));
+        }
+        Poll::Ready(Ok(length > 0))
+    }
+
+    fn step_read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> io::Result<()> {
+        match self.read_state {
+            ReadState::Init => self.step_init(cx, buf),
+            ReadState::ReadLength { length_bytes_len } => {
+                self.step_read_length(cx, buf, length_bytes_len)
+            }
+            ReadState::ReadMask => self.step_read_mask(cx, buf),
+            ReadState::SkipContent => self.step_skip_content(cx, buf),
+            ReadState::ReadBinaryContent => {
+                self.step_read_binary_content(buf);
+                Ok(())
+            }
+            ReadState::ReadPingContent => self.step_read_ping_content(cx, buf),
+            ReadState::ReadCloseContent => self.step_read_close_content(),
+            ReadState::Closed(_) => unreachable!(),
+        }
+    }
+
+    fn poll_pending_pong(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.pending_write_pong {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.pack_write_pong_frame() {
+            self.do_write_frame(cx)?;
+            if !self.pack_write_pong_frame() {
+                return Poll::Pending;
+            }
+        }
+        self.pending_write_pong = false;
+        Poll::Ready(Ok(()))
+    }
+
     fn reset_unprocessed_buf_offset(&mut self) {
         assert!(
             self.unprocessed_start_offset > 0
@@ -547,6 +755,29 @@ impl WebsocketStream {
         self.unprocessed_end_offset -= self.unprocessed_start_offset;
         self.unprocessed_start_offset = 0;
     }
+}
+
+fn close_status(payload: &[u8]) -> io::Result<Option<[u8; 2]>> {
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    let [high, low, reason @ ..] = payload else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid WebSocket Close payload",
+        ));
+    };
+    let status = [*high, *low];
+    let code = u16::from_be_bytes(status);
+    if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+        || std::str::from_utf8(reason).is_err()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid WebSocket Close payload",
+        ));
+    }
+    Ok(Some(status))
 }
 
 impl AsyncRead for WebsocketStream {
@@ -566,63 +797,19 @@ impl AsyncRead for WebsocketStream {
         // is data still to be read, but the passed in `buf` from the previous iteration
         // didn't have enough space to read it all.
         if this.unprocessed_end_offset > 0 && this.read_state == ReadState::ReadBinaryContent {
-            let read_result = this.step_read_binary_content(cx, buf);
-            if read_result.is_err() {
-                return Poll::Ready(read_result);
-            }
+            this.step_read_binary_content(buf);
             assert!(buf.filled().len() > filled_before);
             return Poll::Ready(Ok(()));
         }
 
         loop {
-            // Reset the offset if we have less than half the buffer left to use.
-            if this.unprocessed_start_offset * 2 > this.unprocessed_buf.len() {
-                this.reset_unprocessed_buf_offset();
+            if matches!(this.read_state, ReadState::Closed(_)) {
+                return this.poll_close(cx, true).map(|_| Ok(()));
             }
-
-            // We need to go through the read_state cycle once if we have initial data,
-            // even if poll_read returns pending.
-            if !this.pending_initial_data {
-                // If we get here, then there is no unprocessed data, or there is unprocessed data
-                // and we are not reading content. any unprocessed data that is not content
-                // should be smaller than the buffer size.
-                assert!(this.unprocessed_start_offset < this.unprocessed_buf.len());
-
-                let mut read_buf =
-                    ReadBuf::new(&mut this.unprocessed_buf[this.unprocessed_end_offset..]);
-
-                match Pin::new(&mut this.stream).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(res) => {
-                        res?;
-                        let len = read_buf.filled().len();
-                        if len == 0 {
-                            return Poll::Ready(Ok(()));
-                        }
-                        this.unprocessed_end_offset += len;
-                    }
-                    Poll::Pending => {
-                        return Poll::Pending;
-                    }
-                }
-            } else {
-                this.pending_initial_data = false;
+            if !ready!(this.poll_receive(cx))? {
+                return Poll::Ready(Ok(()));
             }
-
-            let read_result = match this.read_state {
-                ReadState::Init => this.step_init(cx, buf),
-                ReadState::ReadLength { length_bytes_len } => {
-                    this.step_read_length(cx, buf, length_bytes_len)
-                }
-                ReadState::ReadMask => this.step_read_mask(cx, buf),
-                ReadState::SkipContent => this.step_skip_content(cx, buf),
-                ReadState::ReadBinaryContent => this.step_read_binary_content(cx, buf),
-                ReadState::ReadPingContent => this.step_read_ping_content(cx, buf),
-            };
-
-            if read_result.is_err() {
-                return Poll::Ready(read_result);
-            }
-
+            this.step_read(cx, buf)?;
             if buf.filled().len() > filled_before {
                 return Poll::Ready(Ok(()));
             }
@@ -642,21 +829,16 @@ impl AsyncWrite for WebsocketStream {
             return Poll::Ready(Ok(0));
         }
 
-        if this.pending_write_pong {
-            if this.pack_write_pong_frame() {
-                this.pending_write_pong = false;
-            } else {
-                // Write and try to make space in the write frame,
-                // then try again.
-                if let Err(e) = this.do_write_frame(cx) {
-                    return Poll::Ready(Err(e));
-                }
-                if this.pack_write_pong_frame() {
-                    this.pending_write_pong = false;
-                } else {
-                    return Poll::Pending;
-                }
-            }
+        if matches!(this.read_state, ReadState::Closed(_)) {
+            ready!(this.poll_close(cx, false))?;
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        if this.write_shutdown {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        this.write_waiter = None;
+        if this.poll_pending_pong(cx)?.is_pending() {
+            return this.wait_for_write(cx);
         }
 
         let mut written = 0;
@@ -681,7 +863,7 @@ impl AsyncWrite for WebsocketStream {
         if written > 0 {
             Poll::Ready(Ok(written))
         } else {
-            Poll::Pending
+            this.wait_for_write(cx)
         }
     }
 
@@ -691,21 +873,31 @@ impl AsyncWrite for WebsocketStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        if this.write_frame_end_offset > 0 {
-            this.do_write_frame(cx)?;
-            if this.write_frame_end_offset > 0 {
-                return Poll::Pending;
-            }
+        if matches!(this.read_state, ReadState::Closed(_)) {
+            return this.poll_close(cx, false);
+        }
+        if this.write_shutdown {
+            return Poll::Ready(Ok(()));
         }
 
-        Pin::new(&mut this.stream).poll_flush(cx)
+        this.write_waiter = None;
+        match this.poll_flush_data(cx) {
+            Poll::Pending => this.wait_for_write(cx),
+            result => result,
+        }
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        ready!(self.as_mut().poll_flush(cx))?;
+        if matches!(self.read_state, ReadState::Closed(_)) && !self.write_shutdown {
+            return self.poll_close(cx, false);
+        }
+        if !self.write_shutdown {
+            ready!(self.as_mut().poll_flush(cx))?;
+            self.write_shutdown = true;
+        }
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -713,10 +905,16 @@ impl AsyncWrite for WebsocketStream {
 impl AsyncPing for WebsocketStream {
     fn supports_ping(&self) -> bool {
         self.ping_type != WebsocketPingType::Disabled
+            && !self.write_shutdown
+            && !matches!(self.read_state, ReadState::Closed(_))
     }
 
     fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
         let this = self.get_mut();
+
+        if this.write_shutdown || matches!(this.read_state, ReadState::Closed(_)) {
+            return Poll::Ready(Ok(false));
+        }
 
         if this.pending_write_pong {
             if this.pack_write_pong_frame() {
@@ -962,6 +1160,162 @@ mod tests {
         output.truncate(len);
         output[0] = first;
         output
+    }
+
+    fn assert_close_reply(wire: &[u8], masked: bool, expected: &[u8]) {
+        assert_eq!(wire[0], 0x88);
+        assert_eq!(wire[1], (u8::from(masked) << 7) | expected.len() as u8);
+        if masked {
+            let mask: [u8; 4] = wire[2..6].try_into().unwrap();
+            let mut payload = wire[6..].to_vec();
+            apply_mask(&mut payload, &mask, 0);
+            assert_eq!(payload, expected);
+        } else {
+            assert_eq!(&wire[2..], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_close_responds_once_and_preserves_prior_data() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for (is_client, close_payload, reply_payload) in [
+                (
+                    false,
+                    b"\x03\xe8finished".as_slice(),
+                    b"\x03\xe8".as_slice(),
+                ),
+                (true, b"".as_slice(), b"".as_slice()),
+            ] {
+                let (io, mut peer) = tokio::io::duplex(128);
+                let mut stream =
+                    WebsocketStream::new(Box::new(io), is_client, WebsocketPingType::Disabled, &[]);
+                let mut inbound = frame(0x82, !is_client, b"before");
+                inbound.extend(frame(0x88, !is_client, close_payload));
+                inbound.extend(frame(0x88, !is_client, close_payload));
+                inbound.extend(frame(0x82, !is_client, b"after"));
+                peer.write_all(&inbound).await.unwrap();
+
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, b"before");
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                let mut reply = Vec::new();
+                peer.read_to_end(&mut reply).await.unwrap();
+                assert_close_reply(&reply, is_client, reply_payload);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[derive(Default)]
+    struct WriterWake(tokio::sync::Notify);
+
+    impl ArcWake for WriterWake {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_close_waits_for_backpressure_with_split_reader_and_writer() {
+        let (io, mut peer) = tokio::io::duplex(1);
+        let close = frame(0x88, false, b"\x03\xe8");
+        let mut stream =
+            WebsocketStream::new(Box::new(io), true, WebsocketPingType::Disabled, &close);
+        stream.write_all(b"pending").await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut received = Vec::new();
+        let mut reply = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let writer_wake = Arc::<WriterWake>::default();
+            let waker = waker_ref(&writer_wake);
+            assert!(
+                Pin::new(&mut writer)
+                    .poll_flush(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            let mut read = std::pin::pin!(reader.read_to_end(&mut received));
+            assert!(futures::poll!(&mut read).is_pending());
+            tokio::try_join!(read, peer.read_to_end(&mut reply)).unwrap();
+            // First poll the pending writer again only after it has been woken.
+            writer_wake.0.notified().await;
+            writer.flush().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(received.is_empty());
+        assert_eq!(&reply[..2], &[0x82, 0x87]);
+        let mask: [u8; 4] = reply[2..6].try_into().unwrap();
+        let mut payload = reply[6..13].to_vec();
+        apply_mask(&mut payload, &mask, 0);
+        assert_eq!(payload, b"pending");
+        assert_close_reply(&reply[13..], true, b"\x03\xe8");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_close_reaches_eof_when_reply_times_out() {
+        let (io, _peer) = tokio::io::duplex(1);
+        let close = frame(0x88, false, b"\x03\xe8");
+        let mut stream =
+            WebsocketStream::new(Box::new(io), true, WebsocketPingType::Disabled, &close);
+        let started = tokio::time::Instant::now();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(started.elapsed(), crate::util::SHUTDOWN_TIMEOUT);
+        assert_eq!(
+            stream.flush().await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_close_after_local_half_close_reaches_eof() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (io, mut peer) = tokio::io::duplex(128);
+            let mut stream =
+                WebsocketStream::new(Box::new(io), false, WebsocketPingType::Disabled, &[]);
+            stream.shutdown().await.unwrap();
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.unwrap();
+            assert!(wire.is_empty());
+            peer.write_all(&frame(0x82, true, b"still receiving"))
+                .await
+                .unwrap();
+            peer.write_all(&frame(0x88, true, b"\x03\xe8"))
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"still receiving");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_close_rejects_malformed_frames() {
+        for wire in [
+            frame(0x88, false, b"\x03\xe8"),    // unmasked client frame
+            frame(0x08, true, b"\x03\xe8"),     // fragmented
+            frame(0xc8, true, b"\x03\xe8"),     // RSV bit
+            frame(0x88, true, &[0; 126]),       // too long
+            frame(0x88, true, b"\x03"),         // incomplete status field
+            frame(0x88, true, b"\x03\xed"),     // reserved code 1005
+            frame(0x88, true, b"\x03\xe8\xff"), // invalid UTF-8
+        ] {
+            assert_eq!(
+                read_all(wire, 1).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let (io, _peer) = tokio::io::duplex(1);
+        let frame = frame(0x88, true, b"\x03\xe8");
+        let mut client =
+            WebsocketStream::new(Box::new(io), true, WebsocketPingType::Disabled, &frame);
+        assert_eq!(
+            client.read(&mut [0]).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     /// Delivers `frames` through a pipe that holds at most `chunk` bytes, so every read

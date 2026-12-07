@@ -10,7 +10,8 @@ use crate::h2mux::{H2MuxOptions, MuxProtocol};
 use crate::option_util::{NoneOrOne, NoneOrSome};
 
 use super::common::{
-    default_reality_client_short_id, default_true, is_false, is_true, unspecified_address,
+    default_reality_client_short_id, default_true, deserialize_proxy_password,
+    deserialize_required_proxy_password, is_false, is_true, unspecified_address,
 };
 use super::server::WebsocketPingType;
 use super::shadowsocks::ShadowsocksConfig;
@@ -66,6 +67,7 @@ where
     #[serde(deny_unknown_fields)]
     struct ShadowsocksClientTemp {
         cipher: String,
+        #[serde(deserialize_with = "deserialize_required_proxy_password")]
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
@@ -454,7 +456,11 @@ pub enum ClientProxyConfig {
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_proxy_password",
+            skip_serializing_if = "Option::is_none"
+        )]
         password: Option<String>,
         /// When true, resolve hostnames to IP addresses before passing to HTTP CONNECT.
         /// Used when the upstream proxy blocks by hostname.
@@ -467,7 +473,11 @@ pub enum ClientProxyConfig {
     Socks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_proxy_password",
+            skip_serializing_if = "Option::is_none"
+        )]
         password: Option<String>,
     },
     #[serde(

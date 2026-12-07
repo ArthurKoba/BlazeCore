@@ -108,7 +108,7 @@ async fn cancelled_listener_stop_can_be_resumed() {
     assert!(running.tun.is_empty());
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
 #[tokio::test]
 async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
     use blazecore_application::runtime;
@@ -222,7 +222,7 @@ async fn managed_capture_partial_reload_reuses_attachment_and_joins_workers() {
         running.start(&mut previous).await.unwrap();
         assert_eq!(running.tun.len(), 1);
 
-        let mut effects = ReloadEffects { control: None };
+        let mut effects = ReloadEffects::default();
         runtime::reserve(&mut effects, &mut previous, &mut candidate, &mut running)
             .await
             .unwrap();
@@ -525,7 +525,7 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
             } else {
                 // Covers failure after listener startup but before activation commits.
                 blazecore_application::runtime::restore(
-                    &mut ReloadEffects { control: None },
+                    &mut ReloadEffects::default(),
                     &mut previous,
                     &mut candidate,
                     &mut running,
@@ -812,6 +812,109 @@ async fn fake_dns_removed_context_rejects_forwarding_and_override_reload_targets
                 .contains("running configuration until restart")
         );
     }
+}
+
+#[tokio::test]
+async fn rollback_keeps_new_fake_dns_pool_unpublished_until_commit() {
+    use hickory_resolver::proto::op::ResponseCode;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let paths = [path.to_str().unwrap().to_owned()];
+    let shared = serde_json::json!({
+        "dns_group":"shared", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{
+            "ipv4_range":"203.0.113.0/29", "max_entries":5
+        }
+    });
+    let old = serde_json::json!([
+        &shared,
+        {"dns_group":"ordinary","dns_servers":"udp://198.18.0.5:53"}
+    ]);
+    std::fs::write(&path, old.to_string()).unwrap();
+    let mut live = prepare(&paths, None).await.unwrap();
+    let next = serde_json::json!([
+        &shared,
+        {"dns_group":"new","dns_servers":"udp://127.0.0.1:9","fake_ip":true}
+    ]);
+    std::fs::write(&path, next.to_string()).unwrap();
+
+    let mut candidate = prepare(&paths, Some(&live)).await.unwrap();
+    let mut running = RunningServers::default();
+    let mut effects = ReloadEffects::default();
+    assert_eq!(
+        fake_dns_reply(&candidate, "new").await,
+        (ResponseCode::ServFail, 0)
+    );
+    assert_eq!(
+        fake_dns_reply(&candidate, "shared").await,
+        (ResponseCode::NoError, 1)
+    );
+    blazecore_application::runtime::restore(&mut effects, &mut live, &mut candidate, &mut running)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake_dns_reply(&candidate, "new").await,
+        (ResponseCode::ServFail, 0)
+    );
+    assert_eq!(
+        fake_dns_reply(&live, "shared").await,
+        (ResponseCode::NoError, 1)
+    );
+    assert!(
+        !live
+            .dns
+            .synthetic_ranges()
+            .contains(&"198.18.0.0/15".parse().unwrap())
+    );
+    drop(candidate);
+
+    let mut candidate = prepare(&paths, Some(&live)).await.unwrap();
+    assert_eq!(
+        fake_dns_reply(&candidate, "new").await,
+        (ResponseCode::ServFail, 0)
+    );
+    assert!(matches!(
+        blazecore_application::runtime::replace(
+            &mut effects,
+            &mut live,
+            &mut candidate,
+            &mut running,
+        )
+        .await,
+        blazecore_domain::runtime::Replacement::Applied
+    ));
+    assert_eq!(
+        fake_dns_reply(&candidate, "new").await,
+        (ResponseCode::NoError, 1)
+    );
+    running.shutdown(&[&candidate, &live]).await.unwrap();
+}
+
+async fn fake_dns_reply(
+    prepared: &PreparedServers,
+    group: &str,
+) -> (hickory_resolver::proto::op::ResponseCode, usize) {
+    use hickory_resolver::proto::op::{Message, Query};
+    use hickory_resolver::proto::rr::{Name, RecordType};
+
+    let context = prepared
+        .dns
+        .get_by_name(group)
+        .unwrap()
+        .fake_dns_context()
+        .unwrap();
+    let mut request = Message::query();
+    request.add_query(Query::query(
+        Name::from_ascii("reload.example").unwrap(),
+        RecordType::A,
+    ));
+    let bytes = context
+        .exchange(request.to_vec().unwrap(), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = Message::from_vec(&bytes).unwrap();
+    (reply.metadata.response_code, reply.answers.len())
 }
 
 #[tokio::test]

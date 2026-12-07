@@ -10,19 +10,19 @@ pub(crate) use windows::run_tun_service;
 pub(crate) const MANAGED_STATE_DIRECTORY: &str = "/run/blazecore";
 
 use std::io;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
 use crate::{
     config::ResolvedTunConfig, resolver::Resolver, tcp::chain_builder::ClientTransportFactory,
     tun::TunTask,
 };
 
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(all(test, any(windows, all(target_os = "linux", feature = "flow-stack"))))]
 type TestCapture = dyn Fn(ResolvedTunConfig, &mut Vec<TunTask>) -> io::Result<()> + Send + Sync;
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
 #[cfg_attr(test, derive(Clone))]
 enum Capture {
     #[cfg(target_os = "linux")]
@@ -34,11 +34,11 @@ enum Capture {
 }
 
 /// Retained desktop capture attached to one process generation.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct CaptureAttachment(Capture);
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
 impl CaptureAttachment {
     pub(crate) async fn start_tun(
         &self,
@@ -83,7 +83,7 @@ impl CaptureAttachment {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
 fn validate_topology<T: Eq>(current: Option<&T>, proposed: Option<&T>) -> io::Result<()> {
     use blazecore_domain::runtime::{ManagedTopologyChange, check_managed_topology};
 
@@ -99,9 +99,9 @@ fn validate_topology<T: Eq>(current: Option<&T>, proposed: Option<&T>) -> io::Re
 #[derive(Default)]
 pub(crate) struct NetworkSession {
     #[cfg(target_os = "linux")]
-    session: Option<linux::Session>,
+    session: Option<LinuxSession>,
     #[cfg(windows)]
-    session: Option<windows::Session>,
+    session: Option<WindowsSession>,
     #[cfg(target_os = "linux")]
     _standalone_events: Option<linux::NetworkEvents>,
     #[cfg(windows)]
@@ -113,24 +113,71 @@ pub(crate) struct NetworkSession {
     )>,
 }
 
+#[cfg(target_os = "linux")]
+enum LinuxSession {
+    #[cfg(feature = "flow-stack")]
+    Managed(Box<linux::Session>),
+    Wireguard(Box<linux::wireguard::Session>),
+}
+
+#[cfg(windows)]
+enum WindowsSession {
+    Managed(Box<windows::Session>),
+    Wireguard(Box<windows::wireguard_nt::Session>),
+}
+
 impl NetworkSession {
     pub(crate) async fn prepare(
         configs: &[crate::config::Config],
         factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
     ) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+        for config in configs {
+            if let crate::config::Config::TunServer(tun) = config {
+                tun.stack.validate_compiled_support()?;
+            }
+        }
+        let native_requested = configs.iter().any(|config| {
+            matches!(config, crate::config::Config::GlobalSettings(settings) if settings.linux_wireguard.is_some())
+        });
+        let windows_native_requested = configs.iter().any(|config| {
+            matches!(config, crate::config::Config::GlobalSettings(settings) if settings.windows_wireguard.is_some())
+        });
+        if native_requested && !cfg!(target_os = "linux") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "global_settings.linux_wireguard requires the standalone Linux process",
+            ));
+        }
+        if windows_native_requested && !cfg!(windows) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "global_settings.windows_wireguard requires the standalone Windows process",
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "flow-stack"))]
         {
             if let Some(spec) = linux::Spec::from_configs(configs)? {
+                if native_requested {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Linux WireGuard cannot coexist with managed TUN capture",
+                    ));
+                }
                 return Ok(Self {
-                    session: Some(linux::Session::prepare_scoped(spec, factory).await?),
+                    session: Some(LinuxSession::Managed(Box::new(
+                        linux::Session::prepare_scoped(spec, factory).await?,
+                    ))),
                     ..Self::default()
                 });
             }
         }
         #[cfg(windows)]
-        if let Some(session) = windows::Session::prepare(configs, factory).await? {
+        if !windows_native_requested
+            && let Some(session) = windows::Session::prepare(configs, factory).await?
+        {
             return Ok(Self {
-                session: Some(session),
+                session: Some(WindowsSession::Managed(Box::new(session))),
                 ..Self::default()
             });
         }
@@ -160,26 +207,168 @@ impl NetworkSession {
         Ok(session)
     }
 
-    pub(crate) fn egress(&self) -> crate::socket_util::EgressSockets {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn prepare_native_wireguard(
+        &mut self,
+        plan: Option<crate::config::linux_wireguard::LinuxWireguardPlan>,
+    ) -> io::Result<()> {
+        let Some(plan) = plan else {
+            return Ok(());
+        };
+        if self.session.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native Linux WireGuard requires an independent network session",
+            ));
+        }
+        let events = self._standalone_events.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native Linux WireGuard requires route observation",
+            )
+        })?;
+        self.session = Some(LinuxSession::Wireguard(Box::new(
+            linux::wireguard::Session::prepare(plan, events).await?,
+        )));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn validate_native_wireguard(
+        &self,
+        plan: Option<&crate::config::linux_wireguard::LinuxWireguardPlan>,
+    ) -> io::Result<()> {
+        match (&self.session, plan) {
+            (Some(LinuxSession::Wireguard(session)), Some(plan)) if session.same_settings(plan) => {
+                Ok(())
+            }
+            #[cfg(feature = "flow-stack")]
+            (Some(LinuxSession::Managed(_)), None) => Ok(()),
+            (None, None) => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Linux WireGuard preset changes require a restart",
+            )),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) async fn check_native_readiness(
+        &self,
+        revision: &crate::resources::NetworkRevision,
+    ) -> io::Result<crate::resources::NetworkCheckpoint> {
+        let before = revision.checkpoint();
+        if !before.cacheable() {
+            return Err(io::Error::other(
+                "native WireGuard network observation is unavailable",
+            ));
+        }
         #[cfg(target_os = "linux")]
-        if let Some(session) = &self.session {
+        self.verify_active_wireguard().await?;
+        #[cfg(windows)]
+        self.verify_active_wireguard()?;
+        revision.if_current(before, || before).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "native WireGuard scope changed during readiness check",
+            )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn verify_active_wireguard(&self) -> io::Result<()> {
+        let Some(LinuxSession::Wireguard(session)) = &self.session else {
+            return Err(io::Error::other(
+                "Linux WireGuard readiness requires an active lease",
+            ));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), session.verify_active())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Linux WireGuard readiness check timed out",
+                )
+            })?
+    }
+
+    #[cfg(windows)]
+    fn verify_active_wireguard(&self) -> io::Result<()> {
+        let Some(WindowsSession::Wireguard(session)) = &self.session else {
+            return Err(io::Error::other(
+                "WireGuardNT readiness requires an active lease",
+            ));
+        };
+        session.verify_active()
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn prepare_native_wireguard(
+        &mut self,
+        plan: Option<crate::config::windows_wireguard::WindowsWireguardPlan>,
+    ) -> io::Result<()> {
+        let Some(plan) = plan else {
+            return Ok(());
+        };
+        if self.session.is_some() || self._standalone_events.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native WireGuardNT requires an independent network session and route observation",
+            ));
+        }
+        self.session = Some(WindowsSession::Wireguard(Box::new(
+            windows::wireguard_nt::Session::prepare(plan).await?,
+        )));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn validate_native_wireguard(
+        &self,
+        plan: Option<&crate::config::windows_wireguard::WindowsWireguardPlan>,
+    ) -> io::Result<()> {
+        match (&self.session, plan) {
+            (Some(WindowsSession::Wireguard(session)), Some(plan))
+                if session.same_settings(plan) =>
+            {
+                Ok(())
+            }
+            (None | Some(WindowsSession::Managed(_)), None) => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows WireGuardNT preset changes require a restart",
+            )),
+        }
+    }
+
+    pub(crate) fn egress(&self) -> crate::socket_util::EgressSockets {
+        #[cfg(all(target_os = "linux", feature = "flow-stack"))]
+        if let Some(LinuxSession::Managed(session)) = &self.session {
             return session.egress().clone();
         }
         #[cfg(windows)]
-        if let Some(session) = &self.session {
+        if let Some(WindowsSession::Managed(session)) = &self.session {
             return session.egress();
         }
         crate::socket_util::EgressSockets::Standalone
     }
 
     pub(crate) fn validate(&self, configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "flow-stack"))]
         let result = match &self.session {
-            Some(session) => session.validate(configs),
-            None => validate_topology(None, linux::Spec::from_resolved_configs(configs)?.as_ref()),
+            Some(LinuxSession::Managed(session)) => session.validate(configs),
+            _ => validate_topology(None, linux::Spec::from_resolved_configs(configs)?.as_ref()),
         };
+        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+        let result = validate_config(configs);
         #[cfg(windows)]
-        let result = windows::Session::validate(self.session.as_ref(), configs);
+        let result = windows::Session::validate(
+            match &self.session {
+                Some(WindowsSession::Managed(session)) => Some(session),
+                _ => None,
+            },
+            configs,
+        );
         #[cfg(not(any(target_os = "linux", windows)))]
         let result = {
             let _ = configs;
@@ -188,35 +377,46 @@ impl NetworkSession {
         result
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
     pub(crate) fn capture_attachment(&self) -> Option<CaptureAttachment> {
         #[cfg(target_os = "linux")]
-        let capture = self
-            .session
-            .as_ref()
-            .and_then(linux::Session::ingress)
-            .map(Capture::Linux);
+        let capture = match &self.session {
+            Some(LinuxSession::Managed(session)) => session.ingress().map(Capture::Linux),
+            _ => None,
+        };
         #[cfg(windows)]
-        let capture = self
-            .session
-            .as_ref()
-            .and_then(windows::Session::device)
-            .map(Capture::Windows);
+        let capture = match &self.session {
+            Some(WindowsSession::Managed(session)) => session.device().map(Capture::Windows),
+            _ => None,
+        };
         capture.map(CaptureAttachment)
     }
 
     pub(crate) async fn prepare_network(&mut self) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(session) = &mut self.session {
+        #[cfg(all(target_os = "linux", feature = "flow-stack"))]
+        if let Some(LinuxSession::Managed(session)) = &mut self.session {
+            session.prepare_network().await?;
+        }
+        #[cfg(windows)]
+        if let Some(WindowsSession::Managed(session)) = &mut self.session {
             session.prepare_network().await?;
         }
         Ok(())
     }
 
     pub(crate) async fn activate(&mut self) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(session) = &mut self.session {
-            session.activate().await?;
+        #[cfg(target_os = "linux")]
+        match &mut self.session {
+            #[cfg(feature = "flow-stack")]
+            Some(LinuxSession::Managed(session)) => session.activate().await?,
+            Some(LinuxSession::Wireguard(session)) => session.activate().await?,
+            None => {}
+        }
+        #[cfg(windows)]
+        match &mut self.session {
+            Some(WindowsSession::Managed(session)) => session.activate().await?,
+            Some(WindowsSession::Wireguard(session)) => session.activate()?,
+            None => {}
         }
         Ok(())
     }
@@ -227,9 +427,22 @@ impl NetworkSession {
             changes.recv().await.unwrap();
             return;
         }
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(session) = &mut self.session {
-            return session.changed().await;
+        #[cfg(target_os = "linux")]
+        match (&mut self.session, &mut self._standalone_events) {
+            #[cfg(feature = "flow-stack")]
+            (Some(LinuxSession::Managed(session)), _) => return session.changed().await,
+            (Some(LinuxSession::Wireguard(session)), Some(events)) => {
+                return session.changed(events).await;
+            }
+            _ => {}
+        }
+        #[cfg(windows)]
+        match (&mut self.session, &self._standalone_events) {
+            (Some(WindowsSession::Managed(session)), _) => return session.changed().await,
+            (Some(WindowsSession::Wireguard(session)), Some(events)) => {
+                return session.changed(events).await;
+            }
+            _ => {}
         }
         std::future::pending().await
     }
@@ -240,9 +453,18 @@ impl NetworkSession {
             reconciled.send(()).await.unwrap();
             return Ok(());
         }
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(session) = &mut self.session {
-            session.reconcile().await?;
+        #[cfg(target_os = "linux")]
+        match &mut self.session {
+            #[cfg(feature = "flow-stack")]
+            Some(LinuxSession::Managed(session)) => session.reconcile().await?,
+            Some(LinuxSession::Wireguard(session)) => session.reconcile().await?,
+            None => {}
+        }
+        #[cfg(windows)]
+        match &mut self.session {
+            Some(WindowsSession::Managed(session)) => session.reconcile().await?,
+            Some(WindowsSession::Wireguard(session)) => session.reconcile()?,
+            None => {}
         }
         Ok(())
     }
@@ -259,17 +481,35 @@ impl NetworkSession {
     }
 
     pub(crate) async fn deactivate(&mut self) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(session) = &mut self.session {
-            session.deactivate().await?;
+        #[cfg(target_os = "linux")]
+        match &mut self.session {
+            #[cfg(feature = "flow-stack")]
+            Some(LinuxSession::Managed(session)) => session.deactivate().await?,
+            Some(LinuxSession::Wireguard(session)) => session.deactivate().await?,
+            None => {}
+        }
+        #[cfg(windows)]
+        match &mut self.session {
+            Some(WindowsSession::Managed(session)) => session.deactivate().await?,
+            Some(WindowsSession::Wireguard(session)) => session.deactivate()?,
+            None => {}
         }
         Ok(())
     }
 
     pub(crate) async fn close(&mut self) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(session) = &mut self.session {
-            session.close().await?;
+        #[cfg(target_os = "linux")]
+        match &mut self.session {
+            #[cfg(feature = "flow-stack")]
+            Some(LinuxSession::Managed(session)) => session.close().await?,
+            Some(LinuxSession::Wireguard(session)) => session.deactivate().await?,
+            None => {}
+        }
+        #[cfg(windows)]
+        match &mut self.session {
+            Some(WindowsSession::Managed(session)) => session.close().await?,
+            Some(WindowsSession::Wireguard(session)) => session.deactivate()?,
+            None => {}
         }
         Ok(())
     }
@@ -279,9 +519,15 @@ impl NetworkSession {
 pub(crate) use linux::cleanup;
 
 pub(crate) fn validate_config(configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "flow-stack"))]
     {
         linux::Spec::from_resolved_configs(configs)?;
+    }
+    #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+    for config in configs {
+        if let crate::config::ResolvedConfig::TunServer(tun) = config {
+            tun.stack.validate_compiled_support()?;
+        }
     }
     #[cfg(windows)]
     windows::Session::validate_config(configs)?;

@@ -19,6 +19,7 @@
 //! The JNI function would be:
 //! `Java_com_blazecore_BlazeCoreNative_init`
 
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -93,7 +94,7 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_init<'local>(
     {
         Outcome::Ok(s) => s,
         Outcome::Err(e) => {
-            eprintln!("Failed to get log level string: {}", e);
+            let _ = writeln!(io::stderr().lock(), "Failed to get log level string: {e}");
             return -1;
         }
         Outcome::Panic(_) => return -1,
@@ -218,14 +219,24 @@ fn start_android<'local>(
     info!("Starting blazecore service");
 
     let result = unowned
-        .with_env(
-            |env| -> jni::errors::Result<(String, Global<JObject<'static>>, jni::JavaVM)> {
-                let config_str = config_yaml.try_to_string(env)?;
-                let callback_ref = env.new_global_ref(protect_callback)?;
-                let jvm = env.get_java_vm()?;
-                Ok((config_str, callback_ref, jvm))
-            },
-        )
+        .with_env(|env| -> Result<_, Box<dyn std::error::Error>> {
+            let length = env
+                .call_method(
+                    &config_yaml,
+                    jni::jni_str!("length"),
+                    jni::jni_sig!("()I"),
+                    &[],
+                )?
+                .i()?;
+            // String.length() counts UTF-16 code units. A UTF-8 String
+            // takes at least that many bytes.
+            common::check_config_size(length as usize)?;
+            let config_str = config_yaml.try_to_string(env)?;
+            common::check_config_size(config_str.len())?;
+            let callback_ref = env.new_global_ref(protect_callback)?;
+            let jvm = env.get_java_vm()?;
+            Ok((config_str, callback_ref, jvm))
+        })
         .into_outcome();
 
     let (config_str, callback_ref, jvm) = match result {

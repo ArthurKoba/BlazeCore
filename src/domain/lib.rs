@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anti_dpi;
+pub mod data_plane;
 pub mod datagram_association;
 pub mod datagram_setup;
 pub mod endpoint;

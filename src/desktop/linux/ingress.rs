@@ -303,7 +303,7 @@ where
                 biased;
                 _ = &mut shutdown_rx => break,
                 _ = connections.join_next(), if !connections.is_empty() => continue,
-                result = accept(&listener) => result,
+                _result = accept(&listener) => _result,
             };
             let permit = admission
                 .as_ref()

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use super::pem::NamedPems;
+use std::collections::BTreeMap;
 use std::io;
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
@@ -50,7 +51,7 @@ impl Outbounds {
         declarations: Vec<DirectOutboundConfig>,
         profiles: &BTreeMap<String, AntiDpiProfileConfig>,
         groups: &compiler::Groups,
-        pems: &HashMap<String, String>,
+        pems: &NamedPems,
         limits: GlobalLimits,
     ) -> io::Result<Self> {
         let mut outbounds = BTreeMap::new();
@@ -156,7 +157,7 @@ fn compile_outbound(
     options: DirectOptionInputs,
     profiles: &BTreeMap<String, AntiDpiProfileConfig>,
     groups: &compiler::Groups,
-    pems: &HashMap<String, String>,
+    pems: &NamedPems,
     limits: GlobalLimits,
 ) -> io::Result<Outbound> {
     let direct = match &client {

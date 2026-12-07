@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
-use std::{io, sync::Arc};
+use std::io;
+#[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
+use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
 use crate::resolver::Resolver;
 
 #[cfg(windows)]
@@ -9,7 +11,7 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::WindowsSocketPolicy;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
 #[derive(Debug)]
 pub(crate) struct LinuxSocketPolicy {
     interface: String,
@@ -21,7 +23,7 @@ pub(crate) struct LinuxSocketPolicy {
     retired: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
 impl LinuxSocketPolicy {
     pub(crate) fn new(
         interface: String,
@@ -53,6 +55,7 @@ impl LinuxSocketPolicy {
             .map_err(|_| io::Error::other("managed bootstrap already set"))
     }
 
+    #[cfg(any(feature = "flow-stack", test))]
     pub(crate) fn retire(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::Release);
@@ -108,7 +111,7 @@ impl LinuxSocketPolicy {
             || address.is_unspecified()
             || address.is_multicast()
             || self.addresses.iter().any(|range| range.contains(address))
-            || local_address(address)?
+            || local_address(address, None)?
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -135,7 +138,10 @@ impl LinuxSocketPolicy {
 }
 
 #[cfg(target_os = "linux")]
-fn local_address(address: std::net::IpAddr) -> io::Result<bool> {
+pub(crate) fn local_address(
+    address: std::net::IpAddr,
+    interface: Option<&std::ffi::CStr>,
+) -> io::Result<bool> {
     struct Addresses(*mut libc::ifaddrs);
     impl Drop for Addresses {
         fn drop(&mut self) {
@@ -150,7 +156,10 @@ fn local_address(address: std::net::IpAddr) -> io::Result<bool> {
     let mut current = addresses.0;
     while !current.is_null() {
         let entry = unsafe { &*current };
-        if !entry.ifa_addr.is_null() {
+        let matches_interface = interface.is_none_or(|name| {
+            !entry.ifa_name.is_null() && unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) == name }
+        });
+        if matches_interface && !entry.ifa_addr.is_null() {
             let ip = unsafe {
                 match i32::from((*entry.ifa_addr).sa_family) {
                     libc::AF_INET => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(

@@ -30,6 +30,7 @@ pub enum Step {
     StartCertificates,
     AdmitConnections,
     ActivateNetwork,
+    CheckNativeNetwork,
     CheckTunWorkers,
     CommitReadiness,
     WithdrawReadiness,

@@ -72,6 +72,15 @@ impl StaticHosts {
         self.0.is_empty()
     }
 
+    pub(crate) fn expansion_cost(&self) -> (usize, usize) {
+        let bytes = self.0.iter().fold(0usize, |total, (name, addresses)| {
+            total
+                .saturating_add(name.len())
+                .saturating_add(std::mem::size_of_val(addresses.as_slice()))
+        });
+        (self.0.len(), bytes)
+    }
+
     pub(crate) fn inherit(&mut self, other: &Self) {
         for (name, addresses) in &other.0 {
             self.0

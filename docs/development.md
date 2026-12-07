@@ -28,9 +28,14 @@ Script [initialize.ps1](../downstream/scripts/initialize.ps1) устанавли
 перед Rust-проверками. Она требует `blazecore-domain` без зависимостей и
 разрешает `blazecore-application` только обычные безусловные локальные
 зависимости от domain и matching. `blazecore-matching` зависит от локального
-domain, `aho-corasick`, `ipnetwork`, `regex` и `regex-automata` с
-проверяемыми наборами features. Gate проверяет транзитивное направление
-зависимостей и исходники внутренних crates. OS drivers, concrete
+domain, `aho-corasick`, `ipnetwork`, `regex` и `regex-automata`.
+Gate проверяет направление внутренних зависимостей, точные объявленные
+`features` и `uses_default_features` для каждой разрешённой зависимости
+и отсутствие собственных features у внутренних crates. Проверка читает
+объявления через `cargo metadata --no-deps`. При сборке Cargo объединяет
+features общих зависимостей workspace. Например, корневой crate включает
+`ipnetwork/serde` для собственных адаптеров.
+Gate также проверяет исходники внутренних crates. OS drivers, concrete
 runtime/protocol types, включение внешних исходников и неявные обращения к
 часам в production отклоняются. `tests.rs` может задавать время и
 использовать синхронизацию и task primitives для fake ports. Compiler

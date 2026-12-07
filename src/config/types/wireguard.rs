@@ -7,6 +7,10 @@ use std::collections::HashSet;
 use std::{fmt, io, net::SocketAddr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use blazecore_domain::data_plane::{
+    self, Candidate, Candidates, Capabilities, Carrier, Plane, Policy, Requirements, Role, Traffic,
+    TunnelProtocol, Unavailable,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{ClientChain, amnezia::AmneziaConfig};
@@ -65,10 +69,51 @@ pub struct WireguardInbound {
     pub dns: Option<ResolvedDnsConfig>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireguardBackendPolicy {
+    #[default]
+    Auto,
+    PreferUserspace,
+    RequireUserspace,
+    PreferNative,
+    RequireNative,
+}
+
+impl WireguardBackendPolicy {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    fn selection_policy(self) -> Policy {
+        match self {
+            Self::Auto => Policy::Auto,
+            Self::PreferUserspace => Policy::Prefer(Plane::Userspace),
+            Self::RequireUserspace => Policy::Require(Plane::Userspace),
+            Self::PreferNative => Policy::Prefer(Plane::Native),
+            Self::RequireNative => Policy::Require(Plane::Native),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireguardProvider {
+    GotaTun,
+    AwgTun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WireguardBackendPlan {
+    pub(crate) provider: WireguardProvider,
+    pub(crate) fallback_from: Option<data_plane::Rejection>,
+}
+
 /// A validated device, private to one configuration generation.
 #[derive(Debug, Clone, Serialize)]
 pub struct WireguardDeviceConfig {
     pub id: String,
+    #[serde(skip_serializing_if = "WireguardBackendPolicy::is_auto")]
+    pub backend: WireguardBackendPolicy,
     pub private_key: WireguardKey,
     pub addresses: Vec<String>,
     pub peers: Vec<WireguardPeer>,
@@ -91,6 +136,8 @@ pub struct WireguardDeviceConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardClientRecord<C> {
+    #[serde(default, skip_serializing_if = "WireguardBackendPolicy::is_auto")]
+    pub backend: WireguardBackendPolicy,
     pub private_key: WireguardKey,
     pub public_key: WireguardKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +169,8 @@ pub type WireguardClientConfig = WireguardClientRecord<ClientChain>;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardServerRecord<C> {
+    #[serde(default, skip_serializing_if = "WireguardBackendPolicy::is_auto")]
+    pub backend: WireguardBackendPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard_name: Option<String>,
     pub private_key: WireguardKey,
@@ -179,6 +228,7 @@ impl ResolvedWireguardClientConfig {
     ) -> WireguardDeviceConfig {
         WireguardDeviceConfig {
             id: self.endpoint_id.clone(),
+            backend: self.backend,
             private_key: self.private_key.clone(),
             addresses: self.addresses.clone(),
             peers: vec![WireguardPeer {
@@ -257,6 +307,8 @@ impl<C> WireguardServerRecord<C> {
     ) -> io::Result<()> {
         DeviceValidation {
             amnezia: self.amnezia.is_some(),
+            backend: self.backend,
+            role: Role::Server,
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -280,6 +332,7 @@ impl ResolvedWireguardServerConfig {
         let listen = self.listen(&server.bind_location)?;
         Ok(WireguardDeviceConfig {
             id: String::new(),
+            backend: self.backend,
             private_key: self.private_key.clone(),
             addresses: self.addresses.clone(),
             peers: self.peers.clone(),
@@ -307,12 +360,148 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-pub(crate) fn require_backend(amnezia: bool) -> io::Result<()> {
-    let enabled = [cfg!(feature = "wireguard"), cfg!(feature = "amneziawg")][usize::from(amnezia)];
-    if enabled {
-        Ok(())
+#[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+pub(crate) fn flow_stack_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "WireGuard and AmneziaWG flow routing requires the flow-stack Cargo feature",
+    )
+}
+
+pub(crate) fn resolve_backend(
+    backend: WireguardBackendPolicy,
+    amnezia: bool,
+    has_carrier: bool,
+    role: Role,
+) -> io::Result<WireguardBackendPlan> {
+    resolve_backend_for(backend, amnezia, has_carrier, role, Traffic::TcpUdp)
+}
+
+fn resolve_backend_for(
+    backend: WireguardBackendPolicy,
+    amnezia: bool,
+    has_carrier: bool,
+    role: Role,
+    traffic: Traffic,
+) -> io::Result<WireguardBackendPlan> {
+    let (protocol, provider, enabled) = if amnezia {
+        (
+            TunnelProtocol::AmneziaWgV3_1,
+            WireguardProvider::AwgTun,
+            cfg!(feature = "amneziawg"),
+        )
     } else {
-        Err(backend_unavailable(amnezia))
+        (
+            TunnelProtocol::WireGuard,
+            WireguardProvider::GotaTun,
+            cfg!(feature = "wireguard"),
+        )
+    };
+    let availability = match (enabled, cfg!(any(unix, windows))) {
+        (_, false) => Err(Unavailable::Unsupported),
+        (false, true) => Err(Unavailable::Missing),
+        (true, true) => Ok(Capabilities {
+            client: true,
+            server: traffic == Traffic::TcpUdp,
+            tcp_udp: traffic == Traffic::TcpUdp,
+            raw_ip: cfg!(target_os = "linux") && traffic == Traffic::RawIp,
+            packet_io: true,
+            proxy_carrier: traffic == Traffic::TcpUdp,
+        }),
+    };
+    let decision = data_plane::resolve(
+        Requirements {
+            protocol,
+            role,
+            traffic,
+            packet_io: true,
+            carrier: if has_carrier {
+                Carrier::Proxy
+            } else {
+                Carrier::Direct
+            },
+        },
+        backend.selection_policy(),
+        Candidates {
+            userspace: Candidate {
+                protocol,
+                availability,
+            },
+            native: Candidate {
+                protocol,
+                availability: Err(Unavailable::AdapterNotBuilt),
+            },
+        },
+    )
+    .map_err(|error| backend_selection_error(error, amnezia, role))?;
+    // A native decision must acquire a corresponding runtime factory before
+    // its candidate can be registered.
+    match decision.plane {
+        Plane::Userspace => Ok(WireguardBackendPlan {
+            provider,
+            fallback_from: decision.fallback_from,
+        }),
+        Plane::Native => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native WireGuard backend has no runtime adapter",
+        )),
+    }
+}
+
+fn backend_selection_error(
+    error: data_plane::NoCompatiblePlane,
+    amnezia: bool,
+    role: Role,
+) -> io::Error {
+    if error.first.plane == Plane::Userspace {
+        return userspace_backend_error(error.first.reason, amnezia);
+    }
+    let protocol = if amnezia {
+        "AmneziaWG 3.1"
+    } else {
+        "WireGuard"
+    };
+    let role = match role {
+        Role::Client => "client",
+        Role::Server => "server",
+    };
+    let reason = backend_rejection_reason(error.first.reason);
+    let native = format!("{protocol} {role} native backend unavailable ({reason})");
+    let message = match error.second {
+        Some(rejection) => format!(
+            "{native}. {}",
+            userspace_backend_error(rejection.reason, amnezia),
+        ),
+        None => native,
+    };
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
+pub(crate) fn backend_rejection_reason(reason: Unavailable) -> &'static str {
+    match reason {
+        Unavailable::Missing => "required component is missing",
+        Unavailable::AdapterNotBuilt => "adapter is not built",
+        Unavailable::PermissionDenied => "permission denied",
+        Unavailable::Unsupported => "platform is unsupported",
+        Unavailable::Protocol => "tunnel profile is incompatible",
+        Unavailable::Role => "endpoint role is unsupported",
+        Unavailable::Traffic => "required traffic is unsupported",
+        Unavailable::PacketIo => "required packet I/O is unsupported",
+        Unavailable::ProxyCarrier => "configured proxy carrier is unsupported",
+    }
+}
+
+fn userspace_backend_error(reason: Unavailable, amnezia: bool) -> io::Error {
+    match reason {
+        Unavailable::Unsupported => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "WireGuard requires Unix or Windows",
+        ),
+        Unavailable::Missing => backend_unavailable(amnezia),
+        _ => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "userspace WireGuard backend is incompatible with the required data path",
+        ),
     }
 }
 
@@ -326,7 +515,11 @@ pub(crate) fn backend_unavailable(amnezia: bool) -> io::Error {
 }
 
 impl WireguardDeviceConfig {
-    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "wireguard", feature = "amneziawg"),
+        any(not(target_os = "linux"), feature = "flow-stack")
+    ))]
     pub(crate) fn can_reach_endpoint(&self, endpoint: SocketAddr) -> bool {
         can_reach_endpoint(self.listen, endpoint)
     }
@@ -336,8 +529,44 @@ impl WireguardDeviceConfig {
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        self.prepare_backend().map(|_| ())
+    }
+
+    pub(crate) fn prepare_backend(&self) -> io::Result<WireguardBackendPlan> {
+        self.prepare_backend_for(Traffic::TcpUdp)
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+    pub(crate) fn prepare_raw_backend(&self) -> io::Result<WireguardBackendPlan> {
+        self.prepare_backend_for(Traffic::RawIp)
+    }
+
+    fn prepare_backend_for(&self, traffic: Traffic) -> io::Result<WireguardBackendPlan> {
+        let plan = self.validation().validate_for(traffic)?;
+        super::amnezia::validate_optional(self.amnezia.as_ref(), self.mtu)?;
+        Ok(plan)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn validate_plain_native_settings(&self) -> io::Result<()> {
+        if self.amnezia.is_some() {
+            return Err(invalid(
+                "native WireGuard settings require the plain WireGuard protocol",
+            ));
+        }
+        self.validation().validate_settings()
+    }
+
+    fn validation(&self) -> DeviceValidation<'_> {
+        let role = if self.inbound.is_some() {
+            Role::Server
+        } else {
+            Role::Client
+        };
         DeviceValidation {
             amnezia: self.amnezia.is_some(),
+            backend: self.backend,
+            role,
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -351,13 +580,13 @@ impl WireguardDeviceConfig {
                 .as_ref()
                 .is_some_and(|inbound| inbound.rules.is_empty()),
         }
-        .validate()?;
-        super::amnezia::validate_optional(self.amnezia.as_ref(), self.mtu)
     }
 }
 
 struct DeviceValidation<'a> {
     amnezia: bool,
+    backend: WireguardBackendPolicy,
+    role: Role,
     private_key: &'a WireguardKey,
     addresses: &'a [String],
     peers: &'a [WireguardPeer],
@@ -370,14 +599,23 @@ struct DeviceValidation<'a> {
 }
 
 impl DeviceValidation<'_> {
-    fn validate(&self) -> io::Result<()> {
-        if !cfg!(any(unix, windows)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "WireGuard requires Unix or Windows",
-            ));
-        }
-        require_backend(self.amnezia)?;
+    fn validate(&self) -> io::Result<WireguardBackendPlan> {
+        self.validate_for(Traffic::TcpUdp)
+    }
+
+    fn validate_for(&self, traffic: Traffic) -> io::Result<WireguardBackendPlan> {
+        let backend = resolve_backend_for(
+            self.backend,
+            self.amnezia,
+            self.has_carrier,
+            self.role,
+            traffic,
+        )?;
+        self.validate_settings()?;
+        Ok(backend)
+    }
+
+    fn validate_settings(&self) -> io::Result<()> {
         if self.peers.is_empty() || self.addresses.is_empty() {
             return Err(invalid("WireGuard requires local addresses and peers"));
         }
@@ -413,6 +651,7 @@ impl DeviceValidation<'_> {
         }
         #[cfg(any(unix, windows))]
         {
+            use crate::address::is_unicast_ip;
             use ipnetwork::IpNetwork;
             use x25519_dalek::{PublicKey, StaticSecret};
             let mut families = HashSet::new();
@@ -425,9 +664,7 @@ impl DeviceValidation<'_> {
                         "WireGuard local addresses must not be IPv4-mapped IPv6",
                     ));
                 }
-                if !families.insert(network.is_ipv4())
-                    || !smoltcp::wire::IpAddress::from(network.ip()).is_unicast()
-                {
+                if !families.insert(network.is_ipv4()) || !is_unicast_ip(network.ip()) {
                     return Err(invalid(
                         "WireGuard requires at most one unicast local address per family",
                     ));
@@ -523,6 +760,8 @@ impl<C> WireguardClientRecord<C> {
         };
         DeviceValidation {
             amnezia: self.amnezia.is_some(),
+            backend: self.backend,
+            role: Role::Client,
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &[peer],

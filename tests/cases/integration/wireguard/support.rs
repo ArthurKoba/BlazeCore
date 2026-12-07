@@ -23,7 +23,7 @@ pub fn target(ipv6: bool, port: u16) -> SocketAddr {
 
 pub struct Pair {
     pub entry: u16,
-    _processes: Vec<Process>,
+    _processes: [Process; 2],
 }
 
 impl Pair {
@@ -31,12 +31,15 @@ impl Pair {
         detour: bool,
         configure: impl FnOnce(&mut Value, &mut Value),
     ) -> io::Result<Self> {
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let reservation = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let port = reservation.local_addr()?.port();
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let mut server = config::server(port);
+        server["address"] = json!(format!("127.0.0.1:{port}"));
         let mut client = config::client(port);
+        let mut socks = config::socks(entry);
+        socks["address"] = json!(format!("127.0.0.1:{entry}"));
         let mut servers = Vec::new();
         if detour {
             let (_, outer) = ports.get_localhost_listener_port();
@@ -46,7 +49,7 @@ impl Pair {
                 "address": format!("127.0.0.1:{outer}"), "protocol": protocol,
             }]);
             servers.push(json!({
-                "address": format!("0.0.0.0:{outer}"), "protocol": protocol,
+                "address": format!("127.0.0.1:{outer}"), "protocol": protocol,
                 "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}],
             }));
         }
@@ -54,12 +57,24 @@ impl Pair {
         servers.push(server);
         drop(reservation);
         let server = start(&json!(servers))?;
-        let client = start(&json!([client, config::socks(entry)]))?;
+        let client = start(&json!([client, socks]))?;
         ports.wait_for_all_ports().await?;
         Ok(Self {
             entry,
-            _processes: vec![client, server],
+            _processes: [client, server],
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn child_pids(&self) -> [u32; 2] {
+        self._processes.each_ref().map(|(process, _)| process.id())
+    }
+
+    #[cfg(windows)]
+    pub fn children(&self) -> [&std::process::Child; 2] {
+        self._processes
+            .each_ref()
+            .map(|(process, _)| process.child())
     }
 }
 
@@ -75,6 +90,7 @@ pub async fn exchange(stream: &mut tokio::net::TcpStream, bytes: &[u8]) -> io::R
 }
 
 // Bounded WireGuard queues may drop datagrams under load or during a handshake.
+#[cfg(all(unix, feature = "wireguard"))]
 pub async fn udp_echo(
     association: &blazecore_test_support::socks5::Socks5UdpAssociation,
     destination: SocketAddr,

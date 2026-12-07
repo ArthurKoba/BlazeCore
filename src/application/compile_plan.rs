@@ -15,7 +15,7 @@ pub trait LeafCompiler {
         carrier: Option<Chain<Self::Binding>>,
     ) -> Result<Self::Binding, Self::Error>;
     /// A referenced subtree is charged by the domain budget before these concrete clones.
-    fn fork(&mut self, leaf: SourceLeafId) -> SourceLeafId;
+    fn fork(&mut self, leaf: SourceLeafId) -> Result<SourceLeafId, Self::Error>;
     /// Cache a validated inline binding for use by later expansion phases.
     fn ready(&mut self, binding: Self::Binding) -> SourceLeafId;
     /// Wire-specific checks receive physical offsets decided by the pure plan.
@@ -80,8 +80,8 @@ fn lower_node<C: LeafCompiler>(
 
 use blazecore_domain::graph::ChoiceKind;
 use blazecore_domain::source_plan::{
-    Choice, Group, GroupKey, Leaf, MAX_HOPS, MAX_NODES, NodeBudget, PlanError, Program, Selection,
-    Stage,
+    Choice, Group, GroupKey, Leaf, MAX_HOPS, MAX_NAMED_GROUP_NODES, MAX_NODES, NodeBudget,
+    PlanError, Program, Selection, Stage,
 };
 use std::collections::HashMap;
 
@@ -140,7 +140,8 @@ fn expand_chain<C: LeafCompiler>(
     let stages = pending
         .into_iter()
         .map(|stage| materialize_stage(stage, groups, budget, compiler))
-        .collect();
+        .collect::<Result<_, _>>()
+        .map_err(CompileError::Leaf)?;
     Ok(Chain {
         stages,
         is_list: program.is_list,
@@ -259,9 +260,9 @@ fn materialize_stage<C: LeafCompiler>(
     groups: &HashMap<GroupKey, Node<SourceLeafId>>,
     budget: &mut NodeBudget,
     compiler: &mut C,
-) -> Node<SourceLeafId> {
+) -> Result<Node<SourceLeafId>, C::Error> {
     let mut values = stage.values.into_iter().map(|value| match value {
-        Pending::Leaf(node) => node,
+        Pending::Leaf(node) => Ok(node),
         Pending::Reference(key, count) => {
             let node = &groups[&key];
             budget.record_clone(count);
@@ -272,26 +273,32 @@ fn materialize_stage<C: LeafCompiler>(
         return values.next().expect("single stage has one selection");
     }
     let members: Vec<_> = values
-        .map(|node| Chain {
-            stages: vec![node],
-            is_list: false,
+        .map(|node| {
+            Ok(Chain {
+                stages: vec![node?],
+                is_list: false,
+            })
         })
-        .collect();
-    Node::Choice(Box::new(Choice {
+        .collect::<Result<_, _>>()?;
+    Ok(Node::Choice(Box::new(Choice {
         name: String::new(),
         kind: ChoiceKind::RoundRobin,
         labels: (0..members.len()).map(|index| index.to_string()).collect(),
         members,
-    }))
+    })))
 }
-fn fork_node<C: LeafCompiler>(node: &Node<SourceLeafId>, compiler: &mut C) -> Node<SourceLeafId> {
-    match node {
+fn fork_node<C: LeafCompiler>(
+    node: &Node<SourceLeafId>,
+    compiler: &mut C,
+) -> Result<Node<SourceLeafId>, C::Error> {
+    Ok(match node {
         Node::Leaf(leaf) => {
-            let mut copy = Leaf::ready(compiler.fork(leaf.value), leaf.embedded_metrics());
+            let mut copy = Leaf::ready(compiler.fork(leaf.value)?, leaf.embedded_metrics());
             copy.carrier = leaf
                 .carrier
                 .as_ref()
-                .map(|chain| fork_chain(chain, compiler));
+                .map(|chain| fork_chain(chain, compiler))
+                .transpose()?;
             Node::Leaf(copy)
         }
         Node::Choice(choice) => Node::Choice(Box::new(Choice {
@@ -302,28 +309,36 @@ fn fork_node<C: LeafCompiler>(node: &Node<SourceLeafId>, compiler: &mut C) -> No
                 .members
                 .iter()
                 .map(|chain| fork_chain(chain, compiler))
-                .collect(),
+                .collect::<Result<_, _>>()?,
         })),
-    }
+    })
 }
 fn fork_chain<C: LeafCompiler>(
     chain: &Chain<SourceLeafId>,
     compiler: &mut C,
-) -> Chain<SourceLeafId> {
-    Chain {
+) -> Result<Chain<SourceLeafId>, C::Error> {
+    Ok(Chain {
         stages: chain
             .stages
             .iter()
             .map(|node| fork_node(node, compiler))
-            .collect(),
+            .collect::<Result<_, _>>()?,
         is_list: chain.is_list,
-    }
+    })
 }
 
 use blazecore_domain::source_plan::{ExpandedGroups, extend_dependencies, topological_order};
 pub fn expand_groups<C: LeafCompiler>(
+    source: HashMap<GroupKey, Group>,
+    compiler: &mut C,
+) -> Result<ExpandedGroups, CompileError<C::Error>> {
+    expand_groups_with_limit(source, compiler, MAX_NAMED_GROUP_NODES)
+}
+
+fn expand_groups_with_limit<C: LeafCompiler>(
     mut source: HashMap<GroupKey, Group>,
     compiler: &mut C,
+    mut remaining: usize,
 ) -> Result<ExpandedGroups, CompileError<C::Error>> {
     let refs = source
         .iter()
@@ -332,7 +347,10 @@ pub fn expand_groups<C: LeafCompiler>(
     let mut expanded = HashMap::new();
     for key in topological_order(&refs)? {
         let group = source.remove(&key).expect("sorted source group exists");
-        let node = expand_group(group, &expanded, compiler)?;
+        let mut budget =
+            NodeBudget::with_aggregate_limit(remaining, PlanError::NamedGroupNodeLimit);
+        let node = expand_group(group, &expanded, compiler, &mut budget)?;
+        remaining -= budget.nodes();
         expanded.insert(key, node);
     }
     Ok(ExpandedGroups::validate(expanded)?)
@@ -348,14 +366,20 @@ fn expand_group<C: LeafCompiler>(
     group: Group,
     expanded: &HashMap<GroupKey, Node<SourceLeafId>>,
     compiler: &mut C,
+    budget: &mut NodeBudget,
 ) -> Result<Node<SourceLeafId>, CompileError<C::Error>> {
     if group.labels.len() != group.members.len() || group.members.is_empty() {
         return Err(PlanError::InvalidChoice.into());
     }
-    let mut budget = NodeBudget::default();
-    let mut members = Vec::with_capacity(group.members.len());
+    let single = group.kind == ChoiceKind::RoundRobin
+        && group.members.len() == 1
+        && group.members[0].stages.len() == 1;
+    if !single {
+        budget.charge(1)?;
+    }
+    let mut members = Vec::new();
     for (source, label) in group.members.into_iter().zip(&group.labels) {
-        let member = expand(source, expanded, &mut budget, compiler, false)?.into_chain();
+        let member = expand(source, expanded, budget, compiler, false)?.into_chain();
         if group.annotate_origin {
             for node in &member.stages {
                 prepend_origin(node, &group.key.0, label, compiler);
@@ -363,13 +387,9 @@ fn expand_group<C: LeafCompiler>(
         }
         members.push(member);
     }
-    let node = if group.kind == ChoiceKind::RoundRobin
-        && members.len() == 1
-        && members[0].stages.len() == 1
-    {
+    let node = if single {
         members.remove(0).stages.remove(0)
     } else {
-        budget.charge(1)?;
         Node::Choice(Box::new(Choice {
             name: group.key.0,
             kind: group.kind,

@@ -99,6 +99,7 @@ pub struct DnsRegistry {
     /// Default resolver, created lazily only if needed.
     default_resolver: Option<Arc<dyn Resolver>>,
     forbidden: Arc<[IpNetwork]>,
+    synthetic: Arc<[IpNetwork]>,
     pools: FxHashMap<String, PoolState>,
 }
 
@@ -254,6 +255,7 @@ impl DnsRegistry {
             system_groups: Default::default(),
             default_resolver: None,
             forbidden: Arc::from([]),
+            synthetic: Arc::from([]),
             pools: FxHashMap::default(),
         }
     }
@@ -270,6 +272,29 @@ impl DnsRegistry {
 
     pub(crate) fn forbidden_ranges(&self) -> &[IpNetwork] {
         &self.forbidden
+    }
+
+    pub(crate) fn synthetic_ranges(&self) -> &[IpNetwork] {
+        &self.synthetic
+    }
+
+    /// Candidate workers can receive DNS requests before activation commits.
+    pub(crate) fn stage_new_fake_pools(&self, previous: &Self) {
+        for (name, state) in &self.pools {
+            if !previous
+                .pools
+                .get(name)
+                .is_some_and(|old| Arc::ptr_eq(&old.pool, &state.pool))
+            {
+                state.pool.set_staged(true);
+            }
+        }
+    }
+
+    pub(crate) fn publish_fake_pools(&self) {
+        for state in self.pools.values() {
+            state.pool.set_staged(false);
+        }
     }
 
     /// Gets or creates the guarded underlying system resolver with cached native lookups.
@@ -907,25 +932,33 @@ pub async fn build_dns_registry_reusing(
     build_dns_registry_for_runtime(groups, limits, previous, &[], false, resources).await
 }
 
+struct RegistryRanges {
+    synthetic: Vec<IpNetwork>,
+    forbidden: Vec<IpNetwork>,
+}
+
 fn registry_forbidden_ranges(
     groups: &[ExpandedDnsGroup],
     previous: Option<&DnsRegistry>,
     synthetic_endpoints: &[std::net::IpAddr],
     protect_tun_endpoints: bool,
-) -> std::io::Result<Vec<IpNetwork>> {
+) -> std::io::Result<RegistryRanges> {
     let active_options = groups.iter().filter_map(|group| group.fake_ip.as_ref());
-    let retained_options = previous
-        .into_iter()
-        .flat_map(|registry| registry.pools.values().map(|state| &state.options));
-    let pool_ranges: Result<Vec<IpNetwork>, _> = active_options
-        .chain(retained_options)
+    let active_ranges: Result<Vec<IpNetwork>, _> = active_options
         .flat_map(|options| options.ipv4_range.iter().chain(options.ipv6_range.iter()))
         .map(|range| range.parse())
         .collect();
-    let pool_ranges = pool_ranges.map_err(std::io::Error::other)?;
-    crate::config::validate_tun_endpoints(synthetic_endpoints.iter().copied(), &pool_ranges)?;
+    let mut synthetic = active_ranges.map_err(std::io::Error::other)?;
+    if let Some(previous) = previous {
+        for pool in previous.synthetic_ranges() {
+            if !synthetic.contains(pool) {
+                synthetic.push(*pool);
+            }
+        }
+    }
+    crate::config::validate_tun_endpoints(synthetic_endpoints.iter().copied(), &synthetic)?;
 
-    let mut forbidden = pool_ranges;
+    let mut forbidden = synthetic.clone();
     if let Some(previous) = previous {
         for range in previous.forbidden_ranges() {
             if !forbidden.contains(range) {
@@ -941,7 +974,10 @@ fn registry_forbidden_ranges(
             }
         }
     }
-    Ok(forbidden)
+    Ok(RegistryRanges {
+        synthetic,
+        forbidden,
+    })
 }
 
 pub async fn build_dns_registry_for_runtime(
@@ -983,12 +1019,13 @@ pub(crate) async fn build_dns_registry_for_workers(
     factory: &ClientTransportFactory<'_>,
 ) -> std::io::Result<DnsRegistry> {
     let runtime = reusable_dns_runtime(previous, factory)?;
-    let forbidden =
+    let ranges =
         registry_forbidden_ranges(&groups, previous, tun.endpoints, tun.protect_endpoints)?;
     let mut registry = DnsRegistry {
         limits,
         workers: factory.workers(),
-        forbidden: forbidden.into(),
+        forbidden: ranges.forbidden.into(),
+        synthetic: ranges.synthetic.into(),
         pools: previous
             .map(|registry| registry.pools.clone())
             .unwrap_or_default(),

@@ -38,13 +38,7 @@ pub(crate) fn validate(hops: &OneOrSome<ClientChainHop>) -> io::Result<()> {
 pub(super) fn validate_position(client: &ClientConfig, offset: usize) -> io::Result<()> {
     client.validate_quic_key_exchange(offset == 0)?;
     crate::quic_client::validate_resolved(client, offset == 0)?;
-    validate_position_flags(
-        client.protocol.is_direct(),
-        client.protocol.is_wireguard(),
-        client.transport == super::Transport::Quic
-            && crate::xhttp::connector::contains(&client.protocol),
-        offset,
-    )
+    validate_position_restrictions(offset, client_position_restrictions(client))
 }
 
 pub(super) fn validate_browser_chain(chain: &super::ResolvedClientChain) -> io::Result<()> {
@@ -63,42 +57,81 @@ pub(super) fn validate_browser_client(client: &ClientConfig, offset: usize) -> i
 
 pub(crate) fn position_restrictions(
     client: &ClientConfig,
-    flat: bool,
 ) -> blazecore_domain::graph::LeafRestrictions {
     blazecore_domain::graph::LeafRestrictions {
         direct: client.protocol.is_direct(),
-        initial_only: client.protocol.is_direct()
-            || client.protocol.is_wireguard()
-            || (client.transport == super::Transport::Quic
-                && crate::xhttp::connector::contains(&client.protocol))
-            || (flat && crate::xhttp::connector::download_needs_native_socket(client)),
+        initial_only: client_position_restrictions(client)
+            .into_iter()
+            .any(|(restricted, _)| restricted),
     }
+}
+
+pub(crate) fn position_error(client: &ClientConfig, offset: usize) -> io::Error {
+    validate_position_restrictions(offset, client_position_restrictions(client))
+        .expect_err("graph found a first-hop restriction violation")
 }
 
 enum PositionReason {
     Direct,
     Wireguard,
     XhttpH3,
+    XhttpNativeDownload,
 }
+
+fn client_position_restrictions(client: &ClientConfig) -> [(bool, PositionReason); 4] {
+    position_flags(
+        client.protocol.is_direct(),
+        client.protocol.is_wireguard(),
+        client.transport == super::Transport::Quic
+            && crate::xhttp::connector::contains(&client.protocol),
+        crate::xhttp::connector::download_needs_native_socket(client),
+    )
+}
+
+fn position_flags(
+    direct: bool,
+    wireguard: bool,
+    xhttp_h3: bool,
+    xhttp_native_download: bool,
+) -> [(bool, PositionReason); 4] {
+    [
+        (direct, PositionReason::Direct),
+        (wireguard, PositionReason::Wireguard),
+        (xhttp_h3, PositionReason::XhttpH3),
+        (xhttp_native_download, PositionReason::XhttpNativeDownload),
+    ]
+}
+
 pub(super) fn validate_position_flags(
     direct: bool,
     wireguard: bool,
     xhttp_h3: bool,
+    xhttp_native_download: bool,
     offset: usize,
 ) -> io::Result<()> {
-    let reason = blazecore_domain::source_plan::first_hop_violation(
+    validate_position_restrictions(
         offset,
-        [
-            (direct, PositionReason::Direct),
-            (wireguard, PositionReason::Wireguard),
-            (xhttp_h3, PositionReason::XhttpH3),
-        ],
-    );
-    let message=match reason {
-        None=>return Ok(()),
-        Some(PositionReason::Direct)=>format!("Direct connectors can only be used at hop 0, not hop {offset}"),
-        Some(PositionReason::Wireguard)=>"WireGuard is only supported at hop 0; configure peer_client_chain in the protocol for preceding proxies".into(),
-        Some(PositionReason::XhttpH3)=>"XHTTP H3 is only supported at hop 0".into(),
+        position_flags(direct, wireguard, xhttp_h3, xhttp_native_download),
+    )
+}
+
+fn validate_position_restrictions(
+    offset: usize,
+    restrictions: [(bool, PositionReason); 4],
+) -> io::Result<()> {
+    let Some(reason) = blazecore_domain::source_plan::first_hop_violation(offset, restrictions)
+    else {
+        return Ok(());
+    };
+    let message = match reason {
+        PositionReason::Direct => {
+            format!("Direct connectors can only be used at hop 0, not hop {offset}")
+        }
+        PositionReason::Wireguard =>
+            "WireGuard is only supported at hop 0; configure peer_client_chain in the protocol for preceding proxies".into(),
+        PositionReason::XhttpH3 => "XHTTP H3 is only supported at hop 0".into(),
+        PositionReason::XhttpNativeDownload =>
+            "XHTTP download transport or socket overrides are only supported at hop 0".into(),
     };
     Err(invalid(message))
 }

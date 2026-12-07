@@ -2,6 +2,7 @@
 use crate::graph::ChoiceKind;
 use std::collections::{HashMap, HashSet};
 pub const MAX_NODES: usize = 16_384;
+pub const MAX_NAMED_GROUP_NODES: usize = 65_536;
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_HOPS: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,6 +106,8 @@ pub enum PlanError {
     InvalidChoice,
     DepthLimit,
     NodeLimit,
+    NamedGroupNodeLimit,
+    DnsClientNodeLimit,
     NodeOrHopLimit,
     UnknownGroup(GroupKey),
     UnknownDependency {
@@ -117,8 +120,20 @@ pub enum PlanError {
 pub struct NodeBudget {
     nodes: usize,
     cloned_nodes: usize,
+    aggregate: Option<(usize, PlanError)>,
 }
 impl NodeBudget {
+    pub fn with_aggregate_limit(remaining: usize, overflow: PlanError) -> Self {
+        Self {
+            aggregate: Some((remaining, overflow)),
+            ..Self::default()
+        }
+    }
+
+    pub fn nodes(&self) -> usize {
+        self.nodes
+    }
+
     pub fn cloned_nodes(&self) -> usize {
         self.cloned_nodes
     }
@@ -129,6 +144,11 @@ impl NodeBudget {
         self.nodes = self.nodes.saturating_add(nodes);
         if self.nodes > MAX_NODES {
             return Err(PlanError::NodeLimit);
+        }
+        if let Some((remaining, overflow)) = &self.aggregate
+            && self.nodes > *remaining
+        {
+            return Err(overflow.clone());
         }
         Ok(())
     }
@@ -260,8 +280,11 @@ pub struct ExpandedGroups {
 }
 impl ExpandedGroups {
     pub fn validate(plans: HashMap<GroupKey, Node<SourceLeafId>>) -> Result<Self, PlanError> {
+        let mut remaining = MAX_NAMED_GROUP_NODES;
         for node in plans.values() {
-            node.measure(0)?;
+            remaining = remaining
+                .checked_sub(node.measure(0)?.0)
+                .ok_or(PlanError::NamedGroupNodeLimit)?;
         }
         Ok(Self { plans })
     }

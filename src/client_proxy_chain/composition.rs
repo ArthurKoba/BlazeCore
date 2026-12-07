@@ -143,7 +143,7 @@ impl Composition {
         let root = draft.sequence(hops, true)?;
         let layout = Layout::new(root).map_err(|error| match error {
             GraphError::InitialOnly { leaf, offset } => {
-                crate::tcp::chain_builder::position_error(&draft.clients[leaf.0].0, offset)
+                crate::config::composition::position_error(&draft.clients[leaf.0].0, offset)
             }
             error => graph_error(error),
         })?;
@@ -198,7 +198,11 @@ impl Composition {
     }
     #[cfg(any(
         test,
-        all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg"))
+        all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )
     ))]
     pub(super) fn record_demand(&self) {
         if !crate::control::url_test::is_background() {
@@ -207,7 +211,11 @@ impl Composition {
     }
     #[cfg(any(
         test,
-        all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg"))
+        all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )
     ))]
     fn record_node_demand(&self, node: &Node) {
         match node {
@@ -249,8 +257,7 @@ impl Draft {
         match hop {
             ResolvedClientHop::Single(config) => {
                 let key = LeafKey(self.clients.len());
-                let restrictions =
-                    crate::config::composition::position_restrictions(&config, false);
+                let restrictions = crate::config::composition::position_restrictions(&config);
                 self.clients.push((config, first));
                 Ok(Node::leaf(key, restrictions))
             }

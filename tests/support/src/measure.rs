@@ -130,6 +130,26 @@ pub fn process_usage(pid: u32) -> std::io::Result<ProcessUsage> {
     Ok(ProcessUsage { fds, rss_kib })
 }
 
+/// User and system CPU time for this process only, in Linux clock ticks.
+#[cfg(target_os = "linux")]
+pub fn process_cpu_ticks(pid: u32) -> std::io::Result<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat
+        .rsplit_once(')')
+        .ok_or_else(|| std::io::Error::other("missing process name in proc stat"))?;
+    // The tail starts with field 3 (state), so utime and stime start at index 11.
+    let mut ticks = fields.split_whitespace().skip(11);
+    let mut next = || {
+        ticks
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| std::io::Error::other("missing or invalid CPU ticks in proc stat"))
+    };
+    next()?
+        .checked_add(next()?)
+        .ok_or_else(|| std::io::Error::other("process CPU ticks overflow"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

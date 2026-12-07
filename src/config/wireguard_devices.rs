@@ -9,16 +9,26 @@ use super::resolved_visit::visit_client;
 use super::types::wireguard::{WireguardDeviceConfig, invalid};
 use super::{
     ResolvedClientConfig, ResolvedClientHop, ResolvedClientProxyConfig, ResolvedConfig,
-    ResolvedServerProxyConfig, ValidatedConfigs,
+    ResolvedServerProxyConfig, ResolvedWireguardClientConfig, ValidatedConfigs,
 };
 use crate::address::{Address, NetLocation};
 use crate::option_util::NoneOrOne;
 
-#[derive(PartialEq, Eq, Hash)]
-struct ClientIdentity {
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct ClientIdentity {
     endpoint: NetLocation,
     local_key: [u8; 32],
     remote_key: [u8; 32],
+}
+
+impl ClientIdentity {
+    pub(super) fn new(endpoint: &NetLocation, config: &ResolvedWireguardClientConfig) -> Self {
+        Self {
+            endpoint: endpoint.clone(),
+            local_key: PublicKey::from(&StaticSecret::from(config.private_key.0)).to_bytes(),
+            remote_key: config.public_key.0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -70,12 +80,13 @@ impl ClientRegistry {
         let ResolvedClientProxyConfig::Wireguard(config) = &mut client.protocol else {
             unreachable!("checked WireGuard protocol")
         };
-        let identity = ClientIdentity {
-            endpoint: client.address.clone(),
-            local_key: PublicKey::from(&StaticSecret::from(config.private_key.0)).to_bytes(),
-            remote_key: config.public_key.0,
-        };
+        let identity = ClientIdentity::new(&client.address, config);
         if let Some(&index) = self.identities.get(&identity) {
+            if config.backend != self.devices[index].backend {
+                return Err(invalid(
+                    "conflicting WireGuard client backend policies for a shared endpoint",
+                ));
+            }
             if settings != self.settings[index] {
                 return Err(invalid(format!(
                     "conflicting WireGuard client settings for {}; the same endpoint and key pair must use identical settings",
@@ -307,6 +318,13 @@ pub(super) fn collect_devices(
         }
         Ok(())
     })?;
+    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+    if let Some(raw) = &validated.raw_tun
+        && let Some(index) = clients.identities.get(&raw.identity)
+        && used.contains(&clients.devices[*index].id)
+    {
+        return Err(raw_flow_conflict());
+    }
     validated.wireguard_endpoints = clients
         .devices
         .into_iter()
@@ -334,6 +352,35 @@ pub(super) fn collect_devices(
         }
     }
     validated.configs = listeners;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+fn raw_flow_conflict() -> io::Error {
+    invalid("a raw IP WireGuard endpoint cannot also serve flow routes")
+}
+
+#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+pub(super) fn reject_raw_catalog_conflicts(validated: &mut ValidatedConfigs) -> io::Result<()> {
+    let (Some(raw), Some(catalog)) = (&validated.raw_tun, &mut validated.catalog) else {
+        return Ok(());
+    };
+    for node in catalog.nodes.values_mut() {
+        if let crate::control::catalog::CatalogNode::Leaf(client) = node {
+            visit_client(client, &mut |client| {
+                if client.protocol.is_wireguard() {
+                    let mut normalized = client.clone();
+                    normalize_client(&mut normalized)?;
+                    if let ResolvedClientProxyConfig::Wireguard(profile) = &normalized.protocol
+                        && ClientIdentity::new(&normalized.address, profile) == raw.identity
+                    {
+                        return Err(raw_flow_conflict());
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
     Ok(())
 }
 

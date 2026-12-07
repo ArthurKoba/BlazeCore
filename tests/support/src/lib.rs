@@ -3,6 +3,8 @@
 pub mod certs;
 pub mod curl;
 pub mod isolated;
+#[cfg(target_os = "linux")]
+pub mod linux_tun;
 pub mod measure;
 pub mod port_helper;
 pub mod process;

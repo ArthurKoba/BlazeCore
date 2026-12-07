@@ -8,6 +8,63 @@ fn diagnostic_contains_path(diagnostic: &str, path: &Path) -> bool {
     diagnostic.contains(path) || diagnostic.contains(&format!("{path:?}"))
 }
 
+#[test]
+fn check_enforces_xhttp_native_download_position_inside_choices() {
+    use serde_json::{Value, json};
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.blazecore.yaml");
+    let native = json!({
+        "name": "split", "address": "127.0.0.1:443", "protocol": {
+            "type": "xhttp", "http_version": "h1", "mode": "packet-up",
+            "download_settings": {"address": "127.0.0.1:444", "tcp_settings": {}},
+            "protocol": {"type": "socks"}
+        }
+    });
+    let mut shared = native.clone();
+    shared["protocol"]["download_settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tcp_settings");
+
+    let group = |member: Value| {
+        json!({"client_group":"download","client_chains":[member,
+            {"address":"127.0.0.1:1081","protocol":{"type":"socks"}}]})
+    };
+    let check = |group: Value, route: Value, valid: bool| {
+        let server = json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},
+            "rules":[{"mask":"0.0.0.0/0","client_chain":route}]});
+        std::fs::write(&config, serde_json::to_vec(&[group, server]).unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+            .arg("check")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), valid, "{output:?}");
+        if !valid {
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostic.contains(
+                    "XHTTP download transport or socket overrides are only supported at hop 0"
+                ),
+                "{diagnostic}"
+            );
+        }
+    };
+    check(group(native.clone()), json!("download"), true);
+    check(group(native.clone()), json!(["direct", "download"]), false);
+    check(
+        group(json!({"chain":["direct",native]})),
+        json!("direct"),
+        false,
+    );
+    check(
+        group(json!({"chain":["direct",shared]})),
+        json!("download"),
+        true,
+    );
+}
+
 #[tokio::test]
 async fn outbound_capabilities_reports_native_support_without_loading_config() {
     use blazecore::outbound_capabilities::{
@@ -457,6 +514,12 @@ fn check_diagnostics_include_file_and_nested_context_without_credentials() {
 "#,
             "line ",
         ),
+        (
+            r#"- address: '127.0.0.1:1080'
+  protocol: {type: mixed, password: 7315802492301441}
+"#,
+            "password must be a string or null",
+        ),
     ] {
         std::fs::write(&path, format!("{valid}{config}")).unwrap();
         for mode in ["check", "--dry-run", "--no-reload"] {
@@ -474,6 +537,7 @@ fn check_diagnostics_include_file_and_nested_context_without_credentials() {
             assert!(diagnostic_contains_path(&diagnostic, &path), "{diagnostic}");
             assert!(diagnostic.contains(context), "{diagnostic}");
             assert!(!diagnostic.contains("SECRET_SENTINEL"), "{diagnostic}");
+            assert!(!diagnostic.contains("7315802492301441"), "{diagnostic}");
             assert!(!diagnostic.contains("Servers ready"), "{diagnostic}");
         }
     }

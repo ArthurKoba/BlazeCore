@@ -965,6 +965,158 @@ async fn sniff_failures_close_socks_and_connect_without_a_second_reply() {
 }
 
 #[tokio::test]
+async fn socks_direct_connect_reports_the_target_peer_address() {
+    use blazecore_domain::anti_dpi::{HttpHostCase, ProfileStrategies, Strategy};
+    use tokio::io::AsyncReadExt;
+
+    timeout(Duration::from_secs(5), async {
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        for (bind, profiled) in [("127.0.0.1:0", false), ("[::1]:0", true)] {
+            let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+            let destination = listener.local_addr().unwrap();
+            let profile = profiled.then(|| {
+                ProfileStrategies::single(Strategy::HttpHostCase(
+                    HttpHostCase::new(Some("HOST"), false, false).unwrap(),
+                ))
+            });
+            let direct =
+                super::super::chain_builder::build_direct_chain_group(resolver.clone(), &resources)
+                    .with_anti_dpi(profile);
+            let selector = Arc::new(ClientProxySelector::new(vec![ConnectRule::new(
+                vec![crate::address::NetLocationMask::ANY],
+                ConnectAction::new_allow(None, direct),
+            )]));
+            let handler: Arc<dyn TcpServerHandler> = if profiled {
+                Arc::new(crate::mixed_handler::MixedTcpServerHandler::new(
+                    None,
+                    false,
+                    destination.ip(),
+                    selector,
+                    resolver.clone(),
+                    &resources,
+                ))
+            } else {
+                Arc::new(crate::socks_handler::SocksTcpServerHandler::new(
+                    None,
+                    false,
+                    destination.ip(),
+                    selector,
+                    resolver.clone(),
+                    &resources,
+                ))
+            };
+            let (server, mut peer) = tokio::io::duplex(128);
+            let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_test_stream(
+                resources.clone(),
+                server,
+                handler,
+                resolver.clone(),
+            )));
+            let bound = socks_connect_bound(&mut peer, destination).await;
+            let (mut target, accepted_peer) = listener.accept().await.unwrap();
+            assert_eq!(bound, accepted_peer);
+
+            let payload = b"GET / HTTP/1.1\r\nHost: local.test\r\n\r\n";
+            peer.write_all(payload).await.unwrap();
+            let mut received = vec![0; payload.len()];
+            target.read_exact(&mut received).await.unwrap();
+            if profiled {
+                assert_eq!(
+                    received.as_slice(),
+                    b"GET / HTTP/1.1\r\nHOST: local.test\r\n\r\n"
+                );
+            } else {
+                assert_eq!(received.as_slice(), payload);
+            }
+            drop((peer, target));
+            task.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn socks_connect_bound(
+    peer: &mut tokio::io::DuplexStream,
+    destination: SocketAddr,
+) -> SocketAddr {
+    use tokio::io::AsyncReadExt;
+
+    let mut request = vec![5, 1, 0, 5, 1, 0];
+    request.extend(
+        crate::socks_handler::write_location_to_vec(&NetLocation::from_ip_addr(
+            destination.ip(),
+            destination.port(),
+        ))
+        .unwrap(),
+    );
+    peer.write_all(&request).await.unwrap();
+    let mut reply = [0; 5];
+    peer.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0, 5, 0, 0]);
+    crate::socks_handler::read_location_direct(peer)
+        .await
+        .unwrap()
+        .to_socket_addr_nonblocking()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn socks_direct_connect_reports_bound_address_from_mixed_selector() {
+    let config = r"
+- client_group: choose
+  type: selector
+  default: DIRECT
+  client_chains:
+    - chain:
+        - name: upstream
+          address: 127.0.0.1:8000
+          protocol: {type: socks}
+    - chain: [direct]
+- address: 127.0.0.1:1080
+  protocol: {type: socks}
+  rules: [{mask: 0.0.0.0/0, action: allow, client_chain: choose}]
+";
+    let mut validated =
+        crate::config::create_server_configs(serde_yaml::from_str(config).unwrap()).unwrap();
+    let crate::config::ResolvedConfig::Server(server) = validated.configs.remove(0) else {
+        panic!("expected one SOCKS server");
+    };
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let selector = super::super::tcp_client_handler_factory::create_test_selector(
+        server.rules.into_vec(),
+        resolver.clone(),
+        &resources,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = listener.local_addr().unwrap();
+    let handler = Arc::new(crate::socks_handler::SocksTcpServerHandler::new(
+        None,
+        false,
+        destination.ip(),
+        Arc::new(selector),
+        resolver.clone(),
+        &resources,
+    ));
+    let (server, mut peer) = tokio::io::duplex(128);
+    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_test_stream(
+        resources, server, handler, resolver,
+    )));
+    timeout(Duration::from_secs(5), async {
+        let bound = socks_connect_bound(&mut peer, destination).await;
+        let (target, accepted_peer) = listener.accept().await.unwrap();
+        assert_eq!(bound, accepted_peer);
+        drop((peer, target));
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn socks_dial_failures_flush_exact_reply_before_eof() {
     let resources = crate::resources::test_support::new_scope(Default::default());
     use super::super::ingress::tests::failure_selector_with_error;

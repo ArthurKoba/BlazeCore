@@ -19,7 +19,7 @@ mod loss;
 #[path = "http3_measurement.rs"]
 mod measurement;
 #[cfg(windows)]
-#[path = "http3_process_usage.rs"]
+#[path = "../../support/windows_process_usage.rs"]
 mod process_usage;
 #[path = "http3_reorder.rs"]
 mod reorder;

@@ -34,7 +34,7 @@ use tokio::sync::{
 use super::packet::PacketBuffer;
 use super::tcp_conn::{TcpConnection, TcpConnectionControl, TcpSocketState};
 use super::wake::{Wake, WakeReceiver};
-use crate::ip_stack::{direct_device::DirectDevice, packet_io::PacketIo};
+use crate::ip_stack::{direct_device::DirectDevice, packet_io::PacketIo, tcp_conn::stack};
 
 #[derive(Clone)]
 pub(super) struct StackConfig {
@@ -68,10 +68,10 @@ impl SocketInfo {
         if matches!(socket.state(), TcpState::Established | TcpState::CloseWait)
             && let Some(connection) = self.pending.take()
         {
-            socket.set_timeout(Some(crate::ip_stack::TCP_PEER_SILENCE_TIMEOUT));
+            socket.set_timeout(Some(stack::TCP_PEER_SILENCE_TIMEOUT));
             let _ = accepted.send(connection);
         }
-        crate::ip_stack::pump_tcp(handle, socket, &self.control, now);
+        stack::pump_tcp(handle, socket, &self.control, now);
     }
 }
 
@@ -353,7 +353,7 @@ fn run_direct_stack_thread(
         }
 
         let now = stack_now();
-        let delay = crate::ip_stack::tcp_poll_delay(
+        let delay = stack::tcp_poll_delay(
             now,
             iface.poll_delay(now, &flows.set),
             flows.sockets.values().map(|info| &*info.control),
@@ -646,8 +646,8 @@ fn create_tcp_connection(
     wake: &Wake,
     buffer_size: usize,
 ) -> Option<CreatedTcpConnection> {
-    let mut socket = crate::ip_stack::tcp_socket(buffer_size);
-    socket.set_timeout(Some(crate::ip_stack::TCP_HANDSHAKE_TIMEOUT));
+    let mut socket = stack::tcp_socket(buffer_size);
+    socket.set_timeout(Some(stack::TCP_HANDSHAKE_TIMEOUT));
 
     if let Err(e) = socket.listen(dst_addr) {
         warn!("Failed to listen on socket for {}: {:?}", dst_addr, e);

@@ -14,6 +14,10 @@ pub struct GlobalSettings {
     pub default_dns: Option<super::dns::DnsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ntp: Option<super::ntp::NtpConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_wireguard: Option<crate::config::LinuxWireguardConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_wireguard: Option<crate::config::WindowsWireguardConfig>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig>,
 }
@@ -37,6 +41,14 @@ impl<'de> Deserialize<'de> for GlobalSettings {
             Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
             None => None,
         };
+        let linux_wireguard = match fields.remove("linux_wireguard") {
+            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            None => None,
+        };
+        let windows_wireguard = match fields.remove("windows_wireguard") {
+            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            None => None,
+        };
         let anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig> =
             match fields.remove("anti_dpi_profiles") {
                 Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
@@ -53,6 +65,8 @@ impl<'de> Deserialize<'de> for GlobalSettings {
             rule_cache_dir,
             default_dns,
             ntp,
+            linux_wireguard,
+            windows_wireguard,
             anti_dpi_profiles,
         })
     }

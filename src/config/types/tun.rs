@@ -115,6 +115,8 @@ fn default_mtu() -> u16 {
 #[serde(deny_unknown_fields)]
 #[serde(bound(deserialize = "R: Deserialize<'de>, D: Deserialize<'de>"))]
 pub struct TunRecord<R, D> {
+    #[serde(default, skip_serializing_if = "TunStack::is_flow")]
+    pub stack: TunStack,
     #[serde(default, skip_serializing_if = "super::common::is_false")]
     pub auto_route: bool,
     #[serde(default, skip_serializing_if = "super::common::is_false")]
@@ -212,6 +214,30 @@ pub struct TunRecord<R, D> {
 }
 
 pub type TunConfig = TunRecord<ConfigSelection<RuleConfig>, DnsConfig>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunStack {
+    #[default]
+    Flow,
+    RawIp,
+}
+
+impl TunStack {
+    fn is_flow(&self) -> bool {
+        *self == Self::Flow
+    }
+
+    pub(crate) fn validate_compiled_support(self) -> std::io::Result<()> {
+        if cfg!(all(target_os = "linux", not(feature = "flow-stack"))) && self == Self::Flow {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "TUN stack: flow requires the flow-stack Cargo feature",
+            ));
+        }
+        Ok(())
+    }
+}
 
 impl<R, D> TunRecord<R, D> {
     pub(crate) fn has_managed_options(&self) -> bool {

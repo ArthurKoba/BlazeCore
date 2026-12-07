@@ -56,6 +56,7 @@ impl PacketBuffer {
         self.range = self.range.start + range.start..self.range.start + range.end;
     }
 
+    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
     pub fn into_payload(self, compact: bool) -> Self {
         let capacity = self.storage.capacity();
         let payload_len = self.len();

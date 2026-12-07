@@ -149,7 +149,7 @@ mod tests {
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     let target = NetLocation::from_str("127.0.0.1:443", None).unwrap();
                     let mut client: Box<dyn TcpClientHandler> =
-                        Box::new(SocksTcpClientHandler::new(auth.clone()));
+                        Box::new(SocksTcpClientHandler::new(auth.clone()).unwrap());
                     let mut server: Box<dyn TcpServerHandler> =
                         Box::new(SocksTcpServerHandler::new(
                             auth.clone(),

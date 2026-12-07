@@ -5,9 +5,15 @@
 //! per-destination sessions that each route through the appropriate upstream chain
 //! based on routing rules.
 
-#[cfg(any(unix, windows))]
+#[cfg(all(
+    any(unix, windows),
+    any(test, feature = "flow-stack", not(target_os = "linux"))
+))]
 pub(crate) mod packet_tcp;
-#[cfg(any(unix, windows))]
+#[cfg(all(
+    any(unix, windows),
+    any(test, feature = "flow-stack", not(target_os = "linux"))
+))]
 pub(crate) mod packet_udp;
 mod quic_startup;
 pub(crate) mod udp_relay;

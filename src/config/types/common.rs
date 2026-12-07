@@ -12,6 +12,21 @@ pub fn default_true() -> bool {
     true
 }
 
+pub(super) fn deserialize_proxy_password<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    // Serde type errors can embed the rejected scalar.
+    Option::<String>::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("password must be a string or null"))
+}
+
+pub(super) fn deserialize_required_proxy_password<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    String::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("password must be a string"))
+}
+
 pub fn is_false(b: &bool) -> bool {
     !*b
 }

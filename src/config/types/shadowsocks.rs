@@ -5,6 +5,8 @@ use serde::Deserialize;
 
 use crate::shadowsocks::ShadowsocksCipher;
 
+use super::common::deserialize_required_proxy_password;
+
 #[derive(Clone)]
 pub enum ShadowsocksConfig {
     Legacy {
@@ -82,13 +84,10 @@ impl ShadowsocksConfig {
         match cipher.strip_prefix("2022-blake3-") {
             Some(stripped) => {
                 let cipher: ShadowsocksCipher = stripped.try_into()?;
-                let key_bytes = BASE64.decode(password).map_err(|e| {
+                let key_bytes = BASE64.decode(password).map_err(|_| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Failed to base64 decode password for 2022-blake3 cipher: {}",
-                            e
-                        ),
+                        "Invalid base64 Shadowsocks 2022 password",
                     )
                 })?;
                 let config = ShadowsocksConfig::Aead2022 {
@@ -184,6 +183,7 @@ impl<'de> serde::de::Deserialize<'de> for ShadowsocksConfig {
         #[derive(Deserialize)]
         struct ShadowsocksConfigTemp {
             cipher: String,
+            #[serde(deserialize_with = "deserialize_required_proxy_password")]
             password: String,
         }
 

@@ -457,6 +457,7 @@ pub(super) fn replace(table: &str, mut policy: Value) -> Value {
     policy
 }
 
+#[cfg(feature = "flow-stack")]
 pub(super) fn update_onlink(table: &str, networks: &[IpNetwork]) -> Value {
     let mut commands = Vec::new();
     for (ipv6, name) in [(false, "onlink4"), (true, "onlink6")] {

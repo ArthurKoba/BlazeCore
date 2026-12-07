@@ -62,6 +62,22 @@ function Assert-InnerTargets {
     }
 }
 
+function Assert-InnerFeatures {
+    param([object]$Features, [string]$Layer)
+    if (@($Features.PSObject.Properties).Count -ne 0) {
+        throw "$Layer must not declare package features."
+    }
+}
+
+function Assert-DependencyFeatures {
+    param([object]$Dependency, [bool]$Defaults, [string[]]$Features)
+    $actual = @($Dependency.features | Sort-Object -CaseSensitive) -join ','
+    $expected = @($Features | Sort-Object -CaseSensitive) -join ','
+    if ($Dependency.uses_default_features -ne $Defaults -or $actual -cne $expected) {
+        throw "$($Dependency.name) requires uses_default_features=$Defaults and declared features [$expected]."
+    }
+}
+
 function Assert-LocalDependency {
     param([object[]]$Dependencies, [string]$Name, [string]$Root)
     $named = @($Dependencies | Where-Object name -ceq $Name)
@@ -75,6 +91,7 @@ function Assert-LocalDependency {
     if (![string]::Equals([IO.Path]::GetFullPath($dependency.path), [IO.Path]::GetFullPath($Root), $comparison)) {
         throw "$Name dependency points outside its workspace crate."
     }
+    Assert-DependencyFeatures -Dependency $dependency -Defaults $true -Features @()
 }
 
 function Assert-ApplicationDependencies {
@@ -86,10 +103,15 @@ function Assert-ApplicationDependencies {
 
 function Assert-MatchingDependencies {
     param([object[]]$Dependencies, [string]$DomainRoot)
-    $libraries = @('aho-corasick', 'ipnetwork', 'regex', 'regex-automata')
+    $libraries = @{
+        'aho-corasick' = @{ Defaults = $true; Features = @() }
+        'ipnetwork' = @{ Defaults = $false; Features = @() }
+        'regex' = @{ Defaults = $false; Features = @('std', 'perf') }
+        'regex-automata' = @{ Defaults = $false; Features = @('std', 'syntax', 'meta', 'perf') }
+    }
     if ($Dependencies.Count -ne (1 + $libraries.Count)) { throw 'Matching may depend only on domain and the approved pure matching libraries.' }
     Assert-LocalDependency -Dependencies $Dependencies -Name 'blazecore-domain' -Root $DomainRoot
-    foreach ($name in $libraries) {
+    foreach ($name in $libraries.Keys) {
         $named = @($Dependencies | Where-Object name -ceq $name)
         if ($named.Count -ne 1) { throw "Exactly one $name dependency is required." }
         $dependency = $named[0]
@@ -97,5 +119,7 @@ function Assert-MatchingDependencies {
             $dependency.source -cne 'registry+https://github.com/rust-lang/crates.io-index') {
             throw "$name must be an unconditional normal crates.io dependency."
         }
+        $allowed = $libraries[$name]
+        Assert-DependencyFeatures -Dependency $dependency -Defaults $allowed.Defaults -Features $allowed.Features
     }
 }

@@ -739,13 +739,14 @@ impl ClientSessionState {
             },
 
             Command::Alert => {
-                // Server alert - fatal
-                let msg = String::from_utf8_lossy(&frame.data);
-                log::warn!("AnyTLS server alert: {}", msg);
                 self.is_closed.store(true, Ordering::Relaxed);
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
-                    format!("Server alert: {}", msg),
+                    format!(
+                        "AnyTLS server sent ALERT (stream {}, {} bytes)",
+                        frame.stream_id,
+                        frame.data.len()
+                    ),
                 ));
             }
 
@@ -1002,6 +1003,19 @@ mod tests {
             tasks: Vec::new(),
         });
         (session, rx)
+    }
+
+    #[tokio::test]
+    async fn alert_payload_is_redacted_from_client_error() {
+        let (state, _outgoing) = writer_state();
+        let frame = Frame::with_data(Command::Alert, 17, Bytes::from_static(b"peer marker"));
+        let error = state.handle_frame(frame).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            error.to_string(),
+            "AnyTLS server sent ALERT (stream 17, 11 bytes)"
+        );
+        assert!(state.is_closed.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

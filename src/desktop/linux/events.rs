@@ -68,6 +68,7 @@ impl NetworkEvents {
         }
     }
 
+    #[cfg(feature = "flow-stack")]
     pub(super) fn drain(&mut self) {
         while self.changes.try_recv().is_ok() {}
     }

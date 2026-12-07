@@ -446,6 +446,13 @@ async fn disabling_and_removing_contexts_retains_real_only_guards() {
             .await
             .unwrap();
     assert_eq!(initial.forbidden_ranges(), removed.forbidden_ranges());
+    assert_eq!(initial.synthetic_ranges(), removed.synthetic_ranges());
+    assert!(
+        !removed
+            .synthetic_ranges()
+            .iter()
+            .any(|pool| pool.contains("10.99.0.1".parse::<std::net::IpAddr>().unwrap()))
+    );
     let resolver = removed.get_or_create_default();
     for address in ["198.18.0.5:443", "10.99.0.1:443"] {
         assert_eq!(
@@ -771,17 +778,33 @@ async fn named_fake_dns_fallback_uses_configured_exchange_and_refresh_wrapper() 
 
 #[tokio::test]
 async fn heterogeneous_group_retries_truncated_udp_over_configured_tcp() {
+    let (tcp, udp) = crate::dns::bind_tcp_and_udp().await;
+    assert_full_dns_reply_after_udp_truncation(tcp, udp, 2).await;
+}
+
+#[tokio::test]
+async fn pooled_group_waits_for_full_reply_from_separate_tcp_upstream() {
+    let (_paired_tcp, udp) = crate::dns::bind_tcp_and_udp().await;
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert_full_dns_reply_after_udp_truncation(tcp, udp, 1).await;
+}
+
+async fn assert_full_dns_reply_after_udp_truncation(
+    tcp: tokio::net::TcpListener,
+    udp: tokio::net::UdpSocket,
+    tcp_attempts: usize,
+) {
     let resources = crate::resources::test_support::new_scope(Default::default());
     use hickory_resolver::proto::op::{Message, Query, ResponseCode};
     use hickory_resolver::proto::rr::{Name, RecordType};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (tcp, udp) = crate::dns::bind_tcp_and_udp().await;
-    let address = udp.local_addr().unwrap();
+    let udp_address = udp.local_addr().unwrap();
+    let tcp_address = tcp.local_addr().unwrap();
     let mut groups = fake_groups(true);
-    let mut tcp_spec = make_spec(&format!("tcp://{address}"));
-    tcp_spec.attempts = 2;
-    groups[0].specs = vec![make_spec(&format!("udp://{address}")), tcp_spec];
+    let mut tcp_spec = make_spec(&format!("tcp://{tcp_address}"));
+    tcp_spec.attempts = tcp_attempts;
+    groups[0].specs = vec![make_spec(&format!("udp://{udp_address}")), tcp_spec];
     let registry = build_dns_registry(groups, &resources).await.unwrap();
     let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let mut bytes = [0; 2048];
@@ -790,6 +813,10 @@ async fn heterogeneous_group_retries_truncated_udp_over_configured_tcp() {
         answer.metadata.truncation = true;
         udp.send_to(&answer.to_vec().unwrap(), peer).await.unwrap();
 
+        if tcp_address != udp_address {
+            // Give the pooled query time to receive the UDP reply before TCP can answer.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let (mut stream, _) = tcp.accept().await.unwrap();
         let length = stream.read_u16().await.unwrap() as usize;
         let mut bytes = vec![0; length];

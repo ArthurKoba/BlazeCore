@@ -403,30 +403,45 @@ struct State {
     ari_renew_at: i64,
 }
 
-fn open_private(path: &Path, new: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    if new {
-        options.create_new(true);
-    } else {
-        options.create(true);
-    }
+fn private_options() -> OpenOptions {
+    let mut options = File::options();
+    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
+    options
+}
+
+fn validate_private_file(file: &File, _check_owner: bool) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("ACME state files must be regular files"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if metadata.mode() & 0o077 != 0
+            || (_check_owner && metadata.uid() != unsafe { libc::geteuid() })
+        {
             return Err(invalid(
                 "ACME state files must be owner-only and owned by the current user",
             ));
         }
     }
+    Ok(())
+}
+
+fn open_private(path: &Path, new: bool) -> io::Result<File> {
+    let file = private_options()
+        .write(true)
+        .create(true)
+        .create_new(new)
+        .open(path)?;
+    validate_private_file(&file, true)?;
     Ok(file)
 }
 
@@ -460,29 +475,13 @@ fn load(config: &AcmeConfig) -> io::Result<Option<State>> {
     load_state(config, true)
 }
 
-fn load_state(config: &AcmeConfig, _check_owner: bool) -> io::Result<Option<State>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = match options.open(config.state_dir.join("state.json")) {
+fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State>> {
+    let file = match private_options().open(config.state_dir.join("state.json")) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0 || (_check_owner && meta.uid() != unsafe { libc::geteuid() }) {
-            return Err(invalid(
-                "ACME state must be owner-only and owned by the current user",
-            ));
-        }
-    }
+    validate_private_file(&file, check_owner)?;
     let mut text = String::new();
     file.take(super::MAX_PEM_BYTES + 1)
         .read_to_string(&mut text)?;

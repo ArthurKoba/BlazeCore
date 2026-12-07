@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ipnetwork::IpNetwork;
 use lru::LruCache;
@@ -113,10 +114,45 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
         Ok(ip)
     }
+
+    fn record_allocation(&mut self, name: String, ip: IpAddr, ipv6: bool) {
+        if let Some(previous) = self.reverse.remove(&ip)
+            && let Some(entry) = self.forward.peek_mut(&previous)
+        {
+            if ipv6 {
+                entry.v6 = None;
+            } else {
+                entry.v4 = None;
+            }
+            if entry.v4.is_none() && entry.v6.is_none() {
+                self.forward.pop(&previous);
+            }
+        }
+        if !self.forward.contains(&name) {
+            if self.forward.len() == self.forward.cap().get()
+                && let Some((_, entry)) = self.forward.pop_lru()
+            {
+                self.evictions = self.evictions.saturating_add(1);
+                for address in [entry.v4, entry.v6].into_iter().flatten() {
+                    self.reverse.remove(&address);
+                }
+            }
+            self.forward.put(name.clone(), Entry::default());
+        }
+        let entry = self.forward.get_mut(&name).unwrap();
+        if ipv6 {
+            entry.v6 = Some(ip);
+        } else {
+            entry.v4 = Some(ip);
+        }
+        self.reverse.insert(ip, name);
+        self.revision = self.revision.wrapping_add(1);
+    }
 }
 
 /// Bounded mappings with a cursor independent of LRU eviction.
 pub struct FakeIpPool {
+    staged: AtomicBool,
     state: Mutex<State>,
     store: Option<SnapshotStore>,
     pub(in crate::dns) persistence_admission: std::sync::Arc<tokio::sync::Semaphore>,
@@ -235,10 +271,19 @@ impl FakeIpPool {
             .map(|path| SnapshotStore::open(path, &mut state))
             .transpose()?;
         Ok(Self {
+            staged: AtomicBool::new(false),
             state: Mutex::new(state),
             store,
             persistence_admission: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
         })
+    }
+
+    pub(in crate::dns) fn set_staged(&self, staged: bool) {
+        self.staged.store(staged, Ordering::Release);
+    }
+
+    pub(super) fn is_staged(&self) -> bool {
+        self.staged.load(Ordering::Acquire)
     }
 
     pub(crate) fn persistent(&self) -> bool {
@@ -376,37 +421,7 @@ impl FakeIpPool {
             );
         }
 
-        if let Some(previous) = state.reverse.remove(&ip)
-            && let Some(entry) = state.forward.peek_mut(&previous)
-        {
-            if ipv6 {
-                entry.v6 = None;
-            } else {
-                entry.v4 = None;
-            }
-            if entry.v4.is_none() && entry.v6.is_none() {
-                state.forward.pop(&previous);
-            }
-        }
-        if !state.forward.contains(&name) {
-            if state.forward.len() == state.forward.cap().get()
-                && let Some((_, entry)) = state.forward.pop_lru()
-            {
-                state.evictions = state.evictions.saturating_add(1);
-                for address in [entry.v4, entry.v6].into_iter().flatten() {
-                    state.reverse.remove(&address);
-                }
-            }
-            state.forward.put(name.clone(), Entry::default());
-        }
-        let entry = state.forward.get_mut(&name).unwrap();
-        if ipv6 {
-            entry.v6 = Some(ip);
-        } else {
-            entry.v4 = Some(ip);
-        }
-        state.reverse.insert(ip, name);
-        state.revision = state.revision.wrapping_add(1);
+        state.record_allocation(name, ip, ipv6);
         Ok(ip)
     }
 }
