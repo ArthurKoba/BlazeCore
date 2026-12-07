@@ -2,8 +2,8 @@ use std::fmt::Write;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
-/// Parse a UUID v4 string (with or without dashes) into 16 bytes.
-/// Validates that the UUID has version 4 and RFC 4122 variant.
+/// Parse a hexadecimal UUID string (with or without dashes) into 16 bytes.
+/// Preserve all bits: VLESS and VMess identifiers do not require a UUID version or variant.
 #[inline]
 pub fn parse_uuid(uuid_str: &str) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(16);
@@ -31,22 +31,6 @@ pub fn parse_uuid(uuid_str: &str) -> std::io::Result<Vec<u8>> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("Invalid uuid: {uuid_str}"),
-        ));
-    }
-
-    // Validate version 4: upper nibble of byte 6 must be 4
-    if (bytes[6] >> 4) != 4 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("UUID is not version 4: {uuid_str}"),
-        ));
-    }
-
-    // Validate variant (RFC 4122): upper 2 bits of byte 8 must be 10
-    if (bytes[8] >> 6) != 2 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("UUID does not have RFC 4122 variant: {uuid_str}"),
         ));
     }
 
@@ -137,16 +121,77 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_uuid_rejects_non_v4() {
-        // Version 1 UUID (version nibble = 1)
-        let uuid = "550e8400-e29b-11d4-a716-446655440000";
-        assert!(parse_uuid(uuid).is_err());
+    fn test_parse_uuid_preserves_every_version_and_variant() {
+        for version in 0..16 {
+            for variant_byte in 0..=255 {
+                let uuid =
+                    format!("550e8400-e29b-{version:x}1d4-{variant_byte:02x}16-446655440000");
+                let expected = [
+                    0x55,
+                    0x0e,
+                    0x84,
+                    0x00,
+                    0xe2,
+                    0x9b,
+                    (version << 4) | 1,
+                    0xd4,
+                    variant_byte,
+                    0x16,
+                    0x44,
+                    0x66,
+                    0x55,
+                    0x44,
+                    0x00,
+                    0x00,
+                ];
+                assert_eq!(parse_uuid(&uuid).unwrap(), expected);
+                assert_eq!(parse_uuid(&uuid.replace('-', "")).unwrap(), expected);
+                assert_eq!(parse_uuid(&uuid.to_uppercase()).unwrap(), expected);
+            }
+        }
     }
 
     #[test]
-    fn test_parse_uuid_rejects_wrong_variant() {
-        // Wrong variant (upper 2 bits of byte 8 = 11 instead of 10)
-        let uuid = "550e8400-e29b-41d4-c716-446655440000";
-        assert!(parse_uuid(uuid).is_err());
+    fn test_parse_uuid_rejects_malformed_identifiers() {
+        for uuid in [
+            "",
+            "not-a-uuid",
+            "550e8400-e29b-41d4-a716-44665544000",
+            "550e8400-e29b-41d4-a716-4466554400000",
+            "550e8400-e29b-41d4-a716-44665544000000",
+            "550e8400-e29b-41d4-a716-44665544000g",
+            "550e8400-e29b-41d4-a716-446655440000 ",
+        ] {
+            assert_eq!(
+                parse_uuid(uuid).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn test_vless_and_vmess_config_accepts_non_v4_identifiers() {
+        for kind in ["vless", "vmess"] {
+            for uuid in [
+                "550e8400-e29b-11d4-a716-446655440000",
+                "feb54431-301b-52bb-a6dd-e1e93e81bb9e",
+                "550e8400-e29b-41d4-c716-446655440000",
+                "00000000-0000-0000-0000-000000000000",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            ] {
+                let mut protocol = serde_json::json!({"type":kind,"user_id":uuid});
+                if kind == "vmess" {
+                    protocol["cipher"] = serde_json::json!("aes-128-gcm");
+                }
+                let configs = serde_json::from_value(serde_json::json!([{
+                    "address":"127.0.0.1:0", "protocol":protocol,
+                    "rules":[{"mask":"0.0.0.0/0", "action":"allow", "client_chain":{
+                        "address":"127.0.0.1:443", "protocol":protocol
+                    }}]
+                }]))
+                .unwrap();
+                crate::config::create_server_configs(configs).unwrap();
+            }
+        }
     }
 }
