@@ -12,14 +12,19 @@ Run from the repository root. Limit Rust build concurrency on small machines:
 ```sh
 export CARGO_BUILD_JOBS=1
 cargo test --workspace --locked --lib --bins
-cargo test -p blazecore --locked --lib --features ffi -- --test-threads=1
-cargo test -p blazecore --locked --test process_contract -- --test-threads=1
+cargo test -p blazecore --locked --lib --features ffi -- --test-threads=4
+cargo test -p blazecore --locked --test process_contract -- --test-threads=4
 cargo test -p blazecore --locked --test rule_allocation
 cargo test -p blazecore --locked --test retention_allocation --test matcher_invariants -- --nocapture
 cargo test -p blazecore --locked --test rule_properties -- --test-threads=1
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
+
+The local verification gate runs up to four test threads based on the
+available logical CPUs. Cargo's build jobs and libtest's test threads are
+separate settings. To diagnose a failure, select its test target and an
+exact test name, then use `--test-threads=1` for the targeted retry.
 
 Library tests cover protocol parsers and adapters, authentication, routing and
 configuration, resource limits, deterministic backpressure, and rootless TUN and

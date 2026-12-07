@@ -43,7 +43,9 @@ runtime/protocol types, включение внешних исходников �
 проверяют source и dependency guards. Критерии переноса описаны
 в [контракте миграции](clean-architecture.md).
 
-Gate включает: whitespace unstaged/staged/new files и всего передаваемого commit range; cargo fmt --all -- --check; cargo check --workspace --all-targets --all-features --locked; Clippy JSON с контролируемыми upstream exceptions; cargo test --workspace --locked --features ffi -- --test-threads=1; native build с ffi. Check/Clippy компилируют all-features, но тесты не включают external/peer/privileged/stress features.
+Gate проверяет whitespace рабочего дерева, индекса, новых файлов и всего передаваемого диапазона коммитов. Затем запускает `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --all-features --locked`, Clippy с проверкой upstream-исключений, тесты workspace с `--locked --features ffi` и нативную сборку с FFI.
+
+Штатный запуск использует до четырёх тестовых потоков, с учётом числа логических процессоров. Для диагностики можно повторить проверку с `verify.ps1 -TestThreads 1`. Скрипт выводит время этапа тестирования, включая компиляцию тестовых целей. Check и Clippy компилируют all-features. Для external/peer/privileged/stress сценариев действуют отдельные команды.
 
 Safe native suite запускает lib/bin, объявленные default integration targets process_contract/rule_allocation/retention_allocation/matcher_invariants/rule_properties и doc tests с ffi. Это полный набор текущего локального bootstrap; kernel/privileged/внешние interop suites имеют отдельные стенды и не подменяются им.
 
