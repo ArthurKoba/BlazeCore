@@ -43,7 +43,9 @@ runtime/protocol types, включение внешних исходников �
 проверяют source и dependency guards. Критерии переноса описаны
 в [контракте миграции](clean-architecture.md).
 
-Gate проверяет whitespace рабочего дерева, индекса, новых файлов и всего передаваемого диапазона коммитов. Затем запускает `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --all-features --locked`, Clippy с проверкой upstream-исключений, тесты workspace с `--locked --features ffi` и нативную сборку с FFI.
+Gate проверяет whitespace рабочего дерева, индекса, новых файлов и всего передаваемого диапазона коммитов. Затем запускает `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --all-features --locked`, Clippy с проверкой upstream-исключений и тесты workspace с `--locked --features ffi`.
+
+`cargo test` собирает необходимые для тестов бинарники, включая CLI для `process_contract`. Сборку и упаковку нативных debug-артефактов с FFI проверяет [GitHub Actions](../.github/workflows/verify.yml) отдельным этапом. Для ручного запуска CLI или использования FFI-библиотеки локально выполните `pwsh -NoProfile -File downstream/scripts/build.ps1`.
 
 Штатный запуск использует до четырёх тестовых потоков, с учётом числа логических процессоров. Для диагностики можно повторить проверку с `verify.ps1 -TestThreads 1`. Скрипт выводит время этапа тестирования, включая компиляцию тестовых целей. Check и Clippy компилируют all-features. Для external/peer/privileged/stress сценариев действуют отдельные команды.
 

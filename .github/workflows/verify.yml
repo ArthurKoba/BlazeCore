@@ -58,6 +58,8 @@ jobs:
           if ($env:EVENT_NAME -eq 'pull_request') { $baseRevision = $env:PR_BASE_REVISION }
           elseif ($env:BEFORE_REVISION -and $env:BEFORE_REVISION -notmatch '^0+$') { $baseRevision = $env:BEFORE_REVISION }
           ./downstream/scripts/verify.ps1 -BaseRevision $baseRevision
+      - name: Build and verify native debug artifacts
+        run: ./downstream/scripts/build.ps1 -Target '${{ matrix.target }}'
       - name: Run rootless protocol contracts
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
