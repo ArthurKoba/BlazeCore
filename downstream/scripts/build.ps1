@@ -25,7 +25,6 @@ try {
     $lease = [IO.File]::Open($lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     $slotStage = Join-Path $slotRoot ".$profile.staging"
     Repair-BlazeCoreArtifactSlot -ArtifactRoot $artifactRoot -Destination $destination -Staged $slotStage
-    Initialize-BlazeCoreBuildCache -TargetRoot $targetRoot -Target $Target -Profile $profile
     Invoke-CargoChecked $arguments
     $source = Join-Path $targetRoot "$Target/$profile"
     $names = if ($Target -like '*windows*') { @('blazecore.exe', 'blazecore.dll', 'blazecore.lib', 'blazecore.dll.lib') }

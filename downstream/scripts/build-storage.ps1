@@ -25,35 +25,6 @@ function Assert-BlazeCoreBuildPath {
     }
 }
 
-function Initialize-BlazeCoreBuildCache {
-    param([string]$TargetRoot, [string]$Target, [ValidateSet('debug', 'release')][string]$Profile)
-    $managed = Join-Path $script:RepositoryRoot 'target'
-    $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-    if (![string]::Equals($TargetRoot, $managed, $comparison)) { return }
-
-    $platformRoot = Join-Path $TargetRoot $Target
-    $profileRoot = Join-Path $platformRoot $Profile
-    Assert-BlazeCoreBuildPath -Root $managed -Path $profileRoot
-    $stamp = Join-Path $profileRoot '.blazecore-build-recipe'
-    Assert-BlazeCoreBuildPath -Root $managed -Path $stamp
-    $recipeInputs = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'vendor/awgtun/Cargo.toml') |
-        ForEach-Object { (Get-FileHash -LiteralPath (Join-Path $script:RepositoryRoot $_) -Algorithm SHA256).Hash }
-    $overrides = Get-ChildItem Env: | Where-Object Name -Match '^(CARGO_PROFILE_|CARGO_BUILD_RUST|CARGO_INCREMENTAL$|CARGO_ENCODED_RUSTFLAGS$|CARGO_TARGET_.*_RUSTFLAGS$|RUSTFLAGS$|RUSTC($|_))' |
-        Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }
-    $recipe = [Text.Encoding]::UTF8.GetBytes((@($Target, $Profile) + $recipeInputs + $overrides) -join "`n")
-    $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($recipe))
-    if ((Test-Path -LiteralPath $stamp -PathType Leaf) -and
-        (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $fingerprint) { return }
-
-    if (Test-Path -LiteralPath $profileRoot -PathType Container) {
-        Write-Output "Reclaiming obsolete Cargo files for $Target/$Profile."
-        # Cargo's target-scoped clean also removes the shared host profile.
-        Remove-Item -LiteralPath $profileRoot -Recurse -Force -ErrorAction Stop
-    }
-    [void](New-Item -ItemType Directory -Path $profileRoot -Force)
-    Set-Content -LiteralPath $stamp -Value $fingerprint -Encoding utf8NoBOM
-}
-
 function Publish-BlazeCoreArtifactSlot {
     param([string]$ArtifactRoot, [string]$Destination, [string]$Staged)
     Assert-BlazeCoreBuildPath -Root $ArtifactRoot -Path $Destination

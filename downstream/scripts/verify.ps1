@@ -8,7 +8,6 @@ param(
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'git-checks.ps1')
-. (Join-Path $PSScriptRoot 'build-storage.ps1')
 Push-Location $script:RepositoryRoot
 try {
     $hostTarget = Get-HostTarget
@@ -24,7 +23,6 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'Documentation verification failed.' }
         } finally { Pop-Location }
     }
-    Initialize-BlazeCoreBuildCache -TargetRoot (Get-BlazeCoreCargoTargetRoot) -Target $hostTarget -Profile debug
     & (Join-Path $PSScriptRoot 'architecture.ps1')
     Invoke-CargoChecked @('fmt', '--all', '--', '--check')
     Invoke-CargoChecked @('check', '--workspace', '--all-targets', '--all-features', '--locked', '--target', $hostTarget)
