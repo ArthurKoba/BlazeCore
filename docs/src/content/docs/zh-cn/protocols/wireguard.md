@@ -7,12 +7,16 @@ description: "blazecore wireguard 配置。"
 
 WireGuard 在普通客户端和服务器配置中使用 `protocol: {type: wireguard}`。在 Unix 和 Windows 上，默认启用的 `wireguard` Cargo 特性通过用户态 GotaTun 设备和 smoltcp 协议栈提供标准 WireGuard。添加 `amnezia` 映射会选择独立的 `amneziawg` 特性。如果所选后端未启用，配置验证将返回 `Unsupported`。
 
-在客户端和服务器的 `protocol` 中，可以通过 `backend` 为每个端点指定策略。
-默认值 `auto` 为 WireGuard 选择 GotaTun，为 AmneziaWG 3.1 选择 awgtun。
+在客户端和服务器的 `protocol` 中，可以通过 `backend` 为每个端点指定策略。可选值为 `auto`、
+`prefer_userspace`、`require_userspace`、`prefer_native` 和 `require_native`。
+默认值 `backend: auto` 为 WireGuard 选择 GotaTun，为 AmneziaWG 3.1 选择 awgtun。
 当前构建中的 `prefer_userspace` 和 `require_userspace` 均使用对应的用户态后端。
 `prefer_native` 会回退到当前协议配置对应的用户态后端，并在准备配置时记录原因。
 普通客户端或服务器的 `protocol` 项使用 `require_native` 会返回 `Unsupported`。
 指向同一出站端点的配置必须使用相同的后端策略。
+
+`traffic` 可选 `tcp_udp`（默认使用流代理）或 `raw_ip`（完整 IP 路由）。
+在 `tcp_udp` 模式下，默认 TCP 内存预算为 32 MiB。
 
 ## 完整 IP 路由
 
@@ -22,7 +26,7 @@ IPv4/IPv6 数据包，包含 ICMP、任意 IP 协议、IPv4 选项/分片和 IPv
 参考[双城市 hub 示例](/zh-cn/examples/wireguard_sites/)和[原始 TUN](/zh-cn/config/tun/)。
 
 服务器对端的 `allowed_ips` 声明认证源地址和站点目的前缀。站点/TUN 归属必须明确；出站客户端的
-`/0` 仅授权该对端，不会加入反向站点 FIB。服务器规则按目的 IP 首次匹配：block 拒绝，allow 不指定
+`/0` 仅授权该对端，不会加入反向站点 FIB。服务器规则按目的 IP 首次匹配：`block` 拒绝，`allow` 不指定
 链/direct 使用站点 FIB，单个固定原始 WG/AWG 客户端选择出站。域名/端口、选择器、地址重写、
 代理链、嗅探、DNS 劫持和流资源限制会被拒绝。同一 key/endpoint 不能同时服务 flow 与 raw 消费者。
 

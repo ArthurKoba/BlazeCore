@@ -16,6 +16,12 @@ Secrets и пользовательская конфигурация наход�
 
 Script [initialize.ps1](../downstream/scripts/initialize.ps1) устанавливает локальный core.hooksPath=.githooks. [pre-push](../.githooks/pre-push) запускает [verify.ps1](../downstream/scripts/verify.ps1); отсутствие pwsh/Rust или любой провал блокирует hook. На Unix executable bit обязателен; Git index текущего hook — 100755.
 
+`pre-push` также выполняет `npm ci` и `npm run check` в `docs`, как в workflow
+документации, и сверяет `include/blazecore.h` тем же
+[скриптом](../downstream/scripts/verify-c-header.ps1), что и mobile workflow.
+Подготовьте Node.js из `docs/.node-version`, npm и `cbindgen 0.29.4` в `PATH`.
+Генератор устанавливается командой `cargo install cbindgen --version 0.29.4 --locked`.
+
 Пробный запуск Git hook без публикации из корня репозитория в PowerShell.
 
     '' | git hook run pre-push -- origin

@@ -475,8 +475,11 @@ impl NetworkSession {
         reconciled: tokio::sync::mpsc::Sender<()>,
     ) -> Self {
         Self {
+            #[cfg(any(target_os = "linux", windows))]
+            session: None,
+            #[cfg(any(target_os = "linux", windows))]
+            _standalone_events: None,
             test_events: Some((changes, reconciled)),
-            ..Self::default()
         }
     }
 

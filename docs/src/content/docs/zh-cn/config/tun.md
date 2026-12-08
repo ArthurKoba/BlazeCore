@@ -78,7 +78,7 @@ rules: [RuleConfig]
 Windows Wintun、Unix 设备与移动 FD/packet-flow 使用同一个有界 packet pump。
 路由可由管理员配置，或使用现有桌面 `auto_route` 会话并设置 `auto_dns: false`。
 Android VpnService 和 iOS Network Extension 负责系统路由、权限及套接字保护。
-Linux 的精简无 `flow-stack` 构建仍支持继承描述符和 WG/AWG 站点转发。
+可通过 `--inherit-tun-fd` 传入继承的描述符。Linux 的精简无 `flow-stack` 构建仍支持此方式和 WG/AWG 站点转发。
 
 ### 移动平台数据包适配器
 

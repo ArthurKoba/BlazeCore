@@ -13,6 +13,17 @@ Push-Location $script:RepositoryRoot
 try {
     $hostTarget = Get-HostTarget
     Assert-GitWhitespace -BaseRevision $BaseRevision -RemoteName $RemoteName
+    if ($RemoteName) {
+        & (Join-Path $PSScriptRoot 'verify-c-header.ps1')
+        if (!(Get-Command npm -ErrorAction SilentlyContinue)) { throw 'Install Node.js and npm for the documentation checks.' }
+        Push-Location (Join-Path $script:RepositoryRoot 'docs')
+        try {
+            & npm ci
+            if ($LASTEXITCODE -ne 0) { throw 'npm ci failed for the documentation site.' }
+            & npm run check
+            if ($LASTEXITCODE -ne 0) { throw 'Documentation verification failed.' }
+        } finally { Pop-Location }
+    }
     Initialize-BlazeCoreBuildCache -TargetRoot (Get-BlazeCoreCargoTargetRoot) -Target $hostTarget -Profile debug
     & (Join-Path $PSScriptRoot 'architecture.ps1')
     Invoke-CargoChecked @('fmt', '--all', '--', '--check')

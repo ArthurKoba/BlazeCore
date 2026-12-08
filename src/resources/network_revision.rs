@@ -146,6 +146,7 @@ impl NetworkObserver {
         });
     }
 
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn stop(&self) {
         self.change(|current| {
             current.observation = Observation::Unavailable;

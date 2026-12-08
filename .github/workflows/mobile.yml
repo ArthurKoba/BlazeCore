@@ -93,6 +93,6 @@ jobs:
             done
           done
 
-      # cbindgen can update Cargo.lock, so the locked builds must run first.
       - name: Verify C header
-        run: cbindgen --verify --config cbindgen.toml --output include/blazecore.h
+        shell: pwsh
+        run: ./downstream/scripts/verify-c-header.ps1
