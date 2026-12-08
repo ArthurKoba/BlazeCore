@@ -28,8 +28,8 @@ impl ValidatedConfigs {
         #[cfg(target_os = "linux")]
         if let Some(plan) = &self.linux_wireguard {
             report(format_args!(
-                "Data-plane plan: Linux kernel {} requested; interface and kernel availability require runtime verification",
-                plan.scope.protocol.label(),
+                "Data-plane plan: Linux kernel routing for {} interfaces requested; interface and kernel availability require runtime verification",
+                plan.interfaces.len(),
             ));
         }
         #[cfg(windows)]
@@ -39,18 +39,11 @@ impl ValidatedConfigs {
             ));
         }
 
-        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-        if let Some(plan) = &self.raw_tun {
+        if let Some(plan) = &self.packet_plan {
             report(format_args!(
-                "Data-plane plan: raw IP TUN selects userspace {:?}",
-                plan.backend.provider,
+                "Data-plane plan: address-preserving IP routing for {} packet ports",
+                plan.port_count(),
             ));
-            if let Some(rejected) = plan.backend.fallback_from {
-                report(format_args!(
-                    "Data-plane plan: raw IP TUN native preference fell back ({})",
-                    backend_rejection_reason(rejected.reason),
-                ));
-            }
         }
 
         let flow_tuns = self
@@ -58,7 +51,11 @@ impl ValidatedConfigs {
             .iter()
             .filter(|config| matches!(config, ResolvedConfig::TunServer(tun) if tun.stack == TunStack::Flow))
             .count();
-        let flow_endpoints = self.wireguard_endpoints.len();
+        let flow_endpoints = self
+            .wireguard_endpoints
+            .iter()
+            .filter(|device| device.traffic == super::super::wireguard::WireguardTraffic::TcpUdp)
+            .count();
         if flow_tuns != 0 || flow_endpoints != 0 {
             report(format_args!(
                 "Data-plane plan: smoltcp flow stack for {flow_tuns} flow TUN configuration(s) and {flow_endpoints} routed WireGuard/AmneziaWG endpoint(s)",

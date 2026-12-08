@@ -1,4 +1,3 @@
-#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use std::time::Duration;
 use std::{
     io,
@@ -8,9 +7,10 @@ use std::{
 
 use log::trace;
 
+use crate::ip_stack::wake::WakeReceiver;
 use crate::ip_stack::{packet::PacketBuffer, packet_io::PacketIo};
 #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
-use crate::{ip_stack::wake::WakeReceiver, tun::offload};
+use crate::tun::offload;
 
 pub(in crate::tun) struct UnixPacketIo {
     fd: OwnedFd,
@@ -147,7 +147,6 @@ impl PacketIo for UnixPacketIo {
         self.offload.then_some(offload::MAX_PACKET_LEN)
     }
 
-    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     fn wait(&self, wake: &WakeReceiver, delay: Option<Duration>) -> io::Result<bool> {
         wake.wait(self.fd.as_raw_fd(), delay)
     }

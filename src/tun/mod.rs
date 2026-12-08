@@ -50,7 +50,11 @@ mod offload;
 mod packet_profile_tests;
 #[cfg(all(test, windows, feature = "ffi"))]
 pub(crate) use packet_profile_tests::udp::quinn_initial as test_quinn_initial;
-#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+#[cfg(all(
+    target_os = "linux",
+    not(feature = "flow-stack"),
+    any(feature = "wireguard", feature = "amneziawg")
+))]
 mod raw_linux;
 #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod retained;
@@ -62,7 +66,11 @@ use crate::ip_stack::{packet, wake};
 use crate::thread_util::WorkerCount;
 #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 use descriptor::resolve_tun_fd;
-#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+#[cfg(all(
+    target_os = "linux",
+    not(feature = "flow-stack"),
+    any(feature = "wireguard", feature = "amneziawg")
+))]
 pub(crate) use raw_linux::start_raw_tun;
 #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 pub(crate) use retained::RetainedDevice;

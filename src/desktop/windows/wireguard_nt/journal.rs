@@ -35,6 +35,7 @@ pub(super) struct Record {
     pub(super) adapter_guid: [u8; 16],
     pub(super) luid: u64,
     pub(super) fingerprint: [u8; 32],
+    pub(super) generation: [u8; 32],
     marker: [u8; 16],
     // Both an acknowledged UP and an ambiguous UP are recovered as an armed lease.
     stage: Stage,
@@ -53,16 +54,16 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub(super) fn lock(directory: &Path) -> io::Result<Self> {
+    pub(super) fn lock(directory: &Path, adapter: uuid::Uuid) -> io::Result<Self> {
         let lock = options()
             .write(true)
             .create(true)
-            .open(directory.join("blazecore-wireguardnt.lock"))?;
+            .open(directory.join(format!("blazecore-wireguardnt-{adapter}.lock")))?;
         verify_regular(&lock)?;
         let journal = Self {
             _lock: lock,
-            path: directory.join("blazecore-wireguardnt.json"),
-            staging: directory.join("blazecore-wireguardnt.new"),
+            path: directory.join(format!("blazecore-wireguardnt-{adapter}.json")),
+            staging: directory.join(format!("blazecore-wireguardnt-{adapter}.new")),
         };
         // A crash before publishing the durable record could not have reached UP.
         journal.remove_staging()?;
@@ -91,12 +92,14 @@ impl Journal {
         adapter_guid: [u8; 16],
         luid: u64,
         fingerprint: [u8; 32],
+        generation: [u8; 32],
     ) -> io::Result<Record> {
         let marker = create_marker()?;
         let record = Record {
             adapter_guid,
             luid,
             fingerprint,
+            generation,
             marker,
             stage: Stage::Armed,
         };

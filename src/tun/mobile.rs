@@ -105,6 +105,14 @@ async fn run_attached<D: PacketIo>(
     attach: impl FnOnce(u16) -> io::Result<(D, (Wake, WakeReceiver))>,
     transport: &ClientTransportFactory<'_>,
 ) -> io::Result<()> {
+    if config.stack == crate::config::tun::TunStack::RawIp {
+        let handle = config
+            .packet_port
+            .clone()
+            .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
+        let (device, wake) = attach(config.mtu)?;
+        return crate::packet_router::tun::run(device, handle, wake, shutdown, &mut None).await;
+    }
     let selector = proxy_selector_for_workers(&config, resolver.clone(), transport)?;
     let resources = transport.resources();
     let stack = StackConfig::from(&config);

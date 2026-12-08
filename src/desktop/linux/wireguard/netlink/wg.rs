@@ -50,29 +50,37 @@ const IPV4: u16 = libc::AF_INET as u16;
 const IPV6: u16 = libc::AF_INET6 as u16;
 const MAX_PREFIXES: usize = 256;
 
+#[derive(Clone, Copy)]
 pub(in super::super) struct PeerConfig<'a> {
     pub(in super::super) public_key: &'a [u8; 32],
     pub(in super::super) preshared_key: Option<&'a [u8; 32]>,
-    pub(in super::super) endpoint: SocketAddr,
+    pub(in super::super) endpoint: Option<SocketAddr>,
     pub(in super::super) keepalive: u32,
     pub(in super::super) allowed_ips: &'a [IpNetwork],
 }
 
 pub(in super::super) enum DeviceChanges<'a> {
+    SocketPreset {
+        listen_port: u16,
+        fwmark: u32,
+    },
+    SocketPort {
+        listen_port: u16,
+    },
     Configure {
         private_key: &'a [u8; 32],
         listen_port: u16,
         fwmark: u32,
-        peer: PeerConfig<'a>,
+        peers: &'a [PeerConfig<'a>],
     },
     Clear,
     ConfigureIdentity {
         private_key: &'a [u8; 32],
-        peer: PeerConfig<'a>,
+        peers: &'a [PeerConfig<'a>],
     },
     ClearIdentity {
         private_key: bool,
-        peer: Option<&'a [u8; 32]>,
+        peers: &'a [[u8; 32]],
     },
 }
 
@@ -87,56 +95,68 @@ pub(super) fn set_interface(
     changes: DeviceChanges<'_>,
 ) -> io::Result<()> {
     select_interface(request, index)?;
-    let (private_key, port, mark, peer) = match changes {
+    let (private_key, port, mark, peers) = match changes {
+        DeviceChanges::SocketPreset {
+            listen_port,
+            fwmark,
+        } => {
+            request.attribute(DEVICE_LISTEN_PORT, &listen_port.to_ne_bytes())?;
+            return request.attribute(DEVICE_FWMARK, &fwmark.to_ne_bytes());
+        }
+        DeviceChanges::SocketPort { listen_port } => {
+            return request.attribute(DEVICE_LISTEN_PORT, &listen_port.to_ne_bytes());
+        }
         DeviceChanges::Configure {
             private_key,
             listen_port,
             fwmark,
-            peer,
-        } => (private_key, listen_port, fwmark, Some(peer)),
+            peers,
+        } => (private_key, listen_port, fwmark, Some(peers)),
         DeviceChanges::Clear => (&[0; 32], 0, 0, None),
-        DeviceChanges::ConfigureIdentity { private_key, peer } => {
+        DeviceChanges::ConfigureIdentity { private_key, peers } => {
             request.attribute(DEVICE_PRIVATE_KEY, private_key)?;
-            return encode_device_peer(request, protocol, peer);
+            return encode_device_peers(request, protocol, peers);
         }
-        DeviceChanges::ClearIdentity { private_key, peer } => {
-            return clear_identity(request, private_key, peer);
+        DeviceChanges::ClearIdentity { private_key, peers } => {
+            return clear_identity(request, private_key, peers);
         }
     };
     request.attribute(DEVICE_FLAGS, &REPLACE_PEERS.to_ne_bytes())?;
     request.attribute(DEVICE_PRIVATE_KEY, private_key)?;
     request.attribute(DEVICE_LISTEN_PORT, &port.to_ne_bytes())?;
     request.attribute(DEVICE_FWMARK, &mark.to_ne_bytes())?;
-    if let Some(peer) = peer {
-        encode_device_peer(request, protocol, peer)?;
+    if let Some(peers) = peers {
+        encode_device_peers(request, protocol, peers)?;
     }
     Ok(())
 }
 
-fn encode_device_peer(
+fn encode_device_peers(
     request: &mut Request,
     protocol: Protocol,
-    peer: PeerConfig<'_>,
+    peers: &[PeerConfig<'_>],
 ) -> io::Result<()> {
     request.nested(DEVICE_PEERS, |request| {
-        request.nested(0, |request| encode_peer(request, protocol, peer))
+        for peer in peers {
+            request.nested(0, |request| encode_peer(request, protocol, *peer))?;
+        }
+        Ok(())
     })
 }
 
-fn clear_identity(
-    request: &mut Request,
-    private_key: bool,
-    peer: Option<&[u8; 32]>,
-) -> io::Result<()> {
+fn clear_identity(request: &mut Request, private_key: bool, peers: &[[u8; 32]]) -> io::Result<()> {
     if private_key {
         request.attribute(DEVICE_PRIVATE_KEY, &[0; 32])?;
     }
-    if let Some(public_key) = peer {
+    if !peers.is_empty() {
         request.nested(DEVICE_PEERS, |request| {
-            request.nested(0, |request| {
-                request.attribute(PEER_PUBLIC_KEY, public_key)?;
-                request.attribute(PEER_FLAGS, &REMOVE_PEER.to_ne_bytes())
-            })
+            for public_key in peers {
+                request.nested(0, |request| {
+                    request.attribute(PEER_PUBLIC_KEY, public_key)?;
+                    request.attribute(PEER_FLAGS, &REMOVE_PEER.to_ne_bytes())
+                })?;
+            }
+            Ok(())
         })?;
     }
     Ok(())
@@ -160,7 +180,9 @@ fn encode_peer(request: &mut Request, protocol: Protocol, peer: PeerConfig<'_>) 
         }
         Protocol::Amneziawg => request.attribute(PEER_KEEPALIVE, &peer.keepalive.to_ne_bytes())?,
     }
-    put_endpoint(request, peer.endpoint)?;
+    if let Some(endpoint) = peer.endpoint {
+        put_endpoint(request, endpoint)?;
+    }
     request.nested(PEER_PREFIXES, |request| {
         for prefix in peer.allowed_ips {
             request.nested(0, |request| put_prefix(request, *prefix))?;
@@ -210,7 +232,7 @@ pub(in super::super) struct DeviceSnapshot {
     pub(in super::super) public_key: Option<[u8; 32]>,
     pub(in super::super) listen_port: u16,
     pub(in super::super) fwmark: u32,
-    pub(in super::super) peer: Option<PeerSnapshot>,
+    pub(in super::super) peers: Vec<PeerSnapshot>,
 }
 
 pub(in super::super) struct PeerSnapshot {
@@ -229,7 +251,7 @@ pub(super) struct DeviceDump<'a> {
     index: NonZeroU32,
     expected: DeviceExpectation<'a>,
     attributes: DeviceAttributes,
-    peer: Option<PeerSnapshot>,
+    peers: Vec<PeerSnapshot>,
 }
 
 #[derive(Default)]
@@ -248,7 +270,7 @@ impl<'a> DeviceDump<'a> {
             index,
             expected,
             attributes: DeviceAttributes::default(),
-            peer: None,
+            peers: Vec::new(),
         }
     }
 
@@ -301,11 +323,29 @@ impl<'a> DeviceDump<'a> {
             if peer.kind != 0 {
                 return Err(invalid("invalid WireGuard peer list item"));
             }
-            let update = PeerReadback::parse(peer.nested()?, self.expected.psk, protocol)?;
-            if let Some(current) = &mut self.peer {
+            let mut key = None;
+            for attribute in peer.nested()? {
+                let attribute = attribute?;
+                if attribute.kind == PEER_PUBLIC_KEY {
+                    unique(&mut key, attribute.scalar::<32>()?)?;
+                }
+            }
+            let key = key.ok_or_else(|| invalid("missing WireGuard peer key"))?;
+            let psk = self
+                .expected
+                .peers
+                .iter()
+                .find(|p| p.public_key.0 == key)
+                .and_then(|p| p.preshared_key.as_ref().map(|k| &k.0))
+                .or(self.expected.psk);
+            let update = PeerReadback::parse(peer.nested()?, psk, protocol)?;
+            if let Some(current) = self.peers.iter_mut().find(|p| p.public_key == key) {
                 update.extend(current)?;
             } else {
-                self.peer = Some(update.finish()?);
+                if self.peers.len() == 64 {
+                    return Err(invalid("native WireGuard peer limit exceeded"));
+                }
+                self.peers.push(update.finish()?);
             }
         }
         Ok(())
@@ -326,7 +366,7 @@ impl<'a> DeviceDump<'a> {
             fwmark: attributes
                 .fwmark
                 .ok_or_else(|| invalid("missing WireGuard socket mark"))?,
-            peer: self.peer,
+            peers: self.peers,
         })
     }
 }

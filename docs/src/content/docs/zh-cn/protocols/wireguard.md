@@ -14,6 +14,22 @@ WireGuard 在普通客户端和服务器配置中使用 `protocol: {type: wiregu
 普通客户端或服务器的 `protocol` 项使用 `require_native` 会返回 `Unsupported`。
 指向同一出站端点的配置必须使用相同的后端策略。
 
+## 完整 IP 路由
+
+设置 `protocol.traffic: raw_ip` 可在 WG/AWG 对端、LAN 与原始 TUN 之间保留内层地址并转发完整
+IPv4/IPv6 数据包，包含 ICMP、任意 IP 协议、IPv4 选项/分片和 IPv6 扩展头。
+同一服务器的不同对端可直接互通；反向流量不依赖先前的 TCP/UDP 连接。
+参考[双城市 hub 示例](/zh-cn/examples/wireguard_sites/)和[原始 TUN](/zh-cn/config/tun/)。
+
+服务器对端的 `allowed_ips` 声明认证源地址和站点目的前缀。站点/TUN 归属必须明确；出站客户端的
+`/0` 仅授权该对端，不会加入反向站点 FIB。服务器规则按目的 IP 首次匹配：block 拒绝，allow 不指定
+链/direct 使用站点 FIB，单个固定原始 WG/AWG 客户端选择出站。域名/端口、选择器、地址重写、
+代理链、嗅探、DNS 劫持和流资源限制会被拒绝。同一 key/endpoint 不能同时服务 flow 与 raw 消费者。
+
+隧道之间转发仅减少一次 TTL/hop-limit，主机 TUN 接入不添加额外 hop。
+IPv4 可按出口 MTU 有界重新分片；DF/IPv6 在有适当本地地址时返回 ICMP PMTU 错误。
+Link-local 保持端口作用域。原生 OS-FIB 配置保留独立的平台适配器和所有权契约。
+
 ## Linux 预配置 WireGuard 接口
 
 `global_settings.linux_wireguard` 连接到一个已存在的 Linux WireGuard 接口，

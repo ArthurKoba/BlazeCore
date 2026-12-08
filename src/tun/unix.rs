@@ -436,13 +436,29 @@ async fn run_tun_from_config_inner(
     startup: TunStartup<'_>,
     clients: TunClientFactory<'_>,
 ) -> std::io::Result<()> {
-    let client_proxy_selector = clients.build(&config)?;
     if config.auto_route && startup.retained.is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "managed TUN requires the process network session",
         ));
     }
+    if config.stack == crate::config::tun::TunStack::RawIp {
+        let handle = config
+            .packet_port
+            .clone()
+            .ok_or_else(|| std::io::Error::other("raw IP packet port is not prepared"))?;
+        let settings = unix_tun_settings(config, startup.owned_fd.is_some());
+        let device = open_unix_packet_io(&settings, startup.retained, startup.owned_fd, false)?;
+        return crate::packet_router::tun::run(
+            device,
+            handle,
+            crate::ip_stack::wake::Wake::new()?,
+            shutdown_rx,
+            startup.ready,
+        )
+        .await;
+    }
+    let client_proxy_selector = clients.build(&config)?;
     let tun_server_config = unix_tun_settings(config, startup.owned_fd.is_some());
     let resources = clients.resources();
     run_tun_server_inner(
@@ -457,6 +473,7 @@ async fn run_tun_from_config_inner(
 }
 
 fn unix_tun_settings(config: ResolvedTunConfig, attached: bool) -> TunServerConfig {
+    let config = config.settings;
     let mut tun_server_config = TunServerConfig::new()
         .mtu(config.mtu)
         .tcp_enabled(config.tcp_enabled)

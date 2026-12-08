@@ -13,7 +13,7 @@ mod codec;
 mod wg;
 
 use codec::{CONTROL, GET_FAMILY, MAX_DATAGRAM, Message, Messages, Request, invalid, unique};
-pub(super) use wg::{DeviceChanges, DeviceSnapshot, PeerConfig};
+pub(super) use wg::{DeviceChanges, DeviceSnapshot, PeerConfig, PeerSnapshot};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REPLY_BYTES: usize = 2 * 1024 * 1024;
@@ -36,6 +36,7 @@ impl WireguardFamily {
 #[derive(Default)]
 pub(super) struct DeviceExpectation<'a> {
     pub(super) psk: Option<&'a [u8; 32]>,
+    pub(super) peers: &'a [crate::config::linux_wireguard::Peer],
     #[cfg(feature = "amneziawg")]
     pub(super) amnezia: Option<&'a crate::config::linux_wireguard::AmneziaProfile>,
 }

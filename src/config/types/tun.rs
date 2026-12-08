@@ -117,6 +117,9 @@ fn default_mtu() -> u16 {
 pub struct TunRecord<R, D> {
     #[serde(default, skip_serializing_if = "TunStack::is_flow")]
     pub stack: TunStack,
+    /// Source networks owned by this raw-IP attachment, including LANs behind a router.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_prefixes: Vec<ipnetwork::IpNetwork>,
     #[serde(default, skip_serializing_if = "super::common::is_false")]
     pub auto_route: bool,
     #[serde(default, skip_serializing_if = "super::common::is_false")]
@@ -240,6 +243,10 @@ impl TunStack {
 }
 
 impl<R, D> TunRecord<R, D> {
+    pub(crate) fn auto_dns_enabled(&self) -> bool {
+        self.auto_dns.unwrap_or(self.stack == TunStack::Flow)
+    }
+
     pub(crate) fn has_managed_options(&self) -> bool {
         self.auto_route
             || self.auto_redirect
@@ -254,7 +261,7 @@ impl<R, D> TunRecord<R, D> {
     pub(crate) fn virtual_dns_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
         self.addresses
             .iter()
-            .filter(|_| self.auto_route && (self.auto_dns.unwrap_or(true) || self.auto_redirect))
+            .filter(|_| self.auto_route && (self.auto_dns_enabled() || self.auto_redirect))
             .filter_map(|network| next_ip_address(network.ip()))
     }
 }

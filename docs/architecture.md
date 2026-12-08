@@ -68,6 +68,36 @@ WireGuard и AmneziaWG передают расшифрованные пакет�
 Общие лимиты TCP и UDP определены в [модуле ресурсов](../src/resources/packet.rs).
 TUN и WireGuard сохраняют свои значения по умолчанию для `resource_limits`.
 
+Режим `traffic: raw_ip` у WG/AWG и `stack: raw_ip` у TUN использует отдельный
+общий [IP runtime](../src/packet_router/). Domain владеет CIDR ownership/FIB и
+правилом одного router hop; application задаёт порядок source admission,
+исключений, route lookup и egress admission. Инфраструктура владеет IP/ICMP
+кодеками, криптографическими endpoint’ами, очередями и адаптером `PacketIo`.
+Сохраняются исходные IP-адреса, IPv4 options/fragment identity, IPv6 extensions
+и произвольный IP protocol. Пересылка tunnel→tunnel, включая двух peers одного
+endpoint’а, уменьшает TTL/hop-limit один раз. Подключение host TUN дополнительный
+hop не добавляет. IPv4 допускает ограниченную повторную фрагментацию; DF/IPv6
+получают ICMP PMTU, если есть подходящий локальный адрес. Echo не обрабатывает
+фрагменты, source-route/AH или неподдерживаемые extension chains локально.
+
+FIB содержит только однозначно принадлежащие server peer site CIDR и TUN
+`source_prefixes`. Широкий `allowed_ips: /0` исходящего клиента определяет
+допустимые адреса peer, но не становится обратным маршрутом. По умолчанию TUN
+может отправлять только точные local IP выбранного raw WG клиента; LAN требует
+явного `source_prefixes`. Link-local не входит в общую FIB и не пересекает
+границы ports. Криптографический AllowedIPs source check сохраняется, runtime
+дополнительно проверяет source ownership, first-match IP ACL и egress AllowedIPs.
+Unmatched/ambiguous/synthetic/unsupported маршруты завершаются без fallback.
+
+Raw generation ограничена 256 ports, 4096 source/site prefixes, 128 packets на очередь
+и общим бюджетом backing allocations 8 MiB. Переполнение одного egress не
+останавливает остальные ports; ICMP ограничен 128 ответами/с на generation.
+Отмена закрывает plaintext queues до остановки provider и будит TUN worker.
+Повторная активация живой generation отклоняется. Platform TUN fd/Wintun/mobile
+packet flow подключаются к одному pump; системные драйверы и разрешения остаются
+ответственностью платформенных адаптеров. Нативный OS-FIB профиль с
+`packet_io: false` не объявляется мостом в portable fabric без реального адаптера.
+
 Настройка системных маршрутов относится к платформенному сеансу.
 Для нативных Linux WG/AWG оператор готовит маршрутизацию защищённых CIDR
 через `local` и `main` для пакетов с меткой 0 и без привязки к выходному интерфейсу.

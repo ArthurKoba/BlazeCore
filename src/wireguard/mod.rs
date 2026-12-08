@@ -14,13 +14,12 @@ mod detour;
 mod flow;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod io;
-#[cfg(any(
-    test,
-    all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg"))
-))]
-pub(crate) mod raw_policy;
-#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-pub(crate) mod raw_runtime;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+pub(crate) mod packet_provider;
+#[cfg(all(test, feature = "wireguard", feature = "amneziawg"))]
+mod packet_wire_tests;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+mod peer;
 #[cfg(all(test, feature = "wireguard"))]
 #[path = "../../tests/cases/wireguard_support.rs"]
 pub(crate) mod test_support;
@@ -70,6 +69,7 @@ struct PeerSettings {
 
 #[derive(Default)]
 pub(crate) struct Prepared {
+    packet: Option<crate::packet_router::Prepared>,
     #[cfg(all(
         any(feature = "flow-stack", not(target_os = "linux")),
         any(feature = "wireguard", feature = "amneziawg")
@@ -126,15 +126,22 @@ impl Prepared {
             validated.validate_network_endpoints(&ranges)?;
         }
         #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
-        if !validated.wireguard_endpoints.is_empty() {
+        if validated
+            .wireguard_endpoints
+            .iter()
+            .any(|device| device.traffic == crate::config::wireguard::WireguardTraffic::TcpUdp)
+        {
             return Err(crate::config::wireguard::flow_stack_unavailable());
         }
+        let packet = crate::packet_router::Prepared::new(validated, &ranges, transport).await?;
         #[cfg(all(
             any(feature = "flow-stack", not(target_os = "linux")),
             any(feature = "wireguard", feature = "amneziawg")
         ))]
         {
-            Self::prepare_endpoints(validated, ranges, transport).await
+            let mut prepared = Self::prepare_endpoints(validated, ranges, transport).await?;
+            prepared.packet = packet;
+            Ok(prepared)
         }
         #[cfg(not(all(
             any(feature = "flow-stack", not(target_os = "linux")),
@@ -142,7 +149,10 @@ impl Prepared {
         )))]
         {
             let _ = transport;
-            Ok(Self::default())
+            Ok(Self {
+                packet,
+                ..Self::default()
+            })
         }
     }
 
@@ -152,6 +162,9 @@ impl Prepared {
             any(feature = "wireguard", feature = "amneziawg")
         ))]
         self.start_endpoints(dns, running).await?;
+        if let Some(packet) = &self.packet {
+            running.packet = Some(packet.start().await?);
+        }
         #[cfg(not(all(
             any(feature = "flow-stack", not(target_os = "linux")),
             any(feature = "wireguard", feature = "amneziawg")
@@ -231,6 +244,7 @@ fn require_enabled_backends(validated: &mut ValidatedConfigs) -> stdio::Result<(
 
 #[derive(Default)]
 pub(crate) struct Running {
+    packet: Option<crate::packet_router::Running>,
     #[cfg(all(
         any(feature = "flow-stack", not(target_os = "linux")),
         any(feature = "wireguard", feature = "amneziawg")
@@ -240,6 +254,10 @@ pub(crate) struct Running {
 
 impl Running {
     pub async fn stop(&mut self) {
+        if let Some(packet) = &mut self.packet {
+            packet.stop().await;
+        }
+        self.packet = None;
         #[cfg(all(
             any(feature = "flow-stack", not(target_os = "linux")),
             any(feature = "wireguard", feature = "amneziawg")

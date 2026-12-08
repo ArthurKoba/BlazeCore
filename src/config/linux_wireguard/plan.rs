@@ -1,6 +1,6 @@
 use ipnetwork::IpNetwork;
 use serde::Serialize;
-use std::{io, net::SocketAddr};
+use std::{collections::BTreeSet, io, net::SocketAddr};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::address::is_unicast_ip;
@@ -9,7 +9,10 @@ use crate::config::{
     wireguard::{WireguardBackendPolicy, WireguardDeviceConfig, WireguardKey, invalid},
 };
 
-use super::{LinuxWireguardConfig, LinuxWireguardInitialState, Protocol};
+use super::{
+    LinuxWireguardConfig, LinuxWireguardInitialState, LinuxWireguardInterfaceConfig,
+    LinuxWireguardRole, LinuxWireguardUnderlayRoute, Protocol,
+};
 
 #[cfg(feature = "amneziawg")]
 #[derive(Clone)]
@@ -32,7 +35,13 @@ pub(crate) struct Scope {
     pub(crate) addresses: Vec<IpNetwork>,
     pub(crate) routes: Vec<IpNetwork>,
     pub(crate) underlay_device: String,
-    pub(crate) underlay_prefix: IpNetwork,
+    pub(crate) underlay_routes: Vec<LinuxWireguardUnderlayRoute>,
+    pub(crate) protected_table: u32,
+    pub(crate) protected_routes: Vec<ProtectedRoute>,
+    pub(crate) source_routes: Vec<SourceRoute>,
+    pub(crate) local_source_devices: Vec<String>,
+    pub(crate) role: LinuxWireguardRole,
+    pub(crate) forwarding: bool,
     pub(crate) underlay_mark: u32,
     pub(crate) underlay_table: u32,
 }
@@ -41,31 +50,34 @@ pub(crate) struct Scope {
 pub(crate) struct Peer {
     pub(crate) public_key: WireguardKey,
     pub(crate) preshared_key: Option<WireguardKey>,
-    pub(crate) endpoint: SocketAddr,
+    pub(crate) endpoint: Option<SocketAddr>,
     pub(crate) keepalive: u32,
     pub(crate) allowed_ips: Vec<IpNetwork>,
 }
 
 #[derive(Clone)]
-pub(crate) struct LinuxWireguardPlan {
+pub(crate) struct LinuxWireguardInterfacePlan {
     pub(crate) scope: Scope,
     pub(crate) private_key: WireguardKey,
     pub(crate) public_key: WireguardKey,
-    pub(crate) peer: Peer,
+    pub(crate) peers: Vec<Peer>,
     #[cfg(feature = "amneziawg")]
     pub(crate) amnezia: Option<AmneziaProfile>,
 }
 
-impl LinuxWireguardPlan {
+impl LinuxWireguardInterfacePlan {
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
         self.scope == other.scope
             && self.private_key.0 == other.private_key.0
-            && self.peer.public_key.0 == other.peer.public_key.0
-            && self.peer.preshared_key.as_ref().map(|key| &key.0)
-                == other.peer.preshared_key.as_ref().map(|key| &key.0)
-            && self.peer.endpoint == other.peer.endpoint
-            && self.peer.keepalive == other.peer.keepalive
-            && self.peer.allowed_ips == other.peer.allowed_ips
+            && self.peers.len() == other.peers.len()
+            && self.peers.iter().zip(&other.peers).all(|(a, b)| {
+                a.public_key.0 == b.public_key.0
+                    && a.preshared_key.as_ref().map(|key| &key.0)
+                        == b.preshared_key.as_ref().map(|key| &key.0)
+                    && a.endpoint == b.endpoint
+                    && a.keepalive == b.keepalive
+                    && a.allowed_ips == b.allowed_ips
+            })
             && self.same_profile(other)
     }
 
@@ -94,14 +106,50 @@ impl LinuxWireguardPlan {
         }
         let public = PublicKey::from(&StaticSecret::from(device.private_key.0));
         if public.as_bytes() == &self.public_key.0
-            && device
-                .peers
-                .iter()
-                .any(|peer| peer.public_key.0 == self.peer.public_key.0)
+            && device.peers.iter().any(|peer| {
+                self.peers
+                    .iter()
+                    .any(|native| native.public_key.0 == peer.public_key.0)
+            })
         {
             return Err(invalid(
                 "Linux WireGuard peer identity conflicts with a portable endpoint",
             ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ProtectedRoute {
+    pub(crate) prefix: IpNetwork,
+    pub(crate) device_name: String,
+    pub(crate) gateway: Option<std::net::IpAddr>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SourceRoute {
+    pub(crate) prefix: IpNetwork,
+    pub(crate) device_name: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct LinuxWireguardPlan {
+    pub(crate) interfaces: Vec<LinuxWireguardInterfacePlan>,
+}
+
+impl LinuxWireguardPlan {
+    pub(crate) fn same_settings(&self, other: &Self) -> bool {
+        self.interfaces.len() == other.interfaces.len()
+            && self
+                .interfaces
+                .iter()
+                .zip(&other.interfaces)
+                .all(|(a, b)| a.same_settings(b))
+    }
+    pub(crate) fn check_flow(&self, device: &WireguardDeviceConfig) -> io::Result<()> {
+        for interface in &self.interfaces {
+            interface.check_flow(device)?;
         }
         Ok(())
     }
@@ -125,23 +173,199 @@ pub(crate) fn compile(
             "Linux WireGuard does not support global flow admission limits",
         ));
     }
+    if source.interfaces.is_empty()
+        || source.interfaces.len() > 16
+        || source.local_routes.len() > MAX_PREFIXES
+        || source.local_sources.len() > MAX_PREFIXES
+        || matches!(source.protected_table, 0 | 253..=255)
+    {
+        return Err(invalid(
+            "Linux WireGuard requires bounded interfaces and a private protected table",
+        ));
+    }
+    source
+        .interfaces
+        .sort_by(|a, b| a.device_name.cmp(&b.device_name));
+    let mut routes = Vec::new();
+    for interface in &source.interfaces {
+        for prefix in &interface.routes {
+            routes.push(ProtectedRoute {
+                prefix: canonical_network(*prefix)?,
+                device_name: interface.device_name.clone(),
+                gateway: None,
+            });
+        }
+    }
+    for local in source.local_routes {
+        if !valid_link_name(&local.device_name)
+            || source
+                .interfaces
+                .iter()
+                .any(|i| i.device_name == local.device_name)
+        {
+            return Err(invalid("invalid Linux WireGuard local route device"));
+        }
+        validate_gateway(local.prefix, local.gateway)?;
+        routes.push(ProtectedRoute {
+            prefix: canonical_network(local.prefix)?,
+            device_name: local.device_name,
+            gateway: local.gateway,
+        });
+    }
+    routes.sort_by_key(|r| r.prefix);
+    if routes.windows(2).any(|p| p[0].prefix == p[1].prefix) {
+        return Err(invalid(
+            "ambiguous Linux WireGuard protected route ownership",
+        ));
+    }
+    let mut interfaces = Vec::new();
+    for interface in source.interfaces {
+        interfaces.push(compile_interface(
+            interface,
+            source.protected_table,
+            &routes,
+        )?);
+    }
+    let (source_routes, local_source_devices) = compile_sources(source.local_sources, &interfaces)?;
+    for interface in &mut interfaces {
+        interface.scope.source_routes = source_routes.clone();
+        interface.scope.local_source_devices = local_source_devices.clone();
+    }
+    validate_generation(&interfaces, source.protected_table)?;
+    Ok(LinuxWireguardPlan { interfaces })
+}
+
+fn validate_generation(interfaces: &[LinuxWireguardInterfacePlan], table: u32) -> io::Result<()> {
+    let prefixes = interfaces[0].scope.source_routes.len()
+        + interfaces[0].scope.protected_routes.len()
+        + interfaces
+            .iter()
+            .map(|i| {
+                i.scope.underlay_routes.len()
+                    + i.peers.iter().map(|p| p.allowed_ips.len()).sum::<usize>()
+            })
+            .sum::<usize>();
+    if prefixes > 1024 {
+        return Err(invalid(
+            "native WireGuard generation prefix budget exceeded",
+        ));
+    }
+    let mut names = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut ports = BTreeSet::new();
+    let mut tables = BTreeSet::from([table]);
+    let mut marks = BTreeSet::new();
+    for interface in interfaces {
+        let s = &interface.scope;
+        if !names.insert(&s.device_name)
+            || !keys.insert(interface.public_key.0)
+            || !ports.insert(s.listen_port)
+            || !tables.insert(s.underlay_table)
+            || !marks.insert(s.underlay_mark)
+        {
+            return Err(invalid(
+                "duplicate Linux WireGuard interface, key, listen socket, table or mark",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn compile_sources(
+    local: Vec<super::LinuxWireguardLocalSource>,
+    interfaces: &[LinuxWireguardInterfacePlan],
+) -> io::Result<(Vec<SourceRoute>, Vec<String>)> {
+    let mut sources = Vec::new();
+    let mut devices = BTreeSet::new();
+    for interface in interfaces
+        .iter()
+        .filter(|i| i.scope.role == LinuxWireguardRole::Server)
+    {
+        for peer in &interface.peers {
+            for prefix in &peer.allowed_ips {
+                sources.push(SourceRoute {
+                    prefix: *prefix,
+                    device_name: interface.scope.device_name.clone(),
+                });
+            }
+        }
+    }
+    for source in local {
+        validate_local_source(&source, interfaces)?;
+        devices.insert(source.device_name.clone());
+        for prefix in source.prefixes {
+            sources.push(SourceRoute {
+                prefix: canonical_network(prefix)?,
+                device_name: source.device_name.clone(),
+            });
+        }
+    }
+    sources.sort_by(|a, b| {
+        a.prefix
+            .cmp(&b.prefix)
+            .then_with(|| a.device_name.cmp(&b.device_name))
+    });
+    if sources
+        .windows(2)
+        .any(|p| p[0].prefix == p[1].prefix && p[0].device_name != p[1].device_name)
+    {
+        return Err(invalid("ambiguous native ingress source-prefix ownership"));
+    }
+    sources.dedup();
+    Ok((sources, devices.into_iter().collect()))
+}
+fn validate_local_source(
+    source: &super::LinuxWireguardLocalSource,
+    interfaces: &[LinuxWireguardInterfacePlan],
+) -> io::Result<()> {
+    if !valid_link_name(&source.device_name)
+        || source.prefixes.is_empty()
+        || source.prefixes.len() > MAX_PREFIXES
+        || interfaces
+            .iter()
+            .any(|i| i.scope.device_name == source.device_name)
+    {
+        return Err(invalid("invalid native local source scope"));
+    }
+    for prefix in &source.prefixes {
+        let prefix = canonical_network(*prefix)?;
+        if !interfaces[0]
+            .scope
+            .protected_routes
+            .iter()
+            .any(|route| route.device_name == source.device_name && contains(route.prefix, prefix))
+        {
+            return Err(invalid(
+                "native local source requires a corresponding egress route on its interface",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn compile_interface(
+    mut source: LinuxWireguardInterfaceConfig,
+    protected_table: u32,
+    protected_routes: &[ProtectedRoute],
+) -> io::Result<LinuxWireguardInterfacePlan> {
     validate_owner(&source)?;
-    let endpoint = source
-        .peer
-        .endpoint
-        .as_deref()
-        .and_then(|endpoint| endpoint.parse::<SocketAddr>().ok())
-        .filter(|endpoint| {
-            endpoint.port() != 0
-                && endpoint.ip().to_canonical() == endpoint.ip()
-                && is_unicast_ip(endpoint.ip())
-                && source.underlay_prefix.contains(endpoint.ip())
-        })
-        .ok_or_else(|| {
-            invalid("Linux WireGuard requires a literal peer within the underlay prefix")
-        })?;
-    let allowed_ips = peer_prefixes(&source)?;
-    normalize_scope(&mut source, &allowed_ips)?;
+    if source.peers.is_empty() || source.peers.len() > 64 {
+        return Err(invalid(
+            "Linux WireGuard requires a bounded nonempty peer set",
+        ));
+    }
+    let mut peers = source
+        .peers
+        .iter()
+        .map(|peer| compile_peer(&source, peer))
+        .collect::<io::Result<Vec<_>>>()?;
+    peers.sort_by_key(|p| p.public_key.0);
+    validate_peers(&peers, &source.private_key)?;
+    let allowed: Vec<_> = peers
+        .iter()
+        .flat_map(|p| p.allowed_ips.iter().copied())
+        .collect();
+    normalize_scope(&mut source, &allowed)?;
     validate_plain_profile(&source)?;
     let protocol = if source.amnezia.is_some() {
         Protocol::Amneziawg
@@ -155,18 +379,13 @@ pub(crate) fn compile(
             "native Linux AmneziaWG profile support is not built",
         ));
     }
-    let keepalive = u32::from(source.peer.persistent_keepalive);
     #[cfg(feature = "amneziawg")]
     let amnezia = compile_amnezia(&source)?;
-    #[cfg(feature = "amneziawg")]
-    let keepalive = amnezia
-        .as_ref()
-        .map_or(keepalive, |profile| profile.settings.keepalive);
     let public_key =
         WireguardKey(PublicKey::from(&StaticSecret::from(source.private_key.0)).to_bytes());
-    Ok(LinuxWireguardPlan {
+    Ok(LinuxWireguardInterfacePlan {
         scope: Scope {
-            device_name: source.device_name,
+            device_name: source.device_name.clone(),
             device_alias: source.device_alias,
             backend: source.backend,
             protocol,
@@ -176,33 +395,81 @@ pub(crate) fn compile(
             addresses: source.addresses,
             routes: source.routes,
             underlay_device: source.underlay_device,
-            underlay_prefix: source.underlay_prefix,
+            underlay_routes: source.underlay_routes,
+            protected_table,
+            protected_routes: protected_routes.to_vec(),
+            source_routes: Vec::new(),
+            local_source_devices: Vec::new(),
+            role: source.role,
+            forwarding: source.role == LinuxWireguardRole::Server
+                || protected_routes
+                    .iter()
+                    .any(|r| r.device_name != source.device_name),
             underlay_mark: source.underlay_mark,
             underlay_table: source.underlay_table,
         },
         private_key: source.private_key,
         public_key,
-        peer: Peer {
-            public_key: source.peer.public_key,
-            preshared_key: source.peer.pre_shared_key.filter(|key| key.0 != [0; 32]),
-            endpoint,
-            allowed_ips,
-            keepalive,
-        },
+        peers,
         #[cfg(feature = "amneziawg")]
         amnezia,
     })
 }
 
+fn compile_peer(
+    source: &LinuxWireguardInterfaceConfig,
+    peer: &crate::config::wireguard::WireguardPeer,
+) -> io::Result<Peer> {
+    let endpoint = peer
+        .endpoint
+        .as_deref()
+        .map(|s| {
+            s.parse::<SocketAddr>()
+                .map_err(|_| invalid("invalid literal Linux WireGuard endpoint"))
+        })
+        .transpose()?;
+    if endpoint.is_none() && source.role != LinuxWireguardRole::Server {
+        return Err(invalid("native client requires an endpoint"));
+    }
+    if endpoint.is_some_and(|e| !valid_endpoint(e, &source.underlay_routes)) {
+        return Err(invalid(
+            "Linux WireGuard endpoint exceeds its underlay policy",
+        ));
+    }
+    let allowed_ips = peer_prefixes(peer)?;
+    if source.role == LinuxWireguardRole::Server && allowed_ips.iter().any(|p| p.prefix() == 0) {
+        return Err(invalid(
+            "native server site ownership cannot be a default prefix",
+        ));
+    }
+    let keepalive = u32::from(peer.persistent_keepalive);
+    #[cfg(feature = "amneziawg")]
+    let keepalive = source
+        .amnezia
+        .as_ref()
+        .map(|p| {
+            p.native_awg_profile(source.mtu, peer.persistent_keepalive)
+                .map(|p| p.keepalive)
+        })
+        .transpose()?
+        .unwrap_or(keepalive);
+    Ok(Peer {
+        public_key: peer.public_key.clone(),
+        preshared_key: peer.pre_shared_key.clone().filter(|k| k.0 != [0; 32]),
+        endpoint,
+        keepalive,
+        allowed_ips,
+    })
+}
+
 #[cfg(feature = "amneziawg")]
-fn compile_amnezia(source: &LinuxWireguardConfig) -> io::Result<Option<AmneziaProfile>> {
+fn compile_amnezia(source: &LinuxWireguardInterfaceConfig) -> io::Result<Option<AmneziaProfile>> {
     source
         .amnezia
         .as_ref()
         .map(|profile| {
             Ok(AmneziaProfile {
-                settings: profile
-                    .native_awg_profile(source.mtu, source.peer.persistent_keepalive)?,
+                settings: profile.native_awg_profile(source.mtu, 0)?,
                 protection: profile
                     .native_header_protection()
                     .copied()
@@ -212,7 +479,7 @@ fn compile_amnezia(source: &LinuxWireguardConfig) -> io::Result<Option<AmneziaPr
         .transpose()
 }
 
-fn validate_owner(source: &LinuxWireguardConfig) -> io::Result<()> {
+fn validate_owner(source: &LinuxWireguardInterfaceConfig) -> io::Result<()> {
     if !matches!(
         source.backend,
         WireguardBackendPolicy::RequireNative | WireguardBackendPolicy::PreferNative
@@ -264,14 +531,13 @@ fn valid_link_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
-fn peer_prefixes(source: &LinuxWireguardConfig) -> io::Result<Vec<IpNetwork>> {
-    if source.peer.allowed_ips.is_empty() || source.peer.allowed_ips.len() > MAX_PREFIXES {
+fn peer_prefixes(peer: &crate::config::wireguard::WireguardPeer) -> io::Result<Vec<IpNetwork>> {
+    if peer.allowed_ips.is_empty() || peer.allowed_ips.len() > MAX_PREFIXES {
         return Err(invalid(
             "Linux WireGuard requires a bounded nonempty peer prefix list",
         ));
     }
-    let mut prefixes = source
-        .peer
+    let mut prefixes = peer
         .allowed_ips
         .iter()
         .map(|value| {
@@ -286,26 +552,33 @@ fn peer_prefixes(source: &LinuxWireguardConfig) -> io::Result<Vec<IpNetwork>> {
     Ok(prefixes)
 }
 
-fn normalize_scope(source: &mut LinuxWireguardConfig, allowed: &[IpNetwork]) -> io::Result<()> {
+fn normalize_scope(
+    source: &mut LinuxWireguardInterfaceConfig,
+    allowed: &[IpNetwork],
+) -> io::Result<()> {
     if source.routes.is_empty() || source.routes.len() > MAX_PREFIXES {
         return Err(invalid(
             "Linux WireGuard requires a bounded nonempty route list",
         ));
     }
-    source.underlay_prefix = canonical_network(source.underlay_prefix)?;
-    if allowed
-        .iter()
-        .any(|prefix| overlaps(*prefix, source.underlay_prefix))
+    if source.underlay_routes.is_empty() || source.underlay_routes.len() > MAX_PREFIXES {
+        return Err(invalid("native WireGuard requires bounded underlay routes"));
+    }
+    for route in &mut source.underlay_routes {
+        route.prefix = canonical_network(route.prefix)?;
+        validate_gateway(route.prefix, route.gateway)?;
+    }
+    source.underlay_routes.sort_by_key(|r| r.prefix);
+    if source
+        .underlay_routes
+        .windows(2)
+        .any(|r| r[0].prefix == r[1].prefix)
     {
-        return Err(invalid(
-            "Linux WireGuard peer prefixes overlap the underlay",
-        ));
+        return Err(invalid("duplicate native underlay route"));
     }
     for route in &mut source.routes {
         *route = canonical_network(*route)?;
-        if overlaps(*route, source.underlay_prefix)
-            || !allowed.iter().any(|prefix| contains(*prefix, *route))
-        {
+        if !allowed.iter().any(|prefix| contains(*prefix, *route)) {
             return Err(invalid(
                 "Linux WireGuard route exceeds the peer scope or captures the underlay",
             ));
@@ -314,7 +587,7 @@ fn normalize_scope(source: &mut LinuxWireguardConfig, allowed: &[IpNetwork]) -> 
     if source
         .addresses
         .iter()
-        .any(|address| address.ip().is_loopback() || overlaps(*address, source.underlay_prefix))
+        .any(|address| address.ip().is_loopback() || !is_unicast_ip(address.ip()))
     {
         return Err(invalid(
             "Linux WireGuard interface addresses overlap the underlay",
@@ -327,7 +600,7 @@ fn normalize_scope(source: &mut LinuxWireguardConfig, allowed: &[IpNetwork]) -> 
 }
 
 fn canonical_network(prefix: IpNetwork) -> io::Result<IpNetwork> {
-    if prefix.prefix() == 0 || prefix.ip().to_canonical() != prefix.ip() {
+    if prefix.ip().to_canonical() != prefix.ip() {
         return Err(invalid(
             "Linux WireGuard requires non-wildcard canonical prefixes",
         ));
@@ -336,7 +609,7 @@ fn canonical_network(prefix: IpNetwork) -> io::Result<IpNetwork> {
         .map_err(|_| invalid("invalid Linux WireGuard network prefix"))
 }
 
-fn overlaps(a: IpNetwork, b: IpNetwork) -> bool {
+pub(super) fn overlaps(a: IpNetwork, b: IpNetwork) -> bool {
     a.contains(b.network()) || b.contains(a.network())
 }
 
@@ -344,13 +617,53 @@ fn contains(outer: IpNetwork, inner: IpNetwork) -> bool {
     outer.prefix() <= inner.prefix() && outer.contains(inner.network())
 }
 
-fn validate_plain_profile(source: &LinuxWireguardConfig) -> io::Result<()> {
+pub(crate) fn valid_endpoint(endpoint: SocketAddr, routes: &[LinuxWireguardUnderlayRoute]) -> bool {
+    endpoint.port() != 0
+        && endpoint.ip().to_canonical() == endpoint.ip()
+        && is_unicast_ip(endpoint.ip())
+        && !matches!(endpoint, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0)
+        && routes.iter().any(|r| r.prefix.contains(endpoint.ip()))
+}
+fn validate_gateway(prefix: IpNetwork, gateway: Option<std::net::IpAddr>) -> io::Result<()> {
+    if gateway.is_some_and(|g| {
+        g.is_ipv4() != prefix.is_ipv4() || !is_unicast_ip(g) || g.to_canonical() != g
+    }) {
+        return Err(invalid("invalid native WireGuard route gateway"));
+    }
+    Ok(())
+}
+fn validate_peers(peers: &[Peer], key: &WireguardKey) -> io::Result<()> {
+    let public = PublicKey::from(&StaticSecret::from(key.0)).to_bytes();
+    let mut seen = Vec::new();
+    let mut keys = BTreeSet::new();
+    if peers.iter().map(|p| p.allowed_ips.len()).sum::<usize>() > 512 {
+        return Err(invalid("native interface total prefix bound exceeded"));
+    }
+    for peer in peers {
+        if peer.public_key.0 == [0; 32]
+            || peer.public_key.0 == public
+            || !keys.insert(peer.public_key.0)
+        {
+            return Err(invalid("invalid or duplicate native peer key"));
+        }
+        for prefix in &peer.allowed_ips {
+            if seen.iter().any(|p| overlaps(*p, *prefix)) {
+                return Err(invalid("native device peer source prefixes overlap"));
+            }
+            seen.push(*prefix);
+        }
+    }
+    Ok(())
+}
+
+fn validate_plain_profile(source: &LinuxWireguardInterfaceConfig) -> io::Result<()> {
     let device = WireguardDeviceConfig {
         id: String::new(),
+        traffic: Default::default(),
         backend: source.backend,
         private_key: source.private_key.clone(),
         addresses: source.addresses.iter().map(ToString::to_string).collect(),
-        peers: vec![source.peer.clone()],
+        peers: source.peers.clone(),
         listen: None,
         bind_interface: None,
         peer_client_chain: None,

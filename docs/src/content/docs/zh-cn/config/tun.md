@@ -36,45 +36,49 @@ rules: [RuleConfig]
   `startWithFd`。核心会在 JNI 调用返回前复制描述符。
 - **iOS**：通过数据包流 C 接口连接 `NEPacketTunnelFlow`。
 
-## Linux 独立原始 IP 隧道
+## 跨平台原始 IP 隧道
 
-设置 `stack: raw_ip` 可在一个继承的 TUN 与一个固定的 WireGuard 或 AmneziaWG 对端之间转发完整 IP 数据包。
-默认的 `stack: flow` 使用 TCP/UDP 代理协议栈。原始模式由 Linux 启动程序配置带 `IFF_NO_PI`
-的单队列 TUN，分配隧道地址，并通过 `blazecore --inherit-tun-fd <fd> <config>`
-传入描述符。进程需要在 TUN 所属网络命名空间中具备 `CAP_NET_ADMIN`，以验证描述符归属。
-内核 TUN 地址必须与 WireGuard 配置中的唯一地址一致。配置中的 TUN MTU、实际设备 MTU 和
-WireGuard 配置的 MTU 必须一致。
+设置 `stack: raw_ip` 将平台 TUN 接入 WG/AWG 共用的完整 IP 数据包平面。
+选择的客户端必须设置 `protocol.traffic: raw_ip`。默认 `stack: flow` 继续使用 TCP/UDP 代理栈。
+原始模式保留内层源/目的地址，支持 ICMP、任意 IP 协议、IPv4 选项/分片和 IPv6 扩展/分片头。
+服务器还可直接在认证对端及其 LAN 之间转发，无需主机 TUN。
 
 ```yaml
 - stack: raw_ip
-  device_fd: 3
+  device_name: city-router
+  address: "10.77.0.2"
+  netmask: "255.255.255.0"
   mtu: 1408
+  source_prefixes: ["10.77.0.2/32", "192.168.10.0/24"]
   rules:
     - masks: "198.51.100.4/32"
       action: block
-    - masks: "198.51.100.0/24"
+    - masks: ["0.0.0.0/0", "::/0"]
       action: allow
       client_chain:
         address: "203.0.113.10:51820"
         bind_interface: "eth0"
         protocol:
           type: wireguard
+          traffic: raw_ip
           private_key: "<client-private-key>"
           public_key: "<peer-public-key>"
           addresses: ["10.77.0.2/32"]
-          allowed_ips: ["198.51.100.0/24"]
+          allowed_ips: ["0.0.0.0/0", "::/0"]
 ```
 
-外层对端必须使用 IP 字面量和端口。`bind_interface` 必须为外层 UDP 套接字指定独立的
-Linux 接口。主机管理员负责接口、路由、DNS、防火墙以及进程退出后的阻断策略。
-通过认证的对端可以向原始策略允许的地址发起连接，由主机防火墙决定哪些本地服务接受连接。
+`source_prefixes` 显式声明此 TUN 允许的主机/LAN 源地址。省略时，仅允许所选原始 WG 客户端的
+精确本地 IP，不会隐式授权整个子网。不同端口的站点归属重叠会被拒绝。反向和主动入站流量使用
+站点/TUN FIB；客户端的 `/0` AllowedIPs 不会成为自动反向默认路由。
 
-两个方向都以远端数据包地址匹配第一条 IP 规则。未匹配的地址会被阻断，放行的地址还必须位于对端
-`allowed_ips` 内。放行规则必须直接或通过单成员固定组选择同一个 WireGuard 出站。
-原始模式拒绝其他 TUN 监听器、将同一对端用于流量代理、DNS 劫持、流准入限制、嗅探、代理链、
-TUN 帧头和卸载。IPv4 选项和分片、IPv6 扩展头、环回地址和 IPv4 映射地址均会被丢弃。
-此路径无需初始化 TCP/UDP 流协议栈。Linux 上，面向兼容的原始或原生配置构建时，
-可以禁用默认的 `flow-stack` 特性及其 smoltcp 依赖。
+规则仅按目的 IP 首次匹配。放行可选择一个固定原始 WG/AWG 出站，或不指定链/direct 来查找站点 FIB。
+未匹配、block、伪造源地址和无路由均不会使用代理回退。原始模式拒绝域名/端口规则、选择器、
+地址重写、DNS 劫持、流限制、嗅探、代理链、卸载和 `auto_redirect`。`auto_dns` 默认关闭。
+
+Windows Wintun、Unix 设备与移动 FD/packet-flow 使用同一个有界 packet pump。
+路由可由管理员配置，或使用现有桌面 `auto_route` 会话并设置 `auto_dns: false`。
+Android VpnService 和 iOS Network Extension 负责系统路由、权限及套接字保护。
+Linux 的精简无 `flow-stack` 构建仍支持继承描述符和 WG/AWG 站点转发。
 
 ### 移动平台数据包适配器
 

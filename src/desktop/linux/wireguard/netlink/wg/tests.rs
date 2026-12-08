@@ -55,6 +55,7 @@ fn netlink_wireguard_readback_combines_same_peer_prefix_continuation() {
         INDEX,
         DeviceExpectation {
             psk: Some(&[7; 32]),
+            peers: &[],
             ..Default::default()
         },
     );
@@ -67,14 +68,14 @@ fn netlink_wireguard_readback_combines_same_peer_prefix_continuation() {
             .unwrap();
         device.receive(FAMILY, reply).unwrap();
     }
-    let result = device.finish().unwrap();
+    let mut result = device.finish().unwrap();
     assert_eq!(result.index, INDEX);
     assert_eq!(result.name, b"core-wg");
     assert!(result.has_private_key);
     assert_eq!(result.public_key, Some([5; 32]));
     assert_eq!(result.listen_port, 51820);
     assert_eq!(result.fwmark, 9);
-    assert_continued_peer(&result.peer.unwrap());
+    assert_continued_peer(&result.peers.remove(0));
 }
 
 fn assert_continued_peer(peer: &PeerSnapshot) {
@@ -111,7 +112,7 @@ fn netlink_wireguard_readback_rejects_changed_or_duplicate_device_fields() {
         .unwrap()
         .unwrap();
     device.receive(FAMILY, first).unwrap();
-    assert!(!device.peer.as_ref().unwrap().preshared_key_matches);
+    assert!(!&device.peers[0].preshared_key_matches);
     let changed = Messages::new(changed.finish())
         .unwrap()
         .next()
@@ -140,13 +141,13 @@ fn netlink_wireguard_set_encodes_scoped_peer_and_clears_entire_profile() {
         private_key: &[1; 32],
         listen_port: 51821,
         fwmark: 9,
-        peer: PeerConfig {
+        peers: &[PeerConfig {
             public_key: &[2; 32],
             preshared_key: Some(&[3; 32]),
-            endpoint: expected,
+            endpoint: Some(expected),
             keepalive: 15,
             allowed_ips: &prefix,
-        },
+        }],
     };
     for (changes, clear) in [(changes, false), (DeviceChanges::Clear, true)] {
         let mut command = request(SET_DEVICE);
@@ -231,13 +232,13 @@ fn identity_setup_leaves_socket_and_device_flags_unmodified() {
         Protocol::Wireguard,
         DeviceChanges::ConfigureIdentity {
             private_key: &[1; 32],
-            peer: PeerConfig {
+            peers: &[PeerConfig {
                 public_key: &[2; 32],
                 preshared_key: None,
-                endpoint: "192.0.2.2:51821".parse().unwrap(),
+                endpoint: Some("192.0.2.2:51821".parse().unwrap()),
                 keepalive: 0,
                 allowed_ips: &prefix,
-            },
+            }],
         },
     )
     .unwrap();
@@ -258,7 +259,7 @@ fn identity_cleanup_clears_only_the_private_key_and_named_peer() {
         Protocol::Wireguard,
         DeviceChanges::ClearIdentity {
             private_key: true,
-            peer: Some(&[2; 32]),
+            peers: &[[2; 32]],
         },
     )
     .unwrap();
@@ -290,7 +291,7 @@ fn identity_cleanup_leaves_absent_key_untouched() {
         Protocol::Wireguard,
         DeviceChanges::ClearIdentity {
             private_key: false,
-            peer: Some(&[2; 32]),
+            peers: &[[2; 32]],
         },
     )
     .unwrap();

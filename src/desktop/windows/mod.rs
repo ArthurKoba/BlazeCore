@@ -29,6 +29,7 @@ use self::{capture::Capture, spec::Spec};
 pub(crate) use events::Events as NetworkEvents;
 
 pub(crate) use broker::run as run_tun_service;
+pub(crate) use wireguard_nt::run_native_guard_service;
 
 #[derive(Clone)]
 pub(crate) enum WindowsTunDevice {

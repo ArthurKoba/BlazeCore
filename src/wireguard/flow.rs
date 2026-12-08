@@ -20,7 +20,7 @@ use crate::{
     client_proxy_selector::ClientProxySelector,
     config::{
         ResolvedClientProxyConfig, ValidatedConfigs,
-        wireguard::{WireguardBackendPlan, WireguardDeviceConfig, WireguardPeer},
+        wireguard::{WireguardBackendPlan, WireguardDeviceConfig, WireguardTraffic},
     },
     dns::DnsRegistry,
     ip_stack::driver::{PacketStack, StackHandle},
@@ -30,6 +30,7 @@ use crate::{
     thread_util::WorkerCount,
 };
 
+use super::peer::PreparedPeer;
 use super::{
     PeerSettings, Prepared, Running, backend, canonical_socket_addr, detour, io,
     report_backend_fallback,
@@ -164,64 +165,6 @@ pub(super) fn test_active_connector(
     })
 }
 
-struct PreparedPeer {
-    config: PeerSettings,
-    endpoints: Vec<SocketAddr>,
-}
-
-impl PreparedPeer {
-    async fn resolve(
-        config: &WireguardDeviceConfig,
-        peer_config: &WireguardPeer,
-        resolver: &Arc<dyn Resolver>,
-    ) -> stdio::Result<Self> {
-        let allowed_ips = peer_config
-            .allowed_ips
-            .iter()
-            .map(|prefix| prefix.parse().map_err(stdio::Error::other))
-            .collect::<stdio::Result<_>>()?;
-        let endpoints = if let Some(endpoint) = &peer_config.endpoint {
-            let address = NetLocation::from_str(endpoint, None)?;
-            let addresses = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                resolve_addresses(resolver, &address),
-            )
-            .await
-            .map_err(|_| {
-                stdio::Error::new(
-                    stdio::ErrorKind::TimedOut,
-                    "WireGuard endpoint DNS timed out",
-                )
-            })??;
-            let endpoints: Vec<_> = addresses
-                .into_iter()
-                .map(canonical_socket_addr)
-                .filter(|address| config.can_reach_endpoint(*address))
-                .collect();
-            if endpoints.is_empty() {
-                return Err(stdio::Error::new(
-                    stdio::ErrorKind::AddrNotAvailable,
-                    "WireGuard peer has no endpoint compatible with the listen address",
-                ));
-            }
-            endpoints
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            config: PeerSettings {
-                public_key: peer_config.public_key.clone(),
-                preshared_key: peer_config.pre_shared_key.clone(),
-                allowed_ips,
-                endpoint: None,
-                keepalive: (peer_config.persistent_keepalive != 0)
-                    .then_some(peer_config.persistent_keepalive),
-            },
-            endpoints,
-        })
-    }
-}
-
 pub(super) struct PreparedEndpoint {
     config: WireguardDeviceConfig,
     backend: WireguardBackendPlan,
@@ -241,18 +184,14 @@ impl Prepared {
         ranges: Vec<IpNetwork>,
         transport: &ClientTransportFactory<'_>,
     ) -> stdio::Result<Self> {
-        let plans = validated
-            .wireguard_endpoints
-            .iter()
+        let plans = flow_endpoints(validated)
             .map(WireguardDeviceConfig::prepare_backend)
             .collect::<stdio::Result<Vec<_>>>()?;
         let mut pending = Vec::new();
         let mut connectors = HashMap::new();
         let resolver =
             crate::dns::real_only(crate::dns::scoped_native_resolver(transport), ranges.into());
-        for (index, (config, backend)) in
-            validated.wireguard_endpoints.iter().zip(plans).enumerate()
-        {
+        for (index, (config, backend)) in flow_endpoints(validated).zip(plans).enumerate() {
             report_backend_fallback(index, config, backend);
             let mut peers = Vec::new();
             for peer_config in &config.peers {
@@ -321,7 +260,7 @@ impl Prepared {
         // Endpoint chains share the prepared handles used by ordinary listeners and DNS.
         let mut endpoints = Vec::with_capacity(pending.len());
         for ((peers, connector, backend), config) in
-            pending.into_iter().zip(&validated.wireguard_endpoints)
+            pending.into_iter().zip(flow_endpoints(validated))
         {
             let endpoint = PreparedEndpoint {
                 config: config.clone(),
@@ -338,7 +277,10 @@ impl Prepared {
             endpoint.build_outer_chain()?;
             endpoints.push(endpoint);
         }
-        Ok(Self { endpoints })
+        Ok(Self {
+            endpoints,
+            packet: None,
+        })
     }
 
     pub(super) async fn start_endpoints(
@@ -352,6 +294,13 @@ impl Prepared {
         }
         Ok(())
     }
+}
+
+fn flow_endpoints(validated: &ValidatedConfigs) -> impl Iterator<Item = &WireguardDeviceConfig> {
+    validated
+        .wireguard_endpoints
+        .iter()
+        .filter(|device| device.traffic == WireguardTraffic::TcpUdp)
 }
 
 pub(super) struct EndpointRuntime {
@@ -384,27 +333,7 @@ impl PreparedEndpoint {
     fn peers_for_socket(&self, local: Option<SocketAddr>) -> stdio::Result<Vec<PeerSettings>> {
         self.peers
             .iter()
-            .map(|prepared| {
-                let mut peer = prepared.config.clone();
-                if !prepared.endpoints.is_empty() {
-                    // Candidates match the configured bind, but the socket may fall back to IPv4.
-                    let endpoint = prepared
-                        .endpoints
-                        .iter()
-                        .copied()
-                        .find(|address| {
-                            local.is_none_or(|local| local.is_ipv6() || address.is_ipv4())
-                        })
-                        .ok_or_else(|| {
-                            stdio::Error::new(
-                                stdio::ErrorKind::AddrNotAvailable,
-                                "WireGuard peer has no endpoint compatible with the bound socket",
-                            )
-                        })?;
-                    peer.endpoint = Some(endpoint);
-                }
-                Ok(peer)
-            })
+            .map(|peer| peer.for_socket(local))
             .collect()
     }
 
@@ -487,6 +416,7 @@ impl PreparedEndpoint {
                 wake: Some(stack.handle.wake.clone()),
                 mtu: config.mtu,
                 drops: stack.drops.clone(),
+                budget: None,
             },
             io::IpSource {
                 receiver: stack.output.take().unwrap(),

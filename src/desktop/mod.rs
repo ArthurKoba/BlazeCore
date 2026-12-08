@@ -4,7 +4,7 @@ mod linux;
 mod windows;
 
 #[cfg(windows)]
-pub(crate) use windows::run_tun_service;
+pub(crate) use windows::{run_native_guard_service, run_tun_service};
 
 #[cfg(target_os = "linux")]
 pub(crate) const MANAGED_STATE_DIRECTORY: &str = "/run/blazecore";
@@ -266,7 +266,7 @@ impl NetworkSession {
         #[cfg(target_os = "linux")]
         self.verify_active_wireguard().await?;
         #[cfg(windows)]
-        self.verify_active_wireguard()?;
+        self.verify_active_wireguard().await?;
         revision.if_current(before, || before).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -293,13 +293,13 @@ impl NetworkSession {
     }
 
     #[cfg(windows)]
-    fn verify_active_wireguard(&self) -> io::Result<()> {
+    async fn verify_active_wireguard(&self) -> io::Result<()> {
         let Some(WindowsSession::Wireguard(session)) = &self.session else {
             return Err(io::Error::other(
                 "WireGuardNT readiness requires an active lease",
             ));
         };
-        session.verify_active()
+        session.verify_active().await
     }
 
     #[cfg(windows)]
@@ -415,7 +415,7 @@ impl NetworkSession {
         #[cfg(windows)]
         match &mut self.session {
             Some(WindowsSession::Managed(session)) => session.activate().await?,
-            Some(WindowsSession::Wireguard(session)) => session.activate()?,
+            Some(WindowsSession::Wireguard(session)) => session.activate().await?,
             None => {}
         }
         Ok(())
@@ -463,7 +463,7 @@ impl NetworkSession {
         #[cfg(windows)]
         match &mut self.session {
             Some(WindowsSession::Managed(session)) => session.reconcile().await?,
-            Some(WindowsSession::Wireguard(session)) => session.reconcile()?,
+            Some(WindowsSession::Wireguard(session)) => session.reconcile().await?,
             None => {}
         }
         Ok(())
@@ -491,7 +491,7 @@ impl NetworkSession {
         #[cfg(windows)]
         match &mut self.session {
             Some(WindowsSession::Managed(session)) => session.deactivate().await?,
-            Some(WindowsSession::Wireguard(session)) => session.deactivate()?,
+            Some(WindowsSession::Wireguard(session)) => session.deactivate().await?,
             None => {}
         }
         Ok(())
@@ -508,7 +508,7 @@ impl NetworkSession {
         #[cfg(windows)]
         match &mut self.session {
             Some(WindowsSession::Managed(session)) => session.close().await?,
-            Some(WindowsSession::Wireguard(session)) => session.deactivate()?,
+            Some(WindowsSession::Wireguard(session)) => session.close().await?,
             None => {}
         }
         Ok(())

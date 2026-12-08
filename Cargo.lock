@@ -445,6 +445,7 @@ dependencies = [
 name = "blazecore-test-support"
 version = "0.0.0"
 dependencies = [
+ "awgtun",
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
@@ -1248,7 +1249,6 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.10.2"
-source = "git+https://github.com/mullvad/gotatun?rev=c06582e41022bcecbf33751631fd5a63d5794dc5#c06582e41022bcecbf33751631fd5a63d5794dc5"
 dependencies = [
  "aead 0.5.2",
  "base64 0.22.1",
@@ -3793,6 +3793,7 @@ checksum = "4a0e2d11620c50695fe12bbbfde96b3477fe606e7284c22d505c12ce51214514"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

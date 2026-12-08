@@ -16,7 +16,7 @@ categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
 members = ["tests/support", "src/domain", "src/matching", "src/application"]
-exclude = ["vendor/awgtun", "vendor/rustls", "vendor/aws-lc-tls12-cbc", "vendor/h2", "vendor/quinn-proto"]
+exclude = ["vendor/awgtun", "vendor/gotatun", "vendor/rustls", "vendor/aws-lc-tls12-cbc", "vendor/h2", "vendor/quinn-proto"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -27,8 +27,8 @@ smoltcp = { version = "*", default-features = false, features = ["std", "log", "
 h2 = { path = "vendor/h2" }
 # Adds the client transport-parameter profile used by XHTTP over QUIC.
 quinn-proto = { path = "vendor/quinn-proto" }
-# Includes portable 64-bit atomics for MIPS32 and other targets without native support.
-gotatun = { git = "https://github.com/mullvad/gotatun", rev = "c06582e41022bcecbf33751631fd5a63d5794dc5" }
+# Keeps portable atomics and accepts complete IPv4 headers before authenticated peer checks.
+gotatun = { path = "vendor/gotatun" }
 # Preserves the pinned cfal REALITY fork and adds TCP ClientHello profiles.
 rustls = { path = "vendor/rustls" }
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "cd98c1c4112ed3b2cf2140e1844f266b3d665b53" }
@@ -220,7 +220,7 @@ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = 
 tracing = { version = "0.1", default-features = false, features = ["release_max_level_info"] }
 tun = { version = "*", features = ["async"] }
 url = "*"
-uuid = "1"
+uuid = { version = "1", features = ["serde"] }
 webpki-roots = { version = "*" }
 x509-parser = { version = "*", default-features = false, features = ["verify-aws"] }
 zeroize = "*"
@@ -245,6 +245,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_System_Rpc",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -255,6 +257,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
 

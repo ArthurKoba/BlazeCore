@@ -1,0 +1,19 @@
+# Demonstration keys only. Replace keys; exchange each router's public key.
+# A common hub forwards full IPv4/IPv6 packets between two cities without NAT.
+# Each router must route the other city's LAN CIDRs through its WG interface.
+- address: "0.0.0.0:51820"
+  protocol:
+    type: wireguard
+    traffic: raw_ip
+    backend: require_userspace
+    wireguard_name: city-hub
+    private_key: "KSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSk="
+    addresses: ["10.77.0.1/32", "fd77::1/128"]
+    peers:
+      - public_key: "B6r/Pp/BZydVRPTDpqF82Dfy7G54zYpXsePfs8wDWnY="
+        allowed_ips: ["10.77.0.2/32", "fd77::2/128", "192.168.10.0/24", "fd10::/64"]
+      - public_key: "EAfjeUpuIZkK8s/tSFUaJE8w0vLmgogrrNlsvLMF3QM="
+        allowed_ips: ["10.77.0.3/32", "fd77::3/128", "192.168.20.0/24", "fd20::/64"]
+  rules:
+    - masks: ["192.168.10.0/24", "192.168.20.0/24", "10.77.0.0/24", "fd77::/64", "fd10::/64", "fd20::/64"]
+      action: allow

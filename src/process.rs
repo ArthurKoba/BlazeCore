@@ -894,7 +894,11 @@ impl RunningServers {
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
         config.stack.validate_compiled_support()?;
-        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+        #[cfg(all(
+            target_os = "linux",
+            not(feature = "flow-stack"),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
         if config.stack == crate::config::tun::TunStack::RawIp {
             let fd = match config.device_fd {
                 Some(fd) => self
@@ -908,11 +912,7 @@ impl RunningServers {
                     "stack: raw_ip requires an explicitly inherited TUN descriptor",
                 )
             })?;
-            let plan =
-                prepared.validated.raw_tun.clone().ok_or_else(|| {
-                    io::Error::other("stack: raw_ip requires a prepared tunnel plan")
-                })?;
-            let task = crate::tun::start_raw_tun(fd, plan, prepared.egress.clone()).await?;
+            let task = crate::tun::start_raw_tun(fd, config).await?;
             self.tun.push(task);
             return Ok(());
         }

@@ -434,6 +434,7 @@ mod tests {
             wake: Some(wake),
             mtu: 1408,
             drops,
+            budget: None,
         };
         let mut scratch = [0; MAX_DATAGRAM];
 

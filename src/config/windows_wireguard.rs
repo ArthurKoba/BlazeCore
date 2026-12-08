@@ -8,6 +8,31 @@ use super::wireguard::{WireguardBackendPolicy, WireguardKey};
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsWireguardConfig {
+    pub interfaces: Vec<WindowsWireguardInterfaceConfig>,
+    #[serde(default)]
+    pub forwarding: Vec<WindowsWireguardForwardRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsWireguardForwardRule {
+    pub ingress_guid: String,
+    pub source: IpNetwork,
+    pub egress_guid: String,
+    pub destination: IpNetwork,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsWireguardRole {
+    Client,
+    Server,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsWireguardInterfaceConfig {
+    pub role: WindowsWireguardRole,
     pub backend: WireguardBackendPolicy,
     pub adapter_name: String,
     pub adapter_guid: String,
@@ -18,14 +43,14 @@ pub struct WindowsWireguardConfig {
     pub routes: Vec<IpNetwork>,
     pub listen_port: u16,
     pub public_key: WireguardKey,
-    pub peer: WindowsWireguardPeer,
+    pub peers: Vec<WindowsWireguardPeer>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsWireguardPeer {
     pub public_key: WireguardKey,
-    pub endpoint: String,
+    pub endpoint: Option<String>,
     pub allowed_ips: Vec<IpNetwork>,
     #[serde(default)]
     pub persistent_keepalive: u16,
@@ -34,4 +59,4 @@ pub struct WindowsWireguardPeer {
 #[cfg(windows)]
 mod plan;
 #[cfg(windows)]
-pub(crate) use plan::{WindowsWireguardPlan, compile};
+pub(crate) use plan::{WindowsWireguardInterfacePlan, WindowsWireguardPlan, compile};

@@ -1,4 +1,3 @@
-#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 use std::{
     io::Read,
     os::fd::{AsRawFd, RawFd},
@@ -21,7 +20,6 @@ struct WakeInner {
     pending: AtomicBool,
 }
 
-#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 pub(crate) struct WakeReceiver {
     reader: UnixStream,
     wake: Wake,
@@ -32,7 +30,6 @@ pub(crate) struct WakeReceiver {
 }
 
 impl Wake {
-    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
     pub fn new() -> io::Result<(Self, WakeReceiver)> {
         let (reader, writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
@@ -78,7 +75,6 @@ impl Wake {
     }
 }
 
-#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 impl WakeReceiver {
     /// Acknowledges notifications before the caller consumes shared work, never before waiting.
     pub fn drain(&mut self) -> io::Result<()> {

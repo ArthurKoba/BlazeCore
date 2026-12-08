@@ -6,5 +6,4 @@ mod platform;
 mod platform;
 
 pub(crate) use platform::Wake;
-#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 pub(crate) use platform::WakeReceiver;

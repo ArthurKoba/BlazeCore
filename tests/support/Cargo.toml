@@ -29,5 +29,8 @@ tokio = { version = "*", features = [
 ] }
 tokio-rustls = "*"
 
+[dev-dependencies]
+awgtun = { path = "../../vendor/awgtun" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "*"

@@ -37,54 +37,62 @@ rules: [RuleConfig]
   `startWithFd`. The core duplicates it before JNI returns.
 - **iOS**: Connect `NEPacketTunnelFlow` to the packet-flow C ABI.
 
-## Standalone raw IP tunnel on Linux
+## Portable raw IP tunnel
 
-Set `stack: raw_ip` to forward whole IP packets between one inherited TUN
-and one fixed WireGuard or AmneziaWG peer. The default `stack: flow` retains
-the TCP/UDP proxy stack. In raw mode the Linux launcher configures a single
-queue TUN with `IFF_NO_PI`, assigns the tunnel address, and passes its
-descriptor into `blazecore --inherit-tun-fd <fd> <config>`. The process
-needs `CAP_NET_ADMIN` in the TUN's network namespace to verify descriptor
-ownership. The kernel TUN address must match the one address on the WireGuard
-profile. The configured TUN, kernel TUN and peer profile MTUs must match.
+Set `stack: raw_ip` to connect a platform TUN to the same complete IP packet
+plane used by `protocol.traffic: raw_ip` WG/AWG endpoints. The default `stack:
+flow` uses the TCP/UDP proxy stack. Raw mode bypasses transport-flow creation
+and carries arbitrary IPv4/IPv6 payloads, ICMP, IPv4 options and fragments,
+and IPv6 extension/fragment headers. WG/AWG servers can also route directly
+between authenticated peers and their LANs without a host TUN.
 
 ```yaml
 - stack: raw_ip
-  device_fd: 3
+  device_name: city-router
+  address: "10.77.0.2"
+  netmask: "255.255.255.0"
   mtu: 1408
+  source_prefixes: ["10.77.0.2/32", "192.168.10.0/24"]
   rules:
     - masks: "198.51.100.4/32"
       action: block
-    - masks: "198.51.100.0/24"
+    - masks: ["0.0.0.0/0", "::/0"]
       action: allow
       client_chain:
         address: "203.0.113.10:51820"
         bind_interface: "eth0"
         protocol:
           type: wireguard
+          traffic: raw_ip
           private_key: "<client-private-key>"
           public_key: "<peer-public-key>"
           addresses: ["10.77.0.2/32"]
-          allowed_ips: ["198.51.100.0/24"]
+          allowed_ips: ["0.0.0.0/0", "::/0"]
 ```
 
-The outer peer address must be a literal IP and port. The required
-`bind_interface` selects a separate Linux interface for the outer UDP socket.
-The host administrator owns the interface, routes, DNS, firewall and any
-fail-closed routing after the process stops. The encrypted peer can initiate
-traffic to the address permitted by the raw policy. The host firewall controls
-which local services accept it.
+`source_prefixes` explicitly authorizes this attachment's host and routed LAN
+sources. Omitted, it pins the exact local addresses of the selected raw client;
+it never authorizes an entire subnet implicitly. Overlapping site ownership on
+different packet ports is rejected. Reverse traffic uses these site/TUN routes,
+so unsolicited incoming IP packets can reach the correct city. The host firewall
+still controls local services and LAN access.
 
-The first matching IP-only rule decides admission in both directions, using the
-remote packet address. Unmatched addresses are blocked and allowed traffic
-must also fit the peer's `allowed_ips`. Allow rules select the same fixed
-WireGuard leaf directly or through a single-member fixed group. Raw mode
-rejects simultaneous TUN listeners, shared flow use of the same peer, DNS
-hijacking, flow limits, sniffing, proxy detours and TUN framing or offload.
-IPv4 options and fragments, IPv6 extension headers, loopback and mapped
-addresses are rejected. The raw path initializes no TCP/UDP flow stack.
-On Linux, builds for compatible raw or native profiles can omit the default
-`flow-stack` feature and its smoltcp dependency.
+Rules match destination IPs only. Allow selects one fixed raw WG/AWG leaf or
+the site FIB (no chain/direct). Block and unmatched rules deny. Client default
+AllowedIPs never create an automatic reverse default route. Flow controls,
+DNS interception, sniffing, proxy detours, selectors, destination overrides,
+offload and flow-only `auto_redirect` are rejected. Raw `auto_dns` defaults to
+false; host DNS packets can travel through the tunnel as ordinary IP traffic.
+
+Windows Wintun, Unix devices and mobile FD/packet-flow adapters use the same
+bounded packet pump. Configure routes manually or use the existing desktop
+`auto_route` network session with `auto_dns: false`. Android's VpnService and
+iOS's Network Extension own system routes and socket protection. System driver
+availability and permissions remain platform requirements. An inherited Linux
+descriptor can still be passed with `--inherit-tun-fd`; reduced Linux builds
+without `flow-stack` use that attachment and retain WG/AWG peer/site forwarding.
+Native kernel routing profiles have a separate system-adapter contract and do
+not acquire a portable packet bridge by declaring a backend preference.
 
 ### Mobile packet adapters
 

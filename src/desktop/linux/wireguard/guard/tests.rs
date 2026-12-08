@@ -36,30 +36,33 @@ fn default_lookup(table: u32, priority: Option<u32>) -> RuleMessage {
 }
 
 #[test]
-fn protected_rules_require_an_unambiguous_local_then_main_lookup() {
+fn protected_rules_require_local_protected_then_main() {
     for family in [AddressFamily::Inet, AddressFamily::Inet6] {
         let mut local = default_lookup(LOCAL_TABLE, None);
         local.header.family = family;
+        let mut protected = default_lookup(176, Some(10));
+        protected.header.family = family;
         let mut main = default_lookup(MAIN_TABLE, Some(32766));
         main.header.family = family;
-        let mut marked = rule(1, Some(MARK));
+        let mut marked = rule(0, Some(MARK));
         marked.header.family = family;
-        assert!(check_unmarked_rules(&[marked.clone(), main.clone(), local.clone()]).is_ok());
-        assert!(check_unmarked_rules(&[main.clone(), marked.clone()]).is_err());
-        assert!(check_unmarked_rules(&[local.clone(), main.clone(), rule(32767, None)]).is_ok());
-        assert!(check_unmarked_rules(&[local.clone(), main.clone(), rule(32766, None)]).is_err());
-        assert!(check_unmarked_rules(&[local.clone(), main.clone(), rule(32765, None)]).is_err());
-
-        marked.header.flags = RuleFlags::Invert;
-        assert!(check_unmarked_rules(&[local.clone(), main.clone(), marked]).is_err());
-
-        let mut selected = main.clone();
-        selected
+        assert!(
+            check_unmarked_rules(
+                &[
+                    marked.clone(),
+                    local.clone(),
+                    protected.clone(),
+                    main.clone()
+                ],
+                176
+            )
+            .is_ok()
+        );
+        assert!(check_unmarked_rules(&[local.clone(), main.clone()], 176).is_err());
+        protected
             .attributes
             .push(RuleAttribute::Oifname("eth0".into()));
-        assert!(check_unmarked_rules(&[local.clone(), selected]).is_err());
-        main.attributes.push(RuleAttribute::SuppressPrefixLen(0));
-        assert!(check_unmarked_rules(&[local, main]).is_err());
+        assert!(check_unmarked_rules(&[local, protected, main], 176).is_err());
     }
 }
 
@@ -109,10 +112,11 @@ fn linux_wireguard_guard_accepts_only_disabled_prefix_suppression() {
 fn linux_wireguard_guard_rejects_throw_and_mismatched_underlay_routes() {
     let mut route = RouteMessage::default();
     route.header.kind = RouteType::Throw;
-    assert!(guard_route(&route, None, 4).is_err());
+    assert!(guard_route(&route, &[], 4).is_err());
     route.header.kind = RouteType::Unreachable;
+    route.attributes.push(RouteAttribute::Priority(32760));
     assert!(matches!(
-        guard_route(&route, None, 4),
+        guard_route(&route, &[], 4),
         Ok(GuardRoute::Unreachable)
     ));
 
@@ -121,15 +125,21 @@ fn linux_wireguard_guard_rejects_throw_and_mismatched_underlay_routes() {
     route.attributes = vec![
         RouteAttribute::Destination(RouteAddress::Inet("192.0.2.0".parse().unwrap())),
         RouteAttribute::Oif(4),
+        RouteAttribute::Priority(100),
     ];
-    let prefix = Some("192.0.2.0/30".parse().unwrap());
+    let prefix = [
+        crate::config::linux_wireguard::LinuxWireguardUnderlayRoute {
+            prefix: "192.0.2.0/30".parse().unwrap(),
+            gateway: None,
+        },
+    ];
     assert!(matches!(
-        guard_route(&route, prefix, 4),
-        Ok(GuardRoute::Underlay)
+        guard_route(&route, &prefix, 4),
+        Ok(GuardRoute::Underlay(_))
     ));
-    assert!(guard_route(&route, prefix, 5).is_err());
+    assert!(guard_route(&route, &prefix, 5).is_err());
     route.attributes.push(RouteAttribute::NhId(5));
-    assert!(guard_route(&route, prefix, 4).is_err());
+    assert!(guard_route(&route, &prefix, 4).is_err());
 }
 
 #[test]
@@ -137,19 +147,44 @@ fn linux_wireguard_guard_accepts_only_passive_route_cache_info() {
     let mut route = RouteMessage::default();
     route.header.address_family = AddressFamily::Inet6;
     route.header.kind = RouteType::Unreachable;
+    route.attributes.push(RouteAttribute::Priority(32760));
     let mut cache = RouteCacheInfo::parse(&[0; 32]).unwrap();
-    route.attributes = vec![RouteAttribute::CacheInfo(cache)];
+    route.attributes = vec![
+        RouteAttribute::CacheInfo(cache),
+        RouteAttribute::Priority(32760),
+    ];
     assert!(matches!(
-        guard_route(&route, None, 4),
+        guard_route(&route, &[], 4),
         Ok(GuardRoute::Unreachable)
     ));
 
     cache.expires = 1;
     route.attributes[0] = RouteAttribute::CacheInfo(cache);
-    assert!(guard_route(&route, None, 4).is_err());
+    assert!(guard_route(&route, &[], 4).is_err());
 
     cache.expires = 0;
     cache.error = 1;
     route.attributes[0] = RouteAttribute::CacheInfo(cache);
-    assert!(guard_route(&route, None, 4).is_err());
+    assert!(guard_route(&route, &[], 4).is_err());
+}
+
+#[test]
+fn linux_wireguard_guard_accepts_ipv6_unreachable_loopback_only() {
+    let mut route = RouteMessage::default();
+    route.header.address_family = AddressFamily::Inet6;
+    route.header.kind = RouteType::Unreachable;
+    route.attributes = vec![RouteAttribute::Priority(32760), RouteAttribute::Oif(1)];
+    assert!(terminal(&route));
+    route.attributes[1] = RouteAttribute::Oif(2);
+    assert!(!terminal(&route));
+    route.attributes[1] = RouteAttribute::Oif(1);
+    route.header.address_family = AddressFamily::Inet;
+    assert!(!terminal(&route));
+    route.header.address_family = AddressFamily::Inet6;
+    route
+        .attributes
+        .push(RouteAttribute::Gateway(RouteAddress::Inet6(
+            "2001:db8::1".parse().unwrap(),
+        )));
+    assert!(!terminal(&route));
 }

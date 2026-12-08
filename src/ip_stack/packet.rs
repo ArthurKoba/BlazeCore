@@ -15,6 +15,7 @@ pub struct PacketBuffer {
     storage: Vec<u8>,
     range: Range<usize>,
     pooled: bool,
+    reservation: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl PacketBuffer {
@@ -29,6 +30,7 @@ impl PacketBuffer {
             storage,
             range: 0..0,
             pooled: true,
+            reservation: None,
         }
     }
 
@@ -37,6 +39,7 @@ impl PacketBuffer {
             storage: data.to_vec(),
             range: 0..data.len(),
             pooled: false,
+            reservation: None,
         }
     }
 
@@ -44,6 +47,18 @@ impl PacketBuffer {
         assert_eq!(self.range.start, 0);
         self.storage.resize(length, 0);
         self.range.end = length;
+    }
+
+    /// Charge backing allocation, rather than a tiny visible payload retaining a jumbo buffer.
+    pub(crate) fn reserve(
+        mut self,
+        budget: &std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Option<Self> {
+        if self.reservation.is_none() {
+            let bytes = u32::try_from(self.storage.capacity().max(1)).ok()?;
+            self.reservation = Some(budget.clone().try_acquire_many_owned(bytes).ok()?);
+        }
+        Some(self)
     }
 
     #[cfg(unix)]

@@ -69,6 +69,27 @@ pub struct WireguardInbound {
     pub dns: Option<ResolvedDnsConfig>,
 }
 
+/// Selects transport-flow proxying or address-preserving IP packet routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireguardTraffic {
+    #[default]
+    TcpUdp,
+    RawIp,
+}
+
+impl WireguardTraffic {
+    fn is_flow(&self) -> bool {
+        *self == Self::TcpUdp
+    }
+    fn requirement(self) -> Traffic {
+        match self {
+            Self::TcpUdp => Traffic::TcpUdp,
+            Self::RawIp => Traffic::RawIp,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireguardBackendPolicy {
@@ -112,6 +133,8 @@ pub(crate) struct WireguardBackendPlan {
 #[derive(Debug, Clone, Serialize)]
 pub struct WireguardDeviceConfig {
     pub id: String,
+    #[serde(default, skip_serializing_if = "WireguardTraffic::is_flow")]
+    pub traffic: WireguardTraffic,
     #[serde(skip_serializing_if = "WireguardBackendPolicy::is_auto")]
     pub backend: WireguardBackendPolicy,
     pub private_key: WireguardKey,
@@ -136,6 +159,8 @@ pub struct WireguardDeviceConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardClientRecord<C> {
+    #[serde(default, skip_serializing_if = "WireguardTraffic::is_flow")]
+    pub traffic: WireguardTraffic,
     #[serde(default, skip_serializing_if = "WireguardBackendPolicy::is_auto")]
     pub backend: WireguardBackendPolicy,
     pub private_key: WireguardKey,
@@ -169,6 +194,8 @@ pub type WireguardClientConfig = WireguardClientRecord<ClientChain>;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardServerRecord<C> {
+    #[serde(default, skip_serializing_if = "WireguardTraffic::is_flow")]
+    pub traffic: WireguardTraffic,
     #[serde(default, skip_serializing_if = "WireguardBackendPolicy::is_auto")]
     pub backend: WireguardBackendPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +255,7 @@ impl ResolvedWireguardClientConfig {
     ) -> WireguardDeviceConfig {
         WireguardDeviceConfig {
             id: self.endpoint_id.clone(),
+            traffic: self.traffic,
             backend: self.backend,
             private_key: self.private_key.clone(),
             addresses: self.addresses.clone(),
@@ -319,7 +347,7 @@ impl<C> WireguardServerRecord<C> {
             resource_limits: &self.resource_limits,
             empty_rules: rules_empty,
         }
-        .validate()?;
+        .validate_for(self.traffic.requirement())?;
         super::amnezia::validate_optional(self.amnezia.as_ref(), self.mtu)
     }
 }
@@ -332,6 +360,7 @@ impl ResolvedWireguardServerConfig {
         let listen = self.listen(&server.bind_location)?;
         Ok(WireguardDeviceConfig {
             id: String::new(),
+            traffic: self.traffic,
             backend: self.backend,
             private_key: self.private_key.clone(),
             addresses: self.addresses.clone(),
@@ -402,9 +431,9 @@ fn resolve_backend_for(
         (false, true) => Err(Unavailable::Missing),
         (true, true) => Ok(Capabilities {
             client: true,
-            server: traffic == Traffic::TcpUdp,
+            server: true,
             tcp_udp: traffic == Traffic::TcpUdp,
-            raw_ip: cfg!(target_os = "linux") && traffic == Traffic::RawIp,
+            raw_ip: traffic == Traffic::RawIp,
             packet_io: true,
             proxy_carrier: traffic == Traffic::TcpUdp,
         }),
@@ -515,11 +544,7 @@ pub(crate) fn backend_unavailable(amnezia: bool) -> io::Error {
 }
 
 impl WireguardDeviceConfig {
-    #[cfg(all(
-        any(unix, windows),
-        any(feature = "wireguard", feature = "amneziawg"),
-        any(not(target_os = "linux"), feature = "flow-stack")
-    ))]
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
     pub(crate) fn can_reach_endpoint(&self, endpoint: SocketAddr) -> bool {
         can_reach_endpoint(self.listen, endpoint)
     }
@@ -533,10 +558,10 @@ impl WireguardDeviceConfig {
     }
 
     pub(crate) fn prepare_backend(&self) -> io::Result<WireguardBackendPlan> {
-        self.prepare_backend_for(Traffic::TcpUdp)
+        self.prepare_backend_for(self.traffic.requirement())
     }
 
-    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
     pub(crate) fn prepare_raw_backend(&self) -> io::Result<WireguardBackendPlan> {
         self.prepare_backend_for(Traffic::RawIp)
     }
@@ -599,11 +624,17 @@ struct DeviceValidation<'a> {
 }
 
 impl DeviceValidation<'_> {
-    fn validate(&self) -> io::Result<WireguardBackendPlan> {
-        self.validate_for(Traffic::TcpUdp)
-    }
-
     fn validate_for(&self, traffic: Traffic) -> io::Result<WireguardBackendPlan> {
+        if traffic == Traffic::RawIp
+            && crate::config::raw_tun::has_flow_limits(
+                self.resource_limits,
+                default_resource_limits().tcp_buffer_size,
+            )
+        {
+            return Err(invalid(
+                "raw IP WireGuard does not accept flow resource controls",
+            ));
+        }
         let backend = resolve_backend_for(
             self.backend,
             self.amnezia,
@@ -772,7 +803,7 @@ impl<C> WireguardClientRecord<C> {
             resource_limits: &self.resource_limits,
             empty_rules: false,
         }
-        .validate()?;
+        .validate_for(self.traffic.requirement())?;
         super::amnezia::validate_optional(self.amnezia.as_ref(), self.mtu)
     }
 }

@@ -58,7 +58,11 @@ const PEER_PRESHARED_KEY: u32 = 1 << 1;
 pub(super) struct Snapshot {
     pub(super) public_key: [u8; 32],
     pub(super) listen_port: u16,
-    pub(super) peer_key: [u8; 32],
+    pub(super) peers: Vec<PeerSnapshot>,
+}
+
+pub(super) struct PeerSnapshot {
+    pub(super) public_key: [u8; 32],
     pub(super) endpoint: SocketAddr,
     pub(super) keepalive: u16,
     pub(super) allowed_ips: Vec<IpNetwork>,
@@ -68,18 +72,35 @@ impl Snapshot {
     pub(super) fn fingerprint(&self) -> [u8; 32] {
         let mut digest = Context::new(&SHA256);
         digest.update(&self.public_key);
-        digest.update(&self.peer_key);
         digest.update(&self.listen_port.to_be_bytes());
-        digest.update(&self.keepalive.to_be_bytes());
-        for prefix in &self.allowed_ips {
-            match prefix.network() {
-                IpAddr::V4(address) => {
-                    digest.update(&[4, prefix.prefix()]);
-                    digest.update(&address.octets());
+        digest.update(&(self.peers.len() as u32).to_be_bytes());
+        for peer in &self.peers {
+            digest.update(&peer.public_key);
+            digest.update(&peer.keepalive.to_be_bytes());
+            digest.update(&peer.endpoint.port().to_be_bytes());
+            match peer.endpoint {
+                SocketAddr::V4(endpoint) => {
+                    digest.update(&[4]);
+                    digest.update(&endpoint.ip().octets());
                 }
-                IpAddr::V6(address) => {
-                    digest.update(&[6, prefix.prefix()]);
-                    digest.update(&address.octets());
+                SocketAddr::V6(endpoint) => {
+                    digest.update(&[6]);
+                    digest.update(&endpoint.ip().octets());
+                    digest.update(&endpoint.scope_id().to_be_bytes());
+                    digest.update(&endpoint.flowinfo().to_be_bytes());
+                }
+            }
+            digest.update(&(peer.allowed_ips.len() as u32).to_be_bytes());
+            for prefix in &peer.allowed_ips {
+                match prefix.network() {
+                    IpAddr::V4(address) => {
+                        digest.update(&[4, prefix.prefix()]);
+                        digest.update(&address.octets());
+                    }
+                    IpAddr::V6(address) => {
+                        digest.update(&[6, prefix.prefix()]);
+                        digest.update(&address.octets());
+                    }
                 }
             }
         }
@@ -91,17 +112,36 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Snapshot> {
     let (interface, rest) = bytes
         .split_at_checked(size_of::<RawInterface>())
         .ok_or_else(malformed)?;
-    let (peer, prefixes) = rest
-        .split_at_checked(size_of::<RawPeer>())
-        .ok_or_else(malformed)?;
-    if u32_at(interface, offset_of!(RawInterface, peers_count)) != 1
+    let count = u32_at(interface, offset_of!(RawInterface, peers_count)) as usize;
+    if !(1..=64).contains(&count)
         || u32_at(interface, offset_of!(RawInterface, flags)) != INTERFACE_FLAGS
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "WireGuardNT requires a configured identity, fixed port and one peer",
-        ));
+        return Err(malformed());
     }
+    let mut peers = Vec::new();
+    let mut remaining = rest;
+    for _ in 0..count {
+        let (peer, rest) = decode_peer(remaining)?;
+        remaining = rest;
+        peers.push(peer);
+    }
+    if !remaining.is_empty() {
+        return Err(malformed());
+    }
+    peers.sort_by_key(|peer| peer.public_key);
+    if peers.windows(2).any(|p| p[0].public_key == p[1].public_key) {
+        return Err(malformed());
+    }
+    Ok(Snapshot {
+        public_key: get(interface, offset_of!(RawInterface, public_key)),
+        listen_port: u16_at(interface, offset_of!(RawInterface, listen_port)),
+        peers,
+    })
+}
+fn decode_peer(bytes: &[u8]) -> io::Result<(PeerSnapshot, &[u8])> {
+    let (peer, rest) = bytes
+        .split_at_checked(size_of::<RawPeer>())
+        .ok_or_else(malformed)?;
     let flags = u32_at(peer, offset_of!(RawPeer, flags));
     if flags & PEER_PRESHARED_KEY != 0 {
         return Err(io::Error::new(
@@ -113,8 +153,14 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Snapshot> {
         return Err(malformed());
     }
     let count = u32_at(peer, offset_of!(RawPeer, prefix_count)) as usize;
+    if !(1..=MAX_PREFIXES).contains(&count) {
+        return Err(malformed());
+    }
+    let (prefixes, rest) = rest
+        .split_at_checked(count * size_of::<RawPrefix>())
+        .ok_or_else(malformed)?;
     let (prefixes, remainder) = prefixes.as_chunks::<{ size_of::<RawPrefix>() }>();
-    if !(1..=MAX_PREFIXES).contains(&count) || prefixes.len() != count || !remainder.is_empty() {
+    if !remainder.is_empty() {
         return Err(malformed());
     }
     let mut allowed_ips = prefixes
@@ -122,16 +168,17 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Snapshot> {
         .map(read_prefix)
         .collect::<io::Result<Vec<_>>>()?;
     allowed_ips.sort_unstable();
-    Ok(Snapshot {
-        public_key: get(interface, offset_of!(RawInterface, public_key)),
-        listen_port: u16_at(interface, offset_of!(RawInterface, listen_port)),
-        peer_key: get(peer, offset_of!(RawPeer, public_key)),
-        endpoint: read_endpoint(
-            &peer[offset_of!(RawPeer, endpoint)..][..size_of::<SOCKADDR_INET>()],
-        )?,
-        keepalive: u16_at(peer, offset_of!(RawPeer, keepalive)),
-        allowed_ips,
-    })
+    Ok((
+        PeerSnapshot {
+            public_key: get(peer, offset_of!(RawPeer, public_key)),
+            endpoint: read_endpoint(
+                &peer[offset_of!(RawPeer, endpoint)..][..size_of::<SOCKADDR_INET>()],
+            )?,
+            keepalive: u16_at(peer, offset_of!(RawPeer, keepalive)),
+            allowed_ips,
+        },
+        rest,
+    ))
 }
 
 fn read_prefix(prefix: &[u8; size_of::<RawPrefix>()]) -> io::Result<IpNetwork> {
@@ -142,10 +189,7 @@ fn read_prefix(prefix: &[u8; size_of::<RawPrefix>()]) -> io::Result<IpNetwork> {
     };
     let prefix_len = prefix[offset_of!(RawPrefix, cidr)];
     let network = IpNetwork::new(address, prefix_len).map_err(|_| malformed())?;
-    if network.network() != address
-        || prefix_len == 0
-        || u32_at(prefix, offset_of!(RawPrefix, flags)) != 0
-    {
+    if network.network() != address || u32_at(prefix, offset_of!(RawPrefix, flags)) != 0 {
         return Err(malformed());
     }
     Ok(network)
@@ -213,18 +257,21 @@ mod tests {
     }
 
     #[test]
-    fn readback_binds_static_profile_without_binding_learned_endpoint_to_cleanup() {
+    fn readback_binds_the_complete_fixed_profile_including_endpoint() {
         let mut bytes = configured();
         let initial = decode(&bytes).unwrap();
-        assert_eq!(initial.endpoint, "192.0.2.2:51820".parse().unwrap());
         assert_eq!(
-            initial.allowed_ips,
+            initial.peers[0].endpoint,
+            "192.0.2.2:51820".parse().unwrap()
+        );
+        assert_eq!(
+            initial.peers[0].allowed_ips,
             ["198.51.100.0/24".parse::<IpNetwork>().unwrap()]
         );
         bytes[163] = 3;
         let learned = decode(&bytes).unwrap();
-        assert_ne!(initial.endpoint, learned.endpoint);
-        assert_eq!(initial.fingerprint(), learned.fingerprint());
+        assert_ne!(initial.peers[0].endpoint, learned.peers[0].endpoint);
+        assert_ne!(initial.fingerprint(), learned.fingerprint());
         bytes[88] = 9;
         assert_ne!(initial.fingerprint(), decode(&bytes).unwrap().fingerprint());
     }
@@ -238,5 +285,19 @@ mod tests {
             decode(&bytes).err().unwrap().kind(),
             io::ErrorKind::Unsupported
         );
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+    #[test]
+    fn default_prefix_readback_is_valid_for_both_ip_families() {
+        for family in [AF_INET, AF_INET6] {
+            let mut prefix = [0u8; size_of::<RawPrefix>()];
+            prefix[offset_of!(RawPrefix, family)..][..2].copy_from_slice(&family.to_ne_bytes());
+            let parsed = read_prefix(&prefix).unwrap();
+            assert_eq!(parsed.prefix(), 0);
+        }
     }
 }

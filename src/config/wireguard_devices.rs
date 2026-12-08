@@ -166,7 +166,9 @@ pub(super) fn normalize_client(client: &mut ResolvedClientConfig) -> io::Result<
     }
     normalize_cidrs(&mut config.addresses, false)?;
     normalize_cidrs(&mut config.allowed_ips, true)?;
-    config.resource_limits = super::types::wireguard::device_limits(&config.resource_limits);
+    if config.traffic == super::wireguard::WireguardTraffic::TcpUdp {
+        config.resource_limits = super::types::wireguard::device_limits(&config.resource_limits);
+    }
     config.peer_client_chain = config.peer_client_chain.take().map(normalize_fixed_chain);
     Ok(())
 }
@@ -289,7 +291,13 @@ pub(super) fn collect_devices(
     groups.visit_named_clients(&mut |client| {
         super::resolved_visit::visit_client(client, &mut |client| clients.register(client))
     })?;
-    validated.visit_clients(&mut |client| clients.register(client))?;
+    validated.visit_clients(&mut |client| {
+        if matches!(&client.protocol, ResolvedClientProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp) {
+            return Err(invalid("raw IP WireGuard endpoints cannot serve transport-flow routes"));
+        }
+        clients.register(client)
+    })?;
+    validated.visit_packet_clients(&mut |client| clients.register(client))?;
     if !validated.control.listeners.is_empty() {
         super::validate::refresh_catalog_clients(validated, groups, catalog)?;
     }
@@ -312,19 +320,14 @@ pub(super) fn collect_devices(
             })
     });
     let mut used = HashSet::new();
-    validated.visit_clients(&mut |client| {
+    let mut mark_used = |client: &mut ResolvedClientConfig| {
         if let ResolvedClientProxyConfig::Wireguard(config) = &client.protocol {
             used.insert(config.endpoint_id.clone());
         }
         Ok(())
-    })?;
-    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-    if let Some(raw) = &validated.raw_tun
-        && let Some(index) = clients.identities.get(&raw.identity)
-        && used.contains(&clients.devices[*index].id)
-    {
-        return Err(raw_flow_conflict());
-    }
+    };
+    validated.visit_clients(&mut mark_used)?;
+    validated.visit_packet_clients(&mut mark_used)?;
     validated.wireguard_endpoints = clients
         .devices
         .into_iter()
@@ -352,35 +355,6 @@ pub(super) fn collect_devices(
         }
     }
     validated.configs = listeners;
-    Ok(())
-}
-
-#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-fn raw_flow_conflict() -> io::Error {
-    invalid("a raw IP WireGuard endpoint cannot also serve flow routes")
-}
-
-#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-pub(super) fn reject_raw_catalog_conflicts(validated: &mut ValidatedConfigs) -> io::Result<()> {
-    let (Some(raw), Some(catalog)) = (&validated.raw_tun, &mut validated.catalog) else {
-        return Ok(());
-    };
-    for node in catalog.nodes.values_mut() {
-        if let crate::control::catalog::CatalogNode::Leaf(client) = node {
-            visit_client(client, &mut |client| {
-                if client.protocol.is_wireguard() {
-                    let mut normalized = client.clone();
-                    normalize_client(&mut normalized)?;
-                    if let ResolvedClientProxyConfig::Wireguard(profile) = &normalized.protocol
-                        && ClientIdentity::new(&normalized.address, profile) == raw.identity
-                    {
-                        return Err(raw_flow_conflict());
-                    }
-                }
-                Ok(())
-            })?;
-        }
-    }
     Ok(())
 }
 

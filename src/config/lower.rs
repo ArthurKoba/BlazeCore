@@ -53,6 +53,7 @@ fn client_protocol(
         ClientProxyConfig::Wireguard(config) => {
             ResolvedClientProxyConfig::Wireguard(Box::new(ResolvedWireguardClientConfig {
                 settings: super::types::wireguard::WireguardClientRecord {
+                    traffic: config.traffic,
                     backend: config.backend,
                     private_key: config.private_key,
                     public_key: config.public_key,

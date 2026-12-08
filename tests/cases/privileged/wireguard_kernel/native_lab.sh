@@ -257,44 +257,47 @@ write_plan() {
         cat <<EOF
 - global_settings:
     linux_wireguard:
+      protected_table: 176
+      interfaces:
+        - role: client
 EOF
         if [ "$inner_family" = -6 ]; then
-            printf '%s\n' '      initial_state: up_keyless'
+            printf '%s\n' '          initial_state: up_keyless'
         fi
         cat <<EOF
-      device_name: $device
-      device_alias: $alias
-      backend: $1
-      private_key: "$(cat "$work/local.key")"
-      listen_port: ${2:-$listen_port}
-      mtu: $mtu
-      addresses: [$client_cidr]
-      routes: [$peer_cidr]
-      underlay_device: $underlay
-      underlay_prefix: "$outer_prefix"
-      underlay_mark: $((mark))
-      underlay_table: $table
-      peer:
-        public_key: "$remote_public"
-        pre_shared_key: "$(cat "$work/psk")"
-        endpoint: "$outer_peer_host:51821"
-        allowed_ips: [$peer_cidr]
+          device_name: $device
+          device_alias: $alias
+          backend: $1
+          private_key: "$(cat "$work/local.key")"
+          listen_port: ${2:-$listen_port}
+          mtu: $mtu
+          addresses: [$client_cidr]
+          routes: [$peer_cidr]
+          underlay_device: $underlay
+          underlay_routes: [{prefix: "$outer_prefix"}]
+          underlay_mark: $((mark))
+          underlay_table: $table
+          peers:
+            - public_key: "$remote_public"
+              pre_shared_key: "$(cat "$work/psk")"
+              endpoint: "$outer_peer_host:51821"
+              allowed_ips: [$peer_cidr]
 EOF
         if [ "$link_kind" = amneziawg ]; then
             cat <<'EOF'
-      amnezia:
-        version: '3.1'
-        jc: 2
-        jmin: 9
-        jmax: 15
-        s1: 12
-        s2: 12
-        s3: 12
-        s4: 12
-        h1: '101-110'
-        h2: '201-210'
-        h3: '301-310'
-        h4: '401-410'
+          amnezia:
+            version: '3.1'
+            jc: 2
+            jmin: 9
+            jmax: 15
+            s1: 12
+            s2: 12
+            s3: 12
+            s4: 12
+            h1: '101-110'
+            h2: '201-210'
+            h3: '301-310'
+            h4: '401-410'
 EOF
         fi
     } >"$work/config.yaml"
@@ -379,9 +382,11 @@ fence_underlay() {
         ip "$family" rule add pref 10 table local
         ip "$family" rule del pref 0 table local
         ip "$family" rule add pref 1 fwmark "$mark/0xffffffff" table "$table"
-        ip "$family" route add unreachable default table "$table"
+        ip "$family" route add unreachable default table "$table" metric 32760
+        ip "$family" rule add pref 20 table 176
+        ip "$family" route add unreachable default table 176 metric 32760
     done
-    ip "$outer_family" route add "$outer_prefix" dev "$underlay" table "$table" src "$outer_client"
+    ip "$outer_family" route add "$outer_prefix" dev "$underlay" table "$table" src "$outer_client" metric 100
     marked_route=$(ip "$outer_family" route get "$outer_peer" mark "$mark")
     printf '%s\n' "$marked_route" | grep -Fq "dev $underlay" || fail 'marked peer route bypassed the underlay'
     if [ "$outer_family" = -6 ]; then
@@ -413,11 +418,11 @@ create_operator_link() {
         ip link set "$device" up
         # Keep the main table limited to the explicit protected route.
         ip -6 addr add "$client_cidr" dev "$device" nodad noprefixroute
-        ip -6 route add "$peer_cidr" dev "$device" src "$client_ip"
+        ip -6 route add "$peer_cidr" dev "$device" table 176 metric 100 src "$client_ip"
     else
         ip -4 addr add "$client_cidr" dev "$device"
         # Keep the protected unicast route installed while the operator link is down.
-        ip -4 route add "$peer_cidr" dev "$device" scope host src "$client_ip"
+        ip -4 route add "$peer_cidr" dev "$device" table 176 metric 100 scope host src "$client_ip"
     fi
 }
 
@@ -643,7 +648,7 @@ check_awg_shape() {
 }
 
 check_awg_profile_rejection() {
-    sed 's/^        jmin: 9$/        jmin: 10/' "$work/config.yaml" >"$work/awg-mismatch.yaml"
+    sed 's/^            jmin: 9$/            jmin: 10/' "$work/config.yaml" >"$work/awg-mismatch.yaml"
     core_log=$work/awg-mismatch.log
     status=0
     timeout -k 2 12 "$binary" --no-reload "$work/awg-mismatch.yaml" >"$core_log" 2>&1 || status=$?
@@ -791,9 +796,9 @@ check_route_drift() {
     drift_lease=$(lease_path)
     [ -f "$drift_lease" ] || fail 'native journal was missing before route drift'
     cp "$drift_lease" "$work/drift-lease.before"
-    ip -6 route del "$peer_cidr" dev "$device"
+    ip -6 route del "$peer_cidr" dev "$device" table 176
     wait_for_core_log grep -Fq \
-        'managed network changed: operator WireGuard interface routes do not match' "$core_log"
+        'managed network changed: protected native table requires every configured route and unreachable fallback' "$core_log"
     status=0
     wait "$core_pid" || status=$?
     [ "$status" -eq 1 ] || fail_with_log "$core_log" "unexpected route drift exit: $status"
@@ -828,7 +833,7 @@ check_native_lifecycle() {
     check_native_transports
     check_route_drift
 
-    ip -6 route add "$peer_cidr" dev "$device" src "$client_ip"
+    ip -6 route add "$peer_cidr" dev "$device" table 176 metric 100 src "$client_ip"
     check_operator_empty
     start_core restored-route
     check_native_packets
@@ -854,13 +859,13 @@ expect_protected_scope_rejection() {
 
 check_native_plaintext_fence() {
     prepare_native_fixture
-    ip -6 route add "$peer_cidr" dev "$underlay" metric 4096
-    expect_protected_scope_rejection competing-main 'main table has a competing protected WireGuard route'
-    ip -6 route del "$peer_cidr" dev "$underlay" metric 4096
+    ip -6 route add "$peer_cidr" dev "$underlay" table 176 metric 4096
+    expect_protected_scope_rejection competing-main 'protected table contains an unexpected native route'
+    ip -6 route del "$peer_cidr" dev "$underlay" table 176 metric 4096
 
     ip -6 route add "$peer_cidr" dev "$underlay" table 178
     ip -6 rule add pref 5 fwmark 0/0xffffffff to "$peer_cidr" table 178
-    expect_protected_scope_rejection competing-rule 'requires unmarked protected traffic to look up local then main'
+    expect_protected_scope_rejection competing-rule 'requires unmarked traffic to look up local then protected then main'
     ip -6 rule del pref 5 fwmark 0/0xffffffff to "$peer_cidr" table 178
     printf '%s\n' 'native-v6 competing main route and unmarked rule rejected before readiness'
 
@@ -872,7 +877,7 @@ check_native_plaintext_fence() {
     cp "$drift_lease" "$work/drift-lease.before"
     ip -6 rule add pref 5 fwmark 0/0xffffffff to "$peer_cidr" table 178
     wait_for_core_log grep -Fq \
-        'managed network changed: operator WireGuard requires unmarked protected traffic to look up local then main' "$core_log"
+        'managed network changed: operator WireGuard requires unmarked traffic to look up local then protected then main' "$core_log"
     status=0
     wait "$core_pid" || status=$?
     [ "$status" -eq 1 ] || fail_with_log "$core_log" "unexpected policy drift exit: $status"

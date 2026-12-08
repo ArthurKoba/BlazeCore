@@ -9,7 +9,6 @@ use gotatun::{
 };
 
 use super::super::io::{Factory, IpSink, IpSource, UdpReceiver, UdpSender};
-use crate::ip_stack::packet::PacketBuffer;
 
 impl IpSend for IpSink {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
@@ -18,8 +17,27 @@ impl IpSend for IpSink {
             self.drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let Some(packet) = self.packet(&packet) else {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        };
+        if self.budget.is_some() {
+            return match self.sender.try_send(packet) {
+                Ok(()) => {
+                    self.notify();
+                    Ok(())
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    self.drops.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+            };
+        }
         self.sender
-            .send(PacketBuffer::copy_from_slice(&packet))
+            .send(packet)
             .await
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         self.notify();

@@ -19,16 +19,49 @@ and derive its public key with `wg pubkey`. Never share the private key.
 | Field | Meaning |
 | --- | --- |
 | `private_key` | Base64-encoded 32-byte private key |
+| `traffic` | `tcp_udp` (default flow proxy) or `raw_ip` (complete IP packet routing) |
 | `addresses` | Nonempty local tunnel CIDRs; at most one address per family |
 | `backend` | Per-endpoint backend policy. Accepted values are `auto`, `prefer_userspace`, `require_userspace`, `prefer_native`, and `require_native` |
 | `peer_client_chain` | Optional client chain carrying encrypted UDP packets to peers; accepts normal group, inline, and pool syntax |
 | `mtu` | Inner IP MTU, default 1408; supported range 1280-1420 |
 | `resource_limits` | [Same fields as TUN](/config/tun/#resource-limits-and-device-framing), with bounded WireGuard defaults |
 
-WireGuard defaults to a 32 MiB TCP memory budget, 256 TCP connections, 1,024
+In `tcp_udp` mode, WireGuard defaults to a 32 MiB TCP memory budget, 256 TCP connections, 1,024
 UDP sessions, 4,096 UDP destinations, 64 destinations per session, and an 8 MiB
 UDP queue. Its TCP buffer size remains 32 KiB. Explicit values override those
 defaults; the TUN limit constraints still apply.
+
+## Complete IP routing
+
+Set `protocol.traffic: raw_ip` on the server and each selected WG/AWG client
+leaf. The same packet plane carries IPv4 and IPv6, ICMP, arbitrary IP protocols,
+IPv4 options/fragments and IPv6 extension/fragment headers. Inner source and
+destination addresses are preserved. A server may route between its own peers,
+between distinct WG/AWG endpoints, or through one explicitly selected raw client.
+Replies and newly initiated inbound traffic do not require a TCP/UDP association.
+See [the two-city hub example](/examples/wireguard_sites/) and [raw TUN](/config/tun/#portable-raw-ip-tunnel).
+
+Each peer's `allowed_ips` authorizes its authenticated source addresses and
+selects encrypted egress. Server peer sites and TUN sources have unambiguous
+ownership; overlapping sites on different ports are rejected. A client's `/0`
+is an egress permission, not an automatic reverse default route. Add each city's
+host and LAN prefixes to its hub peer and configure the remote router's routes.
+
+Raw server rules match only destination IP addresses, in first-match order.
+`block` denies; `allow` without a chain, or with one direct leaf, uses the site
+FIB. One fixed raw WG/AWG client leaf selects that egress. No route means an ICMP
+unreachable when a suitable configured router address exists. Domains, ports,
+selectors, overrides, proxy hops, sniffing, DNS interception and flow resource
+controls are rejected. A key/endpoint cannot serve both raw and flow consumers.
+Raw mode uses bounded packet/byte queues and rate-limited ICMP instead of flow
+state. Platform firewall and routing determine access to attached LAN services.
+
+Transit between tunnels consumes one TTL/hop-limit; host TUN attachment adds no
+hop. Oversized IPv4 packets may be refragmented within a bounded fragment count;
+DF and IPv6 packets receive PMTU errors where possible. No local reassembly is
+performed. Link-local addresses stay scoped to their originating packet port.
+Ordinary raw endpoints use the portable userspace provider; native OS-FIB profiles
+retain their separate system-adapter capability and ownership contract.
 
 These fields live inside `protocol`. WireGuard implies UDP; `transport: udp`
 is optional. TCP/QUIC transports and their socket settings are rejected.

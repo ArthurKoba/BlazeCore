@@ -27,13 +27,13 @@ async fn netlink_refuses_invalid_set_before_sending_it() {
                 private_key: &[1; 32],
                 listen_port: 0,
                 fwmark: 0,
-                peer: PeerConfig {
+                peers: &[PeerConfig {
                     public_key: &[2; 32],
                     preshared_key: None,
-                    endpoint: "192.0.2.2:51820".parse().unwrap(),
+                    endpoint: Some("192.0.2.2:51820".parse().unwrap()),
                     keepalive: 0,
                     allowed_ips: &[],
-                },
+                }],
             },
         )
         .await;

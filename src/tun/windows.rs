@@ -49,6 +49,28 @@ async fn start_with_device<D: PacketIo>(
     device: impl Future<Output = io::Result<D>> + Send + 'static,
     transport: &ClientTransportFactory<'_>,
 ) -> io::Result<TunTask> {
+    if config.stack == crate::config::tun::TunStack::RawIp {
+        let handle = config
+            .packet_port
+            .clone()
+            .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
+        return spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
+            let mut started = Some(started);
+            let result = async {
+                crate::packet_router::tun::run(
+                    device.await?,
+                    handle,
+                    crate::ip_stack::wake::Wake::new()?,
+                    shutdown,
+                    &mut started,
+                )
+                .await
+            }
+            .await;
+            report_startup(result, started)
+        })
+        .await;
+    }
     let selector = proxy_selector_for_workers(&config, resolver.clone(), transport)?;
     let stack = StackConfig::from(&config);
     let resources = transport.resources().clone();

@@ -70,6 +70,8 @@ mod option_util;
 /// Static outbound capabilities for this build.
 pub mod outbound_capabilities;
 mod outbound_selection;
+#[cfg(any(unix, windows))]
+mod packet_router;
 mod port_forward_handler;
 mod prepend_stream;
 mod process;

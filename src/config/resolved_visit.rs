@@ -186,7 +186,10 @@ impl ValidatedConfigs {
         for config in &mut self.configs {
             match config {
                 Config::Server(server) => {
-                    visit_rules(&mut server.rules, visitor)?;
+                    if !matches!(&server.protocol, ServerProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp)
+                    {
+                        visit_rules(&mut server.rules, visitor)?;
+                    }
                     visit_protocol(&mut server.protocol, visitor)?;
                 }
                 Config::TunServer(tun) => {
@@ -200,7 +203,9 @@ impl ValidatedConfigs {
             if let Some(chain) = &mut endpoint.peer_client_chain {
                 visit_chain(chain, visitor)?;
             }
-            if let Some(inbound) = &mut endpoint.inbound {
+            if let Some(inbound) = &mut endpoint.inbound
+                && endpoint.traffic == super::wireguard::WireguardTraffic::TcpUdp
+            {
                 visit_rules(&mut inbound.rules, visitor)?;
             }
         }
@@ -209,6 +214,28 @@ impl ValidatedConfigs {
                 for chain in &mut spec.client_chains {
                     visit_chain(chain, visitor)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_packet_clients(&mut self, visitor: &mut Visitor<'_>) -> io::Result<()> {
+        for config in &mut self.configs {
+            match config {
+                Config::Server(server) if matches!(&server.protocol, ServerProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp) => {
+                    visit_rules(&mut server.rules, visitor)?
+                }
+                Config::TunServer(tun) if tun.stack == super::tun::TunStack::RawIp => {
+                    visit_rules(&mut tun.rules, visitor)?
+                }
+                _ => {}
+            }
+        }
+        for endpoint in &mut self.wireguard_endpoints {
+            if endpoint.traffic == super::wireguard::WireguardTraffic::RawIp
+                && let Some(inbound) = &mut endpoint.inbound
+            {
+                visit_rules(&mut inbound.rules, visitor)?;
             }
         }
         Ok(())

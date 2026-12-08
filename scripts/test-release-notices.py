@@ -159,7 +159,11 @@ class ReleaseNoticesTests(unittest.TestCase):
         gotatun_packages = [p for p in metadata["packages"] if p["name"] == "gotatun"]
         self.assertEqual(len(gotatun_packages), 1)
         gotatun = gotatun_packages[0]
-        source = urlsplit(gotatun["source"].removeprefix("git+"))
+        self.assertIsNone(gotatun["source"])
+        self.assertEqual(Path(gotatun["manifest_path"]).parent, NOTICES.ROOT / "vendor/gotatun")
+        revision = "c06582e41022bcecbf33751631fd5a63d5794dc5"
+        upstream = f"git+https://github.com/mullvad/gotatun?rev={revision}#{revision}"
+        source = urlsplit(upstream.removeprefix("git+"))
         self.assertEqual(source.scheme, "https")
         self.assertEqual(source.netloc, "github.com")
         self.assertEqual(source.path, "/mullvad/gotatun")
@@ -174,8 +178,8 @@ class ReleaseNoticesTests(unittest.TestCase):
         for name in ["gotatun-crypto", "gotatun-packet"]:
             packages = [p for p in metadata["packages"] if p["name"] == name]
             self.assertEqual(len(packages), 1)
-            self.assertEqual(packages[0]["source"], gotatun["source"])
-        gotatun_root = Path(gotatun["manifest_path"]).parent.parent
+            self.assertEqual(packages[0]["source"], upstream)
+        gotatun_root = Path(gotatun["manifest_path"]).parent
         for original, bundled in [
             ("LICENSE", "MPL-2.0.txt"),
             ("LICENSE-CLOUDFLARE", "gotatun-CLOUDFLARE.txt"),

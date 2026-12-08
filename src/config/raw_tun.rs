@@ -4,16 +4,11 @@ use std::io;
 
 use super::{TunConfig, tun::TunResourceLimits, wireguard::invalid};
 
-#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-mod plan;
-#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-pub(crate) use plan::{RawTunnelPlan, prepare};
-
-pub(super) fn validate_source(config: &TunConfig, attached: bool) -> io::Result<()> {
-    if !cfg!(target_os = "linux") || attached {
+pub(super) fn validate_source(config: &TunConfig, _attached: bool) -> io::Result<()> {
+    if !cfg!(any(unix, windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "stack: raw_ip requires a standalone Linux process with an inherited TUN descriptor",
+            "stack: raw_ip is unavailable on this platform",
         ));
     }
     if !cfg!(any(feature = "wireguard", feature = "amneziawg")) {
@@ -22,25 +17,15 @@ pub(super) fn validate_source(config: &TunConfig, attached: bool) -> io::Result<
             "stack: raw_ip requires a WireGuard or AmneziaWG backend",
         ));
     }
-    if !config.device_fd.is_some_and(|fd| fd >= 0)
-        || config.device_name.is_some()
-        || config.address.is_some()
-        || config.netmask.is_some()
-        || config.destination.is_some()
-        || config.has_managed_options()
-    {
-        return Err(invalid(
-            "stack: raw_ip requires device_fd without managed or device creation settings",
-        ));
-    }
-    if config.sniff
+    if config.auto_redirect
+        || config.sniff
         || config.dns.is_some()
         || config.dns_hijack == Some(true)
-        || config.packet_information == Some(true)
         || config.segmentation_offload == Some(true)
+        || config.auto_dns == Some(true)
     {
         return Err(invalid(
-            "stack: raw_ip requires unframed packets without offload, sniffing or DNS handling",
+            "stack: raw_ip does not support offload, sniffing or DNS interception",
         ));
     }
     if !config.tcp_enabled
@@ -56,7 +41,7 @@ pub(super) fn validate_source(config: &TunConfig, attached: bool) -> io::Result<
     Ok(())
 }
 
-fn has_flow_limits(limits: &TunResourceLimits, default_buffer: usize) -> bool {
+pub(crate) fn has_flow_limits(limits: &TunResourceLimits, default_buffer: usize) -> bool {
     limits.tcp_buffer_size != default_buffer
         || [
             limits.tcp_memory_bytes,

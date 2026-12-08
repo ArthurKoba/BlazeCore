@@ -12,6 +12,7 @@ pub mod group_selection;
 pub mod inbound_access;
 pub mod ingress;
 pub mod manual_selection;
+pub mod packet_routing;
 pub mod probe;
 pub mod resources;
 pub mod route_preparation;

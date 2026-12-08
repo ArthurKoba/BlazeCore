@@ -41,7 +41,7 @@ impl Spec {
     #[cfg(feature = "flow-stack")]
     pub(crate) fn from_resolved_configs(configs: &[ResolvedConfig]) -> io::Result<Option<Self>> {
         Self::from_tuns(configs.iter().filter_map(|config| match config {
-            ResolvedConfig::TunServer(tun) => Some(tun),
+            ResolvedConfig::TunServer(tun) => Some(&tun.settings),
             _ => None,
         }))
     }
@@ -179,8 +179,10 @@ impl Spec {
             excludes: tun.route_exclude_address.clone(),
             bootstrap_dns: tun.bootstrap_dns.clone(),
             redirect: tun.auto_redirect,
-            auto_dns: tun.auto_dns.unwrap_or(true),
-            dns_hijack: tun.dns_hijack.unwrap_or(true),
+            auto_dns: tun.auto_dns_enabled(),
+            dns_hijack: tun
+                .dns_hijack
+                .unwrap_or(tun.stack == crate::config::tun::TunStack::Flow),
             icmp: tun.icmp_enabled,
             linux,
         };

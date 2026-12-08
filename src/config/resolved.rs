@@ -138,7 +138,25 @@ pub type ResolvedRuleConfig = rules::RuleRecord<ResolvedClientChain, ResolvedAut
 pub type ResolvedRuleActionConfig = rules::RuleActionRecord<ResolvedClientChain>;
 pub type ResolvedServerConfig =
     server::ServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig, ResolvedDnsConfig>;
-pub type ResolvedTunConfig = tun::TunRecord<ResolvedRuleConfig, ResolvedDnsConfig>;
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedTunConfig {
+    #[serde(flatten)]
+    pub(crate) settings: tun::TunRecord<ResolvedRuleConfig, ResolvedDnsConfig>,
+    #[serde(skip)]
+    pub(crate) packet_port: Option<crate::packet_router::PortHandle>,
+}
+
+impl std::ops::Deref for ResolvedTunConfig {
+    type Target = tun::TunRecord<ResolvedRuleConfig, ResolvedDnsConfig>;
+    fn deref(&self) -> &Self::Target {
+        &self.settings
+    }
+}
+impl std::ops::DerefMut for ResolvedTunConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.settings
+    }
+}
 pub type ResolvedTlsServerConfig =
     server::TlsServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig>;
 pub type ResolvedWebsocketServerConfig =

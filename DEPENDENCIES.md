@@ -27,8 +27,9 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
   transport-parameter profile for XHTTP. The [source pin and patch notes](vendor/quinn-proto/BLAZECORE-PATCHES.md)
   are kept with the upstream license files.
 - `cfal/smoltcp`: TUN/WireGuard TCP retransmission ACK sequencing.
-- `mullvad/gotatun`: upstream's portable 64-bit atomics for targets without
-  native support, including MIPS32.
+- `vendor/gotatun`: preserves `mullvad/gotatun` and its portable 64-bit atomics
+  for targets without native support, including MIPS32, with a plaintext IP
+  decoder correction described in [the patch notes](vendor/gotatun/BLAZECORE_PATCHES.md).
 
 Preserve each repository and full revision unless explicitly updating that fork.
 Check every resolved consumer, especially Quinn, tokio-rustls, hyper-rustls,
@@ -43,6 +44,13 @@ fix despite sharing the package version. The git workspace also splits out
 `gotatun-crypto` and `gotatun-packet`; retain their matching source revision and
 the corresponding source links in `THIRD_PARTY_NOTICES.md`. BlazeCore keeps AWS-LC
 and uses its own conditional atomic imports on targets without 64-bit atomics.
+
+The device crate is vendored at that exact revision. Its inbound decoder accepts
+valid IPv4 options before applying the existing source-to-authenticated-peer
+AllowedIPs check. Packet bytes and declared lengths remain intact; malformed
+IHL/lengths are rejected. Handshake, crypto, replay protection and the separately
+pinned packet/crypto crates are unchanged. MPL-2.0 corresponding source includes
+the vendored files and their patch notes.
 
 ### Hickory
 

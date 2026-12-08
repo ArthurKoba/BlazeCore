@@ -12,6 +12,12 @@ through SOCKS using both WireGuard and AmneziaWG 3.1. A mismatched AmneziaWG
 profile failed closed. The client also recovered when the server started after
 its first packet.
 
+For complete IP routing, set `traffic: raw_ip` inside `protocol` on each selected
+endpoint. It uses the same portable packet plane as plain WG, including routing
+between peers and LAN prefixes with preserved inner addresses. An AWG endpoint
+may route to a separate plain WG endpoint or another AWG endpoint. Use
+`stack: raw_ip` for the TUN attachment; flow proxy mode remains the default.
+
 Add the same wire-format settings to both sides of the tunnel. This fragment
 shows where the profile belongs inside a WireGuard configuration.
 

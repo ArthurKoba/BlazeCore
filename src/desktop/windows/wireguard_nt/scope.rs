@@ -25,13 +25,13 @@ use windows_sys::{
     core::GUID,
 };
 
-use crate::config::windows_wireguard::WindowsWireguardPlan;
+use crate::config::windows_wireguard::WindowsWireguardInterfacePlan;
 
 use super::super::routes::{RouteTable, check};
 
 const MAX_TABLE_ROWS: usize = 4096;
 
-pub(super) fn adapter_identity(plan: &WindowsWireguardPlan) -> io::Result<u64> {
+pub(super) fn adapter_identity(plan: &WindowsWireguardInterfacePlan) -> io::Result<u64> {
     if unsafe { GetCurrentThreadCompartmentId() } != NET_IF_COMPARTMENT_ID_PRIMARY {
         return Err(invalid(
             "WireGuardNT requires the primary Windows network compartment",
@@ -79,7 +79,7 @@ fn interface(guid: Uuid) -> io::Result<MIB_IF_ROW2> {
     Ok(interface)
 }
 
-pub(super) fn verify(plan: &WindowsWireguardPlan, luid: u64) -> io::Result<()> {
+pub(super) fn verify(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Result<()> {
     if adapter_identity(plan)? != luid {
         return Err(invalid("WireGuardNT adapter LUID changed"));
     }
@@ -99,11 +99,14 @@ pub(super) fn verify(plan: &WindowsWireguardPlan, luid: u64) -> io::Result<()> {
         ));
     }
     verify_tunnel_routes(plan, rows, luid)?;
-    reject_competing_routes(rows, luid, &plan.routes)?;
-    validate_outer_route(rows, plan.endpoint.ip(), underlay_luid)
+    // Per-packet/ALE WFP guards enforce route changes; polling is only readiness.
+    for peer in &plan.peers {
+        validate_outer_route(rows, peer.endpoint.ip(), underlay_luid)?;
+    }
+    Ok(())
 }
 
-fn verify_addresses(plan: &WindowsWireguardPlan, luid: u64) -> io::Result<()> {
+fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Result<()> {
     let table = AddressTable::read()?;
     let mut actual = Vec::new();
     for row in table.rows()? {
@@ -134,7 +137,10 @@ fn verify_addresses(plan: &WindowsWireguardPlan, luid: u64) -> io::Result<()> {
             continue;
         }
         let row = ip_interface(luid, family)?;
-        if row.NlMtu != u32::from(plan.mtu) || row.ForwardingEnabled {
+        if row.NlMtu != u32::from(plan.mtu)
+            || row.ForwardingEnabled
+                != (plan.role == crate::config::windows_wireguard::WindowsWireguardRole::Server)
+        {
             return Err(invalid(
                 "WireGuardNT interface MTU or forwarding state does not match",
             ));
@@ -144,7 +150,7 @@ fn verify_addresses(plan: &WindowsWireguardPlan, luid: u64) -> io::Result<()> {
 }
 
 fn verify_tunnel_routes(
-    plan: &WindowsWireguardPlan,
+    plan: &WindowsWireguardInterfacePlan,
     rows: &[MIB_IPFORWARD_ROW2],
     luid: u64,
 ) -> io::Result<()> {
@@ -171,36 +177,6 @@ fn verify_tunnel_routes(
         return Err(invalid(
             "WireGuardNT interface routes do not match the operator preset",
         ));
-    }
-    Ok(())
-}
-
-fn reject_competing_routes(
-    rows: &[MIB_IPFORWARD_ROW2],
-    tunnel: u64,
-    protected: &[IpNetwork],
-) -> io::Result<()> {
-    for row in rows
-        .iter()
-        .filter(|row| unsafe { row.InterfaceLuid.Value } != tunnel)
-    {
-        let family = unsafe { row.DestinationPrefix.Prefix.si_family };
-        let mut candidates = protected
-            .iter()
-            .filter(|network| {
-                let expected_family = if network.is_ipv4() { AF_INET } else { AF_INET6 };
-                family == expected_family && network.prefix() <= row.DestinationPrefix.PrefixLength
-            })
-            .peekable();
-        if candidates.peek().is_none() {
-            continue;
-        }
-        let address = destination(row)?.network();
-        if candidates.any(|network| network.contains(address)) {
-            return Err(invalid(
-                "Windows has a competing protected WireGuardNT route",
-            ));
-        }
     }
     Ok(())
 }
@@ -241,17 +217,16 @@ fn validate_outer_route(
             || unsafe { row.InterfaceLuid.Value } != underlay
             || row.Loopback
             || row.ValidLifetime == 0
-            || !ip(&row.NextHop)?.is_unspecified()
         {
             return Err(invalid(
-                "WireGuardNT peer requires one on-link host route on the underlay",
+                "WireGuardNT peer requires one exact host route on the underlay",
             ));
         }
         matched = true;
     }
     if !matched {
         return Err(invalid(
-            "WireGuardNT peer has no on-link host route on the underlay",
+            "WireGuardNT peer has no exact host route on the underlay",
         ));
     }
     Ok(())
@@ -327,53 +302,47 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+pub(super) fn interface_luid(guid: Uuid) -> io::Result<u64> {
+    Ok(unsafe { interface(guid)?.InterfaceLuid.Value })
+}
+pub(super) fn physical_luid(guid: Uuid) -> io::Result<u64> {
+    let row = interface(guid)?;
+    if row.OperStatus != IfOperStatusUp || !matches!(row.Type, 6 | 71 | 243 | 244) {
+        return Err(invalid(
+            "native guard underlay must be an operational Ethernet, Wi-Fi or WWAN interface",
+        ));
+    }
+    Ok(unsafe { row.InterfaceLuid.Value })
+}
+pub(super) fn forwarding_interface(
+    guid: &str,
+    prefix: IpNetwork,
+    egress: bool,
+) -> io::Result<(u64, u32)> {
+    let guid = Uuid::parse_str(guid).map_err(|_| invalid("invalid forwarding interface GUID"))?;
+    let row = interface(guid)?;
+    let luid = unsafe { row.InterfaceLuid.Value };
+    let family = if prefix.is_ipv4() { AF_INET } else { AF_INET6 };
+    if !ip_interface(luid, family)?.ForwardingEnabled {
+        return Err(invalid("forwarding must be provisioned by the operator"));
+    }
+    if egress {
+        let routes = RouteTable::read()?;
+        if !routes.rows().iter().any(|r| unsafe { r.InterfaceLuid.Value } == luid
+            && destination(r).is_ok_and(|p| p.prefix() <= prefix.prefix() && p.contains(prefix.network()))) {
+            return Err(invalid("forwarding egress has no configured destination route"));
+        }
+    }
+    Ok((luid, row.InterfaceIndex))
+}
+
+pub(super) fn interface_index(guid: Uuid) -> io::Result<u32> {
+    Ok(interface(guid)?.InterfaceIndex)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn route(prefix: &str, luid: u64) -> MIB_IPFORWARD_ROW2 {
-        let prefix: IpNetwork = prefix.parse().unwrap();
-        let mut row = MIB_IPFORWARD_ROW2 {
-            InterfaceLuid: NET_LUID_LH { Value: luid },
-            Metric: 500,
-            ..Default::default()
-        };
-        row.DestinationPrefix.Prefix = crate::tun::sockaddr(prefix.network());
-        row.DestinationPrefix.PrefixLength = prefix.prefix();
-        row
-    }
-
-    #[test]
-    fn equal_or_more_specific_protected_routes_on_other_interfaces_are_rejected() {
-        for (protected, narrower, broader, disjoint) in [
-            (
-                "198.51.100.0/24",
-                "198.51.100.5/32",
-                "198.51.0.0/16",
-                "198.51.101.0/24",
-            ),
-            ("fd77:1::/64", "fd77:1::5/128", "fd77::/16", "fd77:2::/64"),
-        ] {
-            let owned = route(protected, 7);
-            let routes = [protected.parse().unwrap()];
-            assert!(
-                reject_competing_routes(
-                    &[owned, route(broader, 9), route(disjoint, 9)],
-                    7,
-                    &routes
-                )
-                .is_ok()
-            );
-            for other in [protected, narrower] {
-                let mut competing = route(other, 9);
-                assert!(reject_competing_routes(&[owned, competing], 7, &routes).is_err());
-                // A route that delivers locally also takes traffic out of the tunnel.
-                competing.Loopback = true;
-                competing.Protocol = MIB_IPPROTO_LOCAL;
-                assert!(reject_competing_routes(&[owned, competing], 7, &routes).is_err());
-            }
-        }
-    }
 
     #[test]
     fn competing_host_route_is_rejected_even_with_different_metrics() {
@@ -392,6 +361,11 @@ mod tests {
             ..expected
         };
         assert!(validate_outer_route(&[expected], endpoint, 7).is_ok());
+        let gateway = MIB_IPFORWARD_ROW2 {
+            NextHop: crate::tun::sockaddr("192.0.2.1".parse().unwrap()),
+            ..expected
+        };
+        assert!(validate_outer_route(&[gateway], endpoint, 7).is_ok());
         assert!(validate_outer_route(&[expected, competing], endpoint, 7).is_err());
         assert!(validate_outer_route(&[competing], endpoint, 7).is_err());
     }

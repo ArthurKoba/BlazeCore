@@ -19,6 +19,49 @@ pub enum LinuxWireguardInitialState {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinuxWireguardConfig {
+    pub protected_table: u32,
+    #[serde(default)]
+    pub local_routes: Vec<LinuxWireguardLocalRoute>,
+    #[serde(default)]
+    pub local_sources: Vec<LinuxWireguardLocalSource>,
+    pub interfaces: Vec<LinuxWireguardInterfaceConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxWireguardRole {
+    Client,
+    Server,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxWireguardUnderlayRoute {
+    pub prefix: IpNetwork,
+    #[serde(default)]
+    pub gateway: Option<std::net::IpAddr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxWireguardLocalRoute {
+    pub prefix: IpNetwork,
+    pub device_name: String,
+    #[serde(default)]
+    pub gateway: Option<std::net::IpAddr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxWireguardLocalSource {
+    pub device_name: String,
+    pub prefixes: Vec<IpNetwork>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxWireguardInterfaceConfig {
+    pub role: LinuxWireguardRole,
     pub device_name: String,
     pub device_alias: String,
     pub backend: WireguardBackendPolicy,
@@ -30,10 +73,10 @@ pub struct LinuxWireguardConfig {
     pub addresses: Vec<IpNetwork>,
     pub routes: Vec<IpNetwork>,
     pub underlay_device: String,
-    pub underlay_prefix: IpNetwork,
+    pub underlay_routes: Vec<LinuxWireguardUnderlayRoute>,
     pub underlay_mark: u32,
     pub underlay_table: u32,
-    pub peer: WireguardPeer,
+    pub peers: Vec<WireguardPeer>,
     #[serde(
         default,
         deserialize_with = "amnezia::deserialize_optional",
@@ -81,4 +124,6 @@ mod plan;
 #[cfg(all(target_os = "linux", feature = "amneziawg"))]
 pub(crate) use plan::AmneziaProfile;
 #[cfg(target_os = "linux")]
-pub(crate) use plan::{LinuxWireguardPlan, compile};
+pub(crate) use plan::{
+    LinuxWireguardInterfacePlan, LinuxWireguardPlan, Peer, compile, valid_endpoint,
+};

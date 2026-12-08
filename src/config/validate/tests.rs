@@ -2204,6 +2204,7 @@ async fn test_tun_icmp_requires_tcp() {
     // ICMP requires TCP to be enabled
     let tun_config = TunConfig {
         stack: Default::default(),
+        source_prefixes: Vec::new(),
         auto_route: false,
         auto_redirect: false,
         auto_dns: None,
@@ -2806,7 +2807,7 @@ async fn test_empty_dns_lists_use_default_resolver() {
     for config in configs {
         let dns = match config {
             ResolvedConfig::Server(server) => server.dns.unwrap(),
-            ResolvedConfig::TunServer(tun) => tun.dns.unwrap(),
+            ResolvedConfig::TunServer(tun) => tun.settings.dns.unwrap(),
         };
         assert_eq!(dns.resolved_group(), None);
     }

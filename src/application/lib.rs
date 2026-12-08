@@ -11,6 +11,7 @@ pub mod graph;
 pub mod group_selection;
 pub mod ingress;
 pub mod outbound_selection;
+pub mod packet_routing;
 pub mod probe;
 pub mod probe_scheduler;
 pub mod route_preparation;

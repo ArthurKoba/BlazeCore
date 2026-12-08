@@ -154,8 +154,13 @@ The unmodified corresponding source is available at:
 - https://github.com/mullvad/gotatun/archive/c06582e41022bcecbf33751631fd5a63d5794dc5.tar.gz
 
 Recipients may obtain, modify, and redistribute the covered source under the
-MPL 2.0. BlazeCore does not modify GotaTun's source. BlazeCore's own source is
-under the MIT license. Distributors of modified GotaTun builds must also
+MPL 2.0. BlazeCore carries the device crate in `vendor/gotatun`, with a
+plaintext IP parser correction recorded in `vendor/gotatun/BLAZECORE_PATCHES.md`.
+That directory is corresponding modified covered source and must accompany
+distribution or be made available at the matching BlazeCore release source ref.
+The separately pinned crypto and packet crates retain the upstream revision.
+BlazeCore's own source is under the MIT license; the vendored crate remains
+under MPL 2.0. Distributors of modified GotaTun builds must also
 provide the corresponding modified covered source and retain these notices.
 Embedding a BlazeCore static or dynamic library does not remove these obligations.
 

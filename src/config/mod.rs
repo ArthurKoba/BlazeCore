@@ -24,7 +24,10 @@ pub(crate) mod input;
 pub(crate) mod linux_wireguard;
 pub use linux_wireguard::{LinuxWireguardConfig, LinuxWireguardInitialState};
 pub(crate) mod windows_wireguard;
-pub use windows_wireguard::{WindowsWireguardConfig, WindowsWireguardPeer};
+pub use windows_wireguard::{
+    WindowsWireguardConfig, WindowsWireguardForwardRule, WindowsWireguardInterfaceConfig,
+    WindowsWireguardPeer, WindowsWireguardRole,
+};
 mod lower;
 mod outbound_selection;
 mod pem;

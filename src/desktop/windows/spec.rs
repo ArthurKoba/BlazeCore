@@ -25,7 +25,7 @@ impl Spec {
 
     pub(super) fn from_resolved(configs: &[ResolvedConfig]) -> io::Result<Option<Self>> {
         Self::from_tuns(configs.iter().filter_map(|config| match config {
-            ResolvedConfig::TunServer(tun) => Some(tun),
+            ResolvedConfig::TunServer(tun) => Some(&tun.settings),
             _ => None,
         }))
     }
@@ -65,7 +65,7 @@ impl Spec {
         )?;
         let bootstrap = tun.bootstrap_dns.clone();
         validate_bootstrap(&bootstrap, &device.networks)?;
-        let dns = if tun.auto_dns.unwrap_or(true) {
+        let dns = if tun.auto_dns_enabled() {
             if tun.dns_hijack == Some(false) {
                 return Err(invalid("auto_dns requires dns_hijack"));
             }

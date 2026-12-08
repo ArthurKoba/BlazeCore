@@ -123,17 +123,20 @@ pub unsafe fn standalone_main() {
 #[cfg(windows)]
 fn windows_service_command() -> Option<i32> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("windows-tun-service") {
-        return None;
-    }
+    let command = args.next()?;
+    let runner = match command.as_str() {
+        "windows-tun-service" => crate::desktop::run_tun_service,
+        "windows-native-guard-service" => crate::desktop::run_native_guard_service,
+        _ => return None,
+    };
     let (Some(sid), None) = (args.next(), args.next()) else {
-        eprintln!("windows-tun-service expects one Windows operator SID");
+        eprintln!("{command} expects one Windows operator SID");
         return Some(1);
     };
-    Some(match crate::desktop::run_tun_service(&sid) {
+    Some(match runner(&sid) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("Windows TUN service: {error}");
+            eprintln!("{command}: {error}");
             1
         }
     })

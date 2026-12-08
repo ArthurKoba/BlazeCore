@@ -15,11 +15,20 @@ pub(super) struct IpSink {
     pub wake: Option<Wake>,
     pub mtu: u16,
     pub drops: Arc<AtomicU64>,
+    pub budget: Option<Arc<tokio::sync::Semaphore>>,
 }
 impl IpSink {
     pub fn notify(&self) {
         if let Some(wake) = &self.wake {
             wake.notify();
+        }
+    }
+
+    pub fn packet(&self, bytes: &[u8]) -> Option<PacketBuffer> {
+        let packet = PacketBuffer::copy_from_slice(bytes);
+        match &self.budget {
+            Some(budget) => packet.reserve(budget),
+            None => Some(packet),
         }
     }
 }
@@ -30,7 +39,11 @@ impl IpSink {
             self.drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        match self.sender.try_send(PacketBuffer::copy_from_slice(packet)) {
+        let Some(packet) = self.packet(packet) else {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        };
+        match self.sender.try_send(packet) {
             Ok(()) => self.notify(),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.drops.fetch_add(1, Ordering::Relaxed);
@@ -224,6 +237,7 @@ mod tests {
             wake: Some(wake),
             mtu: 1408,
             drops: Arc::clone(&drops),
+            budget: None,
         };
         let bytes = crate::ip_stack::udp_packet::build_udp_packet(
             b"packet",

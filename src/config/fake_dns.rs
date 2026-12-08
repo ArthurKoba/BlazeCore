@@ -41,7 +41,7 @@ pub(crate) fn tun_endpoint_ips(configs: &[ResolvedConfig]) -> impl Iterator<Item
     configs
         .iter()
         .filter_map(|config| match config {
-            ResolvedConfig::TunServer(tun) => Some(tun),
+            ResolvedConfig::TunServer(tun) => Some(&tun.settings),
             _ => None,
         })
         .flat_map(tun_ips)
@@ -216,35 +216,49 @@ impl ValidatedConfigs {
         &mut self,
         _pools: &[IpNetwork],
     ) -> io::Result<()> {
-        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-        if let Some(raw) = &mut self.raw_tun {
-            reject(_pools, raw.local, "raw IP local address")?;
-            reject(_pools, raw.endpoint.ip(), "raw IP peer endpoint")?;
-            raw.policy.exclude_dns(_pools);
+        if let Some(plan) = &mut self.packet_plan {
+            plan.exclude_synthetic(_pools)?;
         }
         #[cfg(target_os = "linux")]
         if let Some(native) = &self.linux_wireguard {
-            protect_native_scope(
-                _pools,
-                native
-                    .scope
-                    .addresses
-                    .iter()
-                    .chain(&native.scope.routes)
-                    .chain(&native.peer.allowed_ips)
-                    .chain(std::iter::once(&native.scope.underlay_prefix)),
-            )?;
+            for interface in &native.interfaces {
+                protect_native_scope(
+                    _pools,
+                    interface
+                        .scope
+                        .addresses
+                        .iter()
+                        .chain(&interface.scope.routes)
+                        .chain(interface.peers.iter().flat_map(|peer| &peer.allowed_ips))
+                        .chain(
+                            interface
+                                .scope
+                                .underlay_routes
+                                .iter()
+                                .map(|route| &route.prefix),
+                        ),
+                )?;
+            }
         }
         #[cfg(windows)]
         if let Some(native) = &self.windows_wireguard {
+            for interface in &native.interfaces {
+                protect_native_scope(
+                    _pools,
+                    interface
+                        .addresses
+                        .iter()
+                        .chain(&interface.routes)
+                        .chain(interface.peers.iter().flat_map(|peer| &peer.allowed_ips))
+                        .chain(std::iter::once(&interface.underlay_prefix)),
+                )?;
+            }
             protect_native_scope(
                 _pools,
                 native
-                    .addresses
+                    .forwarding
                     .iter()
-                    .chain(&native.routes)
-                    .chain(&native.allowed_ips)
-                    .chain(std::iter::once(&native.underlay_prefix)),
+                    .flat_map(|rule| [&rule.source, &rule.destination]),
             )?;
         }
         Ok(())

@@ -49,8 +49,7 @@ pub struct ValidatedConfigs {
     pub(crate) linux_wireguard: Option<super::linux_wireguard::LinuxWireguardPlan>,
     #[cfg(windows)]
     pub(crate) windows_wireguard: Option<super::windows_wireguard::WindowsWireguardPlan>,
-    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-    pub(crate) raw_tun: Option<super::raw_tun::RawTunnelPlan>,
+    pub(crate) packet_plan: Option<crate::packet_router::Plan>,
     pub(crate) remote_rules: Vec<crate::rule_set::ResolvedRuleSource>,
     pub(crate) rule_cache_dir: Option<std::path::PathBuf>,
 }
@@ -485,8 +484,7 @@ pub(super) fn create_server_configs_with_memory(
         certificates,
         reload_files,
         global_limits,
-        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-        raw_tun: super::raw_tun::prepare(&result, global_limits)?,
+        packet_plan: None,
         configs: result,
         dns_groups: final_dns_groups,
         wireguard_endpoints: Vec::new(),
@@ -500,6 +498,7 @@ pub(super) fn create_server_configs_with_memory(
     validate_wireguard_dns(&validated)?;
     #[cfg(any(unix, windows))]
     super::wireguard_devices::collect_devices(&mut validated, &mut client_groups, &mut catalog)?;
+    validated.packet_plan = crate::packet_router::compile(&mut validated)?;
     #[cfg(any(target_os = "linux", windows))]
     validate_native_flow_conflicts(&validated)?;
     super::fake_dns::validate(
@@ -520,8 +519,6 @@ pub(super) fn create_server_configs_with_memory(
             })
         })
         .transpose()?;
-    #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
-    super::wireguard_devices::reject_raw_catalog_conflicts(&mut validated)?;
     #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
     reject_unavailable_wireguard_flows(&mut validated)?;
     Ok(validated)
@@ -532,7 +529,11 @@ fn reject_unavailable_wireguard_flows(validated: &mut ValidatedConfigs) -> std::
     use super::wireguard::flow_stack_unavailable;
     use crate::control::catalog::CatalogNode;
 
-    if !validated.wireguard_endpoints.is_empty() {
+    if validated
+        .wireguard_endpoints
+        .iter()
+        .any(|device| device.traffic == super::wireguard::WireguardTraffic::TcpUdp)
+    {
         return Err(flow_stack_unavailable());
     }
     if let Some(catalog) = &mut validated.catalog {
@@ -563,10 +564,6 @@ fn validate_native_flow_conflicts(validated: &ValidatedConfigs) -> std::io::Resu
     if let Some(native) = &validated.linux_wireguard {
         for device in &validated.wireguard_endpoints {
             native.check_flow(device)?;
-        }
-        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
-        if let Some(raw) = &validated.raw_tun {
-            native.check_flow(&raw.device)?;
         }
     }
     Ok(())
@@ -1371,6 +1368,7 @@ fn resolve_server_config(
         })?;
         let protocol =
             ResolvedServerProxyConfig::Wireguard(Box::new(ResolvedWireguardServerConfig {
+                traffic: config.traffic,
                 backend: config.backend,
                 wireguard_name: config.wireguard_name,
                 private_key: config.private_key,
@@ -2991,7 +2989,7 @@ fn resolve_tls_server(
 
 /// Validates a TUN configuration.
 fn resolve_tun_config(
-    config: TunConfig,
+    mut config: TunConfig,
     client_groups: &compiler::Groups,
     rule_groups: &HashMap<String, Vec<RuleConfig>>,
     named_pems: &NamedPems,
@@ -3001,6 +2999,11 @@ fn resolve_tun_config(
     config.stack.validate_compiled_support()?;
     if config.stack == super::tun::TunStack::RawIp {
         super::raw_tun::validate_source(&config, attached)?;
+        config.segmentation_offload = Some(false);
+    } else if !config.source_prefixes.is_empty() {
+        return Err(std::io::Error::other(
+            "source_prefixes requires TUN stack: raw_ip",
+        ));
     }
     config.resource_limits.validate()?;
     if config.segmentation_offload == Some(true)
@@ -3032,32 +3035,36 @@ fn resolve_tun_config(
         global_limits,
     )?;
     Ok(ResolvedTunConfig {
-        stack: config.stack,
-        auto_route: config.auto_route,
-        auto_redirect: config.auto_redirect,
-        auto_dns: config.auto_dns,
-        addresses: config.addresses,
-        route_address: config.route_address,
-        route_exclude_address: config.route_exclude_address,
-        bootstrap_dns: config.bootstrap_dns,
-        linux: config.linux,
-        dns_hijack: config.dns_hijack,
-        name: config.name,
-        sniff: config.sniff,
-        segmentation_offload: config.segmentation_offload,
-        resource_limits: config.resource_limits,
-        packet_information: config.packet_information,
-        device_name: config.device_name,
-        device_fd: config.device_fd,
-        address: config.address,
-        netmask: config.netmask,
-        destination: config.destination,
-        mtu: config.mtu,
-        tcp_enabled: config.tcp_enabled,
-        udp_enabled: config.udp_enabled,
-        icmp_enabled: config.icmp_enabled,
-        rules,
-        dns: resolve_dns_binding(config.dns),
+        packet_port: None,
+        settings: super::types::tun::TunRecord {
+            stack: config.stack,
+            source_prefixes: config.source_prefixes,
+            auto_route: config.auto_route,
+            auto_redirect: config.auto_redirect,
+            auto_dns: config.auto_dns,
+            addresses: config.addresses,
+            route_address: config.route_address,
+            route_exclude_address: config.route_exclude_address,
+            bootstrap_dns: config.bootstrap_dns,
+            linux: config.linux,
+            dns_hijack: config.dns_hijack,
+            name: config.name,
+            sniff: config.sniff,
+            segmentation_offload: config.segmentation_offload,
+            resource_limits: config.resource_limits,
+            packet_information: config.packet_information,
+            device_name: config.device_name,
+            device_fd: config.device_fd,
+            address: config.address,
+            netmask: config.netmask,
+            destination: config.destination,
+            mtu: config.mtu,
+            tcp_enabled: config.tcp_enabled,
+            udp_enabled: config.udp_enabled,
+            icmp_enabled: config.icmp_enabled,
+            rules,
+            dns: resolve_dns_binding(config.dns),
+        },
     })
 }
 

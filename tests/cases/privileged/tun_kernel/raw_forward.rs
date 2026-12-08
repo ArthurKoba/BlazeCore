@@ -409,6 +409,7 @@ fn raw_config(family: &Family, provider: Provider) -> Value {
     leaf["address"] = json!(family.peer_endpoint().to_string());
     leaf["bind_interface"] = json!(CLIENT_IF);
     leaf["protocol"]["addresses"] = json!([family.client_cidr]);
+    leaf["protocol"]["traffic"] = json!("raw_ip");
     leaf["protocol"]["allowed_ips"] = json!([family.protected_cidr]);
     provider.apply(&mut leaf["protocol"]);
     json!([
