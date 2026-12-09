@@ -112,6 +112,7 @@ Push-Location $script:RepositoryRoot
 try {
     $lines = & cargo "+$script:Toolchain" test --locked --features ffi --target $target --lib --test process_contract --no-run --message-format=json-render-diagnostics
     if ($LASTEXITCODE -ne 0) { throw "Windows TUN test build failed (exit $LASTEXITCODE)." }
+    Restore-BlazeCoreWintun -Target $target -CargoTargetRoot (Get-BlazeCoreCargoTargetRoot)
     $artifacts = $lines | ForEach-Object { if ($_.StartsWith('{')) { $_ | ConvertFrom-Json } } |
         Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
     $core = Get-TestArtifact $artifacts { $_.target.name -eq 'blazecore' -and $_.target.kind -contains 'bin' -and -not $_.profile.test }
@@ -137,7 +138,7 @@ try {
     Copy-Item -LiteralPath $library -Destination $libraryTest
     Copy-Item -LiteralPath $contract -Destination $processTest
 
-    # Cargo stages the driver from the locked dependency beside the executable.
+    # The locked dependency supplies the driver staged beside the executable.
     $driver = Join-Path (Split-Path -Parent $core) 'wintun.dll'
     $hash = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
     if ((Get-FileHash -LiteralPath $driver -Algorithm SHA256).Hash -ne $hash) { throw 'Packaged Wintun SHA-256 mismatch.' }

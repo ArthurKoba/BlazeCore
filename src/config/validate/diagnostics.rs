@@ -107,6 +107,7 @@ mod tests {
         peer["bind_interface"] = json!("diagnostic-fixture");
         peer["protocol"]["addresses"] = json!(["10.77.0.2/32"]);
         peer["protocol"]["allowed_ips"] = json!(["198.51.100.0/24"]);
+        peer["protocol"]["traffic"] = json!("raw_ip");
         peer["protocol"]["backend"] = json!("prefer_native");
         let source = serde_yaml::to_value(json!([{
             "device_fd": 7,
@@ -125,8 +126,10 @@ mod tests {
         validated.describe_data_plane_plan(|message| lines.push(message.to_string()));
         let report = lines.join("\n");
 
-        assert!(report.contains("raw IP TUN selects userspace GotaTun"));
-        assert!(report.contains("native preference fell back (adapter is not built)"));
+        assert!(report.contains("address-preserving IP routing for 2 packet ports"));
+        assert!(report.contains(
+            "routed endpoint 1 selects userspace GotaTun after native preference fell back (adapter is not built)"
+        ));
         for secret in [
             "192.0.2.17:51820",
             "diagnostic-fixture",

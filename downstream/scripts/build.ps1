@@ -33,6 +33,7 @@ try {
     $requiredNames = @($names[0..1])
     if ($Target -like '*apple-darwin') { $requiredNames += 'libblazecore.a' }
     if ($Target -like '*windows*') {
+        Restore-BlazeCoreWintun -Target $Target -CargoTargetRoot $targetRoot -Profile $profile
         $names += 'wintun.dll'
         $requiredNames += 'wintun.dll'
     }

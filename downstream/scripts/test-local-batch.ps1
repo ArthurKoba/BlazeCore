@@ -7,6 +7,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'common.ps1')
+. (Join-Path $PSScriptRoot 'build-storage.ps1')
 $previousPath = $env:Path
 Push-Location $script:RepositoryRoot
 try {
@@ -19,6 +20,9 @@ try {
     }
 
     $target = Get-HostTarget
+    if ($IsWindows) {
+        Restore-BlazeCoreWintun -Target $target -CargoTargetRoot (Get-BlazeCoreCargoTargetRoot)
+    }
     $cargoArguments = @('--workspace', '--locked', '--features', 'ffi', '--target', $target,
         '--config', 'profile.dev.incremental=true')
     $filterArguments = if ($Filter) { @('-E', $Filter, '--no-tests=fail') } else { @() }

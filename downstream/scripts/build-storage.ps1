@@ -6,6 +6,41 @@ function Get-BlazeCoreCargoTargetRoot {
     return [IO.Path]::GetFullPath($metadata.target_directory)
 }
 
+function Restore-BlazeCoreWintun {
+    param(
+        [ValidateSet('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')]
+        [string]$Target,
+        [string]$CargoTargetRoot,
+        [ValidateSet('debug', 'release')]
+        [string]$Profile = 'debug'
+    )
+
+    $directory = Join-Path $CargoTargetRoot "$Target/$Profile"
+    $destination = Join-Path $directory 'wintun.dll'
+    Assert-BlazeCoreBuildPath -Root $CargoTargetRoot -Path $destination
+    if (Test-Path -LiteralPath $destination -PathType Leaf) { return }
+
+    # Cargo can reuse the dependency without repeating its copy into the executable's directory.
+    $metadata = Invoke-CargoChecked @('metadata', '--format-version', '1', '--locked', '--filter-platform', $Target) |
+        ConvertFrom-Json
+    $bindings = @($metadata.packages | Where-Object { $_.name -ceq 'wintun-bindings' })
+    if ($bindings.Count -ne 1) { throw 'Expected one locked wintun-bindings package.' }
+
+    $arch = if ($Target -eq 'aarch64-pc-windows-msvc') { 'arm64' } else { 'amd64' }
+    $driver = Join-Path (Split-Path -Parent $bindings[0].manifest_path) "wintun/bin/$arch/wintun.dll"
+    if (!(Test-Path -LiteralPath $driver -PathType Leaf)) { throw "Locked Wintun driver is missing: $driver" }
+    [void](New-Item -ItemType Directory -Path $directory -Force)
+    $staged = Join-Path $directory ("wintun.dll." + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::Copy($driver, $staged)
+        try { [IO.File]::Move($staged, $destination) }
+        catch [IO.IOException] {
+            if (!(Test-Path -LiteralPath $destination -PathType Leaf)) { throw }
+        }
+    } finally { [IO.File]::Delete($staged) }
+    Write-Output "Restored Wintun for $Target from the locked dependency."
+}
+
 function Assert-BlazeCoreBuildPath {
     param([string]$Root, [string]$Path)
     $rootPath = [IO.Path]::GetFullPath($Root)

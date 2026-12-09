@@ -8,6 +8,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'git-checks.ps1')
+. (Join-Path $PSScriptRoot 'build-storage.ps1')
 Push-Location $script:RepositoryRoot
 try {
     $hostTarget = Get-HostTarget
@@ -27,6 +28,9 @@ try {
     Invoke-CargoChecked @('fmt', '--all', '--', '--check')
     Invoke-CargoChecked @('check', '--workspace', '--all-targets', '--all-features', '--locked', '--target', $hostTarget)
     & (Join-Path $PSScriptRoot 'complexity.ps1')
+    if ($IsWindows) {
+        Restore-BlazeCoreWintun -Target $hostTarget -CargoTargetRoot (Get-BlazeCoreCargoTargetRoot)
+    }
     Write-Output "Running workspace tests with $TestThreads test threads."
     $testDuration = [Diagnostics.Stopwatch]::StartNew()
     Invoke-CargoChecked @('test', '--workspace', '--locked', '--features', 'ffi', '--target', $hostTarget, '--', "--test-threads=$TestThreads")
