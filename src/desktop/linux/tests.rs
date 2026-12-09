@@ -2908,15 +2908,20 @@ async fn wait_process_line(
     use tokio::io::AsyncBufReadExt;
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut line = String::new();
+        let mut output = String::new();
         loop {
             line.clear();
             if reader.read_line(&mut line).await? == 0 {
                 return Err(io::Error::other(format!(
-                    "process exited before {expected}"
+                    "process exited before {expected}; captured output:\n{}",
+                    output.trim_end()
                 )));
             }
             if line.contains(expected) {
                 return Ok(());
+            }
+            if output.len().saturating_add(line.len()) <= 16 * 1024 {
+                output.push_str(&line);
             }
         }
     })
@@ -3044,11 +3049,17 @@ impl RecoveryProcess {
             .map_err(io::Error::other)?,
         )?;
         self.signal(libc::SIGHUP);
-        wait_process_line(
+        if let Err(error) = wait_process_line(
             &mut self.stderr,
             "Reload rejected; previous servers restored",
         )
-        .await?;
+        .await
+        {
+            let status = self.child.try_wait()?;
+            return Err(io::Error::other(format!(
+                "{error}; child status: {status:?}"
+            )));
+        }
         // Both the failed candidate and rollback must start the retained TUN.
         for _ in 0..2 {
             wait_process_line(&mut self.stdout, "Starting TUN server on device blazecore0").await?;

@@ -49,6 +49,7 @@ typedef struct BlazeCorePacket {
 
 /**
  * Return supported embedded capabilities without starting a session.
+ *
  * Bit 0 enables selector control. Bit 1 enables underlay change notifications.
  */
 uint64_t blazecore_get_capabilities(void);

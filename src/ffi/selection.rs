@@ -141,7 +141,7 @@ pub(super) fn select_outbound(handle: c_long, group: &str, member: &str) -> Sele
 }
 
 /// Return supported embedded capabilities without starting a session.
-
+///
 /// Bit 0 enables selector control. Bit 1 enables underlay change notifications.
 #[unsafe(no_mangle)]
 pub extern "C" fn blazecore_get_capabilities() -> u64 {

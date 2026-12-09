@@ -84,7 +84,7 @@ impl UnixPacketIo {
             .iter()
             .copied()
             .take_while(|byte| *byte != 0)
-            .map(|byte| byte as u8)
+            .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
             .collect();
         let flags = i32::from(unsafe { request.ifr_ifru.ifru_flags });
         let required = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_PERSIST;

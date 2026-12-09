@@ -918,27 +918,20 @@ mod embedded_endpoint_change {
         .expect(context);
     }
 
-    async fn verify(provider: WireguardProvider) {
-        let mut peer = RawPeer::start(provider, 62, 61, None).await;
-        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = old.local_addr().unwrap().port();
-        let new = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), port))
-            .await
-            .unwrap();
-        let old_relay = AbortOnDropHandle::new(tokio::spawn(relay(old, peer.local)));
-        let _new_relay = AbortOnDropHandle::new(tokio::spawn(relay(new, peer.local)));
-
-        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    async fn start_client(
+        provider: WireguardProvider,
+        port: u16,
+        dns_address: SocketAddr,
+        resources: &Arc<crate::resources::ResourceScope>,
+        incoming: mpsc::Sender<PacketBuffer>,
+        plaintext: mpsc::Receiver<PacketBuffer>,
+    ) -> super::super::packet_provider::Running {
         let mut validated = crate::config::create_server_configs(Vec::new()).unwrap();
-        validated.wireguard_bootstrap_dns = Some(dns.local_addr().unwrap());
-        let (dns_address, answers) = watch::channel(Ipv4Addr::LOCALHOST);
-        let _dns = AbortOnDropHandle::new(tokio::spawn(serve_dns(dns, answers)));
-
-        let resources = crate::resources::test_support::new_scope(Default::default());
+        validated.wireguard_bootstrap_dns = Some(dns_address);
         let clock = Arc::new(crate::clock::RuntimeClock::default());
         let egress = EgressSockets::required(Arc::new(crate::tun::NoOpSocketProtector));
         let transport = ClientTransportFactory::new(
-            &resources,
+            resources,
             crate::thread_util::WorkerCount::STANDALONE,
             &clock,
             &egress,
@@ -953,9 +946,7 @@ mod embedded_endpoint_change {
         )
         .await
         .unwrap();
-        let (incoming, mut delivered) = mpsc::channel(32);
-        let (outgoing, plaintext) = mpsc::channel(32);
-        let running = prepared
+        prepared
             .start(
                 incoming,
                 plaintext,
@@ -964,7 +955,29 @@ mod embedded_endpoint_change {
                 CancellationToken::new(),
             )
             .await
+            .unwrap()
+    }
+
+    async fn verify(provider: WireguardProvider) {
+        let mut peer = RawPeer::start(provider, 62, 61, None).await;
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = old.local_addr().unwrap().port();
+        let new = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), port))
+            .await
             .unwrap();
+        let old_relay = AbortOnDropHandle::new(tokio::spawn(relay(old, peer.local)));
+        let _new_relay = AbortOnDropHandle::new(tokio::spawn(relay(new, peer.local)));
+
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap = dns.local_addr().unwrap();
+        let (dns_address, answers) = watch::channel(Ipv4Addr::LOCALHOST);
+        let _dns = AbortOnDropHandle::new(tokio::spawn(serve_dns(dns, answers)));
+
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let (incoming, mut delivered) = mpsc::channel(32);
+        let (outgoing, plaintext) = mpsc::channel(32);
+        let running =
+            start_client(provider, port, bootstrap, &resources, incoming, plaintext).await;
 
         let before = ipv4("10.77.9.2", "198.51.100.1", 253, 0, b"before");
         deliver(
