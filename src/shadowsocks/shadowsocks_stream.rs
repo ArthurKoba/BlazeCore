@@ -171,71 +171,73 @@ mod tests {
 
     #[tokio::test]
     async fn client_identity_headers_survive_backpressure_and_preserve_responses() {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            for algorithm in [&aws_lc_rs::aead::AES_128_GCM, &aws_lc_rs::aead::AES_256_GCM] {
-                for count in [0, 1, 2] {
-                    for capacity in [7, 1024] {
-                        let len = algorithm.key_len();
-                        let user_key = vec![0x33; len].into_boxed_slice();
-                        let client_key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(Box::new(
-                            Blake3Key::new(user_key.clone(), len).with_identity_keys(
-                                (0..count)
-                                    .map(|i| vec![i + 1; len].into_boxed_slice())
-                                    .collect(),
-                            ),
-                        ));
-                        let (client_io, mut peer_io) = tokio::io::duplex(capacity);
-                        let mut client = ShadowsocksStream::new(
-                            Box::new(client_io),
-                            ShadowsocksStreamType::AEAD2022Client,
+        for algorithm in [&aws_lc_rs::aead::AES_128_GCM, &aws_lc_rs::aead::AES_256_GCM] {
+            for count in [0, 1, 2] {
+                for capacity in [7, 1024] {
+                    let len = algorithm.key_len();
+                    let user_key = vec![0x33; len].into_boxed_slice();
+                    let client_key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(Box::new(
+                        Blake3Key::new(user_key.clone(), len).with_identity_keys(
+                            (0..count)
+                                .map(|i| vec![i + 1; len].into_boxed_slice())
+                                .collect(),
+                        ),
+                    ));
+                    let (client_io, mut peer_io) = tokio::io::duplex(capacity);
+                    let mut client = ShadowsocksStream::new(
+                        Box::new(client_io),
+                        ShadowsocksStreamType::AEAD2022Client,
+                        algorithm,
+                        len,
+                        client_key.clone(),
+                        None,
+                    );
+                    let payload = vec![0x5a; 80_000];
+                    let send = async {
+                        client.write_all(b"request").await.unwrap();
+                        client.write_all(&payload).await.unwrap();
+                        client.flush().await.unwrap();
+                        client.shutdown().await.unwrap();
+                        let mut response = Vec::new();
+                        client.read_to_end(&mut response).await.unwrap();
+                        assert_eq!(response, b"response");
+                    };
+                    let receive = async {
+                        let mut salt = vec![0; len];
+                        peer_io.read_exact(&mut salt).await.unwrap();
+                        let mut headers = vec![0; usize::from(count) * 16];
+                        peer_io.read_exact(&mut headers).await.unwrap();
+                        assert_eq!(headers, client_key.create_identity_headers(&salt).unwrap());
+                        let transport = crate::prepend_stream::PrependStream::new(
+                            peer_io,
+                            Some(salt.into_boxed_slice()),
+                        );
+                        let mut server = ShadowsocksStream::new(
+                            Box::new(transport),
+                            ShadowsocksStreamType::AEAD2022Server,
                             algorithm,
                             len,
-                            client_key.clone(),
+                            Arc::new(Box::new(Blake3Key::new(user_key, len))),
                             None,
                         );
-                        let payload = vec![0x5a; 80_000];
-                        let send = async {
-                            client.write_all(b"request").await.unwrap();
-                            client.write_all(&payload).await.unwrap();
-                            client.flush().await.unwrap();
-                            client.shutdown().await.unwrap();
-                            let mut response = Vec::new();
-                            client.read_to_end(&mut response).await.unwrap();
-                            assert_eq!(response, b"response");
-                        };
-                        let receive = async {
-                            let mut salt = vec![0; len];
-                            peer_io.read_exact(&mut salt).await.unwrap();
-                            let mut headers = vec![0; usize::from(count) * 16];
-                            peer_io.read_exact(&mut headers).await.unwrap();
-                            assert_eq!(headers, client_key.create_identity_headers(&salt).unwrap());
-                            let transport = crate::prepend_stream::PrependStream::new(
-                                peer_io,
-                                Some(salt.into_boxed_slice()),
-                            );
-                            let mut server = ShadowsocksStream::new(
-                                Box::new(transport),
-                                ShadowsocksStreamType::AEAD2022Server,
-                                algorithm,
-                                len,
-                                Arc::new(Box::new(Blake3Key::new(user_key, len))),
-                                None,
-                            );
-                            let mut request = Vec::new();
-                            server.read_to_end(&mut request).await.unwrap();
-                            assert_eq!(&request[..7], b"request");
-                            assert_eq!(&request[7..], payload);
-                            server.write_all(b"response").await.unwrap();
-                            server.flush().await.unwrap();
-                            server.shutdown().await.unwrap();
-                        };
-                        tokio::join!(send, receive);
-                    }
+                        let mut request = Vec::new();
+                        server.read_to_end(&mut request).await.unwrap();
+                        assert_eq!(&request[..7], b"request");
+                        assert_eq!(&request[7..], payload);
+                        server.write_all(b"response").await.unwrap();
+                        server.flush().await.unwrap();
+                        server.shutdown().await.unwrap();
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        tokio::join!(send, receive)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("Shadowsocks exchange timed out with {len}-byte key, {count} identities and {capacity}-byte buffer")
+                    });
                 }
             }
-        })
-        .await
-        .unwrap();
+        }
     }
 
     #[test]

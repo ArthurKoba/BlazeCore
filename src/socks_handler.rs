@@ -556,7 +556,7 @@ async fn handle_udp_associate(
 
     // Uses 2MB buffer to prevent packet drops during bursts.
     const UDP_BUFFER_SIZE: usize = 2 * 1024 * 1024;
-    let udp_bind_addr = if bind_ip.is_unspecified() {
+    let mut udp_bind_addr = if bind_ip.is_unspecified() {
         server_stream
             .local_addr()
             .filter(|address| address.is_ipv6() == bind_ip.is_ipv6())
@@ -568,8 +568,9 @@ async fn handle_udp_associate(
     } else {
         SocketAddr::new(bind_ip, 0)
     };
+    udp_bind_addr.set_ip(udp_bind_addr.ip().to_canonical());
     let udp_socket: std::net::UdpSocket = match routing.egress.udp_listener(
-        bind_ip.is_ipv6(),
+        udp_bind_addr.is_ipv6(),
         None,
         Some(udp_bind_addr),
         false,

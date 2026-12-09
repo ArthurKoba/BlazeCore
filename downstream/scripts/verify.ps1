@@ -33,7 +33,7 @@ try {
     }
     Write-Output "Running workspace tests with $TestThreads test threads."
     $testDuration = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-CargoChecked @('test', '--workspace', '--locked', '--features', 'ffi', '--target', $hostTarget, '--', "--test-threads=$TestThreads")
+    Invoke-CargoChecked @('test', '--workspace', '--no-fail-fast', '--locked', '--features', 'ffi', '--target', $hostTarget, '--', "--test-threads=$TestThreads")
     Write-Output ('Workspace test phase completed in {0:N1}s.' -f $testDuration.Elapsed.TotalSeconds)
     Write-Output 'Full local verification passed.'
 } finally { Pop-Location }

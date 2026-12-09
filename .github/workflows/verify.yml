@@ -53,6 +53,28 @@ jobs:
         with:
           key: verify-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Prepare macOS loopback fixtures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! /sbin/ifconfig lo0 | grep -Fq 'inet 127.0.0.2 '; then
+            sudo -n /sbin/ifconfig lo0 inet 127.0.0.2/32 alias
+          fi
+          sudo -n /usr/sbin/sysctl -w net.inet.udp.maxdgram=65535
+          if [ "$(/usr/sbin/sysctl -n net.inet.udp.recvspace)" -lt 262144 ]; then
+            sudo -n /usr/sbin/sysctl -w net.inet.udp.recvspace=262144
+          fi
+          python3 - <<'PY'
+          import socket
+          for family, address in [(socket.AF_INET, "127.0.0.2"), (socket.AF_INET6, "::1")]:
+              with socket.socket(family, socket.SOCK_DGRAM) as receiver, socket.socket(family, socket.SOCK_DGRAM) as sender:
+                  receiver.settimeout(3)
+                  receiver.bind((address, 0))
+                  payload = bytes(65507)
+                  sender.sendto(payload, receiver.getsockname())
+                  assert receiver.recv(len(payload) + 1) == payload
+          PY
+
       - name: Verify the complete changed commit range
         env:
           EVENT_NAME: ${{ github.event_name }}
