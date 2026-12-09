@@ -468,7 +468,7 @@ async fn run_tun_from_config_inner(
             .as_ref()
             .and_then(|ingress| ingress.tcp_admission.clone());
         let device = open_unix_packet_io(&settings, startup.retained, startup.owned_fd, false)?;
-        return super::hybrid::run(
+        return Box::pin(super::hybrid::run(
             config,
             device,
             crate::ip_stack::wake::Wake::new()?,
@@ -480,7 +480,7 @@ async fn run_tun_from_config_inner(
                 resources: clients.resources(),
                 admission,
             },
-        )
+        ))
         .await;
     }
     let tun_server_config = unix_tun_settings(config, startup.owned_fd.is_some());

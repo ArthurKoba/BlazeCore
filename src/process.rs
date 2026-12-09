@@ -1116,7 +1116,10 @@ impl blazecore_application::runtime::ReplacementEffects for CancellableReplaceme
         tokio::select! {
             biased;
             _ = self.shutdown.recv() => PhaseResult::Cancelled,
-            _result = async {
+
+            // A replacement may restart listeners while the supervisor is still polling reload.
+            // Keep the phase state on the heap to bound that nested call's stack use.
+            _result = Box::pin(async {
                 #[cfg(any(target_os = "linux", windows))]
                 if phase == blazecore_domain::runtime::Phase::Restoring
                     && running.native_readiness == NativeReadiness::Failed
@@ -1126,7 +1129,7 @@ impl blazecore_application::runtime::ReplacementEffects for CancellableReplaceme
                     ));
                 }
                 replacement_phase(phase, &mut self.effects, previous, candidate, running).await
-            } => PhaseResult::Completed(_result),
+            }) => PhaseResult::Completed(_result),
         }
     }
 
