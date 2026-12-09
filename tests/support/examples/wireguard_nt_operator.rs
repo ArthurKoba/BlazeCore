@@ -484,7 +484,7 @@ mod windows {
     }
 
     fn parse_peers(args: &[OsString]) -> io::Result<Vec<Peer>> {
-        if args.is_empty() || args.len() % 2 != 0 || args.len() > MAX_PEERS * 2 {
+        if args.is_empty() || !args.len().is_multiple_of(2) || args.len() > MAX_PEERS * 2 {
             return Err(invalid(
                 "expected one to sixteen endpoint and AllowedIPs pairs",
             ));

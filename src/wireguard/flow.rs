@@ -438,8 +438,8 @@ impl PreparedEndpoint {
                     _ = device.wait() => break true,
                     _ = &mut stack.done => break true,
                     _ = tasks.join_next(), if !tasks.is_empty() => break true,
-                    updates = super::peer_refresh::next_updates(&mut refresh) => {
-                        if let Err(error) = device.update_endpoints(updates).await {
+                    _updates = super::peer_refresh::next_updates(&mut refresh) => {
+                        if let Err(error) = device.update_endpoints(_updates).await {
                             log::error!("WireGuard endpoint {name} could not update peer addresses: {error}");
                             break true;
                         }

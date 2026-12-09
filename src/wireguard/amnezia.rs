@@ -144,7 +144,7 @@ impl Device {
                     let packet = _packet.ok_or(io::ErrorKind::BrokenPipe)?;
                     self.send(&packet, &mut output, &sender, &sink).await;
                 }
-                Some(updates) = updates.recv() => self.update_endpoints(updates),
+                Some(_updates) = updates.recv() => self.update_endpoints(_updates),
                 _ = ticks.tick() => self.tick(&mut output, &sender, &sink.drops).await,
                 _ = report.tick() => self.report(name),
             }

@@ -178,8 +178,8 @@ impl Prepared {
                         shutdown.cancel();
                         break;
                     }
-                    updates = next_updates(&mut refresh) => {
-                        if let Err(error) = device.update_endpoints(updates).await {
+                    _updates = next_updates(&mut refresh) => {
+                        if let Err(error) = device.update_endpoints(_updates).await {
                             log::error!("raw IP tunnel endpoint {name} could not update peer addresses: {error}");
                             shutdown.cancel();
                             break;
