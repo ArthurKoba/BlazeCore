@@ -288,11 +288,29 @@ async fn anti_dpi_quic_version_negotiation_shares_repeat_budget_across_versions(
     .expect("the local QUIC Version Negotiation exchange did not complete");
 }
 
+async fn bind_dual_transport_origin() -> std::io::Result<(TcpListener, UdpSocket)> {
+    let mut retries = 15;
+    loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        match TcpListener::bind(udp.local_addr()?).await {
+            Ok(tcp) => return Ok((tcp, udp)),
+            Err(error)
+                if retries > 0
+                    && (error.kind() == ErrorKind::AddrInUse
+                        || (cfg!(windows) && error.raw_os_error() == Some(10013))) =>
+            {
+                // A port assigned by the UDP stack can be reserved by the TCP stack.
+                retries -= 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[tokio::test]
 async fn anti_dpi_named_direct_outbound_selects_profiles_per_transport() {
-    let tcp_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tcp_origin, udp_origin) = bind_dual_transport_origin().await.unwrap();
     let origin_addr = tcp_origin.local_addr().unwrap();
-    let udp_origin = UdpSocket::bind(origin_addr).await.unwrap();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
     let config = json!([
