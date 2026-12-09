@@ -1,3 +1,7 @@
+[alias]
+build-local = ["build", "--locked", "--features", "ffi", "--config", "profile.dev.incremental=true"]
+test-local = ["test", "--no-fail-fast", "--locked", "--features", "ffi", "--config", "profile.dev.incremental=true"]
+
 # Static linking for musl targets
 [target.'cfg(target_env = "musl")']
 rustflags = ["-C", "target-feature=+crt-static"]
