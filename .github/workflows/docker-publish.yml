@@ -38,7 +38,7 @@ env:
 jobs:
   verify_pr:
     name: Docker Smoke
-    if: github.repository == 'ArthurKoba/BlazeCore' && github.event_name == 'pull_request'
+    if: github.repository_id == '1454288900' && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
@@ -74,7 +74,7 @@ jobs:
   build:
     name: Build Image (${{ matrix.arch }})
     if: >-
-      github.repository == 'ArthurKoba/BlazeCore' &&
+      github.repository_id == '1454288900' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/master' && !inputs.release_tag) ||
        (github.ref == 'refs/heads/stable' && inputs.release_tag != ''))
     runs-on: ${{ matrix.runner }}
@@ -162,7 +162,7 @@ jobs:
           retention-days: 30
 
   publish_sha:
-    if: github.repository == 'ArthurKoba/BlazeCore'
+    if: github.repository_id == '1454288900'
     name: Publish Commit Image
     needs: build
     runs-on: ubuntu-24.04
@@ -274,7 +274,7 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
   smoke:
-    if: github.repository == 'ArthurKoba/BlazeCore'
+    if: github.repository_id == '1454288900'
     name: Verify Published Image (${{ matrix.arch }})
     needs: publish_sha
     runs-on: ${{ matrix.runner }}
@@ -316,7 +316,7 @@ jobs:
           python3 scripts/smoke-docker.py "${IMAGE}@${DIGEST}"
 
   promote:
-    if: github.repository == 'ArthurKoba/BlazeCore'
+    if: github.repository_id == '1454288900'
     name: Advance Branch Or Release Tags
     needs: [publish_sha, smoke]
     runs-on: ubuntu-24.04

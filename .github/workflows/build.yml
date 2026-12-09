@@ -18,7 +18,7 @@ defaults:
 
 jobs:
   prepare:
-    if: github.repository == 'ArthurKoba/BlazeCore' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/stable')
+    if: github.repository_id == '1454288900' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/stable')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
