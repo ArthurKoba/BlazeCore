@@ -93,17 +93,52 @@ fn open_config(path: &Path, limit: Limit) -> io::Result<ConfigInput> {
 
 #[cfg(unix)]
 async fn read_config_pipe(file: File, limit: Limit) -> io::Result<Vec<u8>> {
+    #[cfg(not(target_os = "macos"))]
     use tokio::io::AsyncReadExt;
     use tokio::net::unix::pipe::Receiver;
 
     // Read readiness waits for the writer, and cancellation closes the receiver.
-    let mut bytes = Vec::new();
-    Receiver::from_file(file)?
-        .take(limit.bytes + 1)
-        .read_to_end(&mut bytes)
-        .await?;
+    let receiver = Receiver::from_file(file)?;
+    #[cfg(target_os = "macos")]
+    let bytes = read_pipe_without_eof_readiness(receiver, limit.bytes + 1).await?;
+    #[cfg(not(target_os = "macos"))]
+    let bytes = {
+        let mut bytes = Vec::new();
+        receiver
+            .take(limit.bytes + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        bytes
+    };
     limit.check(bytes.len() as u64)?;
     Ok(bytes)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+async fn read_pipe_without_eof_readiness(
+    mut receiver: tokio::net::unix::pipe::Receiver,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut first = [0];
+    if receiver.read(&mut first).await? == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Darwin wakes the reader for data but may omit the last writer's close event.
+    // Once data arrives, probe the still-nonblocking descriptor for EOF directly.
+    let mut tail = File::from(receiver.into_nonblocking_fd()?).take(max_bytes - 1);
+    let mut bytes = Vec::from(first);
+    loop {
+        match tail.read_to_end(&mut bytes) {
+            Ok(_) => return Ok(bytes),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(crate) fn read_pem_file(path: &Path) -> io::Result<String> {
@@ -385,6 +420,20 @@ fn check_yaml_with_read_ahead(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nonblocking_pipe_tail_reads_until_writer_closes() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, receiver) = tokio::net::unix::pipe::pipe().unwrap();
+        writer.write_all(b"a").await.unwrap();
+        let mut read = std::pin::pin!(read_pipe_without_eof_readiness(receiver, 4));
+        assert!(futures::poll!(&mut read).is_pending());
+        writer.write_all(b"bc").await.unwrap();
+        drop(writer);
+        assert_eq!(read.await.unwrap(), b"abc");
+    }
 
     #[test]
     fn yaml_read_ahead_stops_a_dense_flow_key_before_budget_accounting() {

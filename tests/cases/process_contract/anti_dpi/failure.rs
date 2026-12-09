@@ -212,6 +212,9 @@ async fn anti_dpi_tcp_reports_refused_direct_dial_without_falling_through() {
         let mut request = vec![5, 1, 0, 3, PROTECTED.len() as u8];
         request.extend_from_slice(PROTECTED.as_bytes());
         request.extend_from_slice(&443_u16.to_be_bytes());
+        // Darwin needs an unbound port for a deterministic localhost refusal.
+        #[cfg(target_os = "macos")]
+        drop(refused);
         client.write_all(&request).await.unwrap();
         // The earlier TLS rule targets another host, and the later one cannot change this match.
         // The refused dial must report failure before any prefix bytes are sent.

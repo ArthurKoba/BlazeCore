@@ -1376,6 +1376,9 @@ async fn anti_dpi_named_direct_can_reject_tcp_before_dialing() {
         allowed.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"ok");
 
+        // Darwin times out on TCP ports bound by a socket that has not started listening.
+        #[cfg(target_os = "macos")]
+        drop(refused);
         let mut failed = socks_connection(proxy, REFUSED).await;
         failed.write_all(REQUEST).await.unwrap();
         assert_tcp_closed_without_bytes(&mut failed, "SOCKS client after dial failure").await;
