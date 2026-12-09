@@ -6,7 +6,9 @@ Push-Location $script:RepositoryRoot
 try {
     [void](Get-Command git, rustup, cargo -ErrorAction Stop)
     if ($InstallToolchain) {
-        & rustup toolchain install $script:Toolchain --profile minimal --component rustfmt --component clippy
+        $components = @('--component', 'rustfmt', '--component', 'clippy')
+        if ($IsMacOS) { $components += @('--component', 'llvm-tools') }
+        & rustup toolchain install $script:Toolchain --profile minimal @components
         if ($LASTEXITCODE -ne 0) { throw 'Toolchain installation failed.' }
     }
     $hostTarget = Get-HostTarget

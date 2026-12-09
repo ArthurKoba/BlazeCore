@@ -42,7 +42,15 @@ try {
     }
     if ($IsMacOS -and $Target -like '*apple-darwin') {
         $archive = Join-Path $source 'libblazecore.a'
-        $exports = xcrun nm -gUj $archive | Where-Object { $_ -like '_blazecore_*' }
+        $hostTarget = Get-HostTarget
+        $sysroot = & rustc "+$script:Toolchain" --print sysroot
+        if ($LASTEXITCODE -ne 0) { throw 'Could not locate the pinned Rust sysroot.' }
+        $llvmNm = Join-Path $sysroot "lib/rustlib/$hostTarget/bin/llvm-nm"
+        if (-not (Test-Path -LiteralPath $llvmNm -PathType Leaf)) {
+            throw 'Rust llvm-nm is missing. Run initialize.ps1 -InstallToolchain.'
+        }
+        $exports = & $llvmNm --extern-only --defined-only --format=just-symbols --quiet $archive |
+            Where-Object { $_ -like '_blazecore_*' }
         if ($LASTEXITCODE -ne 0) { throw "Could not inspect the Packet Tunnel library: $archive" }
         foreach ($entry in @('init', 'start', 'start_packet_flow', 'submit_packets', 'stop', 'is_running', 'get_version', 'get_capabilities', 'select_outbound', 'set_log_file')) {
             if ($exports -cnotcontains "_blazecore_$entry") { throw "Missing Packet Tunnel export: blazecore_$entry" }
