@@ -98,7 +98,10 @@ pub(crate) fn visit(
                 rules(&mut server.rules, visitor, group)?;
                 protocol(&mut server.protocol, visitor, group)?;
             }
-            Config::TunServer(tun) => rules(&mut tun.rules, visitor, group)?,
+            Config::TunServer(tun) => {
+                rules(&mut tun.rules, visitor, group)?;
+                rules(&mut tun.packet_rules, visitor, group)?;
+            }
             Config::RuleConfigGroup(group) => {
                 for rule in group.rules.iter_mut() {
                     visitor(rule)?;

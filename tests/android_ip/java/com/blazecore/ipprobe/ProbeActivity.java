@@ -9,10 +9,24 @@ public final class ProbeActivity extends Activity {
     private String config;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        if (getIntent().getBooleanExtra("stop", false)) {
-            stopService(new Intent(this, ProbeService.class)); finish(); return;
+        dispatch(getIntent());
+    }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        dispatch(intent);
+    }
+    private void dispatch(Intent intent) {
+        if (intent.getBooleanExtra("stop", false)) {
+            startService(new Intent(this, ProbeService.class).setAction(ProbeService.ACTION_STOP));
+            finish();
+            return;
         }
-        config = getIntent().getStringExtra("config");
+        config = intent.getStringExtra("config");
+        if (config == null || config.isEmpty()) {
+            finish();
+            return;
+        }
         Intent consent = VpnService.prepare(this);
         if (consent == null) launch(); else startActivityForResult(consent, 1);
     }
@@ -21,7 +35,8 @@ public final class ProbeActivity extends Activity {
         if (request == 1 && result == RESULT_OK) launch(); else finish();
     }
     private void launch() {
-        startForegroundService(new Intent(this, ProbeService.class).putExtra("config", config));
+        startForegroundService(new Intent(this, ProbeService.class)
+            .setAction(ProbeService.ACTION_START).putExtra("config", config));
         finish();
     }
 }

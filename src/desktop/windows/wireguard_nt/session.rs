@@ -36,15 +36,13 @@ impl Session {
     }
     async fn request(&self, request: Request) -> io::Result<()> {
         let mut pipe = self.pipe.lock().await;
-        protocol::timeout(protocol::CONTROL_TIMEOUT, async {
-            protocol::write(&mut *pipe, &request).await?;
-            let reply: Reply = protocol::read(&mut *pipe).await?;
-            if let Some(error) = reply.error {
-                return Err(io::Error::other(error));
-            }
-            Ok(())
-        })
-        .await
+        protocol::write(&mut *pipe, &request).await?;
+        let reply: Reply =
+            protocol::timeout(protocol::OPERATION_TIMEOUT, protocol::read(&mut *pipe)).await?;
+        match reply.error {
+            Some(error) => Err(io::Error::other(error)),
+            None => Ok(()),
+        }
     }
     pub(crate) fn same_settings(&self, plan: &WindowsWireguardPlan) -> bool {
         &self.plan == plan

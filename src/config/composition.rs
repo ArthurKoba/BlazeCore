@@ -139,15 +139,20 @@ fn validate_position_restrictions(
 pub(crate) fn direct_only(hops: &OneOrSome<ClientChainHop>) -> bool {
     blazecore_domain::source_plan::direct_only(hops.iter(), &|client| client.protocol.is_direct())
 }
-/// A compiled route can carry UDP if any terminal alternative supports it.
+/// Check the existence of a UDP-capable path before binding runtime connectors.
 pub(crate) fn supports_udp(hops: &OneOrSome<ClientChainHop>) -> io::Result<bool> {
     validate(hops)?;
-    let mut supported = false;
-    blazecore_domain::source_plan::visit_terminal(hops.iter(), &mut |client: &ClientConfig| {
-        supported |= client.protocol.supports_udp();
-        Ok::<_, io::Error>(())
-    })?;
-    Ok(supported)
+    Ok(path_supports_udp(hops, true))
+}
+
+fn path_supports_udp(hops: &OneOrSome<ClientChainHop>, prefix_udp: bool) -> bool {
+    hops.iter().fold(prefix_udp, |available, hop| match hop {
+        ClientChainHop::Single(client) => client.protocol.datagram_support().available(available),
+        ClientChainHop::Choice(choice) => choice
+            .members
+            .iter()
+            .any(|member| path_supports_udp(&member.hops, available)),
+    })
 }
 
 #[cfg(test)]
@@ -176,6 +181,28 @@ mod tests {
             panic!()
         };
         client_chains.iter().next().unwrap()
+    }
+
+    #[test]
+    fn socks_associate_preflight_requires_datagrams_from_the_previous_hops() {
+        let client = |protocol| {
+            crate::config::test_support::from_json::<ClientConfig>(json!({
+                "address":"192.0.2.1:1080", "protocol":protocol
+            }))
+            .unwrap()
+        };
+        let relay = client(json!({"type":"socks","udp_mode":"associate"}));
+        for (prefix, expected) in [
+            (json!({"type":"http"}), false),
+            (json!({"type":"socks","udp_mode":"uot_v2"}), true),
+        ] {
+            let hops = OneOrSome::Some(vec![
+                ClientChainHop::Single(client(prefix)),
+                ClientChainHop::Single(relay.clone()),
+            ]);
+            assert_eq!(supports_udp(&hops).unwrap(), expected);
+        }
+        assert!(supports_udp(&OneOrSome::One(ClientChainHop::Single(relay))).unwrap());
     }
 
     #[test]

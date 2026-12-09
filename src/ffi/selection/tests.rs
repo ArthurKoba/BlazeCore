@@ -99,7 +99,10 @@ fn c_names_are_bounded_utf8_and_do_not_echo_values() {
         select_outbound(0, &"я".repeat(64), "west"),
         SelectorStatus::InvalidArgument
     );
-    assert_eq!(blazecore_get_capabilities(), 1);
+    assert_eq!(
+        blazecore_get_capabilities(),
+        BLAZECORE_CAP_SELECTOR_CONTROL | BLAZECORE_CAP_NETWORK_CHANGE
+    );
     assert_eq!(
         select_outbound(0, "route", "west"),
         SelectorStatus::NotRunning

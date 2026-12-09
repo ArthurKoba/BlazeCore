@@ -115,6 +115,23 @@ async fn run_attached<D: PacketIo>(
     }
     let selector = proxy_selector_for_workers(&config, resolver.clone(), transport)?;
     let resources = transport.resources();
+    if config.stack == crate::config::tun::TunStack::Hybrid {
+        let (device, wake) = attach(config.mtu)?;
+        return super::hybrid::run(
+            config,
+            device,
+            wake,
+            shutdown,
+            &mut None,
+            super::hybrid::FlowClients {
+                selector,
+                resolver,
+                resources,
+                admission: None,
+            },
+        )
+        .await;
+    }
     let stack = StackConfig::from(&config);
     stack.resource_limits.validate()?;
     let (device, wake) = attach(stack.mtu)?;

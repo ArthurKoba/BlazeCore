@@ -77,19 +77,20 @@ impl Drop for Socket {
     }
 }
 #[derive(Clone)]
-pub(super) struct Udp(Arc<Socket>);
+pub(super) struct Udp(
+    Arc<Socket>,
+    #[cfg(windows)] Option<Arc<WindowsBridgeRouteGuard>>,
+);
 pub(super) struct Factory(Option<(UdpSender, UdpReceiver)>);
 
 #[derive(Clone)]
 pub(super) enum UdpSender {
     Direct(Udp),
-    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     Detour(super::detour::Sender),
 }
 
 pub(super) enum UdpReceiver {
     Direct(Udp),
-    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     Detour(super::detour::Receiver),
 }
 
@@ -108,12 +109,16 @@ impl Factory {
         };
         let local = socket.local_addr()?;
         let (closed, released) = oneshot::channel();
-        let udp = Udp(Arc::new(Socket {
-            socket: Some(socket),
-            closed: Some(closed),
-            ipv6: local.is_ipv6(),
-            drops,
-        }));
+        let udp = Udp(
+            Arc::new(Socket {
+                socket: Some(socket),
+                closed: Some(closed),
+                ipv6: local.is_ipv6(),
+                drops,
+            }),
+            #[cfg(windows)]
+            None,
+        );
         Ok((
             Self(Some((
                 UdpSender::Direct(udp.clone()),
@@ -124,7 +129,21 @@ impl Factory {
         ))
     }
 
-    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+    #[cfg(windows)]
+    pub(super) fn guard_windows_bridge(
+        &mut self,
+        bridge: uuid::Uuid,
+        network: crate::resources::NetworkRevision,
+    ) {
+        if let Some((UdpSender::Direct(socket), _)) = &mut self.0 {
+            socket.1 = Some(Arc::new(WindowsBridgeRouteGuard {
+                bridge,
+                network,
+                allowed: parking_lot::Mutex::default(),
+            }));
+        }
+    }
+
     pub fn detour(sender: super::detour::Sender, receiver: super::detour::Receiver) -> Self {
         Self(Some((
             UdpSender::Detour(sender),
@@ -147,7 +166,6 @@ impl UdpSender {
     pub async fn send_datagram(&self, packet: &[u8], target: SocketAddr) -> io::Result<()> {
         match self {
             Self::Direct(socket) => socket.send_datagram(packet, target).await,
-            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Self::Detour(sender) => sender.send_to(packet, target),
         }
     }
@@ -156,7 +174,6 @@ impl UdpSender {
     pub fn supports_roaming(&self) -> bool {
         match self {
             Self::Direct(_) => true,
-            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Self::Detour(_) => false,
         }
     }
@@ -167,7 +184,6 @@ impl UdpReceiver {
     pub async fn recv_datagram(&mut self, dst: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Direct(socket) => socket.recv_datagram(dst).await,
-            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Self::Detour(receiver) => {
                 let (datagram, source) = receiver.recv_datagram().await?;
                 dst.get_mut(..datagram.len())
@@ -179,8 +195,57 @@ impl UdpReceiver {
     }
 }
 
+#[cfg(windows)]
+struct WindowsBridgeRouteGuard {
+    bridge: uuid::Uuid,
+    network: crate::resources::NetworkRevision,
+    allowed: parking_lot::Mutex<BridgeRouteCache>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct BridgeRouteCache {
+    at: crate::resources::NetworkCheckpoint,
+    endpoints: std::collections::HashSet<std::net::IpAddr>,
+}
+
+#[cfg(windows)]
+impl WindowsBridgeRouteGuard {
+    fn check(&self, address: std::net::IpAddr) -> io::Result<()> {
+        let checkpoint = self.network.checkpoint();
+        if checkpoint.cacheable() {
+            let allowed = self.allowed.lock();
+            if allowed.at == checkpoint && allowed.endpoints.contains(&address) {
+                return Ok(());
+            }
+        }
+        let routes_to_bridge = crate::desktop::bridge_transport_route(self.bridge)?;
+        if routes_to_bridge(address)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "WireGuard transport route points to the packet bridge",
+            ));
+        }
+        self.network.if_current(checkpoint, || {
+            if checkpoint.cacheable() {
+                let mut allowed = self.allowed.lock();
+                if allowed.at != checkpoint || allowed.endpoints.len() == 64 {
+                    allowed.at = checkpoint;
+                    allowed.endpoints.clear();
+                }
+                allowed.endpoints.insert(address);
+            }
+        })?;
+        Ok(())
+    }
+}
+
 impl Udp {
     async fn send_datagram(&self, packet: &[u8], mut target: SocketAddr) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(bridge) = &self.1 {
+            bridge.check(target.ip().to_canonical())?;
+        }
         if self.0.ipv6
             && let std::net::IpAddr::V4(ip) = target.ip()
         {

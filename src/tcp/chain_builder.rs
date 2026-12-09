@@ -165,7 +165,7 @@ pub(crate) fn build_client_proxy_chain_with_limits(
     let origins = hops.iter().map(|client| client.control.clone()).collect();
     let udp: Vec<_> = hops
         .iter()
-        .map(|client| client.protocol.supports_udp())
+        .map(|client| client.protocol.datagram_support())
         .collect();
     let mut subsequent_hops = Vec::new();
     for config in hops.into_iter().skip(1) {
@@ -391,6 +391,7 @@ mod tests {
             protocol: ResolvedClientProxyConfig::Socks {
                 username: None,
                 password: None,
+                udp_mode: Default::default(),
             },
             ..Default::default()
         }

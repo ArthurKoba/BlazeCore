@@ -23,7 +23,10 @@ pub(crate) async fn start_tun_server_for_workers(
             "managed TUN requires the process network session",
         ));
     }
-    let device = WindowsDeviceConfig::new(&config)?;
+    let device = match config.windows_packet_bridge {
+        Some(guid) => WindowsDeviceConfig::for_packet_bridge(&config, guid)?,
+        None => WindowsDeviceConfig::new(&config)?,
+    };
     start_with_device(
         config,
         resolver,
@@ -43,55 +46,75 @@ pub(crate) async fn start_windows_tun(
     start_with_device(config, resolver, ready(Ok(device)), transport).await
 }
 
-async fn start_with_device<D: PacketIo>(
+// Keep the concrete device futures off the process startup and reload stack.
+fn start_with_device<'a, D: PacketIo>(
     config: ResolvedTunConfig,
     resolver: Arc<dyn Resolver>,
     device: impl Future<Output = io::Result<D>> + Send + 'static,
-    transport: &ClientTransportFactory<'_>,
-) -> io::Result<TunTask> {
-    if config.stack == crate::config::tun::TunStack::RawIp {
-        let handle = config
-            .packet_port
-            .clone()
-            .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
-        return spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
+    transport: &'a ClientTransportFactory<'_>,
+) -> futures::future::BoxFuture<'a, io::Result<TunTask>> {
+    Box::pin(async move {
+        if config.stack == crate::config::tun::TunStack::RawIp {
+            let handle = config
+                .packet_port
+                .clone()
+                .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
+            return spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
+                let mut started = Some(started);
+                let result = async {
+                    crate::packet_router::tun::run(
+                        device.await?,
+                        handle,
+                        crate::ip_stack::wake::Wake::new()?,
+                        shutdown,
+                        &mut started,
+                    )
+                    .await
+                }
+                .await;
+                report_startup(result, started)
+            })
+            .await;
+        }
+        let selector = proxy_selector_for_workers(&config, resolver.clone(), transport)?;
+        let stack = StackConfig::from(&config);
+        let resources = transport.resources().clone();
+
+        spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
             let mut started = Some(started);
             let result = async {
-                crate::packet_router::tun::run(
-                    device.await?,
-                    handle,
-                    crate::ip_stack::wake::Wake::new()?,
+                let device = device.await?;
+                if config.stack == crate::config::tun::TunStack::Hybrid {
+                    return super::hybrid::run(
+                        config,
+                        device,
+                        crate::ip_stack::wake::Wake::new()?,
+                        shutdown,
+                        &mut started,
+                        super::hybrid::FlowClients {
+                            selector,
+                            resolver,
+                            resources: &resources,
+                            admission: None,
+                        },
+                    )
+                    .await;
+                }
+                let tcp_stack = TcpStackDirect::with_device(device, stack.clone(), None)?;
+                relay_tun(
+                    tcp_stack,
+                    stack,
+                    selector,
+                    resolver,
                     shutdown,
                     &mut started,
+                    &resources,
                 )
                 .await
             }
             .await;
             report_startup(result, started)
         })
-        .await;
-    }
-    let selector = proxy_selector_for_workers(&config, resolver.clone(), transport)?;
-    let stack = StackConfig::from(&config);
-    let resources = transport.resources().clone();
-
-    spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
-        let mut started = Some(started);
-        let result = async {
-            let tcp_stack = TcpStackDirect::with_device(device.await?, stack.clone(), None)?;
-            relay_tun(
-                tcp_stack,
-                stack,
-                selector,
-                resolver,
-                shutdown,
-                &mut started,
-                &resources,
-            )
-            .await
-        }
-        .await;
-        report_startup(result, started)
+        .await
     })
-    .await
 }

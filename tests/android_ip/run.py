@@ -32,13 +32,13 @@ def command(args, *, timeout=60, env=None):
     return completed.stdout
 
 
-def wait_for(predicate, seconds, context):
+def wait_for(predicate, seconds, context, *, interval=0.1):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         result = predicate()
         if result:
             return result
-        time.sleep(0.1)
+        time.sleep(interval)
     raise TimeoutError(context)
 
 
@@ -209,6 +209,15 @@ class Device:
     def logs(self):
         return self.run("logcat", "-d", "-v", "brief", "BlazeCoreIpProbe:I", "blazecore:D", "*:S")
 
+    def wait_for_logs(self, *markers, timeout, context):
+        def matched():
+            logs = self.logs()
+            if "FAILED" in logs or "PROTECT false" in logs:
+                raise RuntimeError(logs)
+            return logs if all(marker in logs for marker in markers) else None
+
+        return wait_for(matched, timeout, context)
+
     def activity(self, *extras):
         return self.run("shell", "am", "start", "-W", "-n", PACKAGE + "/.ProbeActivity", *extras)
 
@@ -221,16 +230,16 @@ def scenario(args, device, capture, directory, provider):
     try:
         ready = wait_for(lambda: json.loads((work / "ready.json").read_text()) if (work / "ready.json").exists() else None, 10, "peer readiness")
         device.run("logcat", "-c")
-        device.activity("--es", "config", config(ready, provider))
+        encoded = config(ready, provider)
+        device.activity("--es", "config", encoded)
         interface = wait_for(lambda: tun_interface(device), 10, "test VPN interface creation")
         trace = work / "tun-capture.txt"
         stream = trace.open("w")
         monitor = subprocess.Popen([str(device.adb), "-s", device.serial, "shell", str(capture), interface],
                                    stdout=stream, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
         wait_for(lambda: "CAPTURE_READY" in trace.read_text(), 5, "independent TUN capture readiness")
-        logs = wait_for(lambda: device.logs() if "READY running=true" in device.logs() else None, 35, "actual JNI/VPN UDP readiness")
-        if "FAILED" in logs or "PROTECT false" in logs:
-            raise RuntimeError(logs)
+        device.wait_for_logs("READY running=true", "android-IP-UDP4-after-network-event_OK",
+                             timeout=45, context="JNI/VPN UDP exchange before and after the network event")
         wait_for(lambda: any(b"android-IP-unprotected-control" in data for data in received(work / "received.jsonl")),
                  5, "unprotected control must be captured inside WG, rather than disappear or leak directly")
         expected = probes()
@@ -242,14 +251,14 @@ def scenario(args, device, capture, directory, provider):
                  10, "Android kernel ICMP replies through actual TUN and encrypted peer")
         wait_for(lambda: all(any(tcp_reset(data, family) for data in received(work / "received.jsonl")) for family in (4, 6)),
                  10, "Android kernel TCP resets must return through actual TUN")
-        logs = wait_for(lambda: device.logs() if all(marker in device.logs() for marker in ("reverse-UDP4_OK", "reverse-UDP6_OK")) else None,
-                        10, "Android applications must accept unsolicited UDP over actual TUN")
-        if "FAILED" in logs:
-            raise RuntimeError(logs)
+        device.wait_for_logs("reverse-UDP4_OK", "reverse-UDP6_OK", timeout=10,
+                             context="Android applications must accept unsolicited UDP over actual TUN")
         wait_for(lambda: all(any(unsolicited_udp_reply(data, family) for data in received(work / "received.jsonl")) for family in (4, 6)),
                  5, "host encrypted peer must receive unsolicited UDP application replies")
+        device.activity("--es", "config", encoded)
+        device.wait_for_logs("DUPLICATE_START", timeout=10, context="replayed start must retain the active JNI session")
         device.activity("--ez", "stop", "true")
-        stopped = wait_for(lambda: device.logs() if "STOPPED running=false" in device.logs() else None, 10, "JNI stop must finish")
+        stopped = device.wait_for_logs("STOPPED running=false", timeout=10, context="JNI stop must finish")
         wait_for(lambda: interface_removed(device), 5, "test VPN interface cleanup")
         (work / "logcat.txt").write_text(stopped)
         (work / "stop").touch(); peer.wait(timeout=10)
@@ -258,7 +267,8 @@ def scenario(args, device, capture, directory, provider):
         result = json.loads((work / "peer_result.json").read_text())
         result.update({"provider": provider, "actual_tun_packets": len(expected), "ttl1_host_delivery": True,
                        "arbitrary_protocol253": True, "unsolicited_udp4_udp6": True, "kernel_icmp4_icmp6": True,
-                       "kernel_tcp4_tcp6": True, "jni_stop_cleanup": True, "protect_successes": stopped.count("PROTECT true")})
+                       "kernel_tcp4_tcp6": True, "jni_network_event_preserves_ip_delivery": True,
+                       "jni_stop_cleanup": True, "protect_successes": stopped.count("PROTECT true")})
         (work / "result.json").write_text(json.dumps(result, indent=2))
         return result
     finally:
@@ -276,6 +286,20 @@ def scenario(args, device, capture, directory, provider):
             try: monitor.wait(timeout=38)
             except subprocess.TimeoutExpired: monitor.terminate(); monitor.wait(timeout=5)
         output.close()
+
+
+def android_services_ready(device, emulator):
+    if emulator.poll() is not None:
+        raise RuntimeError(f"disposable Android emulator exited with status {emulator.returncode}")
+    try:
+        if device.run("shell", "getprop", "sys.boot_completed", timeout=5).strip() != "1":
+            return False
+        package = device.run("shell", "cmd", "package", "path", "android", timeout=5)
+        user = device.run("shell", "am", "get-current-user", timeout=5)
+        settings = device.run("shell", "settings", "get", "global", "device_provisioned", timeout=5)
+        return package.startswith("package:") and user.strip().isdigit() and settings.strip() in {"0", "1", "null"}
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return False
 
 
 def main():
@@ -300,27 +324,41 @@ def main():
         raise RuntimeError("refusing to take over an already running emulator")
     emulator_log = (directory / "emulator.log").open("w")
     emulator = subprocess.Popen([str(args.sdk / "emulator/emulator.exe"), "-avd", args.avd, "-port", str(args.port),
-                                 "-read-only", "-no-snapshot-load", "-no-snapshot-save", "-no-window", "-no-audio"],
+                                 "-read-only", "-no-snapshot-load", "-no-snapshot-save", "-no-window", "-no-audio",
+                                 "-no-boot-anim"],
                                 stdout=emulator_log, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
     try:
-        device.run("wait-for-device", timeout=120)
-        wait_for(lambda: device.run("shell", "getprop", "sys.boot_completed").strip() == "1", 120, "Android boot_completed")
+        wait_for(lambda: android_services_ready(device, emulator), 300,
+                 "Android package and activity services readiness", interval=2)
         device.run("root"); device.run("wait-for-device", timeout=30)
         if device.run("shell", "id", "-u").strip() != "0":
             raise RuntimeError("actual TUN capture requires root only inside the disposable emulator")
-        device.run("install", "-r", str(apk), timeout=60)
+        device.run("shell", "cmd", "package", "path", "android", timeout=45)
+        print("Android package service ready. Installing the test APK from a staged file.", flush=True)
+        device.run("install", "--no-streaming", "-r", str(apk), timeout=150)
         device.run("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
         device.run("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
         remote = "/data/local/tmp/blazecore_ip_capture"
         device.run("push", str(capture), remote); device.run("shell", "chmod", "700", remote)
-        results = [scenario(args, device, remote, directory, provider) for provider in ("wg", "awg")]
+        results = []
+        failures = {}
+        for provider in ("wg", "awg"):
+            try:
+                results.append(scenario(args, device, remote, directory, provider))
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                failures[provider] = str(error)
+                print(f"{provider}: {error}", flush=True)
+
         provenance = {"source_head": command(["git", "-c", "safe.directory=" + str(ROOT), "rev-parse", "HEAD"]).strip(),
                       "library_sha256": sha256(args.library), "apk_sha256": sha256(apk), "peer_sha256": sha256(args.peer),
                       "android_fingerprint": device.run("shell", "getprop", "ro.build.fingerprint").strip(),
                       "android_abi": device.run("shell", "getprop", "ro.product.cpu.abi").strip(),
-                      "runtime": "actual API35 x86_64 read-only AVD; not physical ARM64", "results": results}
+                      "runtime": "actual API35 x86_64 read-only AVD; not physical ARM64",
+                      "results": results, "failures": failures}
         (directory / "qualification.json").write_text(json.dumps(provenance, indent=2))
         print(json.dumps(provenance, indent=2))
+        if failures:
+            raise RuntimeError("Android qualification failed: " + ", ".join(failures))
     finally:
         if emulator.poll() is None:
             try: device.run("uninstall", PACKAGE)

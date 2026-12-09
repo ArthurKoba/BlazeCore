@@ -30,8 +30,9 @@ rules: [RuleConfig]
 - **Linux**：需要 root 或 `CAP_NET_ADMIN`。创建具有指定名称/地址的设备。
 - **Windows**：将 `wintun.dll` 放在 `blazecore.exe` 旁边。直接捕获需要管理员权限。
   为当前用户安装 `BlazeCoreTun` 服务后，可在普通用户会话中运行 `auto_route: true`
-  托管配置。直接捕获需要设置 `address`，可选设置 `device_name` 和 `netmask`。
-  Windows TUN 支持 IPv4 和 IPv6，MTU 至少为 1280。
+  托管配置。直接捕获可使用 `addresses` 在同一个适配器上配置 IPv4 和 IPv6，
+  每个地址族最多一个 CIDR。单个地址也可用 `address` 和可选的 `netmask`。
+  两种写法均可选设置 `device_name`，MTU 至少为 1280。
 - **Android**：将 `VpnService.Builder.establish()` 返回的描述符传入
   `startWithFd`。核心会在 JNI 调用返回前复制描述符。
 - **iOS**：通过数据包流 C 接口连接 `NEPacketTunnelFlow`。
@@ -72,13 +73,23 @@ rules: [RuleConfig]
 站点/TUN FIB；客户端的 `/0` AllowedIPs 不会成为自动反向默认路由。
 
 规则仅按目的 IP 首次匹配。放行可选择一个固定原始 WG/AWG 出站，或不指定链/direct 来查找站点 FIB。
-未匹配、block、伪造源地址和无路由均不会使用代理回退。原始模式拒绝域名/端口规则、选择器、
-地址重写、DNS 劫持、流限制、嗅探、代理链、卸载和 `auto_redirect`。`auto_dns` 默认关闭。
+未匹配、block、伪造源地址和无路由均不会使用代理回退。原始数据包规则拒绝域名/端口规则、
+选择器、地址重写、DNS 劫持、流限制、嗅探、代理链、卸载和 `auto_redirect`。
+WireGuard 端点可以通过 `peer_client_chain` 单独传输加密的 UDP 数据报。`auto_dns` 默认关闭。
 
 Windows Wintun、Unix 设备与移动 FD/packet-flow 使用同一个有界 packet pump。
 路由可由管理员配置，或使用现有桌面 `auto_route` 会话并设置 `auto_dns: false`。
 Android VpnService 和 iOS Network Extension 负责系统路由、权限及套接字保护。
 可通过 `--inherit-tun-fd` 传入继承的描述符。Linux 的精简无 `flow-stack` 构建仍支持此方式和 WG/AWG 站点转发。
+
+### 混合数据包与流路由
+
+使用 `stack: hybrid` 可在同一个 TUN 上运行两种路由。通过 `raw_destinations` 声明站点网段，
+通过 `source_prefixes` 授权源网段。使用 `packet_rules` 将站点数据包交给固定的 WireGuard
+或 AmneziaWG 端点。其余目的地址交给流栈，使用普通的 `rules`、DNS 和嗅探配置。
+应用选择由数据包进入 TUN 前的系统 VPN 策略负责。
+
+混合栈支持托管路由并需要流栈。禁用 `auto_redirect` 和分段卸载，使分类器读取原始 IP 报头。
 
 ### 移动平台数据包适配器
 

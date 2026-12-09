@@ -435,7 +435,7 @@ fn resolve_backend_for(
             tcp_udp: traffic == Traffic::TcpUdp,
             raw_ip: traffic == Traffic::RawIp,
             packet_io: true,
-            proxy_carrier: traffic == Traffic::TcpUdp,
+            proxy_carrier: true,
         }),
     };
     let decision = data_plane::resolve(

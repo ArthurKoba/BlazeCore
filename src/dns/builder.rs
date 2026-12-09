@@ -384,6 +384,82 @@ impl DnsRegistry {
     }
 }
 
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+pub(crate) fn wireguard_endpoint_resolver(
+    config: &crate::config::ValidatedConfigs,
+    ranges: &[IpNetwork],
+    factory: &ClientTransportFactory<'_>,
+) -> std::io::Result<Arc<dyn Resolver>> {
+    let Some(address) = config.wireguard_bootstrap_dns else {
+        return Ok(real_only(
+            super::scoped_native_resolver(factory),
+            ranges.to_vec().into(),
+        ));
+    };
+    let runtime = RuntimeDns::new(factory);
+    let ip = address.ip().to_canonical();
+    if address.port() == 0
+        || !crate::address::is_unicast_ip(ip)
+        || matches!(address, std::net::SocketAddr::V6(v6)
+            if v6.scope_id() != 0 || v6.flowinfo() != 0 || v6.ip().is_unicast_link_local())
+        || ranges.iter().any(|range| range.contains(ip))
+        || crate::config::tun_endpoint_ips(&config.configs)
+            .any(|endpoint| endpoint.to_canonical() == ip)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wireguard_bootstrap_dns requires a unicast DNS address outside synthetic addresses and TUN endpoints",
+        ));
+    }
+    let at = runtime.resources.network_revision().checkpoint();
+    let forbidden = ranges.to_vec().into();
+    let server = ParsedDnsServer::Udp {
+        addr: std::net::SocketAddr::new(ip, address.port()),
+    };
+    let limits = config.global_limits;
+    let resolver = build_native_bootstrap(server.clone(), limits, &forbidden, &runtime)?;
+    Ok(Arc::new(WireguardBootstrap {
+        server,
+        limits,
+        forbidden,
+        runtime,
+        resolved: parking_lot::Mutex::new((at, resolver)),
+    }))
+}
+
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+#[derive(Debug)]
+struct WireguardBootstrap {
+    server: ParsedDnsServer,
+    limits: GlobalLimits,
+    forbidden: Arc<[IpNetwork]>,
+    runtime: Arc<RuntimeDns>,
+    resolved: parking_lot::Mutex<(crate::resources::NetworkCheckpoint, Arc<dyn Resolver>)>,
+}
+
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+impl Resolver for WireguardBootstrap {
+    fn resolve_location(
+        &self,
+        location: &crate::address::NetLocation,
+    ) -> crate::resolver::ResolveFuture {
+        let mut resolved = self.resolved.lock();
+        let at = self.runtime.resources.network_revision().checkpoint();
+        if resolved.0 != at {
+            match build_native_bootstrap(
+                self.server.clone(),
+                self.limits,
+                &self.forbidden,
+                &self.runtime,
+            ) {
+                Ok(resolver) => *resolved = (at, resolver),
+                Err(error) => return Box::pin(std::future::ready(Err(error))),
+            }
+        }
+        resolved.1.resolve_location(location)
+    }
+}
+
 fn build_native_bootstrap(
     server: ParsedDnsServer,
     limits: GlobalLimits,

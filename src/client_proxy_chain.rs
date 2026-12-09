@@ -191,12 +191,12 @@ impl ClientProxyChain {
         use blazecore_domain::graph::{LeafCapabilities, PathCapabilities};
         let first = LeafCapabilities {
             direct: matches!(initial, InitialHopEntry::Direct(_)),
-            udp: initial.supports_udp(),
+            udp: initial.supports_udp().into(),
         };
         let capabilities = PathCapabilities::from_leaves(std::iter::once(first).chain(
             subsequent.iter().map(|proxy| LeafCapabilities {
                 direct: false,
-                udp: proxy.supports_udp(),
+                udp: proxy.supports_udp().into(),
             }),
         ));
         Self::fixed_with_capabilities(initial, subsequent, origins, capabilities)
@@ -367,38 +367,14 @@ impl ClientProxyChain {
 
     #[cfg(any(
         test,
-        all(
-            any(unix, windows),
-            any(feature = "flow-stack", not(target_os = "linux")),
-            any(feature = "wireguard", feature = "amneziawg")
-        )
+        all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg"))
     ))]
     pub async fn connect_udp_bidirectional(
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        self.connect_udp_observed(resolver, target, None).await
-    }
-
-    #[cfg(any(
-        test,
-        all(
-            any(unix, windows),
-            any(feature = "flow-stack", not(target_os = "linux")),
-            any(feature = "wireguard", feature = "amneziawg")
-        )
-    ))]
-    async fn connect_udp_observed(
-        &self,
-        resolver: &Arc<dyn Resolver>,
-        target: ResolvedLocation,
-        names: Option<&mut Vec<String>>,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         let path = self.select(true)?;
-        if let Some(names) = names {
-            *names = path.route_names();
-        }
         path.with_route_activity(path.connect_udp(resolver, target, None))
             .await
     }
@@ -628,20 +604,9 @@ impl SelectedPath {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let route = self.selected_route(resolver);
-        match route.last_proxy() {
-            Some(proxy) => {
-                proxy
-                    .connect_udp_with_dialer(route.prefix(proxy.proxy_location().into()), target)
-                    .await
-            }
-            None => {
-                route
-                    .socket()
-                    .connect_udp_bidirectional(resolver, target)
-                    .await
-            }
-        }
+        self.selected_route(resolver)
+            .connect_datagrams(target)
+            .await
     }
 
     async fn connect_single_udp(
@@ -759,6 +724,26 @@ impl SelectedRoute {
         })
     }
 
+    async fn connect_datagrams(
+        &self,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        if let Some(proxy) = self.last_proxy() {
+            if !proxy.supports_udp() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "proxy route to the UDP relay has no datagram capability",
+                ));
+            }
+            return proxy
+                .connect_udp_with_dialer(self.prefix(proxy.proxy_location().into()), target)
+                .await;
+        }
+        self.socket()
+            .connect_udp_bidirectional(&self.resolver, target)
+            .await
+    }
+
     async fn connect(&self, target: ResolvedLocation) -> std::io::Result<TcpClientSetupResult> {
         match self.last_proxy() {
             Some(proxy) => {
@@ -817,6 +802,21 @@ impl CarrierDialer for PrefixDialer {
         target: &NetLocation,
     ) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
         self.stream_to(&target.clone().into()).await
+    }
+
+    fn target(&self) -> Option<&NetLocation> {
+        Some(self.target.location())
+    }
+
+    fn has_direct_peer(&self) -> bool {
+        self.route.last_proxy().is_none()
+    }
+
+    async fn open_datagram_to(
+        &self,
+        target: &NetLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        self.route.connect_datagrams(target.clone().into()).await
     }
 
     async fn open_quic(&self) -> std::io::Result<QuicCarrier> {

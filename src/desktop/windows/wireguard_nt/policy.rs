@@ -67,6 +67,13 @@ pub(super) struct Policy {
     pub quiesce: Vec<Rule>,
     pub ports: Vec<u16>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgeDefault {
+    Neither,
+    Ingress,
+    Egress,
+}
+
 fn c(field: Field, value: Value) -> Condition {
     Condition {
         field,
@@ -142,28 +149,7 @@ impl Policy {
                 policy.local(IpNetwork::from(address.ip()), tunnel);
             }
         }
-        for acl in &plan.forwarding {
-            let ingress = scope::forwarding_interface(&acl.ingress_guid, acl.source, false)?;
-            let egress = scope::forwarding_interface(&acl.egress_guid, acl.destination, true)?;
-            let ingress_guid =
-                uuid::Uuid::parse_str(&acl.ingress_guid).map_err(io::Error::other)?;
-            if !plan
-                .interfaces
-                .iter()
-                .any(|i| i.adapter_guid == ingress_guid)
-            {
-                bind_source(&mut sources, acl.source, ingress.1)?;
-            }
-            policy.forward(ingress.0, ingress.1, egress.0, acl.source, acl.destination);
-            let egress_guid = uuid::Uuid::parse_str(&acl.egress_guid).map_err(io::Error::other)?;
-            if !plan
-                .interfaces
-                .iter()
-                .any(|i| i.adapter_guid == egress_guid)
-            {
-                policy.local(acl.destination, egress.0);
-            }
-        }
+        policy.add_forwarding(plan, &mut sources)?;
         for (prefix, index) in sources {
             policy.source_authority(prefix, index);
         }
@@ -198,6 +184,48 @@ impl Policy {
         }
         Ok(policy)
     }
+    fn add_forwarding(
+        &mut self,
+        plan: &WindowsWireguardPlan,
+        sources: &mut std::collections::BTreeMap<IpNetwork, u32>,
+    ) -> io::Result<()> {
+        if plan.forwarding.is_empty() {
+            return Ok(());
+        }
+        let routes = super::super::routes::RouteTable::read()?;
+        let bridge = plan
+            .packet_bridge
+            .as_ref()
+            .map(|bridge| bridge.adapter_guid.as_str());
+        for acl in &plan.forwarding {
+            let ingress_guid =
+                uuid::Uuid::parse_str(&acl.ingress_guid).map_err(io::Error::other)?;
+            let egress_guid = uuid::Uuid::parse_str(&acl.egress_guid).map_err(io::Error::other)?;
+            let ingress = scope::forwarding_interface(ingress_guid, acl.source)?;
+            let egress = scope::forwarding_interface(egress_guid, acl.destination)?;
+            scope::verify_forwarding_route(routes.rows(), acl.destination, egress.0)?;
+            let default = bridge_default(bridge, acl);
+            if default != BridgeDefault::Ingress
+                && !plan
+                    .interfaces
+                    .iter()
+                    .any(|i| i.adapter_guid == ingress_guid)
+            {
+                bind_source(sources, acl.source, ingress.1)?;
+            }
+            self.forward(ingress.1, egress.0, acl.source, acl.destination, default);
+            if default != BridgeDefault::Egress
+                && !plan
+                    .interfaces
+                    .iter()
+                    .any(|i| i.adapter_guid == egress_guid)
+            {
+                self.local(acl.destination, egress.0);
+            }
+        }
+        Ok(())
+    }
+
     fn quiesce_interface(&mut self, luid: u64, index: u32) {
         let weight = 0xf000_0000_0000_0000;
         for (layer, field, value) in [
@@ -315,44 +343,52 @@ impl Policy {
     }
     fn forward(
         &mut self,
-        ingress: u64,
         index: u32,
         egress: u64,
         source: IpNetwork,
         destination: IpNetwork,
+        default: BridgeDefault,
     ) {
         let layer = family(source.is_ipv4(), [Layer::Forward4, Layer::Forward6]);
         let arrival = c(Field::Ingress, Value::U32(index));
+        let next_hop = c(Field::Egress, Value::U64(egress));
+        let target = c(Field::Destination, Value::Prefix(destination));
+        let allow = vec![
+            arrival.clone(),
+            c(Field::Source, Value::Prefix(source)),
+            target.clone(),
+            next_hop.clone(),
+        ];
 
         self.rules
             .push(rule(layer, true, false, FALLBACK, vec![arrival.clone()]));
-        self.rules.push(rule(
-            layer,
-            false,
-            true,
-            priority(destination) + 1,
-            vec![
-                arrival,
-                c(Field::Source, Value::Prefix(source)),
-                c(Field::Destination, Value::Prefix(destination)),
-                c(Field::Egress, Value::U64(egress)),
-            ],
-        ));
-        self.rules.push(rule(
-            layer,
-            false,
-            false,
-            priority(destination),
-            vec![c(Field::Destination, Value::Prefix(destination))],
-        ));
-        self.rules.push(rule(
-            layer,
-            false,
-            false,
-            FALLBACK,
-            vec![c(Field::Ingress, Value::U32(index))],
-        ));
-        let _ = ingress; // Identity is retained by the resolved interface index and verified on each check.
+        if default == BridgeDefault::Ingress {
+            self.rules
+                .push(rule(layer, true, true, priority(source) + 1, allow.clone()));
+        }
+        self.rules
+            .push(rule(layer, false, true, priority(destination) + 1, allow));
+        let mut deny = vec![target];
+        if default == BridgeDefault::Egress {
+            deny.push(next_hop);
+        }
+        self.rules
+            .push(rule(layer, false, false, priority(destination), deny));
+        self.rules
+            .push(rule(layer, false, false, FALLBACK, vec![arrival]));
+    }
+}
+
+fn bridge_default(
+    bridge: Option<&str>,
+    acl: &crate::config::windows_wireguard::WindowsWireguardForwardRule,
+) -> BridgeDefault {
+    if bridge == Some(acl.ingress_guid.as_str()) && acl.source.prefix() == 0 {
+        BridgeDefault::Ingress
+    } else if bridge == Some(acl.egress_guid.as_str()) && acl.destination.prefix() == 0 {
+        BridgeDefault::Egress
+    } else {
+        BridgeDefault::Neither
     }
 }
 #[cfg(test)]
@@ -385,11 +421,11 @@ mod tests {
             ports: vec![],
         };
         p.forward(
-            7,
             3,
             7,
             "10.1.0.0/16".parse().unwrap(),
             "10.2.0.0/16".parse().unwrap(),
+            BridgeDefault::Neither,
         );
         let r = p.rules.iter().find(|r| r.permit && !r.sources).unwrap();
         assert!(r.conditions.contains(&c(Field::Egress, Value::U64(7))));
@@ -399,6 +435,41 @@ mod tests {
         )));
         assert!(p.rules.iter().any(|r| r.sources && !r.permit));
     }
+    #[test]
+    fn default_bridge_rules_scope_replies_and_do_not_block_other_forwarding() {
+        let mut policy = Policy {
+            rules: vec![],
+            quiesce: vec![],
+            ports: vec![],
+        };
+        let default = "0.0.0.0/0".parse().unwrap();
+        let site = "10.1.0.0/16".parse().unwrap();
+        policy.forward(3, 8, site, default, BridgeDefault::Egress);
+        policy.forward(4, 7, default, site, BridgeDefault::Ingress);
+
+        let default_target = c(Field::Destination, Value::Prefix(default));
+        let bridge = c(Field::Egress, Value::U64(8));
+        let reply_target = c(Field::Destination, Value::Prefix(site));
+        let native = c(Field::Egress, Value::U64(7));
+        let deny_default = policy
+            .rules
+            .iter()
+            .find(|rule| !rule.permit && rule.conditions.contains(&default_target))
+            .unwrap();
+        assert!(deny_default.conditions.contains(&bridge));
+        let reply = policy
+            .rules
+            .iter()
+            .find(|rule| rule.sources && rule.permit)
+            .unwrap();
+        assert!(reply.conditions.contains(&reply_target));
+        assert!(reply.conditions.contains(&native));
+        assert!(reply.conditions.contains(&c(Field::Ingress, Value::U32(4))));
+        for rule in &policy.rules {
+            rule.validate().unwrap();
+        }
+    }
+
     #[test]
     fn longest_prefix_authority_precedes_default_allow() {
         let mut p = Policy {
@@ -559,11 +630,11 @@ mod quiesce_tests {
             ports: vec![],
         };
         policy.forward(
-            7,
             3,
             7,
             "10.1.0.0/16".parse().unwrap(),
             "10.2.0.0/16".parse().unwrap(),
+            BridgeDefault::Neither,
         );
         policy.quiesce_interface(7, 3);
         assert_eq!(policy.quiesce.len(), 8);

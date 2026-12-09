@@ -105,6 +105,7 @@ impl Engine {
         for lease in &mut self.leases {
             lease.activate()?;
         }
+        self.verify_forwarding_scope()?;
         self.guard.resume()?;
         super::state::Committer::save(
             &mut Transition {
@@ -123,6 +124,14 @@ impl Engine {
         self.guard.verify()?;
         for lease in &self.leases {
             lease.verify_active()?;
+        }
+        self.verify_forwarding_scope()
+    }
+    fn verify_forwarding_scope(&self) -> io::Result<()> {
+        if !self.plan.forwarding.is_empty()
+            && super::policy::Policy::compile(&self.plan)? != self.record.policy
+        {
+            return Err(io::Error::other("native route/interface policy drift"));
         }
         Ok(())
     }
@@ -291,7 +300,19 @@ impl super::state::Committer for Transition<'_> {
         })
     }
     fn install(&mut self) -> io::Result<()> {
-        self.guard.install()
+        let Err(error) = self.guard.install() else {
+            return Ok(());
+        };
+        // A failed transaction with every declared WFP object absent has no
+        // installed generation to recover. The adapters were verified DOWN.
+        if matches!(self.guard.presence(), Ok(super::state::Presence::Absent)) {
+            self.journal.clear().map_err(|cleanup| {
+                io::Error::other(format!(
+                    "{error}; clearing the uninstalled generation failed: {cleanup}"
+                ))
+            })?;
+        }
+        Err(error)
     }
     fn quiesce(&mut self) -> io::Result<()> {
         self.guard.quiesce()

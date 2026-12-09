@@ -23,29 +23,17 @@ pub(crate) async fn run(
     ready: &mut Option<oneshot::Sender<io::Result<()>>>,
 ) -> io::Result<()> {
     let mut attachment = handle.attach(wake.clone())?;
-    let running = Arc::new(AtomicBool::new(true));
-    let active = running.clone();
-    let worker_wake = wake.clone();
-    let (completed, mut completion) = oneshot::channel();
-    let worker = thread::Builder::new()
-        .name("blazecore-packet-tun".into())
-        .spawn(move || {
-            let result = pump(&mut device, &mut attachment, &mut receive, &active);
-            active.store(false, Ordering::Relaxed);
-            worker_wake.notify();
-            let _ = completed.send(result);
-        })?;
-    let worker = Worker {
-        running,
-        wake,
-        thread: Some(worker),
-    };
+    let mut pump = PacketPump::spawn(wake, move |running| {
+        pump(&mut device, &mut attachment, &mut receive, running)
+    })?;
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok(()));
     }
-    let result = tokio::select! { biased; _ = &mut shutdown => Ok(()), _completion = &mut completion => _completion.map_err(io::Error::other)?, };
-    drop(worker);
-    result
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => Ok(()),
+        _completion = pump.wait() => _completion,
+    }
 }
 
 fn pump(
@@ -80,24 +68,12 @@ fn receive_batch(
             break;
         };
         progress = true;
-        let Some(packet) = packet.reserve(&attachment.budget) else {
-            attachment.drops.fetch_add(1, Ordering::Relaxed);
-            continue;
-        };
-        match attachment.input.try_send(packet) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                attachment.drops.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-        }
+        attachment.offer(packet)?;
     }
     Ok(progress)
 }
 
-fn send_batch(
+pub(crate) fn send_batch(
     device: &impl PacketIo,
     attachment: &mut super::runtime::Attachment,
 ) -> io::Result<bool> {
@@ -117,6 +93,40 @@ fn send_batch(
         }
     }
     Ok(progress)
+}
+
+pub(crate) struct PacketPump {
+    completion: oneshot::Receiver<io::Result<()>>,
+    _worker: Worker,
+}
+
+impl PacketPump {
+    pub(crate) fn spawn(
+        wake: Wake,
+        run: impl FnOnce(&AtomicBool) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let running = Arc::new(AtomicBool::new(true));
+        let active = running.clone();
+        let (completed, completion) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("blazecore-packet-tun".into())
+            .spawn(move || {
+                let result = run(&active);
+                let _ = completed.send(result);
+            })?;
+        Ok(Self {
+            completion,
+            _worker: Worker {
+                running,
+                wake,
+                thread: Some(thread),
+            },
+        })
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<()> {
+        (&mut self.completion).await.map_err(io::Error::other)?
+    }
 }
 
 struct Worker {

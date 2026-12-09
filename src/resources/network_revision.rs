@@ -88,6 +88,28 @@ impl NetworkRevision {
         .advance();
     }
 
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", feature = "ffi"),
+        all(test, unix, feature = "ffi")
+    ))]
+    pub(crate) fn embedded_path_changed(&self) {
+        self.state.send_modify(|current| {
+            current.revision = current.revision.wrapping_add(1);
+            current.observation = Observation::Watching;
+        });
+    }
+
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+    pub(crate) async fn changed_from(&self, checkpoint: NetworkCheckpoint) {
+        let _ = self
+            .state
+            .subscribe()
+            .wait_for(|current| *current != checkpoint)
+            .await;
+    }
+
     pub(crate) fn if_current<T>(
         &self,
         expected: NetworkCheckpoint,

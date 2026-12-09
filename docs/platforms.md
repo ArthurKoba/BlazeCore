@@ -42,7 +42,11 @@ Build, локальный runtime, data path и продуктовый VPN-сц�
 
 Системным VPN-сеансом управляют `VpnService` на Android и Packet Tunnel Provider
 на iOS и macOS. BlazeCore владеет обработкой пакетов, ресурсами стека и
-остановкой своей части сеанса. Для macOS статическую библиотеку с C ABI
+остановкой своей части сеанса. При смене внешней сети хост вызывает
+`notifyNetworkChanged(handle)` через JNI или `blazecore_notify_network_changed(handle)`
+через C ABI. Ядро обновляет состояние выбора выхода и пересоздаёт прокси-транспорт
+WireGuard/AmneziaWG, сохраняя системный TUN и пакетный маршрутизатор.
+Для macOS статическую библиотеку с C ABI
 собирают с `--features ffi`. Нативная проверка macOS сверяет C-экспорты
 Packet Tunnel и кладёт `libblazecore.a` и `blazecore.h` в один каталог
 артефактов с контрольными суммами. Упаковка, подпись и запуск проверяются

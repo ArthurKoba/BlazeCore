@@ -187,13 +187,13 @@ pub trait TcpClientHandler: Send + Sync + Debug {
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult>;
 
-    /// Returns true if this handler supports UDP-over-TCP tunneling.
+    /// Returns true if this TCP-based proxy protocol supports UDP relay.
     fn supports_udp_over_tcp(&self) -> bool {
         false
     }
 
     /// Setup a bidirectional UDP message stream over a TCP connection.
-    /// Only called if `supports_udp_over_tcp()` returns true.
+    /// Called for UDP-over-TCP protocols with an already opened stream.
     ///
     /// # Arguments
     /// * `client_stream` - The transport stream to the proxy server

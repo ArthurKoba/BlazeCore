@@ -1,5 +1,7 @@
 //! Keeps a temporary WireGuardNT 1.1 fixture adapter alive while stdin is open.
 //! The caller provisions and verifies the isolated test addresses and routes.
+//! Supply an endpoint and comma-separated AllowedIPs for each peer. The key
+//! file lists the local private key, then each peer public key in argument order.
 
 #[cfg(not(windows))]
 fn main() -> std::io::Result<()> {
@@ -20,7 +22,7 @@ mod windows {
         ffi::{CStr, OsString, c_char, c_void},
         fs::{File, OpenOptions},
         io::{self, Read, Write},
-        net::{Ipv4Addr, SocketAddrV4},
+        net::{IpAddr, SocketAddr},
         os::windows::{
             ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, OpenOptionsExt},
@@ -38,7 +40,7 @@ mod windows {
     type Close = unsafe extern "system" fn(Handle);
     type GetLuid = unsafe extern "system" fn(Handle, *mut u64);
     type GetState = unsafe extern "system" fn(Handle, *mut u32) -> i32;
-    type SetConfiguration = unsafe extern "system" fn(Handle, *const Configuration, u32) -> i32;
+    type SetConfiguration = unsafe extern "system" fn(Handle, *const c_void, u32) -> i32;
     type DriverVersion = unsafe extern "system" fn() -> u32;
 
     // See WireGuardNT 1.1 api/wireguard.h for the SDK exports and record ABI.
@@ -51,6 +53,15 @@ mod windows {
     const MAX_SDK_BYTES: u64 = 8 * 1024 * 1024;
     const VERSION_1_1: u32 = 0x0001_0001;
     const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const INTERFACE_SIZE: usize = 80;
+    const PEER_SIZE: usize = 136;
+    const PREFIX_SIZE: usize = 24;
+    const MAX_PEERS: usize = 16;
+    const MAX_PREFIXES: usize = 32;
+    const MAX_CONFIG_SIZE: usize =
+        INTERFACE_SIZE + MAX_PEERS * PEER_SIZE + MAX_PREFIXES * PREFIX_SIZE;
+    const MAX_KEY_FILE_SIZE: u64 = ((MAX_PEERS + 1) * 46 + 1) as u64;
     const AMD64_SHA256: [u8; 32] = [
         0xb1, 0xb8, 0x5e, 0x07, 0x2c, 0x45, 0xd8, 0x13, 0x58, 0xbe, 0x29, 0xd9, 0x4c, 0x59, 0x9d,
         0xc7, 0x66, 0x52, 0xf9, 0x12, 0xbe, 0x8c, 0x0f, 0x0a, 0x41, 0xe2, 0xd5, 0xd8, 0x9a, 0x64,
@@ -110,74 +121,136 @@ mod windows {
     }
 
     #[repr(C, align(8))]
-    struct Configuration([u8; 240]);
+    struct Configuration {
+        bytes: [u8; MAX_CONFIG_SIZE],
+        used: usize,
+    }
 
     const _: () = {
         assert!(std::mem::size_of::<Guid>() == 16);
-        assert!(std::mem::size_of::<Configuration>() == 240);
         assert!(std::mem::align_of::<Configuration>() == 8);
+        assert!(std::mem::offset_of!(Configuration, bytes) == 0);
     };
 
     impl Drop for Configuration {
         fn drop(&mut self) {
-            // Erase the local private key in the SDK input after the synchronous call.
-            erase(&mut self.0[6..38]);
+            erase(&mut self.bytes[6..38]);
         }
+    }
+
+    #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+    struct Prefix {
+        address: IpAddr,
+        cidr: u8,
+    }
+
+    struct Peer {
+        endpoint: SocketAddr,
+        prefixes: Vec<Prefix>,
     }
 
     fn configuration(
         key_path: &Path,
         listen_port: u16,
-        endpoint: SocketAddrV4,
-        protected: Ipv4Addr,
+        peers: &[Peer],
     ) -> io::Result<Configuration> {
-        let mut keys = Vec::with_capacity(129);
-        let mut config = Configuration([0; 240]);
+        let mut keys = Vec::with_capacity(MAX_KEY_FILE_SIZE as usize);
+        let mut config = Configuration {
+            bytes: [0; MAX_CONFIG_SIZE],
+            used: INTERFACE_SIZE,
+        };
         let result = File::open(key_path)?
-            .take(129)
+            .take(MAX_KEY_FILE_SIZE)
             .read_to_end(&mut keys)
-            .and_then(|_| read_keys(&keys, &mut config));
+            .and_then(|_| write_configuration(&keys, listen_port, peers, &mut config));
         erase(&mut keys);
         result?;
-
-        const PRIVATE_KEY_AND_LISTEN_PORT: u32 = (1 << 1) | (1 << 2);
-        const PEER_KEY_KEEPALIVE_AND_ENDPOINT: u32 = (1 << 0) | (1 << 2) | (1 << 3);
-        config.0[..4].copy_from_slice(&PRIVATE_KEY_AND_LISTEN_PORT.to_ne_bytes());
-        config.0[4..6].copy_from_slice(&listen_port.to_ne_bytes());
-        config.0[72..76].copy_from_slice(&1u32.to_ne_bytes()); // Interface.PeersCount
-        config.0[80..84].copy_from_slice(&PEER_KEY_KEEPALIVE_AND_ENDPOINT.to_ne_bytes());
-        config.0[156..158].copy_from_slice(&AF_INET.to_ne_bytes());
-        config.0[158..160].copy_from_slice(&endpoint.port().to_be_bytes());
-        config.0[160..164].copy_from_slice(&endpoint.ip().octets());
-        config.0[208..212].copy_from_slice(&1u32.to_ne_bytes()); // Peer.AllowedIPsCount
-        config.0[216..220].copy_from_slice(&protected.octets());
-        config.0[232..234].copy_from_slice(&AF_INET.to_ne_bytes());
-        config.0[234] = 32;
         Ok(config)
     }
 
-    fn read_keys(bytes: &[u8], config: &mut Configuration) -> io::Result<()> {
-        let malformed = || invalid("expected two base64 WireGuard keys in the isolated key file");
-        let [local, remote] = str::from_utf8(bytes)
-            .map_err(|_| malformed())?
-            .lines()
-            .collect::<Vec<_>>()[..]
-        else {
-            return Err(malformed());
-        };
-        for (encoded, target) in [(local, 6..38), (remote, 88..120)] {
-            let mut decoded = [0; 33];
-            let result = STANDARD.decode_slice(encoded, &mut decoded);
-            let valid = matches!(result, Ok(32)) && decoded[..32].iter().any(|byte| *byte != 0);
-            if valid {
-                config.0[target].copy_from_slice(&decoded[..32]);
-            }
-            erase(&mut decoded);
-            if !valid {
-                return Err(malformed());
-            }
+    fn write_configuration(
+        keys: &[u8],
+        listen_port: u16,
+        peers: &[Peer],
+        config: &mut Configuration,
+    ) -> io::Result<()> {
+        const PRIVATE_KEY_AND_LISTEN_PORT: u32 = (1 << 1) | (1 << 2);
+        config.bytes[..4].copy_from_slice(&PRIVATE_KEY_AND_LISTEN_PORT.to_ne_bytes());
+        config.bytes[4..6].copy_from_slice(&listen_port.to_ne_bytes());
+        config.bytes[72..76].copy_from_slice(&(peers.len() as u32).to_ne_bytes());
+
+        let mut keys = str::from_utf8(keys).map_err(|_| malformed_keys())?.lines();
+        write_key(keys.next(), &mut config.bytes[6..38])?;
+        for peer in peers {
+            write_peer(peer, keys.next(), config)?;
+        }
+        if keys.next().is_some() {
+            return Err(malformed_keys());
         }
         Ok(())
+    }
+
+    fn write_peer(peer: &Peer, key: Option<&str>, config: &mut Configuration) -> io::Result<()> {
+        const PEER_KEY_KEEPALIVE_AND_ENDPOINT: u32 = (1 << 0) | (1 << 2) | (1 << 3);
+        let record = config.used;
+        let endpoint = record + 76;
+        config.bytes[record..record + 4]
+            .copy_from_slice(&PEER_KEY_KEEPALIVE_AND_ENDPOINT.to_ne_bytes());
+        write_key(key, &mut config.bytes[record + 8..record + 40])?;
+        write_endpoint(peer.endpoint, &mut config.bytes[endpoint..endpoint + 28]);
+        config.bytes[record + 128..record + 132]
+            .copy_from_slice(&(peer.prefixes.len() as u32).to_ne_bytes());
+        config.used += PEER_SIZE;
+
+        for prefix in &peer.prefixes {
+            let record = config.used;
+            let family = write_address(prefix.address, &mut config.bytes[record..record + 16]);
+            config.bytes[record + 16..record + 18].copy_from_slice(&family.to_ne_bytes());
+            config.bytes[record + 18] = prefix.cidr;
+            config.used += PREFIX_SIZE;
+        }
+        Ok(())
+    }
+
+    fn write_endpoint(endpoint: SocketAddr, record: &mut [u8]) {
+        record[2..4].copy_from_slice(&endpoint.port().to_be_bytes());
+        let family = match endpoint {
+            SocketAddr::V4(endpoint) => write_address((*endpoint.ip()).into(), &mut record[4..8]),
+            SocketAddr::V6(endpoint) => {
+                record[4..8].copy_from_slice(&endpoint.flowinfo().to_be_bytes());
+                record[24..28].copy_from_slice(&endpoint.scope_id().to_ne_bytes());
+                write_address((*endpoint.ip()).into(), &mut record[8..24])
+            }
+        };
+        record[..2].copy_from_slice(&family.to_ne_bytes());
+    }
+
+    fn write_address(address: IpAddr, record: &mut [u8]) -> u16 {
+        match address {
+            IpAddr::V4(address) => {
+                record[..4].copy_from_slice(&address.octets());
+                AF_INET
+            }
+            IpAddr::V6(address) => {
+                record.copy_from_slice(&address.octets());
+                AF_INET6
+            }
+        }
+    }
+
+    fn write_key(encoded: Option<&str>, target: &mut [u8]) -> io::Result<()> {
+        let mut decoded = [0; 33];
+        let result = STANDARD.decode_slice(encoded.ok_or_else(malformed_keys)?, &mut decoded);
+        let valid = matches!(result, Ok(32)) && decoded[..32].iter().any(|byte| *byte != 0);
+        if valid {
+            target.copy_from_slice(&decoded[..32]);
+        }
+        erase(&mut decoded);
+        valid.then_some(()).ok_or_else(malformed_keys)
+    }
+
+    fn malformed_keys() -> io::Error {
+        invalid("expected the local private key and one public key per peer, in argument order")
     }
 
     fn erase(bytes: &mut [u8]) {
@@ -344,7 +417,8 @@ mod windows {
             return Err(invalid("running WireGuardNT driver is not version 1.1"));
         }
         check_down(handle, get_state)?;
-        if unsafe { set_configuration(handle.as_ptr(), &config, config.0.len() as u32) } == 0 {
+        let input = config.bytes.as_ptr().cast();
+        if unsafe { set_configuration(handle.as_ptr(), input, config.used as u32) } == 0 {
             return Err(io::Error::last_os_error());
         }
         check_down(handle, get_state)?;
@@ -371,9 +445,9 @@ mod windows {
 
     pub(super) fn run() -> io::Result<()> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let [alias, guid, key_file, listen_port, endpoint, protected] = args.as_slice() else {
+        let [alias, guid, key_file, listen_port, peers @ ..] = args.as_slice() else {
             return Err(invalid(
-                "usage: wireguard_nt_operator <BCNT-Test-alias> <guid> <absolute-key-file> <listen-port> <peer-ip:port> <protected-peer-v4>",
+                "usage: wireguard_nt_operator <BCNT-Test-alias> <guid> <absolute-key-file> <listen-port> <peer-ip:port> <allowed-ip[,cidr...]> [<peer-ip:port> <allowed-ip[,cidr...]> ...]",
             ));
         };
         let alias = alias
@@ -395,19 +469,11 @@ mod windows {
             return Err(invalid("fixture key file path must be absolute"));
         }
         let listen_port = parse(listen_port)?;
-        let endpoint: SocketAddrV4 = parse(endpoint)?;
-        let protected = parse(protected)?;
-        if listen_port == 0
-            || endpoint.port() == 0
-            || !fixture_address(*endpoint.ip())
-            || !fixture_address(protected)
-            || endpoint.ip() == &protected
-        {
-            return Err(invalid(
-                "fixture requires fixed UDP ports and a distinct protected peer",
-            ));
+        if listen_port == 0 {
+            return Err(invalid("fixture requires a fixed nonzero listen port"));
         }
-        let config = configuration(key_file, listen_port, endpoint, protected)?;
+        let peers = parse_peers(peers)?;
+        let config = configuration(key_file, listen_port, &peers)?;
         let library = Library::load()?;
         let (_adapter, luid) = make_adapter(&library, alias, &guid, config)?;
         let mut stdout = io::stdout().lock();
@@ -417,18 +483,144 @@ mod windows {
         io::stdin().read(&mut [0]).map(|_| ())
     }
 
+    fn parse_peers(args: &[OsString]) -> io::Result<Vec<Peer>> {
+        if args.is_empty() || args.len() % 2 != 0 || args.len() > MAX_PEERS * 2 {
+            return Err(invalid(
+                "expected one to sixteen endpoint and AllowedIPs pairs",
+            ));
+        }
+        let mut peers = Vec::new();
+        let mut endpoints = std::collections::HashSet::new();
+        let mut prefixes = std::collections::HashSet::new();
+        for [endpoint, allowed] in args.as_chunks::<2>().0 {
+            let peer = parse_peer(endpoint, allowed)?;
+            if !endpoints.insert(peer.endpoint)
+                || peer.prefixes.iter().any(|prefix| !prefixes.insert(*prefix))
+                || prefixes.len() > MAX_PREFIXES
+            {
+                return Err(invalid(
+                    "fixture requires unique endpoints and at most 32 distinct AllowedIPs",
+                ));
+            }
+            peers.push(peer);
+        }
+        Ok(peers)
+    }
+
+    fn parse_peer(endpoint: &std::ffi::OsStr, allowed: &std::ffi::OsStr) -> io::Result<Peer> {
+        let endpoint: SocketAddr = parse(endpoint)?;
+        if endpoint.port() == 0 || !fixture_address(endpoint.ip()) {
+            return Err(invalid(
+                "fixture requires a fixed unicast endpoint and UDP port",
+            ));
+        }
+        let allowed = allowed
+            .to_str()
+            .ok_or_else(|| invalid("invalid fixture AllowedIPs"))?;
+        let prefixes = allowed
+            .split(',')
+            .take(MAX_PREFIXES + 1)
+            .map(parse_prefix)
+            .collect::<io::Result<Vec<_>>>()?;
+        if prefixes
+            .iter()
+            .any(|prefix| prefix.address == endpoint.ip())
+        {
+            return Err(invalid(
+                "the protected address and transport endpoint must differ",
+            ));
+        }
+        Ok(Peer { endpoint, prefixes })
+    }
+
+    fn parse_prefix(value: &str) -> io::Result<Prefix> {
+        let malformed = || invalid("expected an IP address or canonical AllowedIPs CIDR");
+        let (address, cidr) = match value.split_once('/') {
+            Some((address, cidr)) => (address, Some(cidr.parse().map_err(|_| malformed())?)),
+            None => (value, None),
+        };
+        let address: IpAddr = address.parse().map_err(|_| malformed())?;
+        let (width, zero_bits) = match address {
+            IpAddr::V4(address) => (32, u32::from(address).trailing_zeros()),
+            IpAddr::V6(address) => (128, u128::from(address).trailing_zeros()),
+        };
+        let cidr = cidr.unwrap_or(width);
+        if cidr > width
+            || zero_bits < u32::from(width - cidr)
+            || !(cidr == 0 || fixture_address(address))
+        {
+            return Err(malformed());
+        }
+        Ok(Prefix { address, cidr })
+    }
+
     fn parse<T: std::str::FromStr>(value: &std::ffi::OsStr) -> io::Result<T> {
         value
             .to_str()
             .and_then(|value| value.parse().ok())
-            .ok_or_else(|| invalid("invalid fixture port or IPv4 address"))
+            .ok_or_else(|| invalid("invalid fixture port or peer endpoint"))
     }
 
-    fn fixture_address(ip: Ipv4Addr) -> bool {
-        !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() && !ip.is_loopback()
+    fn fixture_address(ip: IpAddr) -> bool {
+        !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_loopback()
+            && !matches!(ip, IpAddr::V4(address) if address.is_broadcast())
     }
 
     fn invalid(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidInput, message)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn encodes_two_peers_with_dual_stack_sites_and_endpoints() -> io::Result<()> {
+        let args = [
+            "192.0.2.1:51820",
+            "10.42.0.0/24,fd42:10::/64",
+            "[2001:db8:20::1]:51821",
+            "0.0.0.0/0,fd42:20::/64",
+        ]
+        .map(OsString::from);
+        let peers = parse_peers(&args)?;
+        let keys = [1, 2, 3].map(|key| STANDARD.encode([key; 32])).join("\r\n");
+        let mut config = Configuration {
+            bytes: [0; MAX_CONFIG_SIZE],
+            used: INTERFACE_SIZE,
+        };
+        write_configuration(keys.as_bytes(), 51820, &peers, &mut config)?;
+
+        let bytes = &config.bytes[..config.used];
+        assert_eq!(
+            bytes.len(),
+            INTERFACE_SIZE + 2 * PEER_SIZE + 4 * PREFIX_SIZE
+        );
+        assert_eq!(&bytes[72..76], &2u32.to_ne_bytes());
+        assert_eq!(&bytes[88..120], &[2; 32]);
+        assert_eq!(&bytes[156..158], &AF_INET.to_ne_bytes());
+        assert_eq!(&bytes[158..160], &51820u16.to_be_bytes());
+        assert_eq!(&bytes[160..164], &[192, 0, 2, 1]);
+        assert_eq!(&bytes[208..212], &2u32.to_ne_bytes());
+        assert_eq!(&bytes[216..220], &[10, 42, 0, 0]);
+        assert_eq!(bytes[234], 24);
+        assert_eq!(&bytes[256..258], &AF_INET6.to_ne_bytes());
+        assert_eq!(bytes[258], 64);
+
+        let second_peer = INTERFACE_SIZE + PEER_SIZE + 2 * PREFIX_SIZE;
+        assert_eq!(&bytes[second_peer + 8..second_peer + 40], &[3; 32]);
+        assert_eq!(
+            &bytes[second_peer + 76..second_peer + 78],
+            &AF_INET6.to_ne_bytes()
+        );
+        assert_eq!(
+            &bytes[second_peer + 78..second_peer + 80],
+            &51821u16.to_be_bytes()
+        );
+        assert_eq!(
+            &bytes[second_peer + 84..second_peer + 100],
+            &[0x20, 1, 0x0d, 0xb8, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+        assert_eq!(bytes[second_peer + PEER_SIZE + 18], 0);
+        Ok(())
     }
 }

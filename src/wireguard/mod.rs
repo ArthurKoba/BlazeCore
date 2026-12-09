@@ -2,10 +2,7 @@
 mod amnezia;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod backend;
-#[cfg(all(
-    any(feature = "flow-stack", not(target_os = "linux")),
-    any(feature = "wireguard", feature = "amneziawg")
-))]
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod detour;
 #[cfg(all(
     any(feature = "flow-stack", not(target_os = "linux")),
@@ -20,6 +17,8 @@ pub(crate) mod packet_provider;
 mod packet_wire_tests;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod peer;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+mod peer_refresh;
 #[cfg(all(test, feature = "wireguard"))]
 #[path = "../../tests/cases/wireguard_support.rs"]
 pub(crate) mod test_support;
@@ -48,13 +47,7 @@ fn canonical_socket_addr(mut address: SocketAddr) -> SocketAddr {
 }
 
 // Applies to the AmneziaWG backend and the existing UDP detour carrier.
-#[cfg(any(
-    feature = "amneziawg",
-    all(
-        feature = "wireguard",
-        any(feature = "flow-stack", not(target_os = "linux"))
-    )
-))]
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 pub(crate) const MAX_DATAGRAM: usize = 2048;
 
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
@@ -133,27 +126,27 @@ impl Prepared {
         {
             return Err(crate::config::wireguard::flow_stack_unavailable());
         }
-        let packet = crate::packet_router::Prepared::new(validated, &ranges, transport).await?;
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+        let resolver = crate::dns::wireguard_endpoint_resolver(validated, &ranges, transport)?;
         #[cfg(all(
             any(feature = "flow-stack", not(target_os = "linux")),
             any(feature = "wireguard", feature = "amneziawg")
         ))]
-        {
-            let mut prepared = Self::prepare_endpoints(validated, ranges, transport).await?;
-            prepared.packet = packet;
-            Ok(prepared)
-        }
+        let mut prepared = Self::prepare_endpoints(validated, resolver.clone(), transport).await?;
         #[cfg(not(all(
             any(feature = "flow-stack", not(target_os = "linux")),
             any(feature = "wireguard", feature = "amneziawg")
         )))]
-        {
-            let _ = transport;
-            Ok(Self {
-                packet,
-                ..Self::default()
-            })
-        }
+        let mut prepared = Self::default();
+        prepared.packet = crate::packet_router::Prepared::new(
+            validated,
+            &ranges,
+            transport,
+            #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+            resolver,
+        )
+        .await?;
+        Ok(prepared)
     }
 
     pub async fn start(&self, dns: &mut DnsRegistry, running: &mut Running) -> stdio::Result<()> {

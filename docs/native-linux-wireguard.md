@@ -2,9 +2,10 @@
 
 The `global_settings.linux_wireguard` profile borrows operator-provisioned Linux
 WireGuard or AmneziaWG interfaces. It routes IP packets through the kernel FIB;
-it does not export a `PacketIo` connector. Portable RawIp and this native profile
-are distinct runtime graphs. A graph that requires packets to cross between them
-needs an actual packet bridge and cannot be downgraded to TCP/UDP flow handling.
+it does not export a `PacketIo` connector. To join it to the portable `raw_ip`
+router, configure the optional `packet_bridge` with a persistent Linux TUN
+descriptor. The kernel FIB and the userspace packet router forward between
+their respective peers through that interface, preserving IP addresses.
 
 This profile requires root/CAP_NET_ADMIN, registered kernel protocol families,
 trusted system `nft`, and existing interfaces, addresses, routing tables and
@@ -24,6 +25,49 @@ With a terminal protected-table default, use `rp_filter=0` for `all` and the
 underlay interface; otherwise unmarked incoming WireGuard UDP can fail the
 reverse lookup before reaching the socket. Source ownership remains enforced by
 the kernel peer AllowedIPs and the owned nft source guard.
+
+## Bridge to userspace WireGuard or AmneziaWG
+
+1. Provision a persistent single-queue L3 TUN with `IFF_NO_PI` and no virtio
+   header in the same network namespace as the native profile. Persistence
+   keeps the interface and routes available for lease cleanup after the packet
+   session closes. Bring it up with the declared MTU.
+2. Set `linux_wireguard.packet_bridge` to `{device_name: wg-packet, mtu: 1408}`
+   and declare a `raw_ip` TUN entry with the same `device_name` and `mtu`. BlazeCore
+   opens the provisioned TUN by name. Alternatively, set `device_fd` and pass the
+   open descriptor to the launcher with `--inherit-tun-fd FD`. The external
+   network configuration owns the TUN routes.
+3. Put userspace site prefixes in the protected table as on-link routes to the
+   TUN. Declare those same prefixes in `local_routes` and `local_sources`.
+   Give the raw TUN the native-side prefixes as `source_prefixes`. Each needs
+   a protected return route through the interface authorized for that source.
+4. Configure the userspace peers' AllowedIPs and packet rules to reach both
+   sides of the bridge. Declare a protected host route to each userspace
+   endpoint in `local_routes` with `output_only: true`. The guard allows
+   locally originated packets on that route and blocks forwarded packets to
+   the same endpoint. Keep the terminal unreachable route in the protected
+   table at a higher metric than the bridge routes.
+
+For full-tunnel forwarding through the userspace peer, declare
+`0.0.0.0/0` and/or `::/0` on the bridge in both `local_routes` and
+`local_sources`. The bridge may return traffic from those families to
+the native sites with protected return routes. More-specific native source
+ownership still prevents the userspace peer from impersonating a native
+site. Give the userspace exit peer the matching default AllowedIPs and
+keep the endpoint host routes as `output_only`. For a directly connected
+userspace peer without `bind_interface`, BlazeCore skips resolved addresses
+that would use the bridge default. Locally assigned addresses still use
+the local table.
+
+The native profile checks the TUN link type, interface index and MTU. The
+packet attachment checks the descriptor's name, framing and network
+namespace. The guard checks source ownership and permitted egress interfaces
+on both sides. The isolated `native_l3_lab.sh` cases `bridge` and `bridge-awg`
+exercise both directions with TCP, UDP, ICMP and a raw IP protocol over IPv4
+and IPv6. They pair native WireGuard with userspace WireGuard and AmneziaWG,
+respectively. The `bridge-default` and `bridge-awg-default` variants also
+exchange those protocols with IPv4 and IPv6 destinations outside the site
+prefixes. The AmneziaWG cases use Python 3.12 or later for namespace entry.
 
 ## Configuration
 

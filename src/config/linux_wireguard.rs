@@ -24,7 +24,16 @@ pub struct LinuxWireguardConfig {
     pub local_routes: Vec<LinuxWireguardLocalRoute>,
     #[serde(default)]
     pub local_sources: Vec<LinuxWireguardLocalSource>,
+    #[serde(default)]
+    pub packet_bridge: Option<LinuxWireguardPacketBridge>,
     pub interfaces: Vec<LinuxWireguardInterfaceConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxWireguardPacketBridge {
+    pub device_name: String,
+    pub mtu: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -49,6 +58,8 @@ pub struct LinuxWireguardLocalRoute {
     pub device_name: String,
     #[serde(default)]
     pub gateway: Option<std::net::IpAddr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -319,6 +319,26 @@ mod config {
             None
         );
     }
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+    #[test]
+    fn hybrid_config_keeps_domain_rules_out_of_the_raw_packet_plan() {
+        let mut hybrid = tun();
+        hybrid["stack"] = json!("hybrid");
+        hybrid["sniff"] = json!(true);
+        hybrid["raw_destinations"] = json!(["10.2.0.0/24", "fd12::/64"]);
+        hybrid["packet_rules"] = hybrid["rules"].take();
+        hybrid["rules"] = json!([{"masks": "example.test", "action": "block"}]);
+        let compiled = compile(json!([hybrid])).unwrap();
+        let plan = compiled.packet_plan.as_ref().unwrap();
+        assert_eq!(plan.port_count(), 2);
+        let host = &plan.ports[1];
+        assert_eq!(
+            host.remote_sources,
+            ["10.2.0.0/24".parse().unwrap(), "fd12::/64".parse().unwrap()]
+        );
+        assert_eq!(host.rules.as_ref().unwrap().len(), 1);
+    }
+
     #[test]
     fn raw_tun_rejects_flow_controls_and_non_address_rules() {
         let mut invalid = tun();

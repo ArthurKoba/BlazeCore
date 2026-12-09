@@ -13,6 +13,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_dns: Option<super::dns::DnsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub wireguard_bootstrap_dns: Option<std::net::SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ntp: Option<super::ntp::NtpConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linux_wireguard: Option<crate::config::LinuxWireguardConfig>,
@@ -34,6 +36,10 @@ impl<'de> Deserialize<'de> for GlobalSettings {
             None => None,
         };
         let default_dns = match fields.remove("default_dns") {
+            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            None => None,
+        };
+        let wireguard_bootstrap_dns = match fields.remove("wireguard_bootstrap_dns") {
             Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
             None => None,
         };
@@ -64,6 +70,7 @@ impl<'de> Deserialize<'de> for GlobalSettings {
             limits,
             rule_cache_dir,
             default_dns,
+            wireguard_bootstrap_dns,
             ntp,
             linux_wireguard,
             windows_wireguard,

@@ -447,8 +447,10 @@ async fn run_tun_from_config_inner(
             .packet_port
             .clone()
             .ok_or_else(|| std::io::Error::other("raw IP packet port is not prepared"))?;
-        let settings = unix_tun_settings(config, startup.owned_fd.is_some());
+        let settings = unix_tun_settings(config.clone(), startup.owned_fd.is_some());
         let device = open_unix_packet_io(&settings, startup.retained, startup.owned_fd, false)?;
+        #[cfg(target_os = "linux")]
+        device.verify_packet_bridge(&config)?;
         return crate::packet_router::tun::run(
             device,
             handle,
@@ -459,6 +461,28 @@ async fn run_tun_from_config_inner(
         .await;
     }
     let client_proxy_selector = clients.build(&config)?;
+    if config.stack == crate::config::tun::TunStack::Hybrid {
+        let settings = unix_tun_settings(config.clone(), startup.owned_fd.is_some());
+        let admission = startup
+            .retained
+            .as_ref()
+            .and_then(|ingress| ingress.tcp_admission.clone());
+        let device = open_unix_packet_io(&settings, startup.retained, startup.owned_fd, false)?;
+        return super::hybrid::run(
+            config,
+            device,
+            crate::ip_stack::wake::Wake::new()?,
+            shutdown_rx,
+            startup.ready,
+            super::hybrid::FlowClients {
+                selector: client_proxy_selector,
+                resolver: clients.resolver.clone(),
+                resources: clients.resources(),
+                admission,
+            },
+        )
+        .await;
+    }
     let tun_server_config = unix_tun_settings(config, startup.owned_fd.is_some());
     let resources = clients.resources();
     run_tun_server_inner(

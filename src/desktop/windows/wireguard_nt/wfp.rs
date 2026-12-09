@@ -144,9 +144,8 @@ impl Guard {
     }
     pub(super) fn install(&self) -> io::Result<()> {
         self.transaction(|| {
-            self.reject_foreign_sublayers()?;
             let mut name = wide(super::service::NAME);
-            let mut tag = self.identity.stamp()?;
+            let tag = self.identity.stamp()?;
             let provider = FWPM_PROVIDER0 {
                 providerKey: guid(self.objects.provider),
                 flags: FWPM_PROVIDER_FLAG_PERSISTENT,
@@ -175,10 +174,10 @@ impl Guard {
             }
             self.add_rules(&self.policy.rules, &self.objects.filters)?;
             self.add_rules(&self.policy.quiesce, &self.objects.quiesce)?;
-            tag.clear();
-            Ok(())
-        })?;
-        self.verify_mode(true)
+            // Read back the installed specification before the transaction can
+            // leave a persistent generation behind.
+            self.verify_mode(true)
+        })
     }
     pub(super) fn verify(&self) -> io::Result<()> {
         self.verify_mode(false)
@@ -186,8 +185,8 @@ impl Guard {
     fn verify_mode(&self, quiesced: bool) -> io::Result<()> {
         self.identity.verify_current()?;
         self.verify_provider()?;
-        self.verify_sublayers()?;
-        self.reject_foreign_sublayers()?;
+        let lowest_owned_weight = self.verify_sublayers()?;
+        self.reject_foreign_sublayers(lowest_owned_weight)?;
         self.verify_membership(quiesced)?;
         self.verify_rules(&self.policy.rules, &self.objects.filters)?;
         if quiesced {
@@ -257,13 +256,14 @@ impl Guard {
     }
     pub(super) fn resume(&self) -> io::Result<()> {
         self.transaction(|| {
-            self.verify_mode(true)?;
+            self.verify_rules(&self.policy.quiesce, &self.objects.quiesce)?;
             for key in &self.objects.quiesce {
                 check(unsafe { FwpmFilterDeleteByKey0(self.engine, &guid(*key)) })?;
             }
-            Ok(())
-        })?;
-        self.verify_mode(false)
+            // Validate the active state before committing the removal of the
+            // quiesce rules. A failed verification rolls that removal back.
+            self.verify_mode(false)
+        })
     }
     fn transaction(&self, action: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         check(unsafe { FwpmTransactionBegin0(self.engine, 0) })?;
@@ -292,7 +292,8 @@ impl Guard {
         }
         Ok(())
     }
-    fn verify_sublayers(&self) -> io::Result<()> {
+    fn verify_sublayers(&self) -> io::Result<u16> {
+        let mut lowest_owned_weight = u16::MAX;
         for id in [self.objects.traffic, self.objects.sources] {
             let mut raw = ptr::null_mut();
             check(unsafe { FwpmSubLayerGetByKey0(self.engine, &guid(id), &mut raw) })?;
@@ -302,15 +303,17 @@ impl Guard {
             let _memory = Memory(raw.cast());
             let s = unsafe { &*raw };
             if s.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
-                || s.weight != u16::MAX
                 || s.providerKey.is_null()
                 || !same(unsafe { *s.providerKey }, guid(self.objects.provider))
                 || !equal_blob(s.providerData, &self.identity.stamp()?)
             {
                 return Err(invalid());
             }
+            // BFE may assign distinct effective weights for sublayers requested
+            // at maximum priority. Compare foreign policy against that readback.
+            lowest_owned_weight = lowest_owned_weight.min(s.weight);
         }
-        Ok(())
+        Ok(lowest_owned_weight)
     }
     fn verify_membership(&self, quiesced: bool) -> io::Result<()> {
         let mut enumeration = ptr::null_mut();
@@ -351,12 +354,12 @@ impl Guard {
             "WFP owned membership enumeration exceeds limit",
         ))
     }
-    fn reject_foreign_sublayers(&self) -> io::Result<()> {
+    fn reject_foreign_sublayers(&self, lowest_owned_weight: u16) -> io::Result<()> {
         let mut enumeration = ptr::null_mut();
         check(unsafe {
             FwpmSubLayerCreateEnumHandle0(self.engine, ptr::null(), &mut enumeration)
         })?;
-        let result = self.maximum_sublayers(enumeration);
+        let result = self.competing_sublayers(enumeration, lowest_owned_weight);
         unsafe { FwpmSubLayerDestroyEnumHandle0(self.engine, enumeration) };
         let foreign = result?;
         if foreign.is_empty() {
@@ -367,7 +370,11 @@ impl Guard {
         unsafe { FwpmFilterDestroyEnumHandle0(self.engine, enumeration) };
         result
     }
-    fn maximum_sublayers(&self, enumeration: HANDLE) -> io::Result<Vec<GUID>> {
+    fn competing_sublayers(
+        &self,
+        enumeration: HANDLE,
+        lowest_owned_weight: u16,
+    ) -> io::Result<Vec<GUID>> {
         let mut foreign = Vec::new();
         for _ in 0..128 {
             let mut entries = ptr::null_mut();
@@ -396,7 +403,7 @@ impl Guard {
                 {
                     return Err(invalid());
                 }
-                if layer.weight == u16::MAX && !own {
+                if layer.weight >= lowest_owned_weight && !own {
                     foreign.push(layer.subLayerKey);
                 }
             }
@@ -423,7 +430,7 @@ impl Guard {
                 }
                 if self.conflicting_override(unsafe { &**p }, foreign) {
                     return Err(io::Error::other(
-                        "foreign equal-priority WFP hard permit/callout prevents unambiguous native protection",
+                        "foreign WFP hard permit or callout at equal or higher priority conflicts with native protection",
                     ));
                 }
             }
@@ -463,6 +470,7 @@ fn equal_blob(blob: FWP_BYTE_BLOB, expected: &[u8]) -> bool {
 struct Filter {
     raw: FWPM_FILTER0,
     _conditions: Vec<FWPM_FILTER_CONDITION0>,
+    _display_name: Vec<u16>,
     _values: Vec<Storage>,
     _provider: Box<GUID>,
     _weight: Box<u64>,
@@ -481,8 +489,13 @@ impl Filter {
         let mut provider = Box::new(guid(objects.provider));
         let mut weight = Box::new(rule.weight);
         let mut tag = serde_json::to_vec(rule).map_err(io::Error::other)?;
+        let mut display_name = super::service::wide(super::service::NAME);
         let raw = FWPM_FILTER0 {
             filterKey: guid(id),
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: display_name.as_mut_ptr(),
+                description: ptr::null_mut(),
+            },
             providerKey: &mut *provider,
             providerData: blob(&tag),
             flags: FWPM_FILTER_FLAG_PERSISTENT,
@@ -517,6 +530,7 @@ impl Filter {
         Ok(Self {
             raw,
             _conditions: conditions,
+            _display_name: display_name,
             _values: values,
             _provider: provider,
             _weight: weight,
@@ -525,7 +539,9 @@ impl Filter {
     }
     fn matches(&self, actual: &FWPM_FILTER0) -> bool {
         let expected = &self.raw;
-        if actual.flags != expected.flags
+        // BFE may index persistent filters on readback. The remaining flags
+        // still have to match, including flags that alter enforcement.
+        if actual.flags & !FWPM_FILTER_FLAG_INDEXED != expected.flags
             || !same(actual.layerKey, expected.layerKey)
             || !same(actual.subLayerKey, expected.subLayerKey)
             || actual.providerKey.is_null()

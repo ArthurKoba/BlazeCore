@@ -6,13 +6,20 @@ mod packet;
 mod runtime;
 pub(crate) mod tun;
 
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+pub(crate) fn destination(bytes: &[u8]) -> Option<std::net::IpAddr> {
+    packet::parse(bytes).ok().map(|header| header.destination)
+}
+
 use blazecore_domain::packet_routing::{Kind, Port, Table};
 use ipnetwork::IpNetwork;
 use std::{io, net::IpAddr, sync::Arc};
 
-use crate::{config::wireguard::WireguardDeviceConfig, rules::Predicate};
+use crate::rules::Predicate;
 
 pub(crate) use config::compile;
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+pub(crate) use runtime::Attachment;
 pub(crate) use runtime::{PortHandle, Prepared, Running};
 
 #[derive(Clone, Debug)]
@@ -36,6 +43,7 @@ pub(super) struct PortConfig {
     local: Vec<IpAddr>,
     sources: Vec<IpNetwork>,
     destinations: Vec<IpNetwork>,
+    remote_sources: Vec<IpNetwork>,
     rules: Option<Vec<Rule>>,
     handle: PortHandle,
 }
@@ -44,7 +52,7 @@ pub(super) struct PortConfig {
 pub(crate) struct Plan {
     ports: Vec<PortConfig>,
     table: Table,
-    devices: Vec<(Port, WireguardDeviceConfig)>,
+    devices: Vec<(Port, usize)>,
     forbidden: Vec<IpNetwork>,
 }
 

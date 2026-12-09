@@ -442,6 +442,21 @@ pub enum HttpVersion {
     H2,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocksUdpMode {
+    #[default]
+    Disabled,
+    Associate,
+    UotV2,
+}
+
+impl SocksUdpMode {
+    fn is_disabled(&self) -> bool {
+        *self == Self::Disabled
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ClientProxyConfig {
@@ -479,6 +494,8 @@ pub enum ClientProxyConfig {
             skip_serializing_if = "Option::is_none"
         )]
         password: Option<String>,
+        #[serde(default, skip_serializing_if = "SocksUdpMode::is_disabled")]
+        udp_mode: SocksUdpMode,
     },
     #[serde(
         alias = "ss",
@@ -821,6 +838,8 @@ pub enum ResolvedClientProxyConfig {
         username: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         password: Option<String>,
+        #[serde(skip_serializing_if = "SocksUdpMode::is_disabled")]
+        udp_mode: SocksUdpMode,
     },
     #[serde(serialize_with = "serialize_shadowsocks_client")]
     Shadowsocks {
@@ -915,10 +934,8 @@ impl ResolvedClientProxyConfig {
     pub(crate) fn supports_udp(&self) -> bool {
         match self {
             Self::Direct { .. } | Self::Wireguard(_) => true,
-            Self::Http { .. }
-            | Self::Socks { .. }
-            | Self::Naiveproxy { .. }
-            | Self::PortForward => false,
+            Self::Http { .. } | Self::Naiveproxy { .. } | Self::PortForward => false,
+            Self::Socks { udp_mode, .. } => !udp_mode.is_disabled(),
             Self::Shadowsocks { udp_enabled, .. }
             | Self::Snell { udp_enabled, .. }
             | Self::Anytls { udp_enabled, .. } => *udp_enabled,
@@ -939,6 +956,29 @@ impl ResolvedClientProxyConfig {
             Self::SudokuMask(config) => config.protocol.supports_udp(),
             Self::Websocket(config) => config.protocol.supports_udp(),
             Self::Xhttp(config) => config.protocol.supports_udp(),
+        }
+    }
+
+    pub(crate) fn datagram_support(&self) -> blazecore_domain::graph::DatagramSupport {
+        use blazecore_domain::graph::DatagramSupport;
+        match (self.supports_udp(), self.requires_udp_carrier()) {
+            (false, _) => DatagramSupport::Unavailable,
+            (true, false) => DatagramSupport::Independent,
+            (true, true) => DatagramSupport::RequiresPrefix,
+        }
+    }
+
+    pub(crate) fn requires_udp_carrier(&self) -> bool {
+        match self {
+            Self::Socks { udp_mode, .. } => *udp_mode == SocksUdpMode::Associate,
+            Self::Tls(config) => config.protocol.requires_udp_carrier(),
+            Self::Reality { protocol, .. } | Self::ShadowTls { protocol, .. } => {
+                protocol.requires_udp_carrier()
+            }
+            Self::SudokuMask(config) => config.protocol.requires_udp_carrier(),
+            Self::Websocket(config) => config.protocol.requires_udp_carrier(),
+            Self::Xhttp(config) => config.protocol.requires_udp_carrier(),
+            _ => false,
         }
     }
 
@@ -1112,6 +1152,7 @@ mod tests {
             protocol: ClientProxyConfig::Socks {
                 username: Some("client_user".to_string()),
                 password: Some("client_pass".to_string()),
+                udp_mode: Default::default(),
             },
             transport: Transport::Tcp,
             tcp_settings: None,

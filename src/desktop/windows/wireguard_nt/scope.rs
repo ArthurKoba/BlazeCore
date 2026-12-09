@@ -20,7 +20,9 @@ use windows_sys::{
             },
             Ndis::{IfOperStatusUp, NET_IF_COMPARTMENT_ID_PRIMARY, NET_LUID_LH},
         },
-        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, MIB_IPPROTO_LOCAL, SOCKADDR_INET},
+        Networking::WinSock::{
+            AF_INET, AF_INET6, AF_UNSPEC, IpPrefixOriginWellKnown, MIB_IPPROTO_LOCAL, SOCKADDR_INET,
+        },
     },
     core::GUID,
 };
@@ -90,7 +92,7 @@ pub(super) fn verify(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Res
             "WireGuardNT requires a distinct operational underlay interface",
         ));
     }
-    verify_addresses(plan, luid)?;
+    let automatic_ipv4 = verify_addresses(plan, luid)?;
     let routes = RouteTable::read()?;
     let rows = routes.rows();
     if rows.len() > MAX_TABLE_ROWS {
@@ -98,7 +100,7 @@ pub(super) fn verify(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Res
             "Windows route table exceeds WireGuardNT scope limit",
         ));
     }
-    verify_tunnel_routes(plan, rows, luid)?;
+    verify_tunnel_routes(plan, rows, luid, &automatic_ipv4)?;
     // Per-packet/ALE WFP guards enforce route changes; polling is only readiness.
     for peer in &plan.peers {
         validate_outer_route(rows, peer.endpoint.ip(), underlay_luid)?;
@@ -106,9 +108,10 @@ pub(super) fn verify(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Res
     Ok(())
 }
 
-fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Result<()> {
+fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Result<Vec<IpNetwork>> {
     let table = AddressTable::read()?;
     let mut actual = Vec::new();
+    let mut automatic_ipv4 = Vec::new();
     for row in table.rows()? {
         if unsafe { row.InterfaceLuid.Value } != luid {
             continue;
@@ -118,10 +121,13 @@ fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Resu
         if matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
             continue;
         }
-        actual.push(
-            IpNetwork::new(address, row.OnLinkPrefixLength)
-                .map_err(|_| invalid("invalid WireGuardNT interface address prefix"))?,
-        );
+        let network = IpNetwork::new(address, row.OnLinkPrefixLength)
+            .map_err(|_| invalid("invalid WireGuardNT interface address prefix"))?;
+        if is_automatic_ipv4_link_local(network, row) {
+            automatic_ipv4.push(network);
+        } else {
+            actual.push(network);
+        }
     }
     actual.sort_unstable();
     if actual != plan.addresses {
@@ -146,13 +152,19 @@ fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Resu
             ));
         }
     }
-    Ok(())
+    Ok(automatic_ipv4)
+}
+
+fn is_automatic_ipv4_link_local(network: IpNetwork, row: &MIB_UNICASTIPADDRESS_ROW) -> bool {
+    matches!(network, IpNetwork::V4(address) if address.prefix() == 16 && address.ip().is_link_local())
+        && row.PrefixOrigin == IpPrefixOriginWellKnown
 }
 
 fn verify_tunnel_routes(
     plan: &WindowsWireguardInterfacePlan,
     rows: &[MIB_IPFORWARD_ROW2],
     luid: u64,
+    automatic_ipv4: &[IpNetwork],
 ) -> io::Result<()> {
     let mut actual = Vec::new();
     for row in rows
@@ -160,7 +172,7 @@ fn verify_tunnel_routes(
         .filter(|row| unsafe { row.InterfaceLuid.Value } == luid)
     {
         let prefix = destination(row)?;
-        if local_route(row, prefix, &plan.addresses) {
+        if local_route(row, prefix, &plan.addresses, &plan.routes, automatic_ipv4) {
             continue;
         }
         if row.Publish
@@ -181,7 +193,13 @@ fn verify_tunnel_routes(
     Ok(())
 }
 
-fn local_route(row: &MIB_IPFORWARD_ROW2, prefix: IpNetwork, addresses: &[IpNetwork]) -> bool {
+fn local_route(
+    row: &MIB_IPFORWARD_ROW2,
+    prefix: IpNetwork,
+    addresses: &[IpNetwork],
+    routes: &[IpNetwork],
+    automatic_ipv4: &[IpNetwork],
+) -> bool {
     if row.Protocol != MIB_IPPROTO_LOCAL {
         return false;
     }
@@ -189,9 +207,34 @@ fn local_route(row: &MIB_IPFORWARD_ROW2, prefix: IpNetwork, addresses: &[IpNetwo
     ip.is_multicast()
         || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
         || matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
-        || addresses.iter().any(|address| {
+        || addresses.iter().chain(automatic_ipv4).any(|address| {
             ip == address.ip() && prefix.prefix() == if ip.is_ipv4() { 32 } else { 128 }
         })
+        || automatic_ipv4
+            .iter()
+            .any(|address| ip == address.network() && prefix.prefix() == address.prefix())
+        || directed_broadcast_route(prefix, addresses, routes, automatic_ipv4)
+}
+
+fn directed_broadcast_route(
+    prefix: IpNetwork,
+    addresses: &[IpNetwork],
+    routes: &[IpNetwork],
+    automatic_ipv4: &[IpNetwork],
+) -> bool {
+    let IpNetwork::V4(host) = prefix else {
+        return false;
+    };
+    // Windows installs a Local /32 broadcast alongside each configured on-link IPv4 subnet.
+    host.prefix() == 32
+        && addresses
+            .iter()
+            .chain(routes)
+            .chain(automatic_ipv4)
+            .any(|network| {
+                matches!(network, IpNetwork::V4(subnet)
+                if subnet.prefix() < 31 && subnet.broadcast() == host.ip())
+            })
 }
 
 fn validate_outer_route(
@@ -314,26 +357,38 @@ pub(super) fn physical_luid(guid: Uuid) -> io::Result<u64> {
     }
     Ok(unsafe { row.InterfaceLuid.Value })
 }
-pub(super) fn forwarding_interface(
-    guid: &str,
-    prefix: IpNetwork,
-    egress: bool,
-) -> io::Result<(u64, u32)> {
-    let guid = Uuid::parse_str(guid).map_err(|_| invalid("invalid forwarding interface GUID"))?;
+pub(super) fn forwarding_interface(guid: Uuid, prefix: IpNetwork) -> io::Result<(u64, u32)> {
     let row = interface(guid)?;
     let luid = unsafe { row.InterfaceLuid.Value };
     let family = if prefix.is_ipv4() { AF_INET } else { AF_INET6 };
     if !ip_interface(luid, family)?.ForwardingEnabled {
         return Err(invalid("forwarding must be provisioned by the operator"));
     }
-    if egress {
-        let routes = RouteTable::read()?;
-        if !routes.rows().iter().any(|r| unsafe { r.InterfaceLuid.Value } == luid
-            && destination(r).is_ok_and(|p| p.prefix() <= prefix.prefix() && p.contains(prefix.network()))) {
-            return Err(invalid("forwarding egress has no configured destination route"));
-        }
-    }
     Ok((luid, row.InterfaceIndex))
+}
+
+pub(super) fn verify_forwarding_route(
+    rows: &[MIB_IPFORWARD_ROW2],
+    prefix: IpNetwork,
+    luid: u64,
+) -> io::Result<()> {
+    if rows.len() > MAX_TABLE_ROWS {
+        return Err(invalid(
+            "Windows route table exceeds WireGuardNT scope limit",
+        ));
+    }
+    if rows.iter().any(|row| {
+        (unsafe { row.InterfaceLuid.Value }) == luid
+            && row.ValidLifetime != 0
+            && destination(row).is_ok_and(|route| {
+                route.prefix() <= prefix.prefix() && route.contains(prefix.network())
+            })
+    }) {
+        return Ok(());
+    }
+    Err(invalid(
+        "forwarding egress has no configured destination route",
+    ))
 }
 
 pub(super) fn interface_index(guid: Uuid) -> io::Result<u32> {
@@ -368,5 +423,77 @@ mod tests {
         assert!(validate_outer_route(&[gateway], endpoint, 7).is_ok());
         assert!(validate_outer_route(&[expected, competing], endpoint, 7).is_err());
         assert!(validate_outer_route(&[competing], endpoint, 7).is_err());
+    }
+
+    #[test]
+    fn only_local_broadcast_routes_derived_from_configured_subnets_are_ignored() {
+        let local = MIB_IPFORWARD_ROW2 {
+            Protocol: MIB_IPPROTO_LOCAL,
+            ..Default::default()
+        };
+        let routes = ["198.18.171.0/24".parse().unwrap()];
+        let related = "198.18.171.255/32".parse().unwrap();
+        let unrelated = "198.18.172.255/32".parse().unwrap();
+        assert!(local_route(&local, related, &[], &routes, &[]));
+        assert!(!local_route(&local, unrelated, &[], &routes, &[]));
+        assert!(!local_route(
+            &MIB_IPFORWARD_ROW2::default(),
+            related,
+            &[],
+            &routes,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn only_automatic_ipv4_link_local_addresses_and_their_local_routes_are_ignored() {
+        let address = "169.254.23.138/16".parse().unwrap();
+        let locally_assigned = MIB_UNICASTIPADDRESS_ROW {
+            PrefixOrigin: IpPrefixOriginWellKnown,
+            ..Default::default()
+        };
+        assert!(is_automatic_ipv4_link_local(address, &locally_assigned));
+        assert!(!is_automatic_ipv4_link_local(
+            address,
+            &MIB_UNICASTIPADDRESS_ROW::default()
+        ));
+        let local = MIB_IPFORWARD_ROW2 {
+            Protocol: MIB_IPPROTO_LOCAL,
+            ..Default::default()
+        };
+        for route in ["169.254.0.0/16", "169.254.23.138/32", "169.254.255.255/32"] {
+            let route = route.parse().unwrap();
+            assert!(local_route(&local, route, &[], &[], &[address]));
+            assert!(!local_route(&local, route, &[], &[], &[]));
+        }
+    }
+
+    #[test]
+    fn forwarding_route_must_cover_the_site_on_its_configured_interface() {
+        for (site, route) in [
+            ("192.0.2.0/25", "192.0.2.0/24"),
+            ("2001:db8:20::/64", "2001:db8:20::/56"),
+        ] {
+            let site: IpNetwork = site.parse().unwrap();
+            let route: IpNetwork = route.parse().unwrap();
+            let mut expected = MIB_IPFORWARD_ROW2 {
+                InterfaceLuid: NET_LUID_LH { Value: 7 },
+                ValidLifetime: u32::MAX,
+                ..Default::default()
+            };
+            expected.DestinationPrefix.Prefix = crate::tun::sockaddr(route.network());
+            expected.DestinationPrefix.PrefixLength = route.prefix();
+            let foreign = MIB_IPFORWARD_ROW2 {
+                InterfaceLuid: NET_LUID_LH { Value: 9 },
+                ..expected
+            };
+            let expired = MIB_IPFORWARD_ROW2 {
+                ValidLifetime: 0,
+                ..expected
+            };
+
+            assert!(verify_forwarding_route(&[expected, foreign], site, 7).is_ok());
+            assert!(verify_forwarding_route(&[foreign, expired], site, 7).is_err());
+        }
     }
 }

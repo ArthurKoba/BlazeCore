@@ -41,6 +41,14 @@ impl Prefix {
     pub fn overlaps(self, other: Self) -> bool {
         self.contains(other.network) || other.contains(self.network)
     }
+
+    fn conflicts(self, other: Self) -> bool {
+        if self.bits == 0 || other.bits == 0 {
+            // A default is fallback ownership. Each family can have only one owner for it.
+            return self == other;
+        }
+        self.overlaps(other)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +70,7 @@ impl Table {
         for (index, (prefix, port)) in entries.iter().enumerate() {
             if entries[..index]
                 .iter()
-                .any(|(other, owner)| owner != port && prefix.overlaps(*other))
+                .any(|(other, owner)| owner != port && prefix.conflicts(*other))
             {
                 return Err(InvalidTable::AmbiguousOwnership);
             }

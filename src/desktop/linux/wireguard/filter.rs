@@ -229,6 +229,14 @@ fn add_source_rules(
         )
     };
     for name in &plan.interfaces[0].scope.local_source_devices {
+        if plan.interfaces[0]
+            .scope
+            .packet_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.device_name == *name)
+        {
+            continue; // An L3 TUN has no data-link neighbor discovery.
+        }
         for source in ["fe80::/10", "::/128"] {
             let mut local = neighbor_rule("iif", indices[name], Some(source.parse().unwrap()));
             local.insert(
@@ -247,19 +255,7 @@ fn add_source_rules(
             rule(multicast);
         }
     }
-    let mut sources = plan.interfaces[0].scope.source_routes.clone();
-    sources.sort_by_key(|r| std::cmp::Reverse(r.prefix.prefix()));
-    for source in sources {
-        let mut allow = address_match(source.prefix, "saddr");
-        allow.extend([
-            equal(meta("iif"), json!(indices[&source.device_name])),
-            json!({"return":null}),
-        ]);
-        rule(allow);
-        let mut deny = address_match(source.prefix, "saddr");
-        deny.push(json!({"drop":null}));
-        rule(deny);
-    }
+    add_source_authority_rules(plan, indices, &mut rule);
     for interface in &plan.interfaces {
         let index = indices[&interface.scope.device_name];
         for peer in &interface.peers {
@@ -278,6 +274,59 @@ fn add_source_rules(
         ]);
     }
 }
+fn add_source_authority_rules(
+    plan: &LinuxWireguardPlan,
+    indices: &Indices,
+    rule: &mut impl FnMut(Vec<Value>),
+) {
+    let mut sources = plan.interfaces[0].scope.source_routes.clone();
+    sources.sort_by_key(|r| std::cmp::Reverse(r.prefix.prefix()));
+    for source in sources {
+        if source.prefix.prefix() == 0
+            && plan.interfaces[0]
+                .scope
+                .packet_bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.device_name == source.device_name)
+        {
+            add_bridge_default_return_rules(
+                plan,
+                &source.device_name,
+                source.prefix.is_ipv4(),
+                indices[&source.device_name],
+                rule,
+            );
+            continue;
+        }
+        let mut allow = address_match(source.prefix, "saddr");
+        allow.extend([
+            equal(meta("iif"), json!(indices[&source.device_name])),
+            json!({"return":null}),
+        ]);
+        rule(allow);
+        let mut deny = address_match(source.prefix, "saddr");
+        deny.push(json!({"drop":null}));
+        rule(deny);
+    }
+}
+
+fn add_bridge_default_return_rules(
+    plan: &LinuxWireguardPlan,
+    bridge: &str,
+    ipv4: bool,
+    bridge_index: u32,
+    rule: &mut impl FnMut(Vec<Value>),
+) {
+    for site in plan.interfaces[0].scope.bridge_return_sites(bridge, ipv4) {
+        let mut allow = address_match(site, "daddr");
+        allow.extend([
+            equal(meta("iif"), json!(bridge_index)),
+            json!({"return":null}),
+        ]);
+        rule(allow);
+    }
+}
+
 fn neighbor_rule(direction: &str, index: u32, source: Option<ipnetwork::IpNetwork>) -> Vec<Value> {
     let kinds = if source.is_some_and(|p| p.ip().is_unspecified()) {
         json!("nd-neighbor-solicit")
@@ -354,6 +403,9 @@ fn add_route_rules(
     routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.prefix()));
     for route in routes {
         let mut allow = address_match(route.prefix, "daddr");
+        if route.output_only {
+            allow.push(equal(meta("iif"), json!(0)));
+        }
         allow.extend([
             equal(meta("oif"), json!(indices[&route.device_name])),
             json!({"return":null}),

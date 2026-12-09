@@ -6,7 +6,6 @@ use blazecore_domain::data_plane::Role;
 
 use crate::config::{
     ResolvedConfig,
-    tun::TunStack,
     wireguard::{WireguardBackendPolicy, backend_rejection_reason, resolve_backend},
 };
 
@@ -49,7 +48,9 @@ impl ValidatedConfigs {
         let flow_tuns = self
             .configs
             .iter()
-            .filter(|config| matches!(config, ResolvedConfig::TunServer(tun) if tun.stack == TunStack::Flow))
+            .filter(
+                |config| matches!(config, ResolvedConfig::TunServer(tun) if tun.stack.uses_flow()),
+            )
             .count();
         let flow_endpoints = self
             .wireguard_endpoints

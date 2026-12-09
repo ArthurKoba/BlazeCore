@@ -96,6 +96,7 @@ mod snell;
 mod sniff;
 mod socket_policy;
 mod socket_util;
+mod socks5_udp_client;
 mod socks5_udp_relay;
 mod socks_handler;
 #[cfg(target_os = "linux")]

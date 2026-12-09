@@ -77,6 +77,24 @@ pub(crate) fn validate_tun_endpoints(
     Ok(())
 }
 
+fn validate_tun_routing(ranges: &[IpNetwork], tun: &super::ResolvedTunConfig) -> io::Result<()> {
+    rules(ranges, &tun.rules)?;
+    rules(ranges, &tun.packet_rules)?;
+    if tun.raw_destinations.iter().any(|prefix| {
+        ranges
+            .iter()
+            .any(|fake| fake.contains(prefix.network()) || prefix.contains(fake.network()))
+    }) {
+        return Err(io::Error::other(
+            "hybrid raw destinations overlap a synthetic DNS pool",
+        ));
+    }
+    for endpoint in &tun.bootstrap_dns {
+        reject(ranges, endpoint.ip(), "managed bootstrap endpoint")?;
+    }
+    Ok(())
+}
+
 fn reject(ranges: &[IpNetwork], ip: IpAddr, label: &str) -> io::Result<()> {
     if ranges
         .iter()
@@ -290,12 +308,7 @@ impl ValidatedConfigs {
                     rules(ranges, &server.rules)?;
                     protocol(ranges, &server.protocol)?;
                 }
-                ResolvedConfig::TunServer(tun) => {
-                    rules(ranges, &tun.rules)?;
-                    for endpoint in &tun.bootstrap_dns {
-                        reject(ranges, endpoint.ip(), "managed bootstrap endpoint")?;
-                    }
-                }
+                ResolvedConfig::TunServer(tun) => validate_tun_routing(ranges, tun)?,
             }
         }
         self.validate_dns_endpoints(ranges)?;

@@ -35,6 +35,7 @@ pub(crate) struct DeviceConfig {
     pub(crate) networks: Vec<IpNetwork>,
     mtu: u16,
     managed: bool,
+    borrowed: Option<uuid::Uuid>,
 }
 
 impl DeviceConfig {
@@ -48,6 +49,7 @@ impl DeviceConfig {
             networks,
             mtu,
             managed: true,
+            borrowed: None,
         })
     }
 
@@ -80,18 +82,51 @@ impl DeviceConfig {
             networks,
             mtu: config.mtu,
             managed: config.auto_route,
+            borrowed: None,
+        })
+    }
+
+    pub(crate) fn for_packet_bridge(
+        config: &crate::config::ResolvedTunConfig,
+        guid: uuid::Uuid,
+    ) -> io::Result<Self> {
+        if config.device_fd.is_some()
+            || config.packet_information == Some(true)
+            || config.destination.is_some()
+            || config.address.is_some()
+            || config.netmask.is_some()
+            || config.has_managed_options()
+        {
+            return Err(invalid(
+                "a borrowed Wintun bridge uses the operator's interface settings",
+            ));
+        }
+        let name = config
+            .device_name
+            .clone()
+            .ok_or_else(|| invalid("packet bridge requires a Wintun name"))?;
+        Ok(Self {
+            name,
+            networks: Vec::new(),
+            mtu: config.mtu,
+            managed: false,
+            borrowed: Some(guid),
         })
     }
 }
 
 fn device_networks<R, D>(config: &TunRecord<R, D>) -> io::Result<Vec<IpNetwork>> {
-    let networks = if config.auto_route {
-        if config.address.is_some() || config.netmask.is_some() || config.addresses.is_empty() {
+    let networks = if !config.addresses.is_empty() {
+        if config.address.is_some() || config.netmask.is_some() {
             return Err(invalid(
-                "Windows auto_route requires addresses in CIDR notation",
+                "Windows TUN cannot combine addresses with address or netmask",
             ));
         }
         config.addresses.clone()
+    } else if config.auto_route {
+        return Err(invalid(
+            "Windows auto_route requires addresses in CIDR notation",
+        ));
     } else {
         let address = config
             .address
@@ -155,6 +190,11 @@ impl WindowsPacketIo {
         }
         // Use the packaged driver from the executable directory.
         let wintun = unsafe { wintun_bindings::load_from_path(dll) }?;
+        if let Some(guid) = config.borrowed {
+            let adapter = Adapter::open(&wintun, &config.name)?;
+            verify_borrowed(&adapter, guid, config.mtu)?;
+            return Ok(Self(adapter.start_session(RING_CAPACITY)?));
+        }
         let adapter = Adapter::create(&wintun, &config.name, "BlazeCore", None)?;
         adapter.set_mtu(usize::from(config.mtu))?;
         let session = adapter.start_session(RING_CAPACITY)?;
@@ -199,6 +239,25 @@ impl WindowsPacketIo {
         self.0.send_packet(packet);
         Ok(true)
     }
+}
+
+fn verify_borrowed(adapter: &Adapter, guid: uuid::Uuid, mtu: u16) -> io::Result<()> {
+    use windows_sys::{
+        Win32::NetworkManagement::{IpHelper::ConvertInterfaceGuidToLuid, Ndis::NET_LUID_LH},
+        core::GUID,
+    };
+    let expected = GUID::from_u128(guid.as_u128());
+    let mut luid = NET_LUID_LH::default();
+    let result = unsafe { ConvertInterfaceGuidToLuid(&expected, &mut luid) };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    if unsafe { luid.Value != adapter.get_luid().Value } || adapter.get_mtu()? != usize::from(mtu) {
+        return Err(invalid(
+            "Wintun bridge GUID or MTU does not match the operator preset",
+        ));
+    }
+    Ok(())
 }
 
 impl PacketIo for WindowsPacketIo {
@@ -318,6 +377,21 @@ mod tests {
     }
 
     #[test]
+    fn manual_tun_accepts_both_address_families_on_one_adapter() {
+        let config: crate::config::ResolvedTunConfig =
+            from_yaml("addresses: [192.0.2.17/28, '2001:db8::17/80']").unwrap();
+        let device = DeviceConfig::new(&config).unwrap();
+        assert!(!device.managed);
+        assert_eq!(
+            device.networks,
+            [
+                "192.0.2.17/28".parse::<IpNetwork>().unwrap(),
+                "2001:db8::17/80".parse::<IpNetwork>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
     fn manual_tun_configuration_rejects_invalid_device_settings() {
         for invalid in [
             "device_fd: 12",
@@ -327,6 +401,7 @@ mod tests {
             "destination: 192.0.2.1",
             "netmask: 'ffff:ffff:ffff:ffff::'",
             "netmask: 255.255.0.255",
+            "addresses: ['2001:db8::17/80']",
             "mtu: 1000",
         ] {
             let config: crate::config::ResolvedTunConfig =

@@ -28,6 +28,87 @@ impl AsRawFd for UnixPacketIo {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "flow-stack", feature = "wireguard", feature = "amneziawg")
+))]
+pub(in crate::tun) fn open_linux_tun(name: &str, flags: i32) -> io::Result<OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TUN device name",
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/dev/net/tun")?;
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (target, source) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *target = source as libc::c_char;
+    }
+    request.ifr_ifru.ifru_flags = flags as libc::c_short;
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file.into())
+}
+
+#[cfg(target_os = "linux")]
+impl UnixPacketIo {
+    pub(in crate::tun) fn verify_packet_bridge(
+        &self,
+        config: &crate::config::ResolvedTunConfig,
+    ) -> io::Result<()> {
+        use std::{
+            fs::File,
+            os::{fd::FromRawFd, unix::fs::MetadataExt},
+        };
+
+        if !config.linux_packet_bridge {
+            return Ok(());
+        }
+        let expected = config
+            .device_name
+            .as_deref()
+            .ok_or_else(|| io::Error::other("packet bridge is missing its configured TUN name"))?;
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(self.as_raw_fd(), libc::TUNGETIFF, &mut request) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let name: Vec<_> = request
+            .ifr_name
+            .iter()
+            .copied()
+            .take_while(|byte| *byte != 0)
+            .map(|byte| byte as u8)
+            .collect();
+        let flags = i32::from(unsafe { request.ifr_ifru.ifru_flags });
+        let required = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_PERSIST;
+        let checked = required | libc::IFF_TAP | libc::IFF_VNET_HDR | libc::IFF_MULTI_QUEUE;
+        if name != expected.as_bytes() || flags & checked != required {
+            return Err(io::Error::other(
+                "packet bridge descriptor does not match the declared persistent unframed single-queue TUN",
+            ));
+        }
+        let netns = unsafe { libc::ioctl(self.as_raw_fd(), libc::TUNGETDEVNETNS) };
+        if netns < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let device = unsafe { File::from_raw_fd(netns) }.metadata()?;
+        let current = File::open("/proc/thread-self/ns/net")?.metadata()?;
+        if (device.dev(), device.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::other(
+                "packet bridge TUN belongs to another network namespace",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl UnixPacketIo {
     pub(in crate::tun) fn attach(
         fd: OwnedFd,

@@ -120,6 +120,12 @@ pub struct TunRecord<R, D> {
     /// Source networks owned by this raw-IP attachment, including LANs behind a router.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_prefixes: Vec<ipnetwork::IpNetwork>,
+    /// Destinations classified into the raw packet plane on a hybrid attachment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_destinations: Vec<ipnetwork::IpNetwork>,
+    /// Packet routing rules for the raw side of a hybrid attachment.
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub packet_rules: NoneOrSome<R>,
     #[serde(default, skip_serializing_if = "super::common::is_false")]
     pub auto_route: bool,
     #[serde(default, skip_serializing_if = "super::common::is_false")]
@@ -224,6 +230,7 @@ pub enum TunStack {
     #[default]
     Flow,
     RawIp,
+    Hybrid,
 }
 
 impl TunStack {
@@ -231,11 +238,23 @@ impl TunStack {
         *self == Self::Flow
     }
 
+    pub(crate) fn uses_flow(self) -> bool {
+        self != Self::RawIp
+    }
+
+    pub(crate) fn uses_packets(self) -> bool {
+        self != Self::Flow
+    }
+
     pub(crate) fn validate_compiled_support(self) -> std::io::Result<()> {
-        if cfg!(all(target_os = "linux", not(feature = "flow-stack"))) && self == Self::Flow {
+        if cfg!(all(target_os = "linux", not(feature = "flow-stack"))) && self.uses_flow() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "TUN stack: flow requires the flow-stack Cargo feature",
+                if self == Self::Hybrid {
+                    "TUN stack: hybrid requires the flow-stack Cargo feature"
+                } else {
+                    "TUN stack: flow requires the flow-stack Cargo feature"
+                },
             ));
         }
         Ok(())
@@ -244,15 +263,18 @@ impl TunStack {
 
 impl<R, D> TunRecord<R, D> {
     pub(crate) fn auto_dns_enabled(&self) -> bool {
-        self.auto_dns.unwrap_or(self.stack == TunStack::Flow)
+        self.auto_dns.unwrap_or(self.stack.uses_flow())
     }
 
     pub(crate) fn has_managed_options(&self) -> bool {
+        !self.addresses.is_empty() || self.has_network_automation_options()
+    }
+
+    pub(crate) fn has_network_automation_options(&self) -> bool {
         self.auto_route
             || self.auto_redirect
             || self.auto_dns.is_some()
             || self.linux.is_some()
-            || !self.addresses.is_empty()
             || !self.bootstrap_dns.is_empty()
             || !self.route_address.is_empty()
             || !self.route_exclude_address.is_empty()

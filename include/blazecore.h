@@ -49,7 +49,7 @@ typedef struct BlazeCorePacket {
 
 /**
  * Return supported embedded capabilities without starting a session.
- * Bit 0 enables session-scoped, in-memory selector control.
+ * Bit 0 enables selector control. Bit 1 enables underlay change notifications.
  */
 uint64_t blazecore_get_capabilities(void);
 
@@ -139,6 +139,11 @@ long blazecore_start(const char *config_yaml, ProtectSocketCallback protect_call
  * Pass the handle returned by start. Packet-flow sessions require their own handle.
  */
 void blazecore_stop(long handle);
+
+/**
+ * Report an underlying network change for the matching VPN session.
+ */
+bool blazecore_notify_network_changed(long handle);
 
 /**
  * Check if the blazecore service is running.

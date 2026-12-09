@@ -15,12 +15,13 @@ type Visitor<'a> = dyn FnMut(&mut ClientConfig) -> io::Result<()> + 'a;
 
 pub(crate) fn rules(configs: &[Config]) -> impl Iterator<Item = &RuleConfig> {
     configs.iter().flat_map(|config| {
-        let (rules, protocol) = match config {
-            Config::Server(server) => (&server.rules, Some(&server.protocol)),
-            Config::TunServer(tun) => (&tun.rules, None),
+        let (rules, packet_rules, protocol) = match config {
+            Config::Server(server) => (&server.rules, None, Some(&server.protocol)),
+            Config::TunServer(tun) => (&tun.rules, Some(&tun.packet_rules), None),
         };
         rules
             .iter()
+            .chain(packet_rules.into_iter().flat_map(|rules| rules.iter()))
             .chain(protocol.into_iter().flat_map(protocol_rules))
     })
 }
@@ -193,7 +194,7 @@ impl ValidatedConfigs {
                     visit_protocol(&mut server.protocol, visitor)?;
                 }
                 Config::TunServer(tun) => {
-                    if tun.stack == super::tun::TunStack::Flow {
+                    if tun.stack.uses_flow() {
                         visit_rules(&mut tun.rules, visitor)?;
                     }
                 }
@@ -225,8 +226,13 @@ impl ValidatedConfigs {
                 Config::Server(server) if matches!(&server.protocol, ServerProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp) => {
                     visit_rules(&mut server.rules, visitor)?
                 }
-                Config::TunServer(tun) if tun.stack == super::tun::TunStack::RawIp => {
-                    visit_rules(&mut tun.rules, visitor)?
+                Config::TunServer(tun) if tun.stack.uses_packets() => {
+                    let rules = if tun.stack == super::tun::TunStack::Hybrid {
+                        &mut tun.settings.packet_rules
+                    } else {
+                        &mut tun.settings.rules
+                    };
+                    visit_rules(rules, visitor)?
                 }
                 _ => {}
             }

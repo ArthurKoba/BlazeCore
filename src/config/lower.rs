@@ -81,9 +81,15 @@ fn client_protocol(
             resolve_hostname,
             http_version,
         },
-        ClientProxyConfig::Socks { username, password } => {
-            ResolvedClientProxyConfig::Socks { username, password }
-        }
+        ClientProxyConfig::Socks {
+            username,
+            password,
+            udp_mode,
+        } => ResolvedClientProxyConfig::Socks {
+            username,
+            password,
+            udp_mode,
+        },
         ClientProxyConfig::Shadowsocks {
             config,
             udp_enabled,

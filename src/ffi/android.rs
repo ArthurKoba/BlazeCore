@@ -317,6 +317,23 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_stop(
     common::stop_service_if(|active| java_handle(active.id) == handle);
 }
 
+/// Report a change to the default underlying network for this VPN session.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_notifyNetworkChanged(
+    _env: EnvUnowned,
+    _class: JClass,
+    handle: jlong,
+) -> jboolean {
+    if handle > 0
+        && handle <= java_handle(std::ffi::c_long::MAX)
+        && common::notify_network_changed(handle as std::ffi::c_long)
+    {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
 /// Return the capabilities of this native library without starting a session.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_blazecore_BlazeCoreNative_getCapabilities(

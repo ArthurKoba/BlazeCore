@@ -24,8 +24,17 @@ impl Spec {
     }
 
     pub(super) fn from_resolved(configs: &[ResolvedConfig]) -> io::Result<Option<Self>> {
+        for config in configs {
+            if let ResolvedConfig::TunServer(tun) = config
+                && let Some(guid) = tun.windows_packet_bridge
+            {
+                WindowsDeviceConfig::for_packet_bridge(tun, guid)?;
+            }
+        }
         Self::from_tuns(configs.iter().filter_map(|config| match config {
-            ResolvedConfig::TunServer(tun) => Some(&tun.settings),
+            ResolvedConfig::TunServer(tun) if tun.windows_packet_bridge.is_none() => {
+                Some(&tun.settings)
+            }
             _ => None,
         }))
     }
@@ -41,7 +50,7 @@ impl Spec {
                 }
                 selected = Some(Self::new(tun)?);
             } else {
-                if tun.has_managed_options() {
+                if tun.has_network_automation_options() {
                     return Err(invalid("TUN network automation options require auto_route"));
                 }
                 WindowsDeviceConfig::new(tun)?;

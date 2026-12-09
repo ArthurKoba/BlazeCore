@@ -30,11 +30,8 @@ use crate::{
     thread_util::WorkerCount,
 };
 
-use super::peer::PreparedPeer;
-use super::{
-    PeerSettings, Prepared, Running, backend, canonical_socket_addr, detour, io,
-    report_backend_fallback,
-};
+use super::peer::{PreparedPeer, build_outer_chain, open_outer_udp};
+use super::{Prepared, Running, backend, canonical_socket_addr, io, report_backend_fallback};
 
 #[cfg(all(test, feature = "wireguard"))]
 #[path = "tests.rs"]
@@ -181,7 +178,7 @@ pub(super) struct PreparedEndpoint {
 impl Prepared {
     pub(super) async fn prepare_endpoints(
         validated: &mut ValidatedConfigs,
-        ranges: Vec<IpNetwork>,
+        resolver: Arc<dyn Resolver>,
         transport: &ClientTransportFactory<'_>,
     ) -> stdio::Result<Self> {
         let plans = flow_endpoints(validated)
@@ -189,8 +186,6 @@ impl Prepared {
             .collect::<stdio::Result<Vec<_>>>()?;
         let mut pending = Vec::new();
         let mut connectors = HashMap::new();
-        let resolver =
-            crate::dns::real_only(crate::dns::scoped_native_resolver(transport), ranges.into());
         for (index, (config, backend)) in flow_endpoints(validated).zip(plans).enumerate() {
             report_backend_fallback(index, config, backend);
             let mut peers = Vec::new();
@@ -330,7 +325,11 @@ impl PreparedEndpoint {
         ClientTransportFactory::new(&self.resources, self.workers, &self.clock, &self.egress)
     }
 
-    fn peers_for_socket(&self, local: Option<SocketAddr>) -> stdio::Result<Vec<PeerSettings>> {
+    #[cfg(all(test, feature = "wireguard"))]
+    fn peers_for_socket(
+        &self,
+        local: Option<SocketAddr>,
+    ) -> stdio::Result<Vec<super::PeerSettings>> {
         self.peers
             .iter()
             .map(|peer| peer.for_socket(local))
@@ -340,21 +339,12 @@ impl PreparedEndpoint {
     fn build_outer_chain(
         &self,
     ) -> stdio::Result<Option<Arc<crate::client_proxy_chain::ClientProxyChain>>> {
-        let Some(config) = &self.config.peer_client_chain else {
-            return Ok(None);
-        };
-        let chain = self.transport().build_chain(
-            config.hops.clone(),
+        build_outer_chain(
+            &self.config,
             self.outer_resolver.clone(),
             self.global_limits,
-        )?;
-        if !chain.supports_udp() {
-            return Err(crate::config::wireguard::invalid(format!(
-                "WireGuard endpoint {} peer_client_chain does not support UDP",
-                self.config.id,
-            )));
-        }
-        Ok(Some(Arc::new(chain)))
+            &self.transport(),
+        )
     }
 
     async fn start(&self, dns: &mut DnsRegistry) -> stdio::Result<EndpointRuntime> {
@@ -384,28 +374,19 @@ impl PreparedEndpoint {
         let resolver = self.outer_resolver.clone();
         // Rebuilding after preflight gives each start fresh pool indices and handler lifetimes.
         let outer_chain = self.build_outer_chain()?;
-        let (udp, released, peers) = if let Some(chain) = &outer_chain {
-            let peers = self.peers_for_socket(None)?;
-            let (sender, receiver, released) = detour::start(
-                config.id.clone(),
-                chain.clone(),
-                resolver,
-                peers.iter().map(|peer| peer.endpoint.unwrap()),
-                stack.drops.clone(),
-            );
-            log::info!("WireGuard endpoint {} using peer_client_chain", config.id);
-            (io::Factory::detour(sender, receiver), released, peers)
-        } else {
-            let (udp, released, local) = io::Factory::new(
-                config.listen,
-                config.bind_interface.clone(),
-                stack.drops.clone(),
-                &self.egress,
-            )?;
-            let peers = self.peers_for_socket(Some(local))?;
-            log::info!("WireGuard endpoint {} listening on {local}", config.id);
-            (udp, released, peers)
-        };
+        let super::peer::OuterUdp {
+            factory: udp,
+            released,
+            peers,
+            mut refresh,
+        } = open_outer_udp(
+            config,
+            &self.peers,
+            outer_chain.clone(),
+            resolver,
+            &self.transport(),
+            stack.drops.clone(),
+        )?;
         let mut device = backend::Backend::start(
             self.backend.provider,
             config,
@@ -457,6 +438,12 @@ impl PreparedEndpoint {
                     _ = device.wait() => break true,
                     _ = &mut stack.done => break true,
                     _ = tasks.join_next(), if !tasks.is_empty() => break true,
+                    updates = super::peer_refresh::next_updates(&mut refresh) => {
+                        if let Err(error) = device.update_endpoints(updates).await {
+                            log::error!("WireGuard endpoint {name} could not update peer addresses: {error}");
+                            break true;
+                        }
+                    }
                     _ = report.tick() => {
                         log::info!(
                             "WireGuard endpoint {name} tcp_flows={} outbound_udp_flows={} inbound_udp_destinations={} packet_drops={}",

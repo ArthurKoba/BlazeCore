@@ -13,7 +13,7 @@ use rtnetlink::{
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressMessage},
-        link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage},
+        link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkLayerType, LinkMessage},
         route::{RouteAddress, RouteAttribute, RouteMessage, RouteType},
     },
 };
@@ -317,9 +317,31 @@ pub(super) async fn route_devices(
         {
             return Err(invalid("native route device must be active"));
         }
+        if let Some(bridge) = &plan.interfaces[0].scope.packet_bridge
+            && bridge.device_name == *name
+        {
+            validate_bridge_link(&link, bridge.mtu)?;
+        }
         identities.insert(name.clone(), link.header.index);
     }
     Ok(identities)
+}
+
+fn validate_bridge_link(link: &LinkMessage, mtu: u16) -> io::Result<()> {
+    let tun = link.attributes.iter().any(|attr| {
+        matches!(attr, LinkAttribute::LinkInfo(info)
+        if info.iter().any(|entry| matches!(entry, LinkInfo::Kind(InfoKind::Tun))))
+    });
+    let mtu_matches = link
+        .attributes
+        .iter()
+        .any(|attr| matches!(attr, LinkAttribute::Mtu(value) if *value == u32::from(mtu)));
+    if !tun || link.header.link_layer_type != LinkLayerType::None || !mtu_matches {
+        return Err(invalid(
+            "native packet bridge requires the declared L3 TUN and MTU",
+        ));
+    }
+    Ok(())
 }
 
 /// Observable socket identity; Linux procfs does not expose a WG socket's creating_net.

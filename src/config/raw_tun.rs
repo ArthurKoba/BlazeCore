@@ -17,6 +17,9 @@ pub(super) fn validate_source(config: &TunConfig, _attached: bool) -> io::Result
             "stack: raw_ip requires a WireGuard or AmneziaWG backend",
         ));
     }
+    if config.stack == super::tun::TunStack::Hybrid {
+        return validate_hybrid(config);
+    }
     if config.auto_redirect
         || config.sniff
         || config.dns.is_some()
@@ -37,6 +40,34 @@ pub(super) fn validate_source(config: &TunConfig, _attached: bool) -> io::Result
         )
     {
         return Err(invalid("stack: raw_ip does not accept flow controls"));
+    }
+    Ok(())
+}
+
+fn validate_hybrid(config: &TunConfig) -> io::Result<()> {
+    if config.auto_redirect || config.segmentation_offload == Some(true) {
+        return Err(invalid(
+            "hybrid TUN requires IP capture without TCP redirection or offload",
+        ));
+    }
+    if config.rules.is_unspecified() || config.packet_rules.is_unspecified() {
+        return Err(invalid(
+            "hybrid TUN requires explicit flow rules and packet_rules",
+        ));
+    }
+    if config.raw_destinations.is_empty() || config.raw_destinations.len() > 1024 {
+        return Err(invalid(
+            "hybrid TUN requires a bounded nonempty set of raw_destinations",
+        ));
+    }
+    if config.raw_destinations.iter().any(|prefix| {
+        prefix.prefix() == 0
+            || prefix.ip() != prefix.network()
+            || !crate::address::is_unicast_ip(prefix.ip())
+    }) {
+        return Err(invalid(
+            "hybrid TUN raw_destinations must be canonical unicast site prefixes",
+        ));
     }
     Ok(())
 }

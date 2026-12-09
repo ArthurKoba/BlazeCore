@@ -200,6 +200,12 @@ pub extern "C" fn blazecore_stop(handle: c_long) {
     }
 }
 
+/// Report an underlying network change for the matching VPN session.
+#[unsafe(no_mangle)]
+pub extern "C" fn blazecore_notify_network_changed(handle: c_long) -> bool {
+    common::notify_network_changed(handle)
+}
+
 /// Check if the blazecore service is running.
 ///
 /// # Returns

@@ -50,6 +50,23 @@ pub(crate) struct Attachment {
     pub(crate) budget: Arc<Semaphore>,
     pub(crate) drops: Arc<AtomicU64>,
 }
+impl Attachment {
+    pub(crate) fn offer(&self, packet: PacketBuffer) -> io::Result<()> {
+        let Some(packet) = packet.reserve(&self.budget) else {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        };
+        match self.input.try_send(packet) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
 impl PortHandle {
     pub(super) fn new() -> Self {
         Self(Arc::new(Mutex::new(None)))
@@ -121,6 +138,9 @@ impl Prepared {
         validated: &ValidatedConfigs,
         ranges: &[ipnetwork::IpNetwork],
         transport: &ClientTransportFactory<'_>,
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))] resolver: Arc<
+            dyn crate::resolver::Resolver,
+        >,
     ) -> io::Result<Option<Self>> {
         let Some(mut plan) = validated.packet_plan.clone() else {
             return Ok(None);
@@ -128,18 +148,15 @@ impl Prepared {
         plan.exclude_synthetic(ranges)?;
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
         {
-            let resolver = crate::dns::real_only(
-                crate::dns::scoped_native_resolver(transport),
-                ranges.to_vec().into(),
-            );
             let mut providers = Vec::new();
-            for (port, device) in &plan.devices {
+            for &(port, device_index) in &plan.devices {
                 providers.push((
-                    *port,
+                    port,
                     crate::wireguard::packet_provider::Prepared::new(
-                        device.clone(),
-                        &resolver,
-                        transport.egress().clone(),
+                        validated.wireguard_endpoints[device_index].clone(),
+                        resolver.clone(),
+                        transport,
+                        validated,
                     )
                     .await?,
                 ));
@@ -510,10 +527,17 @@ impl Context for PacketContext<'_> {
         {
             return false;
         }
-        self.router.plan.ports[route.port.0]
-            .destinations
-            .iter()
-            .any(|prefix| prefix.contains(self.header.destination))
+        let egress = &self.router.plan.ports[route.port.0];
+        let source_allowed = egress.remote_sources.is_empty()
+            || egress
+                .remote_sources
+                .iter()
+                .any(|prefix| prefix.contains(self.header.source));
+        source_allowed
+            && egress
+                .destinations
+                .iter()
+                .any(|prefix| prefix.contains(self.header.destination))
     }
 }
 
@@ -538,6 +562,7 @@ mod tests {
                 local: vec![format!("10.{index}.0.1").parse().unwrap()],
                 sources: vec![format!("10.{index}.0.0/24").parse().unwrap()],
                 destinations: vec![format!("10.{index}.0.0/24").parse().unwrap()],
+                remote_sources: Vec::new(),
                 rules: None,
                 handle: PortHandle::new(),
             });

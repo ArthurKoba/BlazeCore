@@ -1,4 +1,5 @@
 """Real native L3 hub + two city routers + two LANs. No host routing changes."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ import sys
 import tempfile
 import threading
 import time
+
+
+AWG_PROFILE = dict(version="3.1", s1=12, s2=24, h1=101, h2=201, h3=301, h4=401)
 
 
 def command(ns, *args, data=None, check=True):
@@ -103,17 +107,22 @@ def prepare(ns, work, name, interfaces, local_routes):
         for prefix in interface["routes"]:
             prefix_route(ns, "-6" if ":" in prefix else "-4", 176, prefix, device)
     for route in local_routes:
-        prefix_route(ns, "-6" if ":" in route["prefix"] else "-4", 176, route["prefix"], route["device_name"])
+        prefix_route(ns, "-6" if ":" in route["prefix"] else "-4", 176, route["prefix"],
+                     route["device_name"], route.get("gateway"))
     config = work / (name+".json")
     config.write_text(json.dumps([dict(global_settings=dict(linux_wireguard=dict(protected_table=176, local_routes=local_routes, local_sources=[dict(device_name="lan",prefixes=[r["prefix"] for r in local_routes if r["device_name"]=="lan"])] if any(r["device_name"]=="lan" for r in local_routes) else [], interfaces=interfaces)))]))
     return config
 
 
-def start(ns, binary, config, work, name):
+def start(ns, binary, config, work, name, tun_fd=None):
     command(ns, binary, "check", str(config))
     log = open(work/(name+".log"), "w+")
     prefix = [] if ns == 0 else ["nsenter", "-t", str(ns), "-n", "--"]
-    process = subprocess.Popen(prefix+[binary, "-t", "1", "--no-reload", str(config)], stdout=log, stderr=log)
+    inherited = [] if tun_fd is None else ["--inherit-tun-fd", str(tun_fd)]
+    process = subprocess.Popen(
+        prefix + [binary, "-t", "1", "--no-reload", *inherited, str(config)],
+        pass_fds=() if tun_fd is None else (tun_fd,), stdout=log, stderr=log,
+    )
     for _ in range(160):
         log.flush()
         if "Servers ready" in Path(log.name).read_text():
@@ -220,11 +229,17 @@ def helper():
 def capture(ns, device, work, name, seconds=1.5):
     path=work/(name+".capture");log=open(path,"w+")
     process=subprocess.Popen(["nsenter","-t",str(ns),"-n","--","python3",__file__,"helper","capture",device,str(seconds)],stdout=log,stderr=log)
-    for _ in range(100):
-        if "READY" in path.read_text():return process,log
-        if process.poll() is not None:raise RuntimeError("packet capture failed: "+path.read_text())
-        time.sleep(.01)
-    raise RuntimeError("packet capture did not start")
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if "READY" in path.read_text():
+            return process, log
+        if process.poll() is not None:
+            log.close()
+            raise RuntimeError("packet capture failed: " + path.read_text())
+        time.sleep(.02)
+    process.terminate()
+    log.close()
+    raise RuntimeError("packet capture did not start: " + path.read_text())
 
 def transferred(ns, device, column):
     return sum(int(row.split()[column]) for row in command(ns,"wg","show",device,"transfer").stdout.splitlines())
@@ -366,8 +381,104 @@ def foreign_active(binary, io_fault=False):
         city.terminate()
 
 
+def open_bridge_tun(device):
+    tun_fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
+    try:
+        # TUNSETIFF: IFF_TUN | IFF_NO_PI, no virtio header or multiqueue.
+        fcntl.ioctl(tun_fd, 0x400454CA, struct.pack("16sH22x", device.encode(), 0x1001))
+        fcntl.ioctl(tun_fd, 0x400454CB, 1)  # TUNSETPERSIST: keep routes until namespace teardown.
+        ip(0, "link", "set", device, "mtu", "1408", "addrgenmode", "none", "up")
+        command(0, "sysctl", "-qw", f"net.ipv4.conf.{device}.rp_filter=0",
+                f"net.ipv4.conf.{device}.forwarding=1", f"net.ipv6.conf.{device}.forwarding=1")
+    except BaseException:
+        os.close(tun_fd)
+        raise
+    return tun_fd
+
+
+def start_mixed_hub(binary, work, native, native_site, userspace_site, private, city_public, shape):
+    device = "wg-packet"
+    tun_fd = open_bridge_tun(device)
+    try:
+        portable_prefixes = ["0.0.0.0/0", "::/0"] if shape.endswith("-default") else userspace_site
+        routes = [dict(prefix=prefix, device_name=device) for prefix in portable_prefixes]
+        routes.append(dict(prefix="192.0.2.3/32", device_name="wan", output_only=True))
+        config = prepare(0, work, "hub", native, routes)
+        nodes = json.loads(config.read_text())
+        linux = nodes[0]["global_settings"]["linux_wireguard"]
+        linux["packet_bridge"] = dict(device_name=device, mtu=1408)
+        linux["local_sources"] = [dict(device_name=device, prefixes=portable_prefixes)]
+        allow_fib = [dict(masks=["0.0.0.0/0", "::/0"], action="allow")]
+        nodes += [
+            dict(stack="raw_ip", device_name=device, mtu=1408,
+                 source_prefixes=native_site, rules=allow_fib),
+            dict(address="192.0.2.1:51821", rules=allow_fib,
+                 protocol=dict(type="wireguard", traffic="raw_ip", backend="require_userspace",
+                               wireguard_name="hub-userspace", private_key=private, mtu=1408,
+                               addresses=["10.89.0.1/32", "fd89::1/128"],
+                               peers=[dict(public_key=city_public, allowed_ips=portable_prefixes)])),
+        ]
+        if shape.startswith("bridge-awg"):
+            nodes[-1]["protocol"]["amnezia"] = AWG_PROFILE
+            # The persistent hub bridge remains available for the core to open by name.
+            os.close(tun_fd)
+            tun_fd = None
+        else:
+            nodes[-2]["device_fd"] = tun_fd
+        config.write_text(json.dumps(nodes))
+        return start(0, binary, config, work, "hub", tun_fd)
+    finally:
+        if tun_fd is not None:
+            os.close(tun_fd)
+
+
+def start_awg_city(ns, binary, work, private, hub_public, site):
+    with open("/proc/thread-self/ns/net", "rb") as current, open(f"/proc/{ns}/ns/net", "rb") as city:
+        os.setns(city.fileno(), 0)
+        try:
+            tun_fd = open_bridge_tun("city-awg")
+        finally:
+            os.setns(current.fileno(), 0)
+    try:
+        command(ns, "sysctl", "-qw", "net.ipv4.ip_forward=1", "net.ipv6.conf.all.forwarding=1")
+        for family in ("-4", "-6"):
+            ip(ns, family, "route", "add", "default", "dev", "city-awg")
+        protocol = dict(type="wireguard", traffic="raw_ip", backend="require_userspace",
+                        private_key=private, public_key=hub_public,
+                        addresses=["10.88.0.3/32", "fd88::3/128"],
+                        allowed_ips=["0.0.0.0/0", "::/0"], persistent_keepalive=1,
+                        mtu=1408, amnezia=AWG_PROFILE)
+        rule = dict(masks=["0.0.0.0/0", "::/0"], action="allow",
+                    client_chain=dict(address="192.0.2.1:51821", protocol=protocol))
+        config = work / "city2.json"
+        config.write_text(json.dumps([
+            dict(stack="raw_ip", device_name="city-awg", device_fd=tun_fd,
+                 mtu=1408, source_prefixes=site, rules=[rule])
+        ]))
+        return start(ns, binary, config, work, "city2", tun_fd)
+    finally:
+        os.close(tun_fd)
+
+
+def add_default_bridge_hosts(host):
+    routes = [
+        dict(family="-4", prefix="198.51.100.2/32", address="198.51.100.2",
+             gateway="10.2.0.2", source="10.1.0.2", device_name="lan"),
+        dict(family="-6", prefix="2001:db8:102::2/128", address="2001:db8:102::2",
+             gateway="fd12::2", source="fd11::2", device_name="lan"),
+    ]
+    for route in routes:
+        args = [route["family"], "address", "add", route["prefix"], "dev", "host"]
+        if route["family"] == "-6":
+            args.append("nodad")
+        ip(host, *args)
+    return routes
+
+
 def run():
     binary, shape, parent = sys.argv[1:4]
+    mixed = shape.startswith("bridge")
+    bridge_default = shape.endswith("-default")
     assert os.getpid()==1 and os.readlink("/proc/self/ns/net")!=parent
     assert len(json.loads(command(0,"ip","-j","link").stdout))==1
     if shape in ("origin","conflict","ambiguous"):
@@ -412,30 +523,50 @@ def run():
         if shape in ("peers","peers-v6"):
             hub=[native_interface("hub0",hk,"server",51820,16994,177,["10.88.0.1/32","fd88::1/128"],sites[0]+sites[1],peers)]
         else:
-            hub=[native_interface("hub0",hk,"server",51820,16994,177,["10.88.0.1/32","fd88::1/128"],sites[0],[peers[0]]),native_interface("hub1",h2k,"server",51821,16995,178,["10.89.0.1/32","fd89::1/128"],sites[1],[peers[1]])]
+            hub=[native_interface("hub0",hk,"server",51820,16994,177,["10.88.0.1/32","fd88::1/128"],sites[0],[peers[0]])]
+            if not mixed:
+                hub.append(native_interface("hub1",h2k,"server",51821,16995,178,["10.89.0.1/32","fd89::1/128"],sites[1],[peers[1]]))
         if outer_v6:
             for interface in hub:interface["underlay_routes"]=[dict(prefix="2001:db8:40::/64")]
-        config=prepare(0,work,"hub",hub,[])
-        cores.append(start(0,binary,config,work,"hub"))
+        if mixed:
+            cores.append(start_mixed_hub(binary, work, hub, sites[0], sites[1], h2k, bp, shape))
+        else:
+            config=prepare(0,work,"hub",hub,[])
+            cores.append(start(0,binary,config,work,"hub"))
+        exit_hosts = add_default_bridge_hosts(l2) if bridge_default else []
         for number,ns,private,public,port in [(1,c1,a,hp,51820),(2,c2,b,hp if shape in ("peers","peers-v6") else h2p,51820 if shape in ("peers","peers-v6") else 51821)]:
+            exit_routes = exit_hosts if number == 2 else []
+            if shape.startswith("bridge-awg") and number == 2:
+                for route in exit_routes:
+                    ip(ns, route["family"], "route", "add", route["prefix"], "via",
+                       route["gateway"], "dev", "lan")
+                prefixes = sites[1] + [route["prefix"] for route in exit_routes]
+                cores.append(start_awg_city(ns, binary, work, private, public, prefixes))
+                continue
             endpoint=f"[2001:db8:40::1]:{port}" if outer_v6 else f"192.0.2.1:{port}"
             peer=dict(public_key=public,endpoint=endpoint,allowed_ips=["0.0.0.0/0","::/0"],persistent_keepalive=1)
             interface=native_interface("city",private,"client",51830,16996,177,[f"10.88.0.{number+1}/32",f"fd88::{number+1}/128"],["0.0.0.0/0","::/0"],[peer])
             if outer_v6:interface["underlay_routes"]=[dict(prefix="2001:db8:40::/64")]
             local=[dict(prefix=f"10.{number}.0.0/24",device_name="lan"),dict(prefix="fd11::/64" if number==1 else "fd12::/64",device_name="lan")]
+            local.extend({key: route[key] for key in ("prefix", "device_name", "gateway")}
+                         for route in exit_routes)
             config=prepare(ns,work,f"city{number}",[interface],local)
-            if os.environ.get("BLAZECORE_NATIVE_L3_FOCUSED") == "1":
+            if mixed or os.environ.get("BLAZECORE_NATIVE_L3_FOCUSED") == "1":
                 command(ns,"wg","set","city","private-key",str(work/f"city{number}.key"),
                         "peer",public,"allowed-ips","0.0.0.0/0,::/0","endpoint",endpoint,
                         "persistent-keepalive","1")
             else:
                 cores.append(start(ns,binary,config,work,f"city{number}"))
-        for ns,address,target in [(l1,"10.1.0.2","10.2.0.2"),(l2,"10.2.0.2","10.1.0.2"),(l1,"fd11::2","fd12::2"),(l2,"fd12::2","fd11::2")]:
+        site_exchanges = [(l1, "10.1.0.2", "10.2.0.2"), (l2, "10.2.0.2", "10.1.0.2"),
+                          (l1, "fd11::2", "fd12::2"), (l2, "fd12::2", "fd11::2")]
+        exit_exchanges = [(l1, route["source"], route["address"]) for route in exit_hosts]
+        service_addresses = site_exchanges + [(l2, target, source) for _, source, target in exit_exchanges]
+        for ns,address,target in service_addresses:
             log=open(work/(address.replace(":","_")+".service"),"w+")
             process=subprocess.Popen(["nsenter","-t",str(ns),"-n","--","python3",__file__,"helper","serve",address,target],stdout=log,stderr=log)
             services.append((process,log))
         time.sleep(.5)
-        for ns,address,target in [(l1,"10.1.0.2","10.2.0.2"),(l2,"10.2.0.2","10.1.0.2"),(l1,"fd11::2","fd12::2"),(l2,"fd12::2","fd11::2")]:
+        for ns,address,target in site_exchanges + exit_exchanges:
             print(command(ns,"python3",__file__,"helper","probe",address,target).stdout.decode().strip())
             command(ns,"ping","-6" if ":" in address else "-4","-n","-c","2","-W","2",target)
         # A forged city-2 source encrypted by city 1 must not reach city-2 LAN.
@@ -446,12 +577,19 @@ def run():
         after=transferred(c1,"city",2)
         assert after>=before+128,"spoof test did not send actual encrypted traffic"
         print("cross-peer forged source rejected")
+        if mixed:
+            observed = capture(os.getpid(), "wan", work, "output-only-route")
+            before = transferred(c1, "city", 2)
+            command(l1, "python3", __file__, "helper", "leak", "10.1.0.2", "192.0.2.3")
+            assert transferred(c1, "city", 2) >= before + 128, "the native city did not send the test traffic"
+            assert captured(observed)["leaks"] == 0, "packet escaped through the local output route"
+            print("the portable endpoint route blocked LAN transit")
         for process,log in cores:
             assert process.poll() is None, Path(log.name).read_text()[-2000:]
-        if os.environ.get("BLAZECORE_NATIVE_L3_FOCUSED") == "1":
+        if mixed or os.environ.get("BLAZECORE_NATIVE_L3_FOCUSED") == "1":
             for process,log in reversed(cores):stop(process)
             cores=[]
-            print("native L3 focused PASS: two city LANs, dual-stack TCP/UDP/ICMP/raw253 and source authorization")
+            print(f"native L3 {shape} PASS: two city LANs, dual-stack TCP/UDP/ICMP/raw253 and source authorization")
             return
         # Same-boot crash recovery retains the filter until owned keys are retired.
         process,log=cores[1];process.kill();assert process.wait(timeout=5)==-9

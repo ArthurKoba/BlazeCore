@@ -45,6 +45,7 @@ pub struct ValidatedConfigs {
     /// Expanded DNS groups in topological order (bootstrap deps first).
     pub dns_groups: Vec<ExpandedDnsGroup>,
     pub wireguard_endpoints: Vec<super::types::wireguard::WireguardDeviceConfig>,
+    pub(crate) wireguard_bootstrap_dns: Option<std::net::SocketAddr>,
     #[cfg(target_os = "linux")]
     pub(crate) linux_wireguard: Option<super::linux_wireguard::LinuxWireguardPlan>,
     #[cfg(windows)]
@@ -137,6 +138,7 @@ pub(super) fn create_server_configs_with_memory(
     let mut linux_wireguard = None;
     let mut windows_wireguard = None;
     let mut global_default_dns = None;
+    let mut wireguard_bootstrap_dns = None;
     let mut anti_dpi_profiles = Default::default();
     let mut profiled_direct = Vec::new();
     let mut ntp = None;
@@ -211,6 +213,7 @@ pub(super) fn create_server_configs_with_memory(
                 linux_wireguard = settings.linux_wireguard;
                 windows_wireguard = settings.windows_wireguard;
                 global_default_dns = settings.default_dns;
+                wireguard_bootstrap_dns = settings.wireguard_bootstrap_dns;
                 anti_dpi_profiles = settings.anti_dpi_profiles;
             }
             Config::ClientConfigGroup(group) => {
@@ -415,6 +418,13 @@ pub(super) fn create_server_configs_with_memory(
     }
     for config in tun_configs {
         let dns = config.dns.clone();
+        #[cfg(target_os = "linux")]
+        let named_bridge = linux_wireguard
+            .as_ref()
+            .and_then(|native| native.packet_bridge_name())
+            .is_some_and(|name| config.device_name.as_deref() == Some(name));
+        #[cfg(not(target_os = "linux"))]
+        let named_bridge = false;
         let config = resolve_tun_config(
             config,
             &client_groups,
@@ -422,9 +432,14 @@ pub(super) fn create_server_configs_with_memory(
             &named_pems,
             global_limits,
             attached_tun,
+            named_bridge,
         )?;
         validate_dns_group_ref(&dns, &group_names, "server config")?;
         result.push(ResolvedConfig::TunServer(config));
+    }
+    #[cfg(windows)]
+    if let Some(native) = &windows_wireguard {
+        native.bind_packet_bridge(&mut result)?;
     }
     crate::desktop::validate_config(&result)?;
     #[cfg(windows)]
@@ -488,6 +503,7 @@ pub(super) fn create_server_configs_with_memory(
         configs: result,
         dns_groups: final_dns_groups,
         wireguard_endpoints: Vec::new(),
+        wireguard_bootstrap_dns,
         #[cfg(target_os = "linux")]
         linux_wireguard,
         #[cfg(windows)]
@@ -498,6 +514,10 @@ pub(super) fn create_server_configs_with_memory(
     validate_wireguard_dns(&validated)?;
     #[cfg(any(unix, windows))]
     super::wireguard_devices::collect_devices(&mut validated, &mut client_groups, &mut catalog)?;
+    #[cfg(target_os = "linux")]
+    if let Some(native) = &validated.linux_wireguard {
+        native.bind_packet_bridge(&mut validated.configs)?;
+    }
     validated.packet_plan = crate::packet_router::compile(&mut validated)?;
     #[cfg(any(target_os = "linux", windows))]
     validate_native_flow_conflicts(&validated)?;
@@ -2995,16 +3015,9 @@ fn resolve_tun_config(
     named_pems: &NamedPems,
     global_limits: GlobalLimits,
     attached: bool,
+    named_bridge: bool,
 ) -> std::io::Result<ResolvedTunConfig> {
-    config.stack.validate_compiled_support()?;
-    if config.stack == super::tun::TunStack::RawIp {
-        super::raw_tun::validate_source(&config, attached)?;
-        config.segmentation_offload = Some(false);
-    } else if !config.source_prefixes.is_empty() {
-        return Err(std::io::Error::other(
-            "source_prefixes requires TUN stack: raw_ip",
-        ));
-    }
+    validate_tun_mode(&mut config, attached)?;
     config.resource_limits.validate()?;
     if config.segmentation_offload == Some(true)
         && (!cfg!(target_os = "linux")
@@ -3025,7 +3038,7 @@ fn resolve_tun_config(
         ));
     }
 
-    validate_tun_device(&config, attached)?;
+    validate_tun_device(&config, attached, named_bridge)?;
 
     let rules = resolve_rules(
         config.rules,
@@ -3034,11 +3047,24 @@ fn resolve_tun_config(
         named_pems,
         global_limits,
     )?;
+    let packet_rules = resolve_rules(
+        config.packet_rules,
+        client_groups,
+        rule_groups,
+        named_pems,
+        global_limits,
+    )?;
     Ok(ResolvedTunConfig {
         packet_port: None,
+        #[cfg(target_os = "linux")]
+        linux_packet_bridge: false,
+        #[cfg(windows)]
+        windows_packet_bridge: None,
         settings: super::types::tun::TunRecord {
             stack: config.stack,
             source_prefixes: config.source_prefixes,
+            raw_destinations: config.raw_destinations,
+            packet_rules,
             auto_route: config.auto_route,
             auto_redirect: config.auto_redirect,
             auto_dns: config.auto_dns,
@@ -3068,7 +3094,31 @@ fn resolve_tun_config(
     })
 }
 
-fn validate_tun_device(config: &TunConfig, attached: bool) -> std::io::Result<()> {
+fn validate_tun_mode(config: &mut TunConfig, attached: bool) -> std::io::Result<()> {
+    config.stack.validate_compiled_support()?;
+    if config.stack.uses_packets() {
+        super::raw_tun::validate_source(config, attached)?;
+        config.segmentation_offload = Some(false);
+    } else if !config.source_prefixes.is_empty() {
+        return Err(std::io::Error::other(
+            "source_prefixes requires TUN stack: raw_ip or hybrid",
+        ));
+    }
+    if config.stack != super::tun::TunStack::Hybrid
+        && (!config.raw_destinations.is_empty() || !config.packet_rules.is_unspecified())
+    {
+        return Err(std::io::Error::other(
+            "raw_destinations and packet_rules require a hybrid TUN",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tun_device(
+    config: &TunConfig,
+    attached: bool,
+    named_bridge: bool,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     if attached {
         if config.device_fd.is_some() || config.packet_information == Some(true) {
@@ -3079,8 +3129,9 @@ fn validate_tun_device(config: &TunConfig, attached: bool) -> std::io::Result<()
         }
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    if !config.auto_route
+    if cfg!(target_os = "linux")
+        && !named_bridge
+        && !config.auto_route
         && config.device_fd.is_none()
         && (config.device_name.is_none() || config.address.is_none())
     {

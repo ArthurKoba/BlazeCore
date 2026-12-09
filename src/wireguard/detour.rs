@@ -23,7 +23,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     address::NetLocation, async_stream::AsyncMessageStream, client_proxy_chain::ClientProxyChain,
-    resolver::Resolver,
+    resolver::Resolver, resources::NetworkRevision,
 };
 
 const QUEUE_CAPACITY: usize = 64;
@@ -81,6 +81,7 @@ pub(super) fn start(
     resolver: Arc<dyn Resolver>,
     targets: impl Iterator<Item = SocketAddr>,
     drops: Arc<AtomicU64>,
+    network: NetworkRevision,
 ) -> (Sender, Receiver, oneshot::Receiver<()>) {
     let cancel = CancellationToken::new();
     let (incoming, received) = mpsc::channel(QUEUE_CAPACITY);
@@ -101,6 +102,7 @@ pub(super) fn start(
             destination,
             incoming: incoming.clone(),
             drops: drops.clone(),
+            network: network.clone(),
         };
         workers.spawn(crate::control::url_test::BACKGROUND.scope((), worker.run()));
     }
@@ -138,51 +140,79 @@ struct Worker {
     destination: Destination,
     incoming: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     drops: Arc<AtomicU64>,
+    network: NetworkRevision,
 }
 
 impl Worker {
     async fn run(self) {
         let mut backoff = MIN_BACKOFF;
         loop {
-            let target = NetLocation::from_ip_addr(self.target.ip(), self.target.port()).into();
-            let connected = timeout(
-                IO_TIMEOUT,
-                self.chain.connect_udp_bidirectional(&self.resolver, target),
-            )
-            .await;
-            let error = match connected {
-                Ok(Ok(mut stream)) => {
-                    log::debug!(
-                        "WireGuard endpoint {} outer association connected to {}",
-                        self.name,
-                        self.target
-                    );
-                    let (outgoing, mut queued) = mpsc::channel(QUEUE_CAPACITY);
-                    *self.destination.lock() = Some(outgoing);
-                    let started = Instant::now();
-                    let error = self.relay(stream.as_mut(), &mut queued).await;
-                    // Removing the sender under the enqueue lock isolates failed associations.
-                    self.destination.lock().take();
-                    self.drops.fetch_add(queued.len() as u64, Ordering::Relaxed);
-                    if started.elapsed() >= STABLE_ASSOCIATION {
-                        backoff = MIN_BACKOFF;
-                    }
-                    error
-                }
-                Ok(Err(error)) => error,
-                Err(_) => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "outer association connect timed out",
-                ),
+            let checkpoint = self.network.checkpoint();
+            let mut queue = None;
+            let outcome = tokio::select! {
+                biased;
+                _ = self.network.changed_from(checkpoint) => None,
+                _result = self.run_association(&mut queue) => Some(_result),
             };
+            // Remove the sender before releasing the queue so new packets cannot enter it.
+            self.destination.lock().take();
+            if let Some(queue) = queue {
+                self.drops.fetch_add(queue.len() as u64, Ordering::Relaxed);
+            }
+            let Some((error, was_stable)) = outcome else {
+                backoff = MIN_BACKOFF;
+                continue;
+            };
+            if was_stable {
+                backoff = MIN_BACKOFF;
+            }
             log::warn!(
                 "WireGuard endpoint {} outer association {} failed: {error}; retry in {backoff:?}",
                 self.name,
                 self.target
             );
-            sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+            tokio::select! {
+                biased;
+                _ = self.network.changed_from(checkpoint) => backoff = MIN_BACKOFF,
+                _ = sleep(backoff) => backoff = (backoff * 2).min(MAX_BACKOFF),
+            }
         }
+    }
+
+    async fn run_association(
+        &self,
+        queue: &mut Option<mpsc::Receiver<Vec<u8>>>,
+    ) -> (io::Error, bool) {
+        let target = NetLocation::from_ip_addr(self.target.ip(), self.target.port()).into();
+        let mut stream = match timeout(
+            IO_TIMEOUT,
+            self.chain.connect_udp_bidirectional(&self.resolver, target),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => return (error, false),
+            Err(_) => {
+                return (
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "outer association connect timed out",
+                    ),
+                    false,
+                );
+            }
+        };
+        log::debug!(
+            "WireGuard endpoint {} outer association connected to {}",
+            self.name,
+            self.target
+        );
+        let (outgoing, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let queued = queue.insert(receiver);
+        *self.destination.lock() = Some(outgoing);
+        let started = Instant::now();
+        let error = self.relay(stream.as_mut(), queued).await;
+        (error, started.elapsed() >= STABLE_ASSOCIATION)
     }
 
     async fn relay(

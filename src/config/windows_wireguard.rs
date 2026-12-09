@@ -11,6 +11,16 @@ pub struct WindowsWireguardConfig {
     pub interfaces: Vec<WindowsWireguardInterfaceConfig>,
     #[serde(default)]
     pub forwarding: Vec<WindowsWireguardForwardRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_bridge: Option<WindowsWireguardPacketBridge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsWireguardPacketBridge {
+    pub device_name: String,
+    pub adapter_guid: String,
+    pub mtu: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

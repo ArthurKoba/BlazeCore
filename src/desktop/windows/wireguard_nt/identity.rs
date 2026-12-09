@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     Security::{Authorization::*, *},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -68,11 +68,7 @@ impl Identity {
         let executable = hash.finish().as_ref().try_into().unwrap();
         pins.push((file, false));
         for parent in path.ancestors().skip(1) {
-            let directory = OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-                .open(parent)?;
+            let directory = pin_directory(parent)?;
             let volume_root = parent.parent().is_none();
             verify_file(&directory, volume_root)?;
             pins.push((directory, volume_root));
@@ -125,6 +121,34 @@ impl Identity {
         }
         Ok(())
     }
+}
+
+fn pin_directory(path: &std::path::Path) -> io::Result<File> {
+    // Deny deletion or renaming of the directory itself. Journal replacement
+    // needs write sharing on the parent even after the staging file is closed.
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(test)]
+#[test]
+fn pinned_directory_allows_journal_rename_without_allowing_directory_rename() -> io::Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("guard");
+    std::fs::create_dir(&directory)?;
+    let pin = pin_directory(&directory)?;
+
+    let staging = directory.join("journal.new");
+    let journal = directory.join("journal.json");
+    std::fs::write(&staging, b"record")?;
+    std::fs::rename(&staging, &journal)?;
+    assert_eq!(std::fs::read(&journal)?, b"record");
+    assert!(std::fs::rename(directory, temporary.path().join("renamed")).is_err());
+    drop(pin);
+    Ok(())
 }
 struct Local(*mut core::ffi::c_void);
 impl Drop for Local {

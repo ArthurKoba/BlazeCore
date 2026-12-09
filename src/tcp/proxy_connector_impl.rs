@@ -67,6 +67,7 @@ pub struct ProxyConnectorImpl {
     location: NetLocation,
     client_handler: Box<dyn TcpClientHandler>,
     xhttp: Option<Arc<crate::xhttp::client::Client>>,
+    requires_udp_carrier: bool,
 }
 
 impl ProxyConnectorImpl {
@@ -115,6 +116,7 @@ impl ProxyConnectorImpl {
             return Ok(None);
         }
 
+        let requires_udp_carrier = config.protocol.requires_udp_carrier();
         if let Some((xhttp, client_handler)) =
             crate::xhttp::connector::build_for_workers(&config, resolver.clone(), factory)?
         {
@@ -122,6 +124,7 @@ impl ProxyConnectorImpl {
                 location: config.address,
                 client_handler,
                 xhttp: Some(xhttp),
+                requires_udp_carrier,
             }));
         }
 
@@ -134,6 +137,7 @@ impl ProxyConnectorImpl {
 
         Ok(Some(Self {
             xhttp: None,
+            requires_udp_carrier,
             location: config.address,
             client_handler,
         }))
@@ -151,7 +155,7 @@ impl ProxyConnector for ProxyConnectorImpl {
     }
 
     fn needs_carrier_dialer(&self) -> bool {
-        self.xhttp.is_some() || self.client_handler.has_session_pool()
+        self.xhttp.is_some() || self.requires_udp_carrier || self.client_handler.has_session_pool()
     }
 
     async fn connect_tcp_with_dialer(
@@ -406,6 +410,7 @@ mod tests {
                 location: NetLocation::from_str("localhost:443", None).unwrap(),
                 client_handler,
                 xhttp: None,
+                requires_udp_carrier: false,
             };
             assert_pool_forwarding(&connector).await;
         }
@@ -564,6 +569,7 @@ mod tests {
         let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let proxy = ProxyConnectorImpl {
             xhttp: None,
+            requires_udp_carrier: false,
             location: NetLocation::from_str("localhost:443", None).unwrap(),
             client_handler: Box::new(TlsClientHandler::new(
                 client_config,
@@ -674,6 +680,7 @@ mod tests {
             protocol: ResolvedClientProxyConfig::Socks {
                 username: None,
                 password: None,
+                udp_mode: Default::default(),
             },
             ..Default::default()
         };

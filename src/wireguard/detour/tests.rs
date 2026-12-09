@@ -111,6 +111,7 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
         Arc::new(NativeResolver::new()),
         ["127.0.0.1:51820".parse().unwrap()].into_iter(),
         Arc::new(AtomicU64::new(0)),
+        NetworkRevision::default(),
     );
     for _ in 0..20 {
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -255,12 +256,15 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
             "[::1]:51821".parse().unwrap(),
         ];
         let drops = Arc::new(AtomicU64::new(0));
+        let network = NetworkRevision::default();
+        network.monitor_started();
         let (sender, mut receiver, released) = start(
             "test".into(),
             chain,
             Arc::new(NativeResolver::new()),
             [targets[0], targets[0], targets[1]].into_iter(),
             drops.clone(),
+            network.clone(),
         );
         assert_eq!(sender.destinations.len(), 2);
         let mut peers = HashMap::new();
@@ -299,11 +303,20 @@ async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
         assert!(drops.load(Ordering::Relaxed) > 1);
         while receiver.incoming.try_recv().is_ok() {}
 
+        network.advance();
+        for _ in targets {
+            let (index, target, stream) = connections.recv().await.unwrap();
+            let (_, mut previous) = peers
+                .insert(target, (index, VlessMessageStream::new(stream)))
+                .unwrap();
+            assert!(read(&mut previous).await.is_empty());
+        }
+
         let (_, old_peer) = peers.remove(&targets[0]).unwrap();
         drop(old_peer);
         let (index, target, stream) = connections.recv().await.unwrap();
         assert_eq!(target, targets[0]);
-        assert_eq!(index, 0); // The third association wraps the two-entry pool.
+        assert_eq!(index, 0); // The fifth association wraps the two-entry pool.
         peers.insert(target, (index, VlessMessageStream::new(stream)));
         for _ in 0..QUEUE_CAPACITY + 5 {
             sender.send_to(&[7; MAX_DATAGRAM], targets[1]).unwrap();
@@ -351,6 +364,7 @@ async fn stalled_connect_is_bounded_and_cancellation_joins_workers() {
         Arc::new(NativeResolver::new()),
         [target].into_iter(),
         Arc::new(AtomicU64::new(0)),
+        NetworkRevision::default(),
     );
     let (_, _, mut first) = connections.recv().await.unwrap();
     tokio::time::advance(IO_TIMEOUT + MIN_BACKOFF).await;
@@ -381,6 +395,7 @@ async fn stalled_write_reconnects_without_replaying_old_queue() {
         Arc::new(NativeResolver::new()),
         [target].into_iter(),
         drops.clone(),
+        NetworkRevision::default(),
     );
     let (_, _, _blocked) = connections.recv().await.unwrap();
     for _ in 0..3 {

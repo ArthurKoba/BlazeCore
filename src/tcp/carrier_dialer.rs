@@ -2,7 +2,11 @@ use std::{fmt::Debug, io, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::{address::NetLocation, async_stream::AsyncStream, quic_endpoint::QuicEndpoint};
+use crate::{
+    address::NetLocation,
+    async_stream::{AsyncMessageStream, AsyncStream},
+    quic_endpoint::QuicEndpoint,
+};
 
 /// Identity of the selected route, not merely its destination. Connector instances
 /// are retained by the dialer, so their addresses cannot be recycled while pooled.
@@ -28,6 +32,21 @@ pub trait CarrierDialer: Debug + Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "carrier does not support an alternate TCP destination",
+        ))
+    }
+    fn target(&self) -> Option<&NetLocation> {
+        None
+    }
+    fn has_direct_peer(&self) -> bool {
+        false
+    }
+    async fn open_datagram_to(
+        &self,
+        _target: &NetLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "carrier cannot open an alternate UDP destination",
         ))
     }
     async fn open_quic(&self) -> io::Result<QuicCarrier> {

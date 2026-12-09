@@ -12,7 +12,7 @@ pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Pla
     let mut ports = Vec::new();
     let mut names = HashMap::new();
     let mut devices = Vec::new();
-    for device in &validated.wireguard_endpoints {
+    for (device_index, device) in validated.wireguard_endpoints.iter().enumerate() {
         if device.traffic != WireguardTraffic::RawIp {
             continue;
         }
@@ -35,12 +35,14 @@ pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Pla
             local: local_addresses(&device.addresses)?,
             sources: prefixes.clone(),
             destinations: prefixes,
+            remote_sources: Vec::new(),
             rules: None,
             handle: PortHandle::new(),
         });
-        devices.push((port, device.clone()));
+        devices.push((port, device_index));
     }
-    for (port, device) in &devices {
+    for &(port, device_index) in &devices {
+        let device = &validated.wireguard_endpoints[device_index];
         if let Some(inbound) = &device.inbound {
             if inbound.sniff || inbound.dns.is_some() {
                 return Err(invalid(
@@ -51,9 +53,12 @@ pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Pla
         }
     }
     let mut ownership = Vec::new();
-    for (port, device) in &devices {
-        if device.inbound.is_some() {
-            add_owned(&mut ownership, *port, &ports[port.0].sources)?;
+    for &(port, device_index) in &devices {
+        if validated.wireguard_endpoints[device_index]
+            .inbound
+            .is_some()
+        {
+            add_owned(&mut ownership, port, &ports[port.0].sources)?;
         }
     }
     add_tuns(validated, &mut ports, &names, &mut ownership)?;
@@ -86,15 +91,22 @@ fn add_tuns(
         let ResolvedConfig::TunServer(tun) = config else {
             continue;
         };
-        if tun.stack != TunStack::RawIp {
+        if !tun.stack.uses_packets() {
             continue;
         }
-        let rules = rules(tun.rules.iter(), names)?;
+        let packet_rules = if tun.stack == TunStack::Hybrid {
+            &tun.packet_rules
+        } else {
+            &tun.rules
+        };
+        let rules = rules(packet_rules.iter(), names)?;
         let sources = tun_sources(tun, ports, &rules)?;
         let local = tun_local(tun, ports, &rules);
         if tun.mtu < 576
             || (tun.mtu < 1280
-                && (sources.iter().any(IpNetwork::is_ipv6) || local.iter().any(IpAddr::is_ipv6)))
+                && (sources.iter().any(IpNetwork::is_ipv6)
+                    || tun.raw_destinations.iter().any(IpNetwork::is_ipv6)
+                    || local.iter().any(IpAddr::is_ipv6)))
         {
             return Err(invalid(
                 "raw IP TUN MTU must be at least 576, or 1280 with IPv6",
@@ -112,6 +124,7 @@ fn add_tuns(
             local,
             sources: sources.clone(),
             destinations: sources,
+            remote_sources: tun.raw_destinations.clone(),
             rules: Some(rules),
             handle,
         });

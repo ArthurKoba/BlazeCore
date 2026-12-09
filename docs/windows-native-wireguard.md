@@ -30,6 +30,35 @@ declared. A packet needs both an authorized ingress/source and the actual
 configured destination egress. This applies to IP packets and fragments,
 without a TCP/UDP proxy conversion.
 
+## Bridge to userspace WireGuard or AmneziaWG
+
+Provision a Wintun adapter, matching interface MTU, routes and forwarding state.
+Set `windows_wireguard.packet_bridge` with its `device_name`, `adapter_guid` and
+`mtu`. Add one `stack: raw_ip` TUN entry with the same `device_name` and `mtu`.
+Core opens the provisioned adapter and verifies its GUID before starting the
+packet session. Configure addresses and routes on the adapter through Windows.
+
+Declare forwarding rules for each direction between the Wintun GUID and the
+native server GUID. Use the userspace site prefixes on the Wintun side of the
+forwarding rules and the native site prefixes on the other side. The raw TUN's
+`source_prefixes` lists the native-side sources covered by those rules. The
+userspace peers' AllowedIPs and packet rules provide the routes on the
+userspace side. The forwarded IP packets retain their addresses. The guard checks
+both forwarding directions before opening the data path and during active
+verification. Loss of a required route or interface puts the native session
+back into its protected, inactive state.
+
+For full-tunnel forwarding, declare the default route for each family on
+the Wintun adapter. The forward rule uses the native site as its source and
+`0.0.0.0/0` or `::/0` as its destination. The reverse rule uses that same
+default as its source and the native site as its destination. The raw
+userspace peer needs matching default AllowedIPs. Keep explicit host routes
+for the encrypted endpoints through the physical underlay so the tunnel
+does not route its own transport traffic back through Wintun. A directly
+connected userspace peer without `bind_interface` skips endpoint addresses
+that Windows would send through the Wintun default. BlazeCore checks the
+selected transport again when Windows reports a network change.
+
 ## Installation and ownership
 
 Provision `blazecore.exe` and the approved `wireguard.dll` in the Windows system

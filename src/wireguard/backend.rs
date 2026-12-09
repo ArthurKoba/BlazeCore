@@ -25,6 +25,7 @@ use crate::config::wireguard::{WireguardDeviceConfig, WireguardProvider};
 use super::{
     PeerSettings,
     io::{Factory, IpSink, IpSource},
+    peer_refresh::PeerEndpointUpdate,
 };
 
 #[cfg(feature = "wireguard")]
@@ -41,7 +42,10 @@ pub(super) enum Backend {
     #[cfg(feature = "wireguard")]
     Wireguard(Device<(Factory, IpSink, IpSource)>),
     #[cfg(feature = "amneziawg")]
-    Amnezia(JoinSet<()>),
+    Amnezia(
+        JoinSet<()>,
+        tokio::sync::mpsc::Sender<Vec<PeerEndpointUpdate>>,
+    ),
 }
 
 impl Backend {
@@ -62,14 +66,18 @@ impl Backend {
                     peers,
                 )?;
                 let (sender, receiver) = udp.into_pair();
+                let (updates, incoming_updates) = tokio::sync::mpsc::channel(1);
                 let mut tasks = JoinSet::new();
                 let name = config.id.clone();
                 tasks.spawn(async move {
-                    if let Err(error) = device.run(&name, sender, receiver, sink, source).await {
+                    if let Err(error) = device
+                        .run(&name, sender, receiver, sink, source, incoming_updates)
+                        .await
+                    {
                         log::error!("AmneziaWG endpoint {name} failed: {error}");
                     }
                 });
-                Ok(Self::Amnezia(tasks))
+                Ok(Self::Amnezia(tasks, updates))
             }
             #[cfg(feature = "wireguard")]
             (WireguardProvider::GotaTun, None) => DeviceBuilder::new()
@@ -100,12 +108,47 @@ impl Backend {
         Ok(backend)
     }
 
+    pub(super) async fn update_endpoints(
+        &mut self,
+        updates: Vec<PeerEndpointUpdate>,
+    ) -> io::Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        match self {
+            #[cfg(feature = "wireguard")]
+            Self::Wireguard(device) => {
+                for update in updates {
+                    let updated = device
+                        .set_peer_endpoint(PublicKey::from(update.key), update.endpoint)
+                        .await;
+                    if !updated {
+                        return Err(io::Error::other(
+                            "WireGuard peer disappeared during endpoint refresh",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(feature = "amneziawg")]
+            Self::Amnezia(_, sender) => {
+                let permit = sender
+                    .clone()
+                    .reserve_owned()
+                    .await
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                permit.send(updates);
+                Ok(())
+            }
+        }
+    }
+
     pub async fn wait(&mut self) {
         match self {
             #[cfg(feature = "wireguard")]
             Self::Wireguard(device) => device.wait().await,
             #[cfg(feature = "amneziawg")]
-            Self::Amnezia(tasks) => {
+            Self::Amnezia(tasks, _) => {
                 let _ = tasks.join_next().await;
             }
         }
@@ -127,7 +170,7 @@ impl Backend {
                 }
             }
             #[cfg(feature = "amneziawg")]
-            Self::Amnezia(_) => {}
+            Self::Amnezia(..) => {}
         }
         #[cfg(not(feature = "wireguard"))]
         let _ = name;
@@ -138,7 +181,7 @@ impl Backend {
             #[cfg(feature = "wireguard")]
             Self::Wireguard(device) => device.stop().await,
             #[cfg(feature = "amneziawg")]
-            Self::Amnezia(mut tasks) => tasks.shutdown().await,
+            Self::Amnezia(mut tasks, _) => tasks.shutdown().await,
         }
     }
 }

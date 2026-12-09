@@ -22,11 +22,13 @@ mod composition_tests;
 mod fake_dns;
 pub(crate) mod input;
 pub(crate) mod linux_wireguard;
-pub use linux_wireguard::{LinuxWireguardConfig, LinuxWireguardInitialState};
+pub use linux_wireguard::{
+    LinuxWireguardConfig, LinuxWireguardInitialState, LinuxWireguardPacketBridge,
+};
 pub(crate) mod windows_wireguard;
 pub use windows_wireguard::{
     WindowsWireguardConfig, WindowsWireguardForwardRule, WindowsWireguardInterfaceConfig,
-    WindowsWireguardPeer, WindowsWireguardRole,
+    WindowsWireguardPacketBridge, WindowsWireguardPeer, WindowsWireguardRole,
 };
 mod lower;
 mod outbound_selection;

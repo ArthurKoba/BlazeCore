@@ -586,6 +586,18 @@ impl<T: DeviceTransports> Device<T> {
             .await
     }
 
+    /// Change the remote address without changing allowed prefixes or recreating the tunnel.
+    ///
+    /// Returns `false` if no peer with this public key exists.
+    pub async fn set_peer_endpoint(&self, public_key: PublicKey, endpoint: SocketAddr) -> bool {
+        let state = self.inner.read().await;
+        let Some(peer) = state.peers.get(&public_key) else {
+            return false;
+        };
+        peer.lock().await.endpoint.addr = Some(endpoint);
+        true
+    }
+
     /// Remove a single peer from this [`Device`].
     ///
     /// Returns `false` if no peer with `public_key` exists.

@@ -340,9 +340,15 @@ impl Inline for ResolvedTunConfig {
     fn inline(source: Self::Source) -> Self {
         Self {
             packet_port: None,
+            #[cfg(target_os = "linux")]
+            linux_packet_bridge: false,
+            #[cfg(windows)]
+            windows_packet_bridge: None,
             settings: super::types::tun::TunRecord {
                 stack: source.stack,
                 source_prefixes: source.source_prefixes,
+                raw_destinations: source.raw_destinations,
+                packet_rules: rules(source.packet_rules),
                 auto_route: source.auto_route,
                 auto_redirect: source.auto_redirect,
                 auto_dns: source.auto_dns,

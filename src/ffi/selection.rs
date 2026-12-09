@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use crate::control::{catalog::Catalog, selection::SelectionOwner};
 
 pub const BLAZECORE_CAP_SELECTOR_CONTROL: u64 = 1;
+pub const BLAZECORE_CAP_NETWORK_CHANGE: u64 = 1 << 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -140,10 +141,11 @@ pub(super) fn select_outbound(handle: c_long, group: &str, member: &str) -> Sele
 }
 
 /// Return supported embedded capabilities without starting a session.
-/// Bit 0 enables session-scoped, in-memory selector control.
+
+/// Bit 0 enables selector control. Bit 1 enables underlay change notifications.
 #[unsafe(no_mangle)]
 pub extern "C" fn blazecore_get_capabilities() -> u64 {
-    BLAZECORE_CAP_SELECTOR_CONTROL
+    BLAZECORE_CAP_SELECTOR_CONTROL | BLAZECORE_CAP_NETWORK_CHANGE
 }
 
 /// Select a named member for new connections in the matching live session.

@@ -76,6 +76,49 @@ fn unsupported_udp_preflight_does_not_advance_earlier_rr() {
     assert!(sink.keys.is_empty());
 }
 #[test]
+fn udp_relay_requires_a_datagram_prefix_across_pooled_hops() {
+    use blazecore_domain::graph::DatagramSupport::{Independent, RequiresPrefix, Unavailable};
+
+    let root = Node::sequence(vec![
+        choice(0, "", ChoiceKind::RoundRobin, vec![leaf(0), leaf(1)]),
+        leaf(2),
+        leaf(3),
+    ]);
+    let graph = Layout::new(root)
+        .unwrap()
+        .finalize(&[Unavailable, Independent, RequiresPrefix, RequiresPrefix])
+        .unwrap();
+    let mut effects = Effects::default();
+    let mut sink = Sink::default();
+    for _ in 0..2 {
+        sink.keys.clear();
+        select(&graph, &Choices::new(), &mut effects, &mut sink, true).unwrap();
+        assert_eq!(sink.keys, [LeafKey(1), LeafKey(2), LeafKey(3)]);
+    }
+    sink.keys.clear();
+    select(&graph, &Choices::new(), &mut effects, &mut sink, false).unwrap();
+    assert_eq!(sink.keys, [LeafKey(0), LeafKey(2), LeafKey(3)]);
+}
+
+#[test]
+fn udp_over_stream_alternative_remains_available_after_a_tcp_only_prefix() {
+    use blazecore_domain::graph::DatagramSupport::{Independent, RequiresPrefix, Unavailable};
+
+    let root = Node::sequence(vec![
+        leaf(0),
+        choice(0, "", ChoiceKind::RoundRobin, vec![leaf(1), leaf(2)]),
+    ]);
+    let graph = Layout::new(root)
+        .unwrap()
+        .finalize(&[Unavailable, RequiresPrefix, Independent])
+        .unwrap();
+    let mut effects = Effects::default();
+    let mut sink = Sink::default();
+    select(&graph, &Choices::new(), &mut effects, &mut sink, true).unwrap();
+    assert_eq!(sink.keys, [LeafKey(0), LeafKey(2)]);
+}
+
+#[test]
 fn rr_counters_distinguish_occurrences_and_flow_network() {
     let graph = Layout::new(Node::sequence(vec![
         choice(0, "", ChoiceKind::RoundRobin, vec![leaf(0), leaf(1)]),

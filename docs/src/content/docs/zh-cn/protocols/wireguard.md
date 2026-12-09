@@ -30,6 +30,9 @@ IPv4/IPv6 数据包，包含 ICMP、任意 IP 协议、IPv4 选项/分片和 IPv
 链/direct 使用站点 FIB，单个固定原始 WG/AWG 客户端选择出站。域名/端口、选择器、地址重写、
 代理链、嗅探、DNS 劫持和流资源限制会被拒绝。同一 key/endpoint 不能同时服务 flow 与 raw 消费者。
 
+支持 UDP 的外层 `peer_client_chain` 可以承载加密数据报，内层 IP 数据包仍按原始路由规则转发。
+使用承载链时，每个对端都必须配置固定端点，且同一个端点不得配置本地监听地址或绑定接口。
+
 隧道之间转发仅减少一次 TTL/hop-limit，主机 TUN 接入不添加额外 hop。
 IPv4 可按出口 MTU 有界重新分片；DF/IPv6 在有适当本地地址时返回 ICMP PMTU 错误。
 Link-local 保持端口作用域。原生 OS-FIB 配置保留独立的平台适配器和所有权契约。
@@ -127,45 +130,60 @@ BlazeCore 在启用前和运行期间核对整形参数，关闭时清除自己�
 
 ## Windows 预配置 WireGuardNT 适配器
 
-`global_settings.windows_wireguard` 在专用 Windows 环境中借用一个已配置且关闭的
-WireGuardNT 适配器。管理员须在受保护的 Windows 系统目录安装官方 1.1 版
-`wireguard.dll` 和独立运行的 `blazecore.exe`，并预先加载 1.1 版驱动，随后以提升权限运行。
-SDK 打开和关闭适配器时可能安排清理整个系统中遗留的 WireGuardNT 设备。管理员须控制
-该系统内所有 WireGuardNT 设备，并允许 SDK 执行这类清理。
+`global_settings.windows_wireguard` 使用预配置的 WireGuardNT 1.1 适配器和
+`BlazeCoreNativeGuard` Windows 服务。启动普通 BlazeCore 进程前，先安装规定版本的官方 SDK
+和服务。服务管理适配器的启用和 WFP 策略。适配器处于关闭状态时，在 Windows 中配置密钥、
+IP 地址、路由、MTU 和转发。
 
 ```yaml
 - global_settings:
     windows_wireguard:
-      backend: require_native
-      adapter_name: "OperatorWireGuard"
-      adapter_guid: "{005b00fe-2861-4aba-8a4c-9a6447ef3c9f}"
-      underlay_guid: "{b719f24c-60a3-4f75-b3b8-d6a9cdbef5df}"
-      underlay_prefix: "192.0.2.0/30"
-      mtu: 1408
-      addresses: ["10.77.0.2/32"]
-      routes: ["198.51.100.0/24"]
-      listen_port: 51820
-      public_key: "<adapter-public-key>"
-      peer:
-        public_key: "<peer-public-key>"
-        endpoint: "192.0.2.2:51820"
-        allowed_ips: ["198.51.100.0/24"]
-        persistent_keepalive: 25
+      interfaces:
+        - role: server
+          backend: require_native
+          adapter_name: "OperatorWireGuard"
+          adapter_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          underlay_guid: "b719f24c-60a3-4f75-b3b8-d6a9cdbef5df"
+          underlay_prefix: "192.0.2.0/24"
+          mtu: 1408
+          addresses: ["10.77.0.1/32", "fd77::1/128"]
+          routes: ["10.10.0.0/24", "10.20.0.0/24", "fd10::/64", "fd20::/64"]
+          listen_port: 51820
+          public_key: "<adapter-public-key>"
+          peers:
+            - public_key: "<site-a-public-key>"
+              endpoint: "192.0.2.2:51820"
+              allowed_ips: ["10.10.0.0/24", "fd10::/64"]
+            - public_key: "<site-b-public-key>"
+              endpoint: "192.0.2.3:51820"
+              allowed_ips: ["10.20.0.0/24", "fd20::/64"]
+      forwarding:
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "10.10.0.0/24"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "10.20.0.0/24"
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "10.20.0.0/24"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "10.10.0.0/24"
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "fd10::/64"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "fd20::/64"
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "fd20::/64"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "fd10::/64"
 ```
 
-私钥由管理员在外部配置。此模式支持单个无预共享密钥的标准 WireGuard 对端，
-其端点必须是固定的 IP 地址和端口，每个启用的地址族配置一个本地地址。
-通过独立底层接口为对端安装唯一最佳的直连主机路由。使用外部路由和防火墙策略，
-确保适配器运行期间外层 UDP 始终限定于该端点和接口。BlazeCore 在启用前、启用后
-及运行期间核对可见路由和配置。请使用 Windows 主网络隔离区。此模式与托管 TUN 捕获不兼容。
+请替换示例中的标识和公钥，并在适配器中配置私钥。为每个端点配置一条精确的底层主机路由，
+并在各站点路由器上配置 LAN 路由。示例在同一适配器上允许两个站点双向转发。
+如需桥接用户态 WireGuard 或 AmneziaWG，请在 `packet_bridge` 中声明预配置的 Wintun
+适配器，并添加对应的非托管 `stack: raw_ip` TUN 条目。
 
-BlazeCore 管理适配器的启用和关闭状态，并以受保护的日志记录归属信息。日志中没有密钥。
-每次租用都会创建新的易失性注册表标记，租用的恢复期限限于本次系统注册表配置单元加载期间。
-恢复要求标记、适配器标识和静态配置全部匹配。若任一检查失败，BlazeCore 会保留日志供管理员恢复。
-租用日志存在期间，请确保仅由 BlazeCore 控制所选适配器。SDK 无法在改变适配器状态的同时原子地检查归属。
-驱动在关闭后可能保留学习到的端点。端点发生变化时，BlazeCore 会关闭适配器，下次
-启用前须由管理员恢复预期端点。未变更的配置可以继续运行，新增、删除或修改配置
-需要重启。两种原生策略都要求此预配置适配器，适配器不可用时返回错误。
+原生模式支持标准 WireGuard，端点须使用固定的 IP 地址和端口。安装、启用和恢复的详细说明请参阅
+[Windows 原生 WireGuard 约定](https://github.com/ArthurKoba/BlazeCore/blob/master/docs/windows-native-wireguard.md)。
+
 
 ## 用户态客户端和服务器
 
@@ -217,7 +235,17 @@ WireGuard 默认为 32 MiB TCP 内存预算、256 个 TCP 连接、1,024 个 UDP
       action: allow
 ```
 
-对等主机名在准备期间通过本机引导程序 DNS 进行解析，并在重新加载时刷新。直接模式在启动时选择与绑定套接字兼容的第一个解析地址。经过身份验证的 WireGuard 漫游可以更新活动对等方地址，而无需在直接模式下重新加载。拒绝不同对等点之间允许的前缀重叠、重复密钥和自对等互连。为每个客户端分配不同的隧道地址。
+对等主机名在准备期间解析，并在重新加载时刷新。直接模式选择与绑定套接字兼容的地址。
+经过身份验证的 WireGuard 漫游也可以更新活动对等地址。
+
+如果 Android 或 iOS 配置中的对等地址使用主机名，请将
+`global_settings.wireguard_bootstrap_dns` 设置为 UDP DNS 服务器的字面量套接字地址，
+例如测试网络中的 `192.0.2.53:53`。BlazeCore 通过 VPN 的套接字保护 API 发送查询。
+应用报告网络变化后，BlazeCore 重新构建引导解析器。如果新结果不再包含直接对等方
+之前使用的配置地址，BlazeCore 会更新该地址。TUN 和路由在更新期间继续运行。
+
+不同对等方的允许前缀不得重叠。密钥须唯一，且对等方不能使用本地密钥。
+为每个客户端分配不同的隧道地址。
 
 服务器 `address` 必须是带有非零端口的 UDP 套接字地址字面量，不支持主机名、端口范围或 Unix 套接字路径。`0.0.0.0:51820` 仅监听 IPv4；`[::]:51820` 在支持的情况下使用双栈套接字。直接客户端绑定临时双栈通配地址，IPv6 不可用时回退到 IPv4。外层套接字支持移动平台套接字保护和接口绑定。可选的 `bind_interface` 在客户端配置级别或服务器的 `protocol` 中设置。Linux、Android、Fuchsia 和 Windows 均支持此选项。在 Windows 上，别名用于选择外层 UDP 包的出站接口。WireGuard 在用户态网络栈上运行。
 
@@ -261,7 +289,7 @@ peer_client_chain:
 
 即使在不同组或内联位置之间复制，相同的客户端在每个配置生成中共享一台设备。身份是配置的对等地址、派生的客户端公钥和服务器公钥，而不是已解析或漫游地址。 WireGuard 默认值和等效的密钥/地址/路由编码，加上承载层接口和 TCP 套接字默认值，在比较之前进行标准化。本地地址前缀被规范化为主机前缀；路由前缀保留其含义。其他承载层协议设置按照配置进行比较。相同身份的冲突地址、路由、PSK、MTU、限制、接口或对等链会被拒绝，而不是默默地合并。不同的身份和服务器保持独立。未使用的客户端组不打开任何套接字。未引用的 WireGuard 路由的 DNS 组已验证但未准备；通过服务器或 TUN `dns` 字段选择组会激活其设备。
 
-DNS 保持独立配置。仅定义 WireGuard 客户端不会对应用程序的默认本机 DNS 进行隧道传输。显式 TCP DNS、DoT 和 DoH 客户端链可以使用 WireGuard 和文字上游 IP。在需要时使用 `server_name` 进行 TLS 身份验证。 UDP DNS、HTTP/3 DNS、WireGuard 链上的主机名上游以及 WireGuard 路由的 DNS 组上的引导依赖项被拒绝。端点引导程序本身是本机 DNS，而不是通过尚未激活的隧道的 DNS。
+DNS 保持独立配置。仅定义 WireGuard 客户端不会对应用程序的默认本机 DNS 进行隧道传输。显式 TCP DNS、DoT 和 DoH 客户端链可以使用 WireGuard 和文字上游 IP。在需要时使用 `server_name` 进行 TLS 身份验证。 UDP DNS、HTTP/3 DNS、WireGuard 链上的主机名上游以及 WireGuard 路由的 DNS 组上的引导依赖项被拒绝。端点引导使用在隧道启动前可访问的解析器。
 
 这是 TCP/UDP 代理，而不是任意 IP 路由。远程目标看到网关的传出代理连接，而不是原始客户端的源地址。非 blazecore 网关必须为其后面的目的地提供所需的路由和转发或 NAT。未实现 ICMP 转发、IP 片段重组、点对点 IP 转发、WARP 保留字节和 wg-quick 导入。
 

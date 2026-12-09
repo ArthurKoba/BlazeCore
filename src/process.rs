@@ -894,24 +894,16 @@ impl RunningServers {
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
         config.stack.validate_compiled_support()?;
-        #[cfg(all(
-            target_os = "linux",
-            not(feature = "flow-stack"),
-            any(feature = "wireguard", feature = "amneziawg")
-        ))]
-        if config.stack == crate::config::tun::TunStack::RawIp {
+        #[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
+        if config.stack == crate::config::tun::TunStack::RawIp
+            && (config.linux_packet_bridge || !cfg!(feature = "flow-stack"))
+        {
             let fd = match config.device_fd {
                 Some(fd) => self
                     .inherited_tun_fds
                     .worker_fd(&mut prepared.tun_fds, fd)?,
                 None => None,
-            }
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "stack: raw_ip requires an explicitly inherited TUN descriptor",
-                )
-            })?;
+            };
             let task = crate::tun::start_raw_tun(fd, config).await?;
             self.tun.push(task);
             return Ok(());

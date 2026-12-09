@@ -95,8 +95,14 @@ fn packet_flow_handles_and_callback_ownership_follow_the_service_generation() {
         0
     );
 
+    assert!(!super::super::blazecore_notify_network_changed(first));
     let second = start();
     assert!(second > first);
+    assert!(!super::super::blazecore_notify_network_changed(first));
+    assert!(super::super::blazecore_notify_network_changed(second));
+    assert!(!super::super::common::with_callback(|| {
+        super::super::blazecore_notify_network_changed(second)
+    }));
     super::super::blazecore_stop(first);
     assert_eq!(
         unsafe { blazecore_submit_packets(second, &descriptor, 1) },

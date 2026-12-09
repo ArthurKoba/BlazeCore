@@ -21,6 +21,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use super::{
     MAX_DATAGRAM, PeerSettings,
     io::{IpSink, IpSource, UdpReceiver, UdpSender},
+    peer_refresh::PeerEndpointUpdate,
 };
 use crate::atomic::AtomicU64;
 
@@ -120,6 +121,7 @@ impl Device {
         mut receiver: UdpReceiver,
         sink: IpSink,
         mut source: IpSource,
+        mut updates: tokio::sync::mpsc::Receiver<Vec<PeerEndpointUpdate>>,
     ) -> io::Result<()> {
         // An additional byte lets the direct socket detect oversized datagrams.
         let mut input = [0; MAX_DATAGRAM + 1];
@@ -142,8 +144,17 @@ impl Device {
                     let packet = _packet.ok_or(io::ErrorKind::BrokenPipe)?;
                     self.send(&packet, &mut output, &sender, &sink).await;
                 }
+                Some(updates) = updates.recv() => self.update_endpoints(updates),
                 _ = ticks.tick() => self.tick(&mut output, &sender, &sink.drops).await,
                 _ = report.tick() => self.report(name),
+            }
+        }
+    }
+
+    fn update_endpoints(&mut self, updates: Vec<PeerEndpointUpdate>) {
+        for update in updates {
+            if let Some(&peer) = self.by_key.get(&update.key) {
+                self.sessions[peer].update_endpoint(update.endpoint);
             }
         }
     }

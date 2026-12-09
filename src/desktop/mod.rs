@@ -257,22 +257,25 @@ impl NetworkSession {
         &self,
         revision: &crate::resources::NetworkRevision,
     ) -> io::Result<crate::resources::NetworkCheckpoint> {
-        let before = revision.checkpoint();
-        if !before.cacheable() {
-            return Err(io::Error::other(
-                "native WireGuard network observation is unavailable",
-            ));
+        // WireGuardNT activation can publish several asynchronous interface
+        // changes after UP. Recheck the live scope against the newer observation.
+        let attempts = if cfg!(windows) { 3 } else { 1 };
+        for _ in 0..attempts {
+            let before = revision.checkpoint();
+            if !before.cacheable() {
+                return Err(io::Error::other(
+                    "native WireGuard network observation is unavailable",
+                ));
+            }
+            self.verify_active_wireguard().await?;
+            if let Ok(verified) = revision.if_current(before, || before) {
+                return Ok(verified);
+            }
         }
-        #[cfg(target_os = "linux")]
-        self.verify_active_wireguard().await?;
-        #[cfg(windows)]
-        self.verify_active_wireguard().await?;
-        revision.if_current(before, || before).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::Interrupted,
-                "native WireGuard scope changed during readiness check",
-            )
-        })
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native WireGuard scope changed during readiness check",
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -520,6 +523,9 @@ impl NetworkSession {
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::cleanup;
+
+#[cfg(all(windows, any(feature = "wireguard", feature = "amneziawg")))]
+pub(crate) use windows::wireguard_nt::bridge_transport_route;
 
 pub(crate) fn validate_config(configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
     #[cfg(all(target_os = "linux", feature = "flow-stack"))]

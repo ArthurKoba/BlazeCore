@@ -59,6 +59,8 @@ pub(crate) use guard::{SyntheticDnsAnswer, real_only};
 pub(crate) use builder::TunProtection;
 #[cfg(all(test, target_os = "linux", feature = "flow-stack"))]
 pub(crate) use builder::build_dns_registry_for_workers;
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+pub(crate) use builder::wireguard_endpoint_resolver;
 #[allow(unused_imports)]
 pub use builder::{
     DnsRegistry, DnsSnapshotTask, build_dns_registry, build_dns_registry_for_runtime,

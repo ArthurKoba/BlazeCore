@@ -129,6 +129,7 @@ pub(crate) fn visit_source_configs(
             }
             Config::TunServer(tun) => {
                 visit_rules(&mut tun.rules, visitor)?;
+                visit_rules(&mut tun.packet_rules, visitor)?;
                 if let Some(dns) = &mut tun.dns {
                     visit_dns(&mut dns.servers, visitor)?;
                 }

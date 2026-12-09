@@ -180,9 +180,7 @@ impl Spec {
             bootstrap_dns: tun.bootstrap_dns.clone(),
             redirect: tun.auto_redirect,
             auto_dns: tun.auto_dns_enabled(),
-            dns_hijack: tun
-                .dns_hijack
-                .unwrap_or(tun.stack == crate::config::tun::TunStack::Flow),
+            dns_hijack: tun.dns_hijack.unwrap_or(tun.stack.uses_flow()),
             icmp: tun.icmp_enabled,
             linux,
         };

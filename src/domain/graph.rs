@@ -26,10 +26,40 @@ pub fn native_datagram_placement_allowed(
     initial_hop && native_datagram_transport && !has_stream_settings
 }
 
+pub const MAX_PATH_HOPS: usize = 64;
+
+/// How a hop exposes datagrams after a TCP connection to that hop is available.
+#[derive(Debug, Clone, Copy)]
+pub enum DatagramSupport {
+    Unavailable,
+    Independent,
+    RequiresPrefix,
+}
+
+impl From<bool> for DatagramSupport {
+    fn from(available: bool) -> Self {
+        if available {
+            Self::Independent
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+impl DatagramSupport {
+    pub fn available(self, prefix_udp: bool) -> bool {
+        match self {
+            Self::Unavailable => false,
+            Self::Independent => true,
+            Self::RequiresPrefix => prefix_udp,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LeafCapabilities {
     pub direct: bool,
-    pub udp: bool,
+    pub udp: DatagramSupport,
 }
 
 #[derive(Debug)]
@@ -46,7 +76,48 @@ pub struct Choice {
     pub kind: ChoiceKind,
     pub labels: Vec<String>,
     pub members: Vec<Node>,
-    pub static_eligible: Option<[Vec<usize>; 2]>,
+    pub static_eligible: Option<[Vec<usize>; 3]>,
+}
+
+impl Choice {
+    pub fn static_members(&self, require_udp: bool, prefix_udp: bool) -> Option<&[usize]> {
+        self.static_eligible.as_ref().map(|members| {
+            let index = if require_udp {
+                1 + usize::from(prefix_udp)
+            } else {
+                0
+            };
+            members[index].as_slice()
+        })
+    }
+
+    fn required_input(
+        &self,
+        require_udp: bool,
+        manual_member: &impl Fn(&Self, usize) -> bool,
+    ) -> Option<bool> {
+        if let Some(members) = self.static_members(require_udp, false) {
+            if !members.is_empty() {
+                return Some(false);
+            }
+            return self
+                .static_members(require_udp, true)
+                .filter(|members| !members.is_empty())
+                .map(|_| true);
+        }
+        let mut required = None;
+        for (index, member) in self.members.iter().enumerate() {
+            if self.kind == ChoiceKind::Manual && !manual_member(self, index) {
+                continue;
+            }
+            let candidate = member.required_input(require_udp, manual_member);
+            if candidate == Some(false) {
+                return candidate;
+            }
+            required = required.or(candidate);
+        }
+        required
+    }
 }
 
 #[derive(Debug)]
@@ -63,7 +134,7 @@ impl Node {
             restrictions,
             capabilities: LeafCapabilities {
                 direct: restrictions.direct,
-                udp: false,
+                udp: DatagramSupport::Unavailable,
             },
         })
     }
@@ -85,10 +156,27 @@ impl Node {
     }
 
     pub fn supports_udp(&self) -> bool {
+        self.required_input(true, &|_, _| true).is_some()
+    }
+
+    /// The minimum datagram capability required before this subtree.
+    /// A false value accepts a stream-only prefix. None means no route is possible.
+    pub fn required_input(
+        &self,
+        require_udp: bool,
+        manual_member: &impl Fn(&Choice, usize) -> bool,
+    ) -> Option<bool> {
         match self {
-            Self::Leaf(leaf) => leaf.capabilities.udp,
-            Self::Sequence(nodes) => nodes.last().is_some_and(Self::supports_udp),
-            Self::Choice(choice) => choice.members.iter().any(Self::supports_udp),
+            Self::Leaf(_) if !require_udp => Some(false),
+            Self::Leaf(leaf) => match leaf.capabilities.udp {
+                DatagramSupport::Unavailable => None,
+                DatagramSupport::Independent => Some(false),
+                DatagramSupport::RequiresPrefix => Some(true),
+            },
+            Self::Sequence(nodes) => nodes.iter().rev().try_fold(require_udp, |required, node| {
+                node.required_input(required, manual_member)
+            }),
+            Self::Choice(choice) => choice.required_input(require_udp, manual_member),
         }
     }
 
@@ -190,7 +278,7 @@ impl Validation {
                 return Err(GraphError::NestedSequence);
             }
             end = self.node(node, depth, end)?;
-            if end > 64 {
+            if end > MAX_PATH_HOPS {
                 return Err(GraphError::SizeLimit);
             }
         }
@@ -215,7 +303,7 @@ impl Validation {
         for member in &choice.members {
             end = end.max(self.node(member, depth + 1, offset)?);
         }
-        if end > 64 {
+        if end > MAX_PATH_HOPS {
             return Err(GraphError::SizeLimit);
         }
         Ok(end)
@@ -245,7 +333,10 @@ impl Layout {
     }
 
     /// Consumes the layout; only this complete graph can be selected by application.
-    pub fn finalize(mut self, udp: &[bool]) -> Result<RuntimeGraph, GraphError> {
+    pub fn finalize<T: Into<DatagramSupport> + Copy>(
+        mut self,
+        udp: &[T],
+    ) -> Result<RuntimeGraph, GraphError> {
         if udp.len() != self.leaves {
             return Err(GraphError::IncompleteCapabilities);
         }
@@ -257,12 +348,12 @@ impl Layout {
     }
 }
 
-fn bind_capabilities(node: &mut Node, udp: &[bool]) {
+fn bind_capabilities<T: Into<DatagramSupport> + Copy>(node: &mut Node, udp: &[T]) {
     match node {
         Node::Leaf(leaf) => {
             leaf.capabilities = LeafCapabilities {
                 direct: leaf.restrictions.direct,
-                udp: udp[leaf.key.0],
+                udp: udp[leaf.key.0].into(),
             }
         }
         Node::Sequence(nodes) => {
@@ -279,18 +370,24 @@ fn bind_capabilities(node: &mut Node, udp: &[bool]) {
     }
 }
 
-fn static_eligible(choice: &Choice) -> Option<[Vec<usize>; 2]> {
+fn static_eligible(choice: &Choice) -> Option<[Vec<usize>; 3]> {
     if choice.kind != ChoiceKind::RoundRobin || choice.members.iter().any(Node::contains_manual) {
         return None;
     }
+    let mut without_udp_prefix = Vec::new();
+    let mut with_udp_prefix = Vec::new();
+    for (index, member) in choice.members.iter().enumerate() {
+        if let Some(required) = member.required_input(true, &|_, _| true) {
+            with_udp_prefix.push(index);
+            if !required {
+                without_udp_prefix.push(index);
+            }
+        }
+    }
     Some([
         (0..choice.members.len()).collect(),
-        choice
-            .members
-            .iter()
-            .enumerate()
-            .filter_map(|(index, member)| member.supports_udp().then_some(index))
-            .collect(),
+        without_udp_prefix,
+        with_udp_prefix,
     ])
 }
 
@@ -318,7 +415,7 @@ impl PathCapabilities {
         let mut path = Self::default();
         for leaf in leaves {
             path.direct_only = path.hops == 0 && leaf.direct;
-            path.udp = leaf.udp;
+            path.udp = leaf.udp.available(path.hops == 0 || path.udp);
             path.hops += 1;
         }
         path

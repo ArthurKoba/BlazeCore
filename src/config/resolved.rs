@@ -144,6 +144,12 @@ pub struct ResolvedTunConfig {
     pub(crate) settings: tun::TunRecord<ResolvedRuleConfig, ResolvedDnsConfig>,
     #[serde(skip)]
     pub(crate) packet_port: Option<crate::packet_router::PortHandle>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub(crate) linux_packet_bridge: bool,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub(crate) windows_packet_bridge: Option<uuid::Uuid>,
 }
 
 impl std::ops::Deref for ResolvedTunConfig {

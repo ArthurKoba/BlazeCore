@@ -8,8 +8,9 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::address::{Address, NetLocation, ResolvedLocation};
-use crate::async_stream::AsyncStream;
+use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::config::SocksUdpMode;
 use crate::resolver::Resolver;
 use crate::routing::ingress::fixed::FixedUdpIngress;
 use crate::routing::ingress::targeted::TargetedUdpIngress;
@@ -17,7 +18,7 @@ use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks5_udp_relay::Socks5UdpRelayStream;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
-    TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, UotV2Stream};
 use crate::util::write_all;
@@ -707,6 +708,7 @@ async fn monitor_tcp_close(stream: &mut Box<dyn AsyncStream>) -> std::io::Result
 pub struct SocksTcpClientHandler {
     method: u8,
     auth_request: Option<Vec<u8>>,
+    udp_mode: SocksUdpMode,
 }
 
 impl SocksTcpClientHandler {
@@ -737,7 +739,13 @@ impl SocksTcpClientHandler {
                 METHOD_NONE
             },
             auth_request,
+            udp_mode: SocksUdpMode::Disabled,
         })
+    }
+
+    pub(crate) fn with_udp_mode(mut self, mode: SocksUdpMode) -> Self {
+        self.udp_mode = mode;
+        self
     }
 }
 
@@ -766,70 +774,68 @@ pub(crate) fn validate_socks_client_credentials(
     }
 }
 
-#[async_trait]
-impl TcpClientHandler for SocksTcpClientHandler {
-    async fn setup_client_tcp_stream(
+impl SocksTcpClientHandler {
+    async fn negotiate(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
-        remote_location: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        // Each request waits for the previous reply. RFC 1928 only sends the request once
-        // method negotiation completes, and some servers (eg. Cloudflare WARP) drop bytes
-        // that arrive early.
-        write_all(&mut client_stream, &[VER_SOCKS5, 1, self.method]).await?;
-        client_stream.flush().await?;
-
-        let mut stream_reader = StreamReader::new_with_buffer_size(400);
-
-        let socks_version = stream_reader.read_u8(&mut client_stream).await?;
-        if socks_version != VER_SOCKS5 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Unsupported SOCKS version: {socks_version}"),
+        stream: &mut Box<dyn AsyncStream>,
+        stream_reader: &mut StreamReader,
+    ) -> io::Result<()> {
+        // A server can discard bytes sent before it acknowledges the preceding request.
+        write_all(stream, &[VER_SOCKS5, 1, self.method]).await?;
+        stream.flush().await?;
+        let mut reply = [0; 2];
+        stream_reader.read_slice_into(stream, &mut reply).await?;
+        let [version, method] = reply;
+        if version != VER_SOCKS5 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unsupported SOCKS version: {version}"),
             ));
         }
-
-        let auth_method = stream_reader.read_u8(&mut client_stream).await?;
-        if auth_method == METHOD_INVALID {
+        if method == METHOD_INVALID {
             return Err(SocksRejection::error(
-                std::io::ErrorKind::InvalidInput,
+                io::ErrorKind::InvalidInput,
                 "SOCKS server rejected auth method",
             ));
         }
-        if auth_method != self.method {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("SOCKS server selected auth method {auth_method}, which was not offered"),
+        if method != self.method {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("SOCKS server selected auth method {method}, which was not offered"),
             ));
         }
-
         if let Some(auth_request) = &self.auth_request {
-            write_all(&mut client_stream, auth_request).await?;
-            client_stream.flush().await?;
-
-            let auth_version = stream_reader.read_u8(&mut client_stream).await?;
-            if auth_version != VER_AUTH {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
+            write_all(stream, auth_request).await?;
+            stream.flush().await?;
+            stream_reader.read_slice_into(stream, &mut reply).await?;
+            let [version, result] = reply;
+            if version != VER_AUTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
                     "Unsupported SOCKS auth version",
                 ));
             }
-
-            let auth_result = stream_reader.read_u8(&mut client_stream).await?;
-            if auth_result != RESULT_SUCCESS {
+            if result != RESULT_SUCCESS {
                 return Err(SocksRejection::error(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("SOCKS server authentication failed: error {auth_result}"),
+                    io::ErrorKind::InvalidInput,
+                    format!("SOCKS server authentication failed: error {result}"),
                 ));
             }
         }
+        Ok(())
+    }
 
-        let mut connect_request = vec![
-            VER_SOCKS5,
-            CMD_CONNECT,
-            0x0, // reserved
-        ];
-        connect_request.extend(write_location_to_vec(remote_location.location())?);
+    async fn command(
+        &self,
+        mut client_stream: Box<dyn AsyncStream>,
+        command: u8,
+        remote: &NetLocation,
+    ) -> io::Result<(TcpClientSetupResult, NetLocation)> {
+        let mut stream_reader = StreamReader::new_with_buffer_size(400);
+        self.negotiate(&mut client_stream, &mut stream_reader)
+            .await?;
+        let mut connect_request = vec![VER_SOCKS5, command, 0];
+        connect_request.extend(write_location_to_vec(remote)?);
         write_all(&mut client_stream, &connect_request).await?;
         client_stream.flush().await?;
 
@@ -850,14 +856,18 @@ impl TcpClientHandler for SocksTcpClientHandler {
             ));
         }
 
-        // Read the final location part of the connect response.
-        read_location(&mut client_stream, &mut stream_reader).await?;
+        let bound = read_location(&mut client_stream, &mut stream_reader).await?;
 
         if connect_response != RESULT_SUCCESS {
+            let operation = if command == CMD_CONNECT {
+                "connect"
+            } else {
+                "UDP associate"
+            };
             return Err(SocksRejection::from_reply(
                 std::io::ErrorKind::InvalidInput,
                 connect_response,
-                format!("SOCKS server connect command failed: error {connect_response}"),
+                format!("SOCKS server {operation} command failed: error {connect_response}"),
             ));
         }
 
@@ -868,10 +878,83 @@ impl TcpClientHandler for SocksTcpClientHandler {
             Some(early_data.to_vec())
         };
 
-        Ok(TcpClientSetupResult {
-            client_stream,
+        Ok((
+            TcpClientSetupResult {
+                client_stream,
+                early_data,
+            },
+            bound,
+        ))
+    }
+}
+
+#[async_trait]
+impl TcpClientHandler for SocksTcpClientHandler {
+    async fn setup_client_tcp_stream(
+        &self,
+        client_stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> io::Result<TcpClientSetupResult> {
+        self.command(client_stream, CMD_CONNECT, target.location())
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    fn supports_udp_over_tcp(&self) -> bool {
+        self.udp_mode != SocksUdpMode::Disabled
+    }
+
+    async fn connect_client_udp(
+        &self,
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        let client_stream = transport.open.await?;
+        if self.udp_mode != SocksUdpMode::Associate {
+            return self
+                .setup_client_udp_bidirectional(client_stream, target)
+                .await;
+        }
+        let wildcard = NetLocation::from_ip_addr(Ipv4Addr::UNSPECIFIED.into(), 0);
+        let (control, bound) = self
+            .command(client_stream, CMD_UDP_ASSOCIATE, &wildcard)
+            .await?;
+        crate::socks5_udp_client::associate(
+            transport.route.as_ref(),
+            control,
+            bound,
+            target.into_location(),
+        )
+        .await
+    }
+
+    async fn setup_client_udp_bidirectional(
+        &self,
+        client_stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn crate::async_stream::AsyncMessageStream>> {
+        if self.udp_mode != SocksUdpMode::UotV2 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SOCKS UoT is disabled",
+            ));
+        }
+        let destination = write_location_to_vec(target.location())?;
+        let magic = NetLocation::new(Address::Hostname(UOT_V2_MAGIC_ADDRESS.to_owned()), 0);
+        let TcpClientSetupResult {
+            mut client_stream,
             early_data,
-        })
+        } = self
+            .setup_client_tcp_stream(client_stream, magic.into())
+            .await?;
+        write_all(&mut client_stream, &[1]).await?;
+        write_all(&mut client_stream, &destination).await?;
+        client_stream.flush().await?;
+        let mut stream = UotV2Stream::new(client_stream);
+        if let Some(data) = early_data {
+            stream.feed_initial_read_data(&data)?;
+        }
+        Ok(Box::new(stream))
     }
 }
 

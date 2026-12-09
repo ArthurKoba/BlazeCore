@@ -117,17 +117,36 @@ fn finalized_static_rr_eligibility_uses_terminal_udp_and_manual_dependencies() {
 fn path_capabilities_keep_terminal_udp_and_single_direct_semantics() {
     let direct = LeafCapabilities {
         direct: true,
-        udp: true,
+        udp: true.into(),
     };
     let tcp = LeafCapabilities {
         direct: false,
-        udp: false,
+        udp: false.into(),
     };
     let path = PathCapabilities::from_leaves([direct].into_iter());
     assert!(path.direct_only && path.udp);
     let path = PathCapabilities::from_leaves([direct, tcp].into_iter());
     assert!(!path.direct_only && !path.udp);
     assert_eq!(path.hops, 2);
+}
+
+#[test]
+fn root_udp_capability_accounts_for_a_relay_prefix() {
+    use DatagramSupport::{Independent, RequiresPrefix, Unavailable};
+
+    let fixed = |prefix| {
+        Layout::new(Node::sequence(vec![leaf(0, false), leaf(1, false)]))
+            .unwrap()
+            .finalize(&[prefix, RequiresPrefix])
+            .unwrap()
+    };
+    assert!(!fixed(Unavailable).root().supports_udp());
+    assert!(fixed(Independent).root().supports_udp());
+    let first_hop = Layout::new(leaf(0, false))
+        .unwrap()
+        .finalize(&[RequiresPrefix])
+        .unwrap();
+    assert!(first_hop.root().supports_udp());
 }
 
 #[test]

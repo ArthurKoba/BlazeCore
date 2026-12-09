@@ -55,6 +55,10 @@ selectors, overrides, proxy hops, sniffing, DNS interception and flow resource
 controls are rejected. A key/endpoint cannot serve both raw and flow consumers.
 Raw mode uses bounded packet/byte queues and rate-limited ICMP instead of flow
 state. Platform firewall and routing determine access to attached LAN services.
+An outer `peer_client_chain` with UDP support can carry the encrypted datagrams
+while the inner IP packet still follows the raw routing policy. Each peer needs
+a fixed configured endpoint for this carrier, and the same endpoint cannot
+specify a local listen address or interface binding.
 
 Transit between tunnels consumes one TTL/hop-limit; host TUN attachment adds no
 hop. Oversized IPv4 packets may be refragmented within a bounded fragment count;
@@ -194,58 +198,64 @@ diverge from the generated packets after a failed configuration update.
 
 ## Operator-provisioned Windows WireGuardNT
 
-`global_settings.windows_wireguard` borrows an already configured, down
-WireGuardNT adapter on dedicated Windows installations. The preset is for
-an elevated standalone `blazecore.exe` in the protected Windows system
-directory, with the matching official 1.1 `wireguard.dll` installed there
-by the operator and the 1.1 driver already loaded. The SDK's open and close
-operations may schedule system-wide cleanup of orphaned WireGuardNT
-devices. Use a qualifying environment where the operator controls every
-WireGuardNT device and allows that SDK behavior.
+`global_settings.windows_wireguard` uses preconfigured WireGuardNT 1.1 adapters
+and the `BlazeCoreNativeGuard` Windows service. Install the official pinned SDK
+and the service before starting the ordinary BlazeCore process. The service
+owns adapter activation and its WFP policy. Configure keys, IP addresses, routes,
+MTU and forwarding in Windows while the adapters are DOWN.
 
 ```yaml
 - global_settings:
     windows_wireguard:
-      backend: require_native
-      adapter_name: "OperatorWireGuard"
-      adapter_guid: "{005b00fe-2861-4aba-8a4c-9a6447ef3c9f}"
-      underlay_guid: "{b719f24c-60a3-4f75-b3b8-d6a9cdbef5df}"
-      underlay_prefix: "192.0.2.0/30"
-      mtu: 1408
-      addresses: ["10.77.0.2/32"]
-      routes: ["198.51.100.0/24"]
-      listen_port: 51820
-      public_key: "<adapter-public-key>"
-      peer:
-        public_key: "<peer-public-key>"
-        endpoint: "192.0.2.2:51820"
-        allowed_ips: ["198.51.100.0/24"]
-        persistent_keepalive: 25
+      interfaces:
+        - role: server
+          backend: require_native
+          adapter_name: "OperatorWireGuard"
+          adapter_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          underlay_guid: "b719f24c-60a3-4f75-b3b8-d6a9cdbef5df"
+          underlay_prefix: "192.0.2.0/24"
+          mtu: 1408
+          addresses: ["10.77.0.1/32", "fd77::1/128"]
+          routes: ["10.10.0.0/24", "10.20.0.0/24", "fd10::/64", "fd20::/64"]
+          listen_port: 51820
+          public_key: "<adapter-public-key>"
+          peers:
+            - public_key: "<site-a-public-key>"
+              endpoint: "192.0.2.2:51820"
+              allowed_ips: ["10.10.0.0/24", "fd10::/64"]
+            - public_key: "<site-b-public-key>"
+              endpoint: "192.0.2.3:51820"
+              allowed_ips: ["10.20.0.0/24", "fd20::/64"]
+      forwarding:
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "10.10.0.0/24"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "10.20.0.0/24"
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "10.20.0.0/24"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "10.10.0.0/24"
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "fd10::/64"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "fd20::/64"
+        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          source: "fd20::/64"
+          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
+          destination: "fd10::/64"
 ```
 
-Configure the private key externally. The preset supports a single plain
-WireGuard peer without a preshared key, with a fixed literal endpoint and
-one local address per active IP family. Install a unique best on-link host
-route to the peer through the distinct underlay interface. Configure
-external routing and firewall policy to confine outer UDP to that endpoint
-and interface for the adapter's lifetime. BlazeCore verifies the visible
-routes and configuration before activation, after bringing the adapter up,
-and while active. Use the primary Windows network compartment. Managed
-TUN capture is incompatible with this preset.
+Replace all example identities and public keys. Configure the private keys in
+the adapters. Install one exact underlay host route per endpoint and configure
+each site's LAN routes on its router. The example allows each direction between
+two sites on the same adapter. For a bridge to userspace WireGuard or AmneziaWG,
+declare a provisioned Wintun adapter in `packet_bridge` and add a matching
+unmanaged `stack: raw_ip` TUN entry.
 
-BlazeCore changes the adapter's UP/DOWN state and keeps a protected
-ownership record without secret keys. A new volatile Windows registry
-marker binds each lease to the lifetime of the system registry hive.
-Recovery requires the exact marker and the same adapter identity and
-static profile. If any check fails, BlazeCore keeps the record for
-operator recovery. Keep the selected adapter under BlazeCore's exclusive
-control while its lease record exists. The SDK cannot atomically check
-ownership while changing the adapter state. The driver can retain a
-learned endpoint after shutdown. If the endpoint drifts, BlazeCore returns the
-adapter to DOWN, and the operator must restore the expected endpoint before
-the next activation. An unchanged preset survives reload. Changing, adding
-or removing it requires a restart. Both native policies require this
-operator-provisioned adapter and fail when it is unavailable.
+The native profile requires fixed literal endpoints and supports standard
+WireGuard. For setup, activation and recovery, see the
+[Windows native WireGuard contract](https://github.com/ArthurKoba/BlazeCore/blob/master/docs/windows-native-wireguard.md).
+
 
 ## Userspace client and server
 
@@ -291,10 +301,17 @@ Omit `endpoint` for a peer that initiates toward a directly listening server:
       action: allow
 ```
 
-Peer hostnames are resolved through native
-bootstrap DNS during preparation and refreshed on reload. Direct mode selects
-the first resolved address compatible with the bound socket at startup.
-Authenticated WireGuard roaming can update the active peer address without a reload in direct mode.
+Peer hostnames are resolved during preparation and refreshed on reload.
+Direct mode selects a resolved address compatible with the bound socket.
+Authenticated WireGuard roaming can also update the active peer address.
+
+For Android or iOS profiles that use a hostname, set
+`global_settings.wireguard_bootstrap_dns` to a literal UDP DNS socket address,
+such as `192.0.2.53:53` in a test network. BlazeCore sends those queries through
+the VPN's protected socket API. When the embedding app reports a network
+change, BlazeCore opens a fresh bootstrap resolver and updates direct peers
+whose previous configured address is absent from the new answers. The
+existing TUN and its routes remain active during the update.
 Overlapping allowed prefixes between different peers, duplicate keys, and
 self-peering are rejected. Assign each client distinct tunnel addresses.
 
@@ -377,9 +394,10 @@ outbound inner flow needs one.
 
 Detoured destinations are fixed for the configuration generation. Their message
 streams do not expose source addresses, so arbitrary peer address roaming is not
-supported. Peer hostname changes require reload. Peer and outer-proxy bootstrap
-use native DNS independently of routed DNS and the server's `dns`. Ensure host DNS and
-host routes do not themselves require the tunnel being established.
+supported. Detoured peer hostname changes require reload. Peer and outer-proxy
+hostnames use the configured WireGuard bootstrap resolver, or the native
+resolver when no bootstrap is set. Keep the bootstrap server and encrypted
+transport endpoints reachable before the tunnel starts.
 
 Outer connect and blocked-write attempts time out after 10 seconds. Failed streams
 retry with backoff from 250 ms to 10 seconds, never falling back to direct UDP.
@@ -416,8 +434,8 @@ does not tunnel the application's default native DNS. Explicit TCP DNS,
 DoT, and DoH client chains may use WireGuard with a literal upstream IP.
 Use `server_name` for TLS authentication where needed. UDP DNS, HTTP/3 DNS,
 hostname upstreams on WireGuard chains, and bootstrap dependencies on
-WireGuard-routed DNS groups are rejected. Endpoint bootstrap itself is native
-DNS, not DNS through the not-yet-active tunnel.
+WireGuard-routed DNS groups are rejected. Endpoint bootstrap uses a resolver
+reachable before the tunnel starts.
 
 This is TCP/UDP proxying, not arbitrary IP routing. Remote destinations see
 the gateway's outgoing proxy connection, not the original client's source

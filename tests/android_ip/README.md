@@ -15,7 +15,8 @@ Each provider run requires exact TTL1/hop1 ICMP, protocol253 and unsolicited
 UDP packets at TUN, kernel ICMP replies, application UDP exchanges in both
 directions, a positive protected-socket callback, a captured unprotected
 control that never reaches a physical host UDP guard, JNI stop and interface
-cleanup. The second provider also exercises a new JNI/VPN session in the same
+cleanup. The APK reports a network change to the live JNI session and verifies
+another UDP exchange through the same VPN interface. The second provider also exercises a new JNI/VPN session in the same
 installed APK. An AVD run is not physical ARM64 hardware evidence.
 
 Build the independent host fixture with the project's pinned compiler:

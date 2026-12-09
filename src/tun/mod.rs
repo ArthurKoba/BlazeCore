@@ -50,11 +50,7 @@ mod offload;
 mod packet_profile_tests;
 #[cfg(all(test, windows, feature = "ffi"))]
 pub(crate) use packet_profile_tests::udp::quinn_initial as test_quinn_initial;
-#[cfg(all(
-    target_os = "linux",
-    not(feature = "flow-stack"),
-    any(feature = "wireguard", feature = "amneziawg")
-))]
+#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
 mod raw_linux;
 #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 mod retained;
@@ -66,14 +62,12 @@ use crate::ip_stack::{packet, wake};
 use crate::thread_util::WorkerCount;
 #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 use descriptor::resolve_tun_fd;
-#[cfg(all(
-    target_os = "linux",
-    not(feature = "flow-stack"),
-    any(feature = "wireguard", feature = "amneziawg")
-))]
+#[cfg(all(target_os = "linux", any(feature = "wireguard", feature = "amneziawg")))]
 pub(crate) use raw_linux::start_raw_tun;
 #[cfg(all(unix, any(feature = "flow-stack", not(target_os = "linux"))))]
 pub(crate) use retained::RetainedDevice;
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+mod hybrid;
 #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 mod runtime;
 #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
@@ -163,13 +157,7 @@ use runtime::relay_tun;
 #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use tcp_stack_direct::{StackConfig, TcpStackDirect};
 
-#[cfg(any(
-    windows,
-    target_os = "android",
-    target_os = "ios",
-    all(target_os = "macos", feature = "ffi"),
-    all(test, unix, feature = "ffi")
-))]
+#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 impl From<&crate::config::ResolvedTunConfig> for StackConfig {
     fn from(config: &crate::config::ResolvedTunConfig) -> Self {
         Self {

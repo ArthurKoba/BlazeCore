@@ -11,7 +11,7 @@ use crate::config::{
 
 use super::{
     LinuxWireguardConfig, LinuxWireguardInitialState, LinuxWireguardInterfaceConfig,
-    LinuxWireguardRole, LinuxWireguardUnderlayRoute, Protocol,
+    LinuxWireguardPacketBridge, LinuxWireguardRole, LinuxWireguardUnderlayRoute, Protocol,
 };
 
 #[cfg(feature = "amneziawg")]
@@ -40,10 +40,28 @@ pub(crate) struct Scope {
     pub(crate) protected_routes: Vec<ProtectedRoute>,
     pub(crate) source_routes: Vec<SourceRoute>,
     pub(crate) local_source_devices: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) packet_bridge: Option<LinuxWireguardPacketBridge>,
     pub(crate) role: LinuxWireguardRole,
     pub(crate) forwarding: bool,
     pub(crate) underlay_mark: u32,
     pub(crate) underlay_table: u32,
+}
+
+impl Scope {
+    pub(crate) fn bridge_return_sites<'a>(
+        &'a self,
+        bridge: &'a str,
+        ipv4: bool,
+    ) -> impl Iterator<Item = IpNetwork> + 'a {
+        self.source_routes.iter().filter_map(move |source| {
+            (source.device_name != bridge
+                && source.prefix.prefix() != 0
+                && source.prefix.is_ipv4() == ipv4
+                && has_bridge_return_route(self, source, source.prefix))
+            .then_some(source.prefix)
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -125,6 +143,8 @@ pub(crate) struct ProtectedRoute {
     pub(crate) prefix: IpNetwork,
     pub(crate) device_name: String,
     pub(crate) gateway: Option<std::net::IpAddr>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) output_only: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -139,6 +159,68 @@ pub(crate) struct LinuxWireguardPlan {
 }
 
 impl LinuxWireguardPlan {
+    pub(crate) fn packet_bridge_name(&self) -> Option<&str> {
+        self.interfaces[0]
+            .scope
+            .packet_bridge
+            .as_ref()
+            .map(|bridge| bridge.device_name.as_str())
+    }
+
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+    pub(crate) fn transport_routes_to_bridge(&self, address: std::net::IpAddr) -> bool {
+        let scope = &self.interfaces[0].scope;
+        let Some(bridge) = &scope.packet_bridge else {
+            return false;
+        };
+        if address.is_loopback() {
+            return false;
+        }
+        scope
+            .protected_routes
+            .iter()
+            .filter(|route| route.prefix.contains(address))
+            .max_by_key(|route| route.prefix.prefix())
+            .is_some_and(|route| {
+                route.prefix.prefix() == 0 && route.device_name == bridge.device_name
+            })
+    }
+
+    pub(crate) fn bind_packet_bridge(
+        &self,
+        configs: &mut [crate::config::ResolvedConfig],
+    ) -> io::Result<()> {
+        use crate::config::{ResolvedConfig, tun::TunStack};
+        let scope = &self.interfaces[0].scope;
+        let Some(bridge) = &scope.packet_bridge else {
+            return Ok(());
+        };
+        let mut matched = configs.iter_mut().filter_map(|config| match config {
+            ResolvedConfig::TunServer(tun)
+                if tun.device_name.as_ref() == Some(&bridge.device_name) =>
+            {
+                Some(tun)
+            }
+            _ => None,
+        });
+        let tun = matched.next().ok_or_else(|| {
+            invalid("Linux WireGuard packet bridge requires a matching raw IP TUN")
+        })?;
+        if matched.next().is_some()
+            || tun.stack != TunStack::RawIp
+            || tun.auto_route
+            || tun.packet_information.unwrap_or(false)
+            || tun.mtu != bridge.mtu
+        {
+            return Err(invalid(
+                "Linux WireGuard packet bridge requires one matching raw-IP TUN without packet framing and with the declared MTU",
+            ));
+        }
+        validate_packet_tun_sources(scope, &bridge.device_name, &tun.source_prefixes)?;
+        tun.linux_packet_bridge = true;
+        Ok(())
+    }
+
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
         self.interfaces.len() == other.interfaces.len()
             && self
@@ -193,6 +275,7 @@ pub(crate) fn compile(
                 prefix: canonical_network(*prefix)?,
                 device_name: interface.device_name.clone(),
                 gateway: None,
+                output_only: false,
             });
         }
     }
@@ -210,6 +293,7 @@ pub(crate) fn compile(
             prefix: canonical_network(local.prefix)?,
             device_name: local.device_name,
             gateway: local.gateway,
+            output_only: local.output_only,
         });
     }
     routes.sort_by_key(|r| r.prefix);
@@ -230,9 +314,116 @@ pub(crate) fn compile(
     for interface in &mut interfaces {
         interface.scope.source_routes = source_routes.clone();
         interface.scope.local_source_devices = local_source_devices.clone();
+        interface.scope.packet_bridge = source.packet_bridge.clone();
     }
     validate_generation(&interfaces, source.protected_table)?;
+    validate_packet_bridge(&interfaces)?;
     Ok(LinuxWireguardPlan { interfaces })
+}
+
+fn validate_packet_bridge(interfaces: &[LinuxWireguardInterfacePlan]) -> io::Result<()> {
+    let scope = &interfaces[0].scope;
+    let Some(bridge) = &scope.packet_bridge else {
+        return Ok(());
+    };
+    let name = &bridge.device_name;
+    if !valid_link_name(name)
+        || bridge.mtu < 576
+        || interfaces
+            .iter()
+            .any(|i| i.scope.device_name == *name || i.scope.underlay_device == *name)
+    {
+        return Err(invalid(
+            "invalid Linux WireGuard packet bridge interface or MTU",
+        ));
+    }
+    let routes: Vec<_> = scope
+        .protected_routes
+        .iter()
+        .filter(|route| route.device_name == *name)
+        .collect();
+    let sources: Vec<_> = scope
+        .source_routes
+        .iter()
+        .filter(|route| route.device_name == *name)
+        .map(|route| route.prefix)
+        .collect();
+    if routes.is_empty()
+        || routes.len() != sources.len()
+        || routes.iter().any(|route| {
+            route.gateway.is_some()
+                || route.output_only
+                || !sources.contains(&route.prefix)
+                || !bridge_route_has_source_scope(scope, name, route.prefix)
+        })
+    {
+        return Err(invalid(
+            "Linux WireGuard packet bridge requires matching on-link routes and source prefixes",
+        ));
+    }
+    Ok(())
+}
+
+fn bridge_route_has_source_scope(scope: &Scope, bridge: &str, prefix: IpNetwork) -> bool {
+    if prefix.prefix() == 0 {
+        return scope
+            .bridge_return_sites(bridge, prefix.is_ipv4())
+            .next()
+            .is_some();
+    }
+    !scope
+        .source_routes
+        .iter()
+        .any(|source| source.device_name != bridge && overlaps(source.prefix, prefix))
+}
+
+fn validate_packet_tun_sources(
+    scope: &Scope,
+    bridge: &str,
+    sources: &[IpNetwork],
+) -> io::Result<()> {
+    if sources.is_empty()
+        || sources.iter().any(|prefix| {
+            !scope.source_routes.iter().any(|authority| {
+                authority.device_name != bridge
+                    && contains(authority.prefix, *prefix)
+                    && has_bridge_return_route(scope, authority, *prefix)
+            })
+        })
+    {
+        return Err(invalid(
+            "packet bridge TUN source_prefixes require a native source authority and an unambiguous protected return route",
+        ));
+    }
+    if scope.protected_routes.iter().any(|route| {
+        route.device_name == bridge
+            && route.prefix.prefix() == 0
+            && !sources
+                .iter()
+                .any(|site| site.is_ipv4() == route.prefix.is_ipv4())
+    }) {
+        return Err(invalid(
+            "each packet bridge default route requires native site sources in its address family",
+        ));
+    }
+    Ok(())
+}
+
+fn has_bridge_return_route(scope: &Scope, authority: &SourceRoute, prefix: IpNetwork) -> bool {
+    let Some(route) = scope
+        .protected_routes
+        .iter()
+        .filter(|route| contains(route.prefix, prefix))
+        .max_by_key(|route| route.prefix.prefix())
+    else {
+        return false;
+    };
+    !route.output_only
+        && route.device_name == authority.device_name
+        && !scope.protected_routes.iter().any(|more_specific| {
+            contains(prefix, more_specific.prefix)
+                && (more_specific.output_only || more_specific.device_name != route.device_name)
+        })
 }
 
 fn validate_generation(interfaces: &[LinuxWireguardInterfacePlan], table: u32) -> io::Result<()> {
@@ -329,12 +520,11 @@ fn validate_local_source(
     }
     for prefix in &source.prefixes {
         let prefix = canonical_network(*prefix)?;
-        if !interfaces[0]
-            .scope
-            .protected_routes
-            .iter()
-            .any(|route| route.device_name == source.device_name && contains(route.prefix, prefix))
-        {
+        if !interfaces[0].scope.protected_routes.iter().any(|route| {
+            !route.output_only
+                && route.device_name == source.device_name
+                && contains(route.prefix, prefix)
+        }) {
             return Err(invalid(
                 "native local source requires a corresponding egress route on its interface",
             ));
@@ -400,6 +590,7 @@ fn compile_interface(
             protected_routes: protected_routes.to_vec(),
             source_routes: Vec::new(),
             local_source_devices: Vec::new(),
+            packet_bridge: None,
             role: source.role,
             forwarding: source.role == LinuxWireguardRole::Server
                 || protected_routes

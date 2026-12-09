@@ -244,7 +244,7 @@ fn visit_config_pems(config: &mut Config, visitor: &mut PemVisitor<'_>) -> std::
             gather_pem_file_paths_from_client_config_group(group, visitor)
         }
         Config::TunServer(tun) => {
-            for rule in tun.rules.iter_mut() {
+            for rule in tun.rules.iter_mut().chain(tun.packet_rules.iter_mut()) {
                 gather_pem_file_paths_from_rule(rule, visitor);
             }
             if let Some(dns) = &mut tun.dns {

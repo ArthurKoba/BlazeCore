@@ -1916,6 +1916,7 @@ fn socks_proxy_config() -> ClientProxyConfig {
     ClientProxyConfig::Socks {
         username: None,
         password: None,
+        udp_mode: Default::default(),
     }
 }
 
@@ -2205,6 +2206,8 @@ async fn test_tun_icmp_requires_tcp() {
     let tun_config = TunConfig {
         stack: Default::default(),
         source_prefixes: Vec::new(),
+        raw_destinations: Vec::new(),
+        packet_rules: NoneOrSome::Unspecified,
         auto_route: false,
         auto_redirect: false,
         auto_dns: None,
@@ -2352,6 +2355,7 @@ async fn test_dns_udp_with_proxy_chain_rejected() {
         protocol: ClientProxyConfig::Socks {
             username: None,
             password: None,
+            udp_mode: Default::default(),
         },
         ..Default::default()
     };
@@ -2440,6 +2444,7 @@ async fn test_dns_h3_with_proxy_chain_rejected() {
         protocol: ClientProxyConfig::Socks {
             username: None,
             password: None,
+            udp_mode: Default::default(),
         },
         ..Default::default()
     };

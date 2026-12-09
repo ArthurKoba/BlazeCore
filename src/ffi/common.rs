@@ -63,6 +63,7 @@ pub(super) fn with_callback<T>(call: impl FnOnce() -> T) -> T {
 pub struct TunServiceHandle {
     pub id: std::ffi::c_long,
     pub(super) selection: Arc<super::selection::SessionSelection>,
+    network: crate::resources::NetworkRevision,
     /// Tokio runtime running the service.
     pub runtime: tokio::runtime::Runtime,
     /// Channel to signal shutdown.
@@ -192,24 +193,35 @@ impl ServiceStart {
             .enable_all()
             .build()?;
         let egress = EgressSockets::required(protector);
-
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let running = Arc::new(AtomicBool::new(true));
         let selection = super::selection::SessionSelection::new();
-        let task = spawn_service_with_source(
-            &runtime,
-            config,
+        let (network, work) = run_with_selection(
+            config.into(),
             shutdown_rx,
-            running.clone(),
             source,
             selection.clone(),
             egress.clone(),
-        );
+        )?;
+        let guard = ServiceRunGuard {
+            selection: selection.clone(),
+            running: running.clone(),
+            egress: egress.clone(),
+        };
+        let task = runtime.spawn(async move {
+            let _guard = guard;
+            let result = work.await;
+            if let Err(error) = &result {
+                log::error!("BlazeCore service failed: {error}");
+            }
+            result
+        });
         *TUN_SERVICE
             .get_or_init(|| parking_lot::Mutex::new(None))
             .lock() = Some(TunServiceHandle {
             id: self.id,
             selection,
+            network,
             runtime,
             shutdown_tx: Some(shutdown_tx),
             running,
@@ -240,31 +252,6 @@ impl Drop for ServiceRunGuard {
         #[cfg(unix)]
         self.egress.revoke();
     }
-}
-
-#[cfg(unix)]
-fn spawn_service_with_source(
-    runtime: &tokio::runtime::Runtime,
-    config: String,
-    shutdown: oneshot::Receiver<()>,
-    running: Arc<AtomicBool>,
-    source: TunnelSource,
-    selection: Arc<super::selection::SessionSelection>,
-    egress: EgressSockets,
-) -> JoinHandle<std::io::Result<()>> {
-    let guard = ServiceRunGuard {
-        selection: selection.clone(),
-        running,
-        egress: egress.clone(),
-    };
-    runtime.spawn(async move {
-        let _guard = guard;
-        let result = run_with_selection(config.into(), shutdown, source, selection, egress).await;
-        if let Err(e) = &result {
-            log::error!("BlazeCore service failed: {e}");
-        }
-        result
-    })
 }
 
 struct ServerTasks(Vec<JoinHandle<()>>);
@@ -404,6 +391,24 @@ pub fn is_service_running() -> bool {
     false
 }
 
+pub(super) fn notify_network_changed(handle: std::ffi::c_long) -> bool {
+    if in_callback() {
+        return false;
+    }
+    let Some(service) = TUN_SERVICE.get() else {
+        return false;
+    };
+    let slot = service.lock();
+    let Some(active) = slot
+        .as_ref()
+        .filter(|active| active.id == handle && active.running.load(Ordering::Acquire))
+    else {
+        return false;
+    };
+    active.network.embedded_path_changed();
+    true
+}
+
 /// Start the service from a config YAML string.
 ///
 /// This parses the config YAML and starts both TUN and any Server configs
@@ -423,14 +428,14 @@ async fn start_from_source(
     shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
 ) -> std::io::Result<()> {
-    run_with_selection(
+    let (_, work) = run_with_selection(
         config_yaml.into(),
         shutdown_rx,
         source,
         super::selection::SessionSelection::new(),
         EgressSockets::Standalone,
-    )
-    .await
+    )?;
+    work.await
 }
 
 const MOBILE_WORKERS: WorkerCount = WorkerCount::new(2);
@@ -823,25 +828,32 @@ fn interrupted_worker_failure_is_not_clock_cancellation() {
     assert!(startup_cancelled(&failure));
 }
 
-async fn run_with_selection(
-    config_yaml: Cow<'_, str>,
+fn run_with_selection<'a>(
+    config_yaml: Cow<'a, str>,
     shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
     selection: Arc<super::selection::SessionSelection>,
     egress: EgressSockets,
-) -> std::io::Result<()> {
+) -> io::Result<(
+    crate::resources::NetworkRevision,
+    futures::future::BoxFuture<'a, io::Result<()>>,
+)> {
     let runtime_scope =
         crate::resources::ResourceScope::new(crate::config::GlobalLimits::default())?;
-    run_with_security(
-        config_yaml,
-        shutdown_rx,
-        source,
-        selection,
-        ServerSecurity::new(Arc::new(RuntimeClock::default())),
-        runtime_scope,
-        egress,
-    )
-    .await
+    let network = runtime_scope.network_revision().clone();
+    let work = Box::pin(async move {
+        run_with_security(
+            config_yaml,
+            shutdown_rx,
+            source,
+            selection,
+            ServerSecurity::new(Arc::new(RuntimeClock::default())),
+            runtime_scope,
+            egress,
+        )
+        .await
+    });
+    Ok((network, work))
 }
 
 async fn run_with_security<'a>(

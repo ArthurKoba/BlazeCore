@@ -7,8 +7,8 @@ use blazecore_application::graph::{ChoiceEffects, LeafSink};
 #[cfg(test)]
 use blazecore_domain::graph::LeafRestrictions;
 use blazecore_domain::graph::{
-    Choice, ChoiceKey, ChoiceKind, GraphError, Layout, LeafCapabilities, LeafKey, Node,
-    PathCapabilities, RuntimeGraph,
+    Choice, ChoiceKey, ChoiceKind, DatagramSupport, GraphError, Layout, LeafCapabilities, LeafKey,
+    Node, PathCapabilities, RuntimeGraph,
 };
 use std::io;
 
@@ -291,9 +291,9 @@ fn bind(
     resolver: &Arc<dyn Resolver>,
     limits: GlobalLimits,
     factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
-) -> io::Result<(Leaf, bool)> {
+) -> io::Result<(Leaf, DatagramSupport)> {
     let origin = config.control.clone();
-    let udp = config.protocol.supports_udp();
+    let udp = config.protocol.datagram_support();
     if first {
         config.control = None;
         let address = (!config.protocol.is_direct()).then_some(&config.address);
@@ -609,6 +609,33 @@ mod tests {
             assert_eq!(origin.path[0], ("out".into(), "via-exit".into()));
             assert!(Arc::ptr_eq(&origin.selection, &catalog.selection));
         }
+    }
+
+    #[test]
+    fn socks_associate_excludes_a_tcp_only_previous_pool_member() {
+        let (chain, _) = build(
+            json!([
+                {"clash_api_address":"127.0.0.1:0","secret":"test"},
+                {"client_group":"entry","type":"round-robin","client_chains":[
+                    {"name":"stream-path","chain":[{"name":"tcp-only","address":"192.0.2.1:8080","protocol":{"type":"http"}}]},
+                    {"name":"datagram-path","chain":[{"name":"datagrams","address":"192.0.2.2:1080","protocol":{"type":"socks","udp_mode":"uot_v2"}}]}
+                ]},
+                {"client_group":"relay","client_chains":[
+                    {"name":"associate","address":"192.0.2.3:1080","protocol":{"type":"socks","udp_mode":"associate"}}
+                ]}
+            ]),
+            json!(["entry", "relay"]),
+        );
+        assert!(chain.supports_udp());
+        for _ in 0..2 {
+            let path = chain.select(true).unwrap();
+            assert_eq!(path.num_hops(), 2);
+            assert_eq!(path.origin(0).unwrap().name.as_ref(), "datagrams");
+            assert!(path.supports_udp());
+        }
+        let tcp = chain.select(false).unwrap();
+        assert_eq!(tcp.origin(0).unwrap().name.as_ref(), "tcp-only");
+        assert!(!tcp.supports_udp());
     }
 
     #[test]

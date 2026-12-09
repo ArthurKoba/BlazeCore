@@ -31,8 +31,10 @@ rules: [RuleConfig]
 - **Windows**: Put `wintun.dll` beside `blazecore.exe`. Direct capture requires
   administrator rights. A managed `auto_route: true` profile can run from a
   standard user session after `BlazeCoreTun` is installed for that user. For
-  direct capture, set `address` and optionally `device_name` and `netmask`.
-  Windows TUN supports IPv4 and IPv6 and requires an MTU of at least 1280.
+  direct capture, use `addresses` with up to one CIDR per family to configure
+  IPv4 and IPv6 on the same adapter. For a single address, you can also use
+  `address` and optionally `netmask`. Both forms accept an optional
+  `device_name` and require an MTU of at least 1280.
 - **Android**: Pass the descriptor from `VpnService.Builder.establish()` to
   `startWithFd`. The core duplicates it before JNI returns.
 - **iOS**: Connect `NEPacketTunnelFlow` to the packet-flow C ABI.
@@ -79,10 +81,12 @@ still controls local services and LAN access.
 
 Rules match destination IPs only. Allow selects one fixed raw WG/AWG leaf or
 the site FIB (no chain/direct). Block and unmatched rules deny. Client default
-AllowedIPs never create an automatic reverse default route. Flow controls,
-DNS interception, sniffing, proxy detours, selectors, destination overrides,
-offload and flow-only `auto_redirect` are rejected. Raw `auto_dns` defaults to
-false; host DNS packets can travel through the tunnel as ordinary IP traffic.
+AllowedIPs never create an automatic reverse default route. Raw packet rules
+reject flow controls, DNS interception, sniffing, proxy chains, selectors,
+destination overrides, offload and flow-only `auto_redirect`. A WireGuard
+endpoint can separately use `peer_client_chain` for its encrypted UDP transport.
+Raw `auto_dns` defaults to false. Host DNS packets can travel through the
+tunnel as ordinary IP traffic.
 
 Windows Wintun, Unix devices and mobile FD/packet-flow adapters use the same
 bounded packet pump. Configure routes manually or use the existing desktop
@@ -93,6 +97,20 @@ descriptor can still be passed with `--inherit-tun-fd`; reduced Linux builds
 without `flow-stack` use that attachment and retain WG/AWG peer/site forwarding.
 Native kernel routing profiles have a separate system-adapter contract and do
 not acquire a portable packet bridge by declaring a backend preference.
+
+### Hybrid packet and flow routing
+
+Use `stack: hybrid` to run both routing planes through the same TUN. List the
+site networks in `raw_destinations` and authorize the attachment's sources
+with `source_prefixes`. Use `packet_rules` to route those site packets between
+fixed raw WireGuard or AmneziaWG endpoints. Replies from those sites follow the
+same raw attachment. The normal `rules`, DNS and sniffing settings apply to
+other destinations in the flow stack. Select applications with the operating
+system's VPN policy before traffic reaches the TUN.
+
+The hybrid stack supports managed routing and requires the flow stack.
+Keep `auto_redirect` and segmentation offload disabled so the same packet
+classifier sees the original IP headers.
 
 ### Mobile packet adapters
 

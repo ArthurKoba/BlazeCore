@@ -57,22 +57,15 @@ async fn serve(
 ) -> io::Result<()> {
     let request =
         protocol::timeout(protocol::CONTROL_TIMEOUT, protocol::read::<Request>(pipe)).await?;
-    let Request::Prepare(plan) = request else {
-        return Err(io::Error::other(
-            "native guard first request must prepare a generation",
-        ));
-    };
-    let plan = plan.validate_ipc()?;
-    if let Some(current) = engine.as_ref() {
-        if !current.same_settings(&plan) {
-            return Err(io::Error::other(
-                "another native guard generation owns this service",
-            ));
-        }
-    } else {
-        *engine = Some(Engine::prepare(plan).await?);
-    }
-    protocol::write(pipe, &Reply { error: None }).await?;
+    let result = prepare(request, engine).await;
+    protocol::write(
+        pipe,
+        &Reply {
+            error: result.as_ref().err().map(ToString::to_string),
+        },
+    )
+    .await?;
+    result?;
     loop {
         let request = tokio::select! {
             biased;
@@ -110,4 +103,23 @@ async fn serve(
             ));
         }
     }
+}
+
+async fn prepare(request: Request, engine: &mut Option<Engine>) -> io::Result<()> {
+    let Request::Prepare(plan) = request else {
+        return Err(io::Error::other(
+            "native guard first request must prepare a generation",
+        ));
+    };
+    let plan = plan.validate_ipc()?;
+    if let Some(current) = engine.as_ref() {
+        if !current.same_settings(&plan) {
+            return Err(io::Error::other(
+                "another native guard generation owns this service",
+            ));
+        }
+    } else {
+        *engine = Some(Engine::prepare(plan).await?);
+    }
+    Ok(())
 }

@@ -46,6 +46,23 @@ fn overlapping_sites_cannot_claim_different_ports() {
 }
 
 #[test]
+fn default_routes_yield_to_specific_sites_and_reject_duplicate_owners() {
+    for (default, site, bits, inside, outside) in [
+        ("0.0.0.0", "10.1.0.0", 16, "10.1.4.2", "192.0.2.7"),
+        ("::", "fd00:1::", 64, "fd00:1::5", "2001:db8::1"),
+    ] {
+        let default = prefix(default, 0);
+        let table = Table::new(vec![(default, Port(0)), (prefix(site, bits), Port(1))]).unwrap();
+        assert_eq!(table.route(inside.parse().unwrap()), Some(Port(1)));
+        assert_eq!(table.route(outside.parse().unwrap()), Some(Port(0)));
+        assert_eq!(
+            Table::new(vec![(default, Port(0)), (default, Port(1))]).unwrap_err(),
+            InvalidTable::AmbiguousOwnership
+        );
+    }
+}
+
+#[test]
 fn only_tunnel_transit_consumes_a_router_hop_including_same_interface_peers() {
     assert!(Forward::between(Port(0), Kind::Tunnel, Kind::Tunnel).decrement_hop);
     assert!(!Forward::between(Port(0), Kind::Host, Kind::Tunnel).decrement_hop);
