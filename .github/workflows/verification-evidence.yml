@@ -1,11 +1,11 @@
-name: Advisory verification evidence
+name: BlazeCore verification evidence
 
 on:
   workflow_dispatch:
     inputs:
       suite:
         type: choice
-        options: [coverage, performance]
+        options: [coverage, performance, notices]
         default: coverage
         description: Evidence to collect (no timing or coverage percentage gates)
       coverage_mode:
@@ -28,19 +28,20 @@ env:
 
 jobs:
   evidence:
-    if: github.repository == 'cfal/shoes'
+    if: inputs.suite == 'coverage' || inputs.suite == 'performance'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
-    - uses: dtolnay/rust-toolchain@1.99.1
-      with:
-        components: llvm-tools-preview
+        persist-credentials: false
+    - run: rustup show
+    - run: rustup component add llvm-tools
+      if: inputs.suite == 'coverage'
     - uses: actions/setup-node@v7
       with:
-        node-version: '26'
+        node-version-file: docs/.node-version
         package-manager-cache: false
     - name: Report parser and zero-test guard regressions
       run: node --test benches/*.test.mjs scripts/coverage-lines.test.mjs scripts/require-tests.test.mjs
@@ -85,3 +86,26 @@ jobs:
           coverage-evidence/
           performance-build/
           performance-evidence/
+
+  dependency-notices:
+    if: inputs.suite == 'notices'
+    name: Dependency notices
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      with:
+        toolchain: 1.99.1
+        components: rust-src
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-about@0.9.3
+    - name: Verify generated dependency licenses and artifact checks
+      run: |
+        python3 scripts/generate-release-notices.py
+        git diff --exit-code -- licenses/dependencies.txt
+        cargo fetch --locked
+        python3 scripts/test-release-notices.py

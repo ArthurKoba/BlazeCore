@@ -259,7 +259,7 @@ expressions. BlazeCore checks the policy before installing it. The manual
 Linux TUN profile does not use this nftables policy.
 
 See [the desktop example](/examples/tun_desktop/) and
-[the systemd unit on master](https://github.com/ArthurKoba/BlazeCore/blob/master/examples/blazecore-desktop.service).
+[the systemd unit on master](https://github.com/KobaProduction/BlazeCore/blob/master/examples/blazecore-desktop.service).
 These are manual deployment examples, not files installed by the release archive.
 The unit expects the binary at `/usr/local/bin/blazecore` and configuration at
 `/etc/blazecore/desktop.yaml`; install it as

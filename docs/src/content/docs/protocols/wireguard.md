@@ -254,7 +254,7 @@ unmanaged `stack: raw_ip` TUN entry.
 
 The native profile requires fixed literal endpoints and supports standard
 WireGuard. For setup, activation and recovery, see the
-[Windows native WireGuard contract](https://github.com/ArthurKoba/BlazeCore/blob/master/docs/windows-native-wireguard.md).
+[Windows native WireGuard contract](https://github.com/KobaProduction/BlazeCore/blob/master/docs/windows-native-wireguard.md).
 
 
 ## Userspace client and server

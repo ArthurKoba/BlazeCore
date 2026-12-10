@@ -1,10 +1,16 @@
-name: Test
+name: BlazeCore interoperability
 
 on:
-  push:
-    branches: [ master ]
-  pull_request:
-    branches: [ master ]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Peer test suite
+        type: choice
+        options: [all, protocols, vless, wireguard]
+        default: all
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,29 +31,8 @@ env:
   NAIVE_CADDY_SHA256: ac97057c925bb098eb575e7b0cb8bd547d4c5f845b09a3dedfbe34444aa7ae88
 
 jobs:
-  dependency-notices:
-    if: github.repository == 'cfal/shoes'
-    name: Dependency notices
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-    - uses: actions/checkout@v7
-    - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-      with:
-        toolchain: 1.99.1
-        components: rust-src
-    - uses: taiki-e/install-action@v2
-      with:
-        tool: cargo-about@0.9.3
-    - name: Verify generated dependency licenses and artifact checks
-      run: |
-        python3 scripts/generate-release-notices.py
-        git diff --exit-code -- licenses/dependencies.txt
-        cargo fetch --locked
-        python3 scripts/test-release-notices.py
-
   wireguard-interop:
-    if: github.repository == 'cfal/shoes'
+    if: inputs.suite == 'all' || inputs.suite == 'wireguard'
     name: WireGuard interoperability
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -56,8 +41,10 @@ jobs:
       WG_SING_BOX_COMMIT: 7054cac5124465ffdb145870d7c01885566711b1
       WG_XRAY_COMMIT: a4a3dff5b20c2faae567b742c172c7b95e75c083
     steps:
-    - uses: actions/checkout@v7
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - run: rustup show
     - name: Restore pinned WireGuard peers
       id: wireguard-peers
       uses: actions/cache/restore@v6
@@ -111,179 +98,91 @@ jobs:
         .github/require-tests.sh cargo test -p blazecore --locked --features optional-peer-tests
         --test optional_peer wireguard -- --ignored --test-threads=1
 
-  unit-tests:
-    if: github.repository == 'cfal/shoes'
-    name: Unit tests
+  vless-interop:
+    if: inputs.suite == 'all' || inputs.suite == 'vless'
+    name: VLESS and REALITY interoperability
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      GOMAXPROCS: 1
     steps:
-    - uses: actions/checkout@v7
-
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Cache cargo registry
-      uses: actions/cache@v6
-      with:
-        path: ~/.cargo/registry
-        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Cache cargo index
-      uses: actions/cache@v6
-      with:
-        path: ~/.cargo/git
-        key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Cache cargo build
-      uses: actions/cache@v6
-      with:
-        path: target
-        key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Build
-      run: cargo build --workspace --locked --verbose
-
-    - name: Run local tests
-      run: cargo test --workspace --locked --lib --bins --verbose
-
-    - name: Check resolved configuration type contracts
-      run: .github/require-tests.sh cargo test -p blazecore --locked --doc config::resolved
-
-    - uses: actions/setup-go@v7
-      with:
-        go-version: '1.27.3'
-        cache: false
-
-    - name: Build pinned AnyTLS reference peer
-      working-directory: tests/fixtures/anytls-peer
-      run: GOMAXPROCS=1 go build -mod=readonly -p 1 -o "$RUNNER_TEMP/blazecore-anytls-peer" .
-
-    - name: Test AnyTLS pooling against the reference peer
-      env:
-        ANYTLS_REFERENCE_PEER: ${{ runner.temp }}/blazecore-anytls-peer
-        CARGO_BUILD_JOBS: 1
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --lib
-        reference_peer_tcp_uot_and_concurrent_session_reuse -- --ignored
-
-    - name: Run process contract tests
-      run: cargo test -p blazecore --locked --test process_contract --verbose -- --test-threads=1
-
-    - name: Run rule compilation allocation regression
-      run: cargo test -p blazecore --locked --test rule_allocation --verbose
-
-    - name: Run retention allocation and matcher invariants
-      run: cargo test -p blazecore --locked --test retention_allocation --test matcher_invariants -- --nocapture
-
-    - name: Run bounded rule property corpus
-      env:
-        CARGO_BUILD_JOBS: 1
-        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: timeout --kill-after=5s 30s
-      run: >-
-        .github/require-tests.sh timeout --kill-after=10s 10m cargo test -p blazecore --locked
-        --test rule_properties -- --test-threads=1
-
-    - name: Run host FFI tests
-      run: cargo test -p blazecore --locked --lib --features ffi -- --test-threads=1
-
-  benchmark-tooling:
-    if: github.repository == 'cfal/shoes'
-    name: Benchmark tooling
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - uses: actions/checkout@v7
-    - uses: actions/setup-node@v7
-      with:
-        node-version: '26'
-        package-manager-cache: false
-    - name: Test benchmark harness and manifests
-      run: node --test benches/*.test.mjs scripts/coverage-lines.test.mjs scripts/require-tests.test.mjs
-
-  tun-macos:
-    if: github.repository == 'cfal/shoes'
-    name: Rootless TUN (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Cache Rust build
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-tun-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Run raw-FD and packet tests without a TUN device
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi tun:: -- --test-threads=1
-
-    - name: Run rootless WireGuard, FFI, and process lifecycle tests
-      run: |
-        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi wireguard -- --test-threads=1
-        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi wireguard -- --test-threads=1
-
-    - name: Run FFI rule-source startup and packet tests
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi ffi::common::rule_source_tests -- --test-threads=1
-
-    - name: Run rule-source routing and filesystem reload tests
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi rule_sets:: -- --test-threads=1
-
-    - name: Run process filesystem watcher unit tests
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --lib process:: -- --test-threads=1
-
-    - name: Run native filesystem watcher regressions
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --lib file_watcher:: -- --test-threads=1
-
-    - name: Run remote-rule installer tests
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi
-        rule_updater:: -- --test-threads=1
-
-    - name: Run whole-path routing and consumer tests
-      env:
-        CARGO_BUILD_JOBS: 1
-      run: |
-        for filter in client_proxy_chain:: config::composition_tests:: config::resolved:: control:: dns:: naiveproxy::; do
-          .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi "$filter" -- --test-threads=1
-        done
-        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi clash_api:: -- --test-threads=1
-
-    - name: Run remote-rule process tests
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --test process_contract --features ffi
-        remote_rules:: -- --test-threads=1
-
-    - name: Run WebSocket unit and configuration tests
-      env:
-        CARGO_BUILD_JOBS: 1
-      run: |
-        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi websocket:: -- --test-threads=1
-        .github/require-tests.sh cargo test -p blazecore --locked --lib --features ffi config::validate::tests::websocket_early_data_ -- --test-threads=1
-
-    - name: Run local WebSocket early-data interoperability tests
-      env:
-        CARGO_BUILD_JOBS: 1
-        RUST_LOG: warn
-      run: >-
-        .github/require-tests.sh cargo test -p blazecore --locked --features ffi,integration-tests
-        --test ws_early_data -- --test-threads=1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: XTLS/Xray-core
+          ref: a4a3dff5b20c2faae567b742c172c7b95e75c083
+          path: peers/xray
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: MetaCubeX/mihomo
+          ref: 94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f
+          path: peers/mihomo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: SagerNet/sing-box
+          ref: dfb80349bf5779ec0a3f834c9ec2794345bff8f0
+          path: peers/sing-box
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-vless-encryption-${{ hashFiles('Cargo.lock') }}
+      - name: Build pinned Xray
+        working-directory: peers/xray
+        run: go build -p 1 -o "$RUNNER_TEMP/xray" ./main
+      - name: Build pinned Mihomo
+        working-directory: peers/mihomo
+        run: go build -p 1 -ldflags '-X github.com/metacubex/mihomo/constant.Version=alpha-94b13aed' -o "$RUNNER_TEMP/mihomo" .
+      - name: Build pinned sing-box peer
+        working-directory: peers/sing-box
+        run: go build -p 1 -tags with_utls,with_quic -o "$RUNNER_TEMP/sing-box" ./cmd/sing-box
+      - name: Native VLESS and Sudoku TCP peer matrix
+        env:
+          XRAY_BINARY: ${{ runner.temp }}/xray
+          MIHOMO_BINARY: ${{ runner.temp }}/mihomo
+          BLAZECORE_TEST_SING_BOX_BIN: ${{ runner.temp }}/sing-box
+        run: .github/require-tests.sh cargo test --locked --features optional-peer-tests --test vless_encryption_interop -- --test-threads=1
+      - name: Sudoku cross-language wire vectors
+        run: |
+          .github/require-tests.sh cargo test --locked --lib sudoku_mask:: -- --test-threads=1
+          SUDOKU_RUST_VECTORS="$RUNNER_TEMP/sudoku-rust.json" .github/require-tests.sh cargo test --locked --lib export_rust_wire_samples -- --ignored
+          cd peers/xray
+          go run -p 1 ../../tests/fixtures/sudoku/xray.go -verify "$RUNNER_TEMP/sudoku-rust.json"
+      - name: Cross-language cryptography vectors
+        run: |
+          .github/require-tests.sh cargo test --locked --lib vless::encryption:: -- --test-threads=1
+          VLESS_RUST_VECTORS="$RUNNER_TEMP/vless-rust.json" .github/require-tests.sh cargo test --locked --lib export_rust_encapsulations -- --ignored
+          cd peers/xray
+          go run -p 1 ../../tests/fixtures/vless_encryption/generate.go --verify-rust "$RUNNER_TEMP/vless-rust.json"
+      - name: Bounded native VLESS stress
+        run: .github/require-tests.sh cargo test --locked --features stress-tests --test stress vless_encryption -- --test-threads=1
+      - name: VLESS regression without protocol encryption
+        env:
+          BLAZECORE_TEST_SING_BOX_BIN: ${{ runner.temp }}/sing-box
+        run: .github/require-tests.sh cargo test --locked --features integration-tests --test integration vless -- --test-threads=1
+      - name: REALITY interoperability
+        env:
+          XRAY_BINARY: ${{ runner.temp }}/xray
+        run: .github/require-tests.sh cargo test --locked --features optional-peer-tests --test reality_interop -- --test-threads=1
 
   integration-tests:
-    if: github.repository == 'cfal/shoes'
+    if: inputs.suite == 'all' || inputs.suite == 'protocols'
     name: Integration (${{ matrix.name }})
-    needs: unit-tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -327,10 +226,11 @@ jobs:
           peer: kernel-wireguard
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+    - run: rustup show
 
     - name: Cache cargo registry
       uses: actions/cache@v6
@@ -455,6 +355,26 @@ jobs:
         --test stress vless_xudp_long_lived::test_content_integrity_varying_sizes
         -- --exact --test-threads=1
 
+    - uses: actions/setup-go@v7
+      if: matrix.target == 'optional_peer'
+      with:
+        go-version: '1.27.3'
+        cache: false
+
+    - name: Build pinned AnyTLS reference peer
+      if: matrix.target == 'optional_peer'
+      working-directory: tests/fixtures/anytls-peer
+      run: GOMAXPROCS=1 go build -mod=readonly -p 1 -o "$RUNNER_TEMP/blazecore-anytls-peer" .
+
+    - name: Test AnyTLS pooling against the reference peer
+      if: matrix.target == 'optional_peer'
+      env:
+        ANYTLS_REFERENCE_PEER: ${{ runner.temp }}/blazecore-anytls-peer
+        CARGO_BUILD_JOBS: 1
+      run: >-
+        .github/require-tests.sh cargo test -p blazecore --locked --lib
+        reference_peer_tcp_uot_and_concurrent_session_reuse -- --ignored
+
     - name: Run native QUIC client interoperability tests
       if: matrix.target == 'optional_peer'
       run: >-
@@ -509,7 +429,7 @@ jobs:
         RUST_LOG: warn
       run: |
         if [ -z "$TEST_FILTERS" ]; then
-          cargo test -p blazecore --locked \
+          .github/require-tests.sh cargo test -p blazecore --locked \
             --features "${{ matrix.features }}" \
             --test "${{ matrix.target }}" \
             --verbose -- --test-threads=1

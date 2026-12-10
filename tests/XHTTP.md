@@ -9,7 +9,7 @@ cargo test --locked --features integration-tests --test xhttp_interop -- --test-
 ```
 
 Use `optional-peer-tests` to add Xray-only tests and Xray branches in mixed
-tests. The inherited [XHTTP integration job](../.github/workflows/test.yml)
+tests. [BlazeCore interoperability](../.github/workflows/interop.yml)
 pins the Xray v26.11.9 release and checks its SHA-256. For a local run against
 that version, set both the executable path and expected version.
 

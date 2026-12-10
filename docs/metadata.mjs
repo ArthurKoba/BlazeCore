@@ -19,4 +19,4 @@ if (explicitRef !== undefined && !/^[0-9a-f]{40}$/.test(explicitRef)) {
 export const sourceRef = explicitRef ?? localRef();
 export const sourceRefKnown = /^[0-9a-f]{40}$/.test(sourceRef);
 export const docsLabel = process.env.BLAZECORE_DOCS_LABEL || 'dev';
-export const repositoryUrl = 'https://github.com/ArthurKoba/BlazeCore';
+export const repositoryUrl = 'https://github.com/KobaProduction/BlazeCore';

@@ -9,7 +9,7 @@ The current source requires Rust 1.99.1 or newer. Build the revision you intend
 to run, using its committed dependency lockfile:
 
 ```sh
-git clone https://github.com/ArthurKoba/BlazeCore.git blazecore
+git clone https://github.com/KobaProduction/BlazeCore.git blazecore
 cd blazecore
 # Select the release tag or source commit you intend to run before building.
 cargo build --release --locked
@@ -29,7 +29,7 @@ guides with `./target/release/blazecore` when running from the repository root.
 The Linux `linux-gnu` release archive is built on Ubuntu 24.04 and uses the
 host's glibc. Check the binary's required versions with
 `readelf --version-info ./blazecore` before deploying it on an older distribution.
-The [Stable v0.1 compatibility report](https://github.com/ArthurKoba/BlazeCore/issues/16)
+The [Stable v0.1 compatibility report](https://github.com/KobaProduction/BlazeCore/issues/16)
 records a Debian 12 native startup failure due to newer glibc symbols.
 For an older Linux distribution, build on that host or use the Stable OCI
 image once available. The image carries its own Debian 12 userspace.

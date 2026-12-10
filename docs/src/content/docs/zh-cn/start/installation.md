@@ -8,7 +8,7 @@ description: "安装 blazecore，并确认文档与配置所对应的版本。"
 当前源代码需要 Rust 1.99.1 或更高版本。切换到要运行的修订版本，并使用仓库提交的依赖锁文件构建：
 
 ```sh
-git clone https://github.com/ArthurKoba/BlazeCore.git blazecore
+git clone https://github.com/KobaProduction/BlazeCore.git blazecore
 cd blazecore
 # Select the release tag or source commit you intend to run before building.
 cargo build --release --locked
@@ -21,7 +21,7 @@ cargo build --release --locked
 
 ### Linux 运行时兼容性
 
-Linux 的 `linux-gnu` 发布归档在 Ubuntu 24.04 上构建，并使用宿主机的 glibc。在较旧的发行版上部署前，请用 `readelf --version-info ./blazecore` 检查二进制所需的符号版本。[Stable v0.1 兼容性报告](https://github.com/ArthurKoba/BlazeCore/issues/16)记录了由于需要较新版本的 glibc 符号，二进制无法在 Debian 12 上直接启动的情况。较旧系统可在宿主机上构建，或在 Stable OCI 镜像可用后运行该镜像。镜像自带 Debian 12 用户空间。
+Linux 的 `linux-gnu` 发布归档在 Ubuntu 24.04 上构建，并使用宿主机的 glibc。在较旧的发行版上部署前，请用 `readelf --version-info ./blazecore` 检查二进制所需的符号版本。[Stable v0.1 兼容性报告](https://github.com/KobaProduction/BlazeCore/issues/16)记录了由于需要较新版本的 glibc 符号，二进制无法在 Debian 12 上直接启动的情况。较旧系统可在宿主机上构建，或在 Stable OCI 镜像可用后运行该镜像。镜像自带 Debian 12 用户空间。
 
 请使用 Stable OCI 发布任务记录的摘要固定部署版本，并使用部署时的身份验证镜像来源证明和拉取权限。GitHub 仓库和 GHCR 软件包的可见性分别设置。
 

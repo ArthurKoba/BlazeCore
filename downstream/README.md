@@ -1,6 +1,6 @@
 # BlazeCore
 
-BlazeCore — самостоятельное VPN-ядро на Rust в [ArthurKoba/BlazeCore](https://github.com/ArthurKoba/BlazeCore). Оно создано на базе [Shoes](https://github.com/cfal/shoes) Алекса Лау, ревизия `cce97a2c4c1c3bd0a07807f37a7caf3876c79110`, версия 0.3.7. Код ядра распространяется по [MIT](../LICENSE).
+BlazeCore — самостоятельное VPN-ядро на Rust в [KobaProduction/BlazeCore](https://github.com/KobaProduction/BlazeCore). Оно создано на базе [Shoes](https://github.com/cfal/shoes) Алекса Лау, ревизия `cce97a2c4c1c3bd0a07807f37a7caf3876c79110`, версия 0.3.7. Код ядра распространяется по [MIT](../LICENSE).
 
 [Идея и карта требований](../docs/vision.md) описывают систему из ядра и отдельного клиента. В [архитектуре](../docs/architecture.md) описаны границы компонентов, в [платформах](../docs/platforms.md) — проверенные возможности, в [разработке](../docs/development.md) — сборка и локальные проверки.
 
@@ -8,7 +8,7 @@ BlazeCore — самостоятельное VPN-ядро на Rust в [ArthurKo
 
 Требуются Git, PowerShell 7, rustup и системные средства сборки выбранной платформы. Скрипты используют закреплённый Rust; на Windows явно выбирается MSVC, независимо от глобального GNU default-host. Глобальная toolchain не меняется.
 
-    git clone https://github.com/ArthurKoba/BlazeCore.git blazecore
+    git clone https://github.com/KobaProduction/BlazeCore.git blazecore
     Set-Location blazecore
     pwsh -NoProfile -File downstream/scripts/initialize.ps1 -InstallToolchain
 

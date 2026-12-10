@@ -56,7 +56,7 @@ and a POST body larger than the measured stdin pipe capacity. Reaping after
 cancellation is best effort, not a synchronous barrier; override scripts must
 `exec` their payload rather than leave descendants outside that ownership.
 
-The inherited Shoes unit-test job builds the [pinned AnyTLS reference peer](fixtures/anytls-peer/README.md)
+[BlazeCore interoperability](../.github/workflows/interop.yml) builds the [pinned AnyTLS reference peer](fixtures/anytls-peer/README.md)
 and explicitly runs its ignored TCP/UoT pooling test. UoT packets are decoded by
 the reference library and delivered to a real loopback UDP endpoint, which checks
 message boundaries and transforms replies. This prevents a symmetric framing bug
@@ -145,7 +145,7 @@ The dedicated VLESS/REALITY fixtures additionally use `XRAY_BINARY` and
 Requested but unavailable peers should fail, not silently skip.
 
 The WebSocket early-data suite requires sing-box 1.14.3 or newer because older
-clients discard bytes read ahead during the HTTP upgrade. The inherited Shoes workflow pins 1.14.3 only
+clients discard bytes read ahead during the HTTP upgrade. The interoperability workflow pins 1.14.3 only
 for `ws_early_data`; the other suites retain their existing peer versions.
 Mihomo uses the optional-peer job's existing 1.19.31 pin: all three client
 carriers, standard-header server reception, and default BlazeCore server reception.
@@ -173,7 +173,7 @@ The SS2022 identity tests use Xray 26.10.31, shadowsocks-rust `ssserver` 1.25.0,
 and sing-box 1.14.1 with multi-user Shadowsocks and SagerNet UoT. They cover
 both AES key sizes, concurrent users, ordered relays, wrong/missing/reordered
 identity rejection, large bidirectional transfers, half-close, server-first data,
-and TCP/UoT behind an HTTP proxy hop. The inherited Shoes workflow installs all three peers;
+and TCP/UoT behind an HTTP proxy hop. The interoperability workflow installs all three peers;
 `ssserver` uses `BLAZECORE_TEST_SSSERVER_BIN` locally.
 Xray and shadowsocks-rust must return the complete payload after client upload
 EOF. sing-box uses reply-first exchanges: the pinned build truncates replies
@@ -182,9 +182,9 @@ peers must deliver server-first data and clean EOF after the acknowledged exchan
 
 ## Measuring Coverage
 
-The inherited `Advisory verification evidence` workflow is restricted to
-`cfal/shoes`. Its Linux unit/process coverage script uses Rust 1.99.1,
-`llvm-tools-preview`, and `cargo-llvm-cov` 0.9.1. It has
+The manually dispatched [BlazeCore verification evidence](../.github/workflows/verification-evidence.yml)
+workflow collects coverage, performance, or dependency notices. Its Linux
+unit/process coverage script uses Rust 1.99.1, `llvm-tools`, and `cargo-llvm-cov` 0.9.1. It has
 no percentage gate. `smoke` selects one rule-loader unit test and one process
 test that verifies a child actually flushes a nonempty LLVM profile. `full` runs
 the library and process-contract suites, without optional features. Each command
@@ -266,13 +266,13 @@ local `ws_early_data` target. These commands use `--no-default-features` and
 The same filters can be selected on a Windows host with its configured native
 Rust toolchain.
 
-The inherited [Test](../.github/workflows/test.yml), REALITY, VLESS interop, and
-advisory jobs shown in this checkout are restricted to `cfal/shoes`. That
-includes the pinned sing-box integration row for these peer cases, as well as
-the external-network, kernel WireGuard, and selected bounded XUDP stress jobs.
-BlazeCore has separate Linux kernel TUN and manually
-dispatched Windows TUN workflows. Android and iOS jobs cross-compile native
-libraries and check build artifacts. VPN device lifecycle is verified separately.
+Run [BlazeCore interoperability](../.github/workflows/interop.yml) manually and
+choose `wireguard`, `vless` (including REALITY), `protocols`, or `all`.
+It uses pinned independent peers and covers kernel WireGuard, external-network
+checks, and the bounded XUDP stress case. BlazeCore has separate Linux kernel
+TUN and manually dispatched Windows TUN workflows. Android and iOS jobs
+cross-compile native libraries and check build artifacts. VPN device lifecycle
+is verified separately.
 
 Retain the existing suite boundaries. Prefer deterministic in-process tests for
 fragmentation, cancellation, credit accounting, and parser rejection; use

@@ -108,14 +108,12 @@ H2MUX rejection. IPv6 address cases run when IPv6 loopback is available;
 IPv4 and domain cases always run without relying on dual-stack sockets.
 These tests also run without optional peer binaries.
 
-The ignored `legacy_baseline_matches_backpressure_and_half_close` test compares
-both BlazeCore roles against Xray over TLS, including slow reads and half-close
-after DIRECT. It verifies payload integrity, observes remote EOF within five
-seconds, and checks both read and write DIRECT transitions in the BlazeCore logs.
-Both BlazeCore binaries must be debug builds; release builds omit the DIRECT logs.
-Set `BLAZECORE_BASELINE_BINARY` to a debug binary built from
-`001495285ac16e2121a539682d1a1f6a7c07c5ed` and run that named test with `--ignored`.
-The pinned-peer CI job builds that baseline and runs the comparison explicitly.
+The `xray_vision_preserves_backpressure_and_half_close_in_both_roles` test
+runs BlazeCore as both TLS client and server against pinned Xray. It verifies
+payload integrity with slow reads, observes remote EOF within five seconds, and
+checks the read and write DIRECT transitions in the BlazeCore debug logs.
+The VLESS suite of [BlazeCore interoperability](../../../.github/workflows/interop.yml)
+runs this test with the other Xray cases.
 
 Run the self-contained pressure test with
 `cargo test --features stress-tests --test stress vless_encryption -- --nocapture`.
@@ -126,9 +124,9 @@ exact cache accounting is covered by the session unit tests.
 Local performance samples are available as an explicitly ignored peer test:
 
 ```sh
-BLAZECORE_BASELINE_BINARY=/path/to/baseline/blazecore XRAY_BINARY=/path/to/xray \
-  CARGO_BUILD_JOBS=1 cargo test --locked --features optional-peer-tests \
-  --test vless_encryption_interop native_and_legacy_latency_throughput \
+XRAY_BINARY=/path/to/xray CARGO_BUILD_JOBS=1 \
+  cargo test --locked --features optional-peer-tests \
+  --test vless_encryption_interop native_latency_throughput \
   -- --ignored --nocapture --test-threads=1
 ```
 

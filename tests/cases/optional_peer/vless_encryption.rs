@@ -118,11 +118,7 @@ fn peer_roles(peer: Kind, peer_is_client: bool) -> (Kind, Kind) {
 }
 
 async fn start(kind: Kind, port: u16, config: Value) -> Peer {
-    start_binary(kind, port, config, kind.binary()).await
-}
-
-async fn start_binary(kind: Kind, port: u16, config: Value, binary: PathBuf) -> Peer {
-    start_options(kind, port, config, binary, None).await
+    start_options(kind, port, config, kind.binary(), None).await
 }
 
 async fn start_options(

@@ -277,143 +277,38 @@ async fn verify_decision_transfer(
     Ok::<_, io::Error>(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct LegacyObservation {
-    eof: bool,
-    read_direct: bool,
-    write_direct: bool,
-}
-
 #[tokio::test]
-#[ignore = "requires debug BlazeCore binaries; BLAZECORE_BASELINE_BINARY from 001495285ac16e2121a539682d1a1f6a7c07c5ed"]
-async fn legacy_baseline_matches_backpressure_and_half_close() {
-    let baseline = std::env::var_os("BLAZECORE_BASELINE_BINARY").expect("baseline binary required");
-    let transport = Transport::Tls;
-    for blazecore_server in [false, true] {
-        let mut observations = Vec::new();
-        for binary in [PathBuf::from(&baseline), Kind::BlazeCore.binary()] {
-            observations.push(
-                timeout(
-                    Duration::from_secs(30),
-                    exchange_legacy(binary, transport, blazecore_server),
-                )
-                .await
-                .unwrap(),
-            );
-        }
-        assert_eq!(
-            observations[0], observations[1],
-            "{transport:?}, server={blazecore_server}"
-        );
+async fn xray_vision_preserves_backpressure_and_half_close_in_both_roles() {
+    for xray_client in [false, true] {
+        timeout(Duration::from_secs(30), exchange_xray_vision(xray_client))
+            .await
+            .expect("backpressured transfer with Xray did not finish");
     }
 }
 
-async fn exchange_legacy(
-    binary: PathBuf,
-    transport: Transport,
-    blazecore_server: bool,
-) -> LegacyObservation {
+async fn exchange_xray_vision(xray_client: bool) {
     let (target, connector, mut target_task) = tls_echo(false).await;
     let (client_port, server, client) =
-        start_legacy_binary_pair(binary, transport, blazecore_server, target).await;
+        start_decision_peers(Kind::Xray, xray_client, Transport::Tls, target).await;
     let socket = socks_connect(client_port, target).await.unwrap();
     let tls = connector
         .connect("localhost".try_into().unwrap(), socket)
         .await
         .unwrap();
     let eof = verify_backpressured_half_close(tls).await;
-    let logs = if blazecore_server {
-        server.logs()
-    } else {
-        client.logs()
-    };
-    let observation = LegacyObservation {
-        eof,
-        read_direct: logs.contains("VISION READ: Switching to direct copy mode"),
-        write_direct: logs.contains("VISION WRITE: Switching to direct copy mode"),
-    };
-    assert!(observation.eof, "half-close did not reach EOF\n{logs}");
-    assert!(observation.read_direct, "read never entered DIRECT\n{logs}");
+    let blazecore = if xray_client { &server } else { &client };
+    let logs = blazecore.logs();
+    assert!(eof, "half-close did not reach EOF\n{logs}");
     assert!(
-        observation.write_direct,
+        logs.contains("VISION READ: Switching to direct copy mode"),
+        "read never entered DIRECT\n{logs}"
+    );
+    assert!(
+        logs.contains("VISION WRITE: Switching to direct copy mode"),
         "write never entered DIRECT\n{logs}"
     );
     drop((client, server));
     target_task.stop().await;
-    observation
-}
-
-async fn start_legacy_binary_pair(
-    binary: PathBuf,
-    transport: Transport,
-    blazecore_server: bool,
-    target: u16,
-) -> (u16, Peer, Peer) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let (server_kind, client_kind) = peer_roles(Kind::Xray, blazecore_server);
-    let server_port = free_port().await;
-    let client_port = free_port().await;
-    let mut server_config = wrap(
-        server_kind,
-        server_config(server_kind, server_port, "none", !blazecore_server),
-        true,
-        transport,
-        &cert,
-        &key,
-        target,
-    );
-    let mut client_config = wrap(
-        client_kind,
-        client_config(
-            client_kind,
-            client_port,
-            server_port,
-            "none",
-            blazecore_server,
-        ),
-        false,
-        transport,
-        &cert,
-        &key,
-        target,
-    );
-    if blazecore_server {
-        match transport {
-            Transport::Tls => {
-                server_config[0]["protocol"]["default_target"]["vision"] = json!(true)
-            }
-            Transport::Reality => {
-                server_config[0]["protocol"]["reality_targets"]["localhost"]["vision"] = json!(true)
-            }
-            _ => unreachable!(),
-        }
-    } else {
-        client_config[0]["rules"][0]["client_chain"]["protocol"]["vision"] = json!(true);
-    }
-    let server = start_binary(
-        server_kind,
-        server_port,
-        server_config,
-        if blazecore_server {
-            binary.clone()
-        } else {
-            server_kind.binary()
-        },
-    )
-    .await;
-    let client = start_binary(
-        client_kind,
-        client_port,
-        client_config,
-        if blazecore_server {
-            client_kind.binary()
-        } else {
-            binary
-        },
-    )
-    .await;
-    (client_port, server, client)
 }
 
 async fn verify_backpressured_half_close(

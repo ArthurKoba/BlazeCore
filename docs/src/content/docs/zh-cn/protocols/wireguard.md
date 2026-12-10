@@ -182,7 +182,7 @@ IP 地址、路由、MTU 和转发。
 适配器，并添加对应的非托管 `stack: raw_ip` TUN 条目。
 
 原生模式支持标准 WireGuard，端点须使用固定的 IP 地址和端口。安装、启用和恢复的详细说明请参阅
-[Windows 原生 WireGuard 约定](https://github.com/ArthurKoba/BlazeCore/blob/master/docs/windows-native-wireguard.md)。
+[Windows 原生 WireGuard 约定](https://github.com/KobaProduction/BlazeCore/blob/master/docs/windows-native-wireguard.md)。
 
 
 ## 用户态客户端和服务器

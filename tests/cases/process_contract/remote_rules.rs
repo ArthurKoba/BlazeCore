@@ -1133,8 +1133,8 @@ async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache()
 #[cfg(feature = "external-network-tests")]
 #[tokio::test]
 async fn public_https_bootstrap_and_refresh_use_verified_tls() {
-    const URL: &str = "https://raw.githubusercontent.com/cfal/shoes/5fdbe696c57f2f0ed4a59d61deebeea1dfd7e2aa/tests/fixtures/rule_sets/singbox.json";
-    const EXPECTED: &[u8] = include_bytes!("../../fixtures/rule_sets/singbox.json");
+    const URL: &str = "https://raw.githubusercontent.com/KobaProduction/BlazeCore/000be9209a0956522cba7531de270bbca9a4032e/tests/fixtures/rule_sets/singbox.json";
+    let expected = include_str!("../../fixtures/rule_sets/singbox.json").replace("\r\n", "\n");
     for refresh in [false, true] {
         let dir = directory();
         let path = dir.path().join("config.yaml");
@@ -1174,7 +1174,7 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
         child
             .wait_for_timeout("Servers ready", Duration::from_secs(130))
             .await;
-        assert_eq!(std::fs::read(&cache).unwrap(), EXPECTED);
+        assert_eq!(std::fs::read(&cache).unwrap(), expected.as_bytes());
         assert_eq!(std::fs::metadata(&cache).unwrap().mode() & 0o777, 0o600);
         assert!(
             !dir.path()

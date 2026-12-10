@@ -131,17 +131,11 @@ fn report(label: &str, mut samples: Vec<Duration>, bytes: usize, peer: &Peer) {
 }
 
 #[tokio::test]
-#[ignore = "local performance sampling; requires pinned Xray and BLAZECORE_BASELINE_BINARY"]
-async fn native_and_legacy_latency_throughput() {
-    timeout(Duration::from_secs(600), samples()).await.unwrap();
-}
-
-async fn samples() {
-    let baseline: PathBuf = std::env::var_os("BLAZECORE_BASELINE_BINARY")
-        .expect("baseline binary required")
-        .into();
-    native_samples().await;
-    legacy_samples(baseline).await;
+#[ignore = "local performance sampling; requires pinned Xray"]
+async fn native_latency_throughput() {
+    timeout(Duration::from_secs(600), native_samples())
+        .await
+        .unwrap();
 }
 
 async fn native_samples() {
@@ -213,81 +207,4 @@ async fn native_samples_for_case(gap: bool, mode: &str, resume: bool, target: u1
         );
     }
     drop(server);
-}
-
-async fn legacy_samples(baseline: PathBuf) {
-    let (target, connector, mut target_task) = tls_echo(false).await;
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert_pem = cert.cert.pem();
-    let key_pem = cert.signing_key.serialize_pem();
-    let server_port = free_port().await;
-    let server = start(
-        Kind::Xray,
-        server_port,
-        wrap(
-            Kind::Xray,
-            server_config(Kind::Xray, server_port, "none", true),
-            true,
-            Transport::Tls,
-            &cert_pem,
-            &key_pem,
-            target,
-        ),
-    )
-    .await;
-    // Repeat in reverse order to expose ordering/warm-cache bias.
-    for (label, binary) in [
-        ("baseline", baseline.clone()),
-        ("current", Kind::BlazeCore.binary()),
-        ("current", Kind::BlazeCore.binary()),
-        ("baseline", baseline),
-    ] {
-        let client_port = free_port().await;
-        let mut config = wrap(
-            Kind::BlazeCore,
-            client_config(Kind::BlazeCore, client_port, server_port, "none", false),
-            false,
-            Transport::Tls,
-            &cert_pem,
-            &key_pem,
-            target,
-        );
-        config[0]["rules"][0]["client_chain"]["protocol"]["vision"] = json!(true);
-        let client = start_binary(Kind::BlazeCore, client_port, config, binary).await;
-        let samples = collect_legacy_samples(client_port, target, &connector).await;
-        report(
-            &format!("legacy TLS Vision {label}"),
-            samples,
-            2 * 1048576,
-            &client,
-        );
-    }
-    drop(server);
-    target_task.stop().await;
-}
-
-async fn collect_legacy_samples(
-    client_port: u16,
-    target: u16,
-    connector: &tokio_rustls::TlsConnector,
-) -> Vec<Duration> {
-    let mut samples = Vec::new();
-    for _ in 0..12 {
-        let start = std::time::Instant::now();
-        let socket = socks_connect(client_port, target).await.unwrap();
-        let mut tls = connector
-            .connect("localhost".try_into().unwrap(), socket)
-            .await
-            .unwrap();
-        for size in [64, 64].into_iter().chain(std::iter::repeat_n(8192, 128)) {
-            let data = vec![42; size];
-            tls.write_all(&data).await.unwrap();
-            tls.flush().await.unwrap();
-            let mut reply = vec![0; size];
-            tls.read_exact(&mut reply).await.unwrap();
-            assert_eq!(reply, data);
-        }
-        samples.push(start.elapsed());
-    }
-    samples
 }

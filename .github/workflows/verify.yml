@@ -81,7 +81,7 @@ jobs:
           BEFORE_REVISION: ${{ github.event.before }}
           PR_BASE_REVISION: ${{ github.event.pull_request.base.sha }}
         run: |
-          $baseRevision = 'cce97a2c4c1c3bd0a07807f37a7caf3876c79110'
+          $baseRevision = 'HEAD^'
           if ($env:EVENT_NAME -eq 'pull_request') { $baseRevision = $env:PR_BASE_REVISION }
           elseif ($env:BEFORE_REVISION -and $env:BEFORE_REVISION -notmatch '^0+$') { $baseRevision = $env:BEFORE_REVISION }
           ./downstream/scripts/verify.ps1 -BaseRevision $baseRevision

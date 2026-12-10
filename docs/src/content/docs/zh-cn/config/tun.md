@@ -173,7 +173,7 @@ blazecore 在 iOS 和 macOS 上创建的设备始终使用四字节数据包信�
 
 托管捕获要求 Linux 内核支持 nftables `inet` FIB 和 conntrack 表达式。BlazeCore 会在应用规则前验证策略。手动 Linux TUN 模式不使用此 nftables 策略。
 
-请参阅[桌面示例](/zh-cn/examples/tun_desktop/) 和[master 上的 systemd 单元](https://github.com/ArthurKoba/BlazeCore/blob/master/examples/blazecore-desktop.service)。这些是手动部署示例，不是发布存档安装的文件。该单元需要 `/usr/local/bin/blazecore` 处的二进制文件和 `/etc/blazecore/desktop.yaml` 处的配置；将其安装为 `/etc/systemd/system/blazecore-desktop.service` 以在 systemd 下运行。配置示例转发DIRECT；在将其用作代理之前，将其 `rules` 替换为所需的代理策略。
+请参阅[桌面示例](/zh-cn/examples/tun_desktop/) 和[master 上的 systemd 单元](https://github.com/KobaProduction/BlazeCore/blob/master/examples/blazecore-desktop.service)。这些是手动部署示例，不是发布存档安装的文件。该单元需要 `/usr/local/bin/blazecore` 处的二进制文件和 `/etc/blazecore/desktop.yaml` 处的配置；将其安装为 `/etc/systemd/system/blazecore-desktop.service` 以在 systemd 下运行。配置示例转发DIRECT；在将其用作代理之前，将其 `rules` 替换为所需的代理策略。
 
 ```yaml
 - device_name: blazecore0
