@@ -266,8 +266,9 @@ local `ws_early_data` target. These commands use `--no-default-features` and
 The same filters can be selected on a Windows host with its configured native
 Rust toolchain.
 
-Run [BlazeCore interoperability](../.github/workflows/interop.yml) manually and
-choose `wireguard`, `vless` (including REALITY), `protocols`, or `all`.
+[BlazeCore interoperability](../.github/workflows/interop.yml) runs the full
+suite on pushes to `master` and pull requests targeting `master`. For a manual
+run, select `wireguard`, `vless` (including REALITY), `protocols`, or `all`.
 It uses pinned independent peers and covers kernel WireGuard, external-network
 checks, and the bounded XUDP stress case. BlazeCore has separate Linux kernel
 TUN and manually dispatched Windows TUN workflows. Android and iOS jobs

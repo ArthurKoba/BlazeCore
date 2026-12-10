@@ -1,6 +1,10 @@
 name: BlazeCore interoperability
 
 on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
   workflow_dispatch:
     inputs:
       suite:
@@ -32,7 +36,7 @@ env:
 
 jobs:
   wireguard-interop:
-    if: inputs.suite == 'all' || inputs.suite == 'wireguard'
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'wireguard'
     name: WireGuard interoperability
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -99,7 +103,7 @@ jobs:
         --test optional_peer wireguard -- --ignored --test-threads=1
 
   vless-interop:
-    if: inputs.suite == 'all' || inputs.suite == 'vless'
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'vless'
     name: VLESS and REALITY interoperability
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -181,7 +185,7 @@ jobs:
         run: .github/require-tests.sh cargo test --locked --features optional-peer-tests --test reality_interop -- --test-threads=1
 
   integration-tests:
-    if: inputs.suite == 'all' || inputs.suite == 'protocols'
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'protocols'
     name: Integration (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
