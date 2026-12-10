@@ -3,7 +3,7 @@
 /// Tests NaiveProxy server/client implementations
 /// Tests interoperability with sing-box (when libcronet is available)
 use blazecore_test_support as common;
-use common::test_fixture::ProxyTestFixture;
+use common::test_fixture::{NAIVE_TEST_HOST, ProxyTestFixture};
 use futures::future::join_all;
 
 // BlazeCore-to-BlazeCore Tests (NaiveProxy client -> NaiveProxy server)
@@ -492,7 +492,7 @@ async fn test_blazecore_naiveproxy_with_fallback_proxy_still_works()
         .with_blazecore_naiveproxy_server_with_fallback(
             "naiveuser",
             "naivepass123",
-            "test.naive.local",
+            NAIVE_TEST_HOST,
             fallback_path,
         )
         .with_local_http_server()
@@ -729,7 +729,7 @@ async fn test_naiveproxy_no_fallback_returns_401() -> Result<(), Box<dyn std::er
 
     let server_ip = fixture.entry_ip();
     let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
+    let sni = NAIVE_TEST_HOST;
     let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
 
     // Direct GET should return 401 Unauthorized (not 407 Proxy Auth Required)

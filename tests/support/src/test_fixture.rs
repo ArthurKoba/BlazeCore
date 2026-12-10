@@ -776,7 +776,8 @@ pub struct ProxyTestFixture {
     ports: super::port_helper::PortHelper,
 }
 
-const NAIVE_TEST_HOST: &str = "naive.test";
+/// Hostname shared by the default NaiveProxy client and server fixtures.
+pub const NAIVE_TEST_HOST: &str = "naive.test";
 
 /// Configuration for local test HTTP/HTTPS server
 pub struct LocalServerConfig {

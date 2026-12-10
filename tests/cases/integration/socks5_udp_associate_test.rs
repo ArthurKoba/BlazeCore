@@ -67,7 +67,7 @@ async fn udp_associate_accepts_private_and_cross_family_hints()
             [reply[4], reply[5], reply[6], reply[7]],
             u16::from_be_bytes([reply[8], reply[9]]),
         ));
-        let socket = tokio::net::UdpSocket::bind((ip.as_str(), 0)).await?;
+        let socket = tokio::net::UdpSocket::bind((control.local_addr()?.ip(), 0)).await?;
         let response = send_udp_datagram(
             &socket,
             relay,
