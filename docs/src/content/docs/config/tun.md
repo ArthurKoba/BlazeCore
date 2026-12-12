@@ -314,6 +314,11 @@ service runs as root with a bounded
 capability set. File capabilities on blazecore alone do not grant privileges to
 `nft` children or authorize resolved changes.
 
+When the default uplink changes, managed Linux capture retains its TUN, firewall,
+and fake-IP mappings. Once an uplink is available, BlazeCore rebuilds workers
+from the last accepted configuration and retries temporary failures. Applications
+can establish new TCP and UDP flows through the recovered workers.
+
 Use `auto_dns: false` for externally managed DNS. blazecore never rewrites
 `/etc/resolv.conf`. Bootstrap and native resolution use protected blazecore sockets
 while managed mode is active; listener bind addresses must be literal IPs.

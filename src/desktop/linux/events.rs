@@ -19,6 +19,13 @@ pub(crate) struct NetworkEvents {
 
 impl NetworkEvents {
     pub(crate) fn new(revision: NetworkRevision) -> io::Result<Self> {
+        Self::with_listener(revision, |_| {})
+    }
+
+    pub(super) fn with_listener(
+        revision: NetworkRevision,
+        listener: impl Fn(&RouteNetlinkMessage) + Send + 'static,
+    ) -> io::Result<Self> {
         let (connection, handle, mut events) = rtnetlink::new_multicast_connection(&[
             MulticastGroup::Link,
             MulticastGroup::Ipv4Ifaddr,
@@ -37,6 +44,7 @@ impl NetworkEvents {
             while let Some((event, _)) = events.next().await {
                 match event.payload {
                     NetlinkPayload::InnerMessage(message) if network_change(&message) => {
+                        listener(&message);
                         watch_events.advance();
                         let _ = changed.try_send(());
                     }

@@ -14,6 +14,7 @@ use super::proxy_runtime::ProxyRuntimeProvider;
 
 #[derive(Debug)]
 struct Snapshot {
+    checkpoint: crate::resources::NetworkCheckpoint,
     loaded: Instant,
     exchange: Arc<RawDnsExchange>,
 }
@@ -113,10 +114,11 @@ impl SystemResolver {
         Box::pin(async move {
             let prepare = async {
                 let mut current = snapshot.cached.lock().await;
-                if current
-                    .as_ref()
-                    .is_none_or(|value| value.loaded.elapsed() >= Duration::from_secs(30))
-                {
+                let checkpoint = snapshot.runtime.resources.network_revision().checkpoint();
+                if current.as_ref().is_none_or(|value| {
+                    value.checkpoint != checkpoint
+                        || value.loaded.elapsed() >= Duration::from_secs(30)
+                }) {
                     let (mut config, mut options) = tokio::task::spawn_blocking(discover)
                         .await
                         .map_err(io::Error::other)??;
@@ -134,6 +136,7 @@ impl SystemResolver {
                         &snapshot.runtime.egress,
                     );
                     *current = Some(Snapshot {
+                        checkpoint,
                         loaded: Instant::now(),
                         exchange: Arc::new(RawDnsExchange::with_tls(
                             config.name_servers,
@@ -373,6 +376,7 @@ mod tests {
             &super::super::runtime::RuntimeDns::standalone(&resources),
         );
         *system.snapshot.cached.lock().await = Some(Snapshot {
+            checkpoint: resources.network_revision().checkpoint(),
             loaded: Instant::now(),
             exchange: Arc::new(raw),
         });

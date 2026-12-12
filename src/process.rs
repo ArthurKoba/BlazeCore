@@ -238,6 +238,7 @@ async fn load_candidate(
 type GenerationTunFds = std::collections::HashMap<std::os::fd::RawFd, Arc<std::os::fd::OwnedFd>>;
 
 struct PreparedServers {
+    accepted_configs: Vec<Config>,
     browser: Dialer,
     egress: EgressSockets,
     security: crate::tcp::tcp_server_handler_factory::ServerSecurity,
@@ -514,6 +515,7 @@ async fn prepare_tracking(
         workers,
     } = services;
     let factory = ClientTransportFactory::new(resources, workers, security.clock(), egress);
+    let accepted_configs = configs.clone();
     let mut cache_lease = previous_servers.and_then(|previous| previous.cache_lease.clone());
     let (mut validated, snapshot, memory) = load_candidate(
         paths,
@@ -603,6 +605,7 @@ async fn prepare_tracking(
         })
         .collect();
     Ok(PreparedServers {
+        accepted_configs,
         browser: browser.clone(),
         egress: egress.clone(),
         security: security.clone(),
@@ -1120,13 +1123,14 @@ impl blazecore_application::runtime::ReplacementEffects for CancellableReplaceme
             // A replacement may restart listeners while the supervisor is still polling reload.
             // Keep the phase state on the heap to bound that nested call's stack use.
             _result = Box::pin(async {
-                #[cfg(any(target_os = "linux", windows))]
-                if phase == blazecore_domain::runtime::Phase::Restoring
-                    && running.native_readiness == NativeReadiness::Failed
-                {
-                    return Err(io::Error::other(
-                        "cannot restore while the shared native WireGuard lease is unverified",
-                    ));
+                if phase == blazecore_domain::runtime::Phase::Restoring {
+                    self.effects.recovery_epoch = None;
+                    #[cfg(any(target_os = "linux", windows))]
+                    if running.native_readiness == NativeReadiness::Failed {
+                        return Err(io::Error::other(
+                            "cannot restore while the shared native WireGuard lease is unverified",
+                        ));
+                    }
                 }
                 replacement_phase(phase, &mut self.effects, previous, candidate, running).await
             }) => PhaseResult::Completed(_result),
@@ -1160,6 +1164,7 @@ impl blazecore_application::runtime::ReplacementEffects for CancellableReplaceme
 #[derive(Default)]
 struct ReloadEffects<'a> {
     control: Option<&'a crate::control::runtime::ControlService>,
+    recovery_epoch: Option<u64>,
     #[cfg(any(target_os = "linux", windows))]
     network: Option<&'a mut crate::desktop::NetworkSession>,
 }
@@ -1203,6 +1208,16 @@ impl blazecore_application::runtime::Effects for ReloadEffects<'_> {
             | Step::StopWireguard
             | Step::DropReporting => WorkerEffects.perform(step, prepared, running).await,
             _ => {
+                if step == Step::Publish
+                    && let Some(epoch) = self.recovery_epoch
+                {
+                    #[cfg(any(target_os = "linux", windows))]
+                    if let Some(network) = self.network.as_mut() {
+                        network.check_reconnect_epoch(epoch).await?;
+                    }
+                    #[cfg(not(any(target_os = "linux", windows)))]
+                    let _ = epoch;
+                }
                 ActivationEffects {
                     control: self.control,
                     api: None,

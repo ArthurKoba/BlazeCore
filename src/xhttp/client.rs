@@ -888,12 +888,12 @@ impl Client {
         let mut body = response.into_body();
         body.activity = Some(download_activity.clone());
         tokio::select! {
+            biased;
+            _result = body.forward_to(download_writer) => _result?,
+            _error = download.carrier.failed() => return Err(_error),
             Some(_error) = error_receiver.recv() => return Err(_error),
             _ = local.cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
             _result = &mut linger => return _result,
-            _result = body.forward_to(download_writer) => {
-                _result?;
-            }
         }
         download_writer.shutdown().await?;
         tokio::select! {
@@ -933,6 +933,7 @@ impl Client {
         while body.read(&mut buffer).await? != 0 {}
         tokio::select! {
             biased;
+            _error = upload.carrier.failed() => Err(_error),
             _ = tasks.cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
             _ = tasks.wait() => Ok(()),
         }

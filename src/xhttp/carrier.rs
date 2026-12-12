@@ -1,7 +1,7 @@
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -112,6 +112,7 @@ enum Sender {
     H2 {
         sender: h2::client::SendRequest<Bytes>,
         errors: TransportErrors,
+        terminal: Arc<OnceLock<Arc<io::Error>>>,
         downloads: Arc<tokio::sync::Semaphore>,
     },
     H3 {
@@ -200,9 +201,16 @@ impl Carrier {
                 .map_err(|error| errors.map(error))?;
             errors.start_driver();
             let mut ping = connection.ping_pong().unwrap();
+            let terminal = Arc::new(OnceLock::new());
+            let driver_failure = terminal.clone();
+            let driver_errors = errors.clone();
+            let driver_cancel = tasks.cancel.clone();
             tasks.spawn(async move {
                 if let Err(error) = connection.await {
-                    log::debug!("XHTTP H2 carrier ended: {error}");
+                    let failure = driver_errors.map(error);
+                    log::debug!("XHTTP H2 carrier ended: {failure}");
+                    let _ = driver_failure.set(Arc::new(failure));
+                    driver_cancel.cancel();
                 }
             });
             // The handshake alone does not read peer SETTINGS. PONG follows their application.
@@ -211,9 +219,11 @@ impl Carrier {
                 .map_err(|error| errors.map(error))?;
             if idle.is_some() {
                 let cancel = tasks.cancel.clone();
+                let health_failure = terminal.clone();
                 tasks.spawn(async move {
                     if let Err(error) = super::h2_io::IdlePing::run(idle, Some(ping)).await {
                         log::debug!("XHTTP H2 health check ended: {error}");
+                        let _ = health_failure.set(Arc::new(error));
                         cancel.cancel();
                     }
                 });
@@ -221,6 +231,7 @@ impl Carrier {
             Sender::H2 {
                 sender,
                 errors,
+                terminal,
                 downloads: Arc::new(tokio::sync::Semaphore::new(
                     ((connection_window / stream_window) as usize)
                         .min(tokio::sync::Semaphore::MAX_PERMITS),
@@ -260,6 +271,24 @@ impl Carrier {
             _tasks: tasks,
             _quic: Some(carrier),
         }))
+    }
+
+    fn terminal_error(&self) -> Option<io::Error> {
+        let Sender::H2 { terminal, .. } = &self.sender else {
+            return None;
+        };
+        terminal
+            .get()
+            .map(|error| io::Error::new(error.kind(), error.clone()))
+    }
+
+    pub(super) async fn failed(&self) -> io::Error {
+        if !matches!(&self.sender, Sender::H2 { .. }) {
+            return std::future::pending().await;
+        }
+        self._tasks.cancel.cancelled().await;
+        self.terminal_error()
+            .unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into())
     }
 
     pub fn closed(&self) -> bool {
@@ -489,6 +518,7 @@ impl Carrier {
                         &tasks.cancel,
                     )
                     .await
+                    .map_err(|error| self.terminal_error().unwrap_or(error))
                     .inspect_err(|error| {
                         if timeouts.upload_idle.is_none() && error.kind() == io::ErrorKind::TimedOut
                         {
@@ -784,7 +814,13 @@ async fn send_h2_tracked(
     'frames: loop {
         let frame = tokio::select! {
             _frame = body.frame() => _frame,
-            _reset = futures::future::poll_fn(|cx| send.poll_reset(cx)) => return Err(H2SendError::Stream(io::Error::other(format!("XHTTP H2 stream reset: {_reset:?}")))),
+            _reset = futures::future::poll_fn(|cx| send.poll_reset(cx)) => {
+                let error = match _reset {
+                    Ok(reason) => io::Error::other(format!("XHTTP H2 stream reset: {reason}")),
+                    Err(error) => errors.map(error),
+                };
+                return Err(H2SendError::Stream(error));
+            }
         };
         let Some(frame) = frame else {
             send.send_data(Bytes::new(), true)

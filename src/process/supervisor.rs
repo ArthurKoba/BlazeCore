@@ -60,6 +60,7 @@ pub(super) async fn run(
         reload,
         api_reload,
         api_requests,
+        recovery: Recovery::default(),
         resources,
         workers,
         browser,
@@ -96,6 +97,7 @@ struct Supervisor<'a> {
     reload: &'a mut ReloadSignal,
     api_reload: mpsc::Sender<ApiReload>,
     api_requests: mpsc::Receiver<ApiReload>,
+    recovery: Recovery,
     resources: std::sync::Arc<crate::resources::ResourceScope>,
     egress: super::EgressSockets,
     security: crate::tcp::tcp_server_handler_factory::ServerSecurity,
@@ -113,9 +115,56 @@ enum ReloadTrigger {
     Signal,
     Watch,
     Api(ApiReload),
+    NetworkRecovery(u64),
+}
+
+#[derive(Default)]
+struct Recovery {
+    completed: u64,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl Recovery {
+    async fn pending(&self, events: Option<tokio::sync::watch::Receiver<(bool, u64)>>) -> u64 {
+        let Some(mut events) = events else {
+            return std::future::pending().await;
+        };
+        if let Some(retry_at) = self.retry_at {
+            tokio::time::sleep_until(retry_at).await;
+        }
+        let epoch = events
+            .wait_for(|&(online, epoch)| online && epoch != self.completed)
+            .await
+            .ok()
+            .map(|current| current.1);
+        match epoch {
+            Some(epoch) => epoch,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn attempting(&mut self, trigger: &ReloadTrigger) {
+        if matches!(trigger, ReloadTrigger::NetworkRecovery(_)) {
+            self.retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+        }
+    }
+
+    fn complete(&mut self, trigger: &ReloadTrigger) {
+        if let ReloadTrigger::NetworkRecovery(epoch) = *trigger {
+            self.completed = epoch;
+            self.retry_at = None;
+        }
+    }
 }
 
 impl ReloadTrigger {
+    fn recovery_epoch(&self) -> Option<u64> {
+        match *self {
+            Self::NetworkRecovery(epoch) => Some(epoch),
+            _ => None,
+        }
+    }
+
     fn notify(self, outcome: ApiReloadOutcome) {
         if let Self::Api(request) = self {
             let _ = request.reply.send(outcome);
@@ -326,8 +375,14 @@ impl Supervisor<'_> {
                 trigger.notify(ApiReloadOutcome::Stale);
                 continue;
             }
-            self.watches.refresh_for_reload(&mut self.changes);
-            let Some(candidate) = self.prepare_reload_candidate(running, prepared).await? else {
+            self.recovery.attempting(&trigger);
+            if !matches!(trigger, ReloadTrigger::NetworkRecovery(_)) {
+                self.watches.refresh_for_reload(&mut self.changes);
+            }
+            let Some(candidate) = self
+                .prepare_reload_candidate(running, prepared, &trigger)
+                .await?
+            else {
                 return Ok(());
             };
             let mut candidate = match candidate {
@@ -346,7 +401,14 @@ impl Supervisor<'_> {
                 continue;
             }
             // Keep replacement state out of the supervisor's native stack frame.
-            match Box::pin(self.activate_reload(running, prepared, &mut candidate)).await? {
+            match Box::pin(self.activate_reload(
+                running,
+                prepared,
+                &mut candidate,
+                trigger.recovery_epoch(),
+            ))
+            .await?
+            {
                 ReloadActivation::Shutdown => return Ok(()),
                 ReloadActivation::Restored => {
                     trigger.notify(ApiReloadOutcome::Rejected);
@@ -357,6 +419,7 @@ impl Supervisor<'_> {
             #[cfg(unix)]
             running.commit_tun_descriptors(&candidate);
             self.watches.activated(&candidate.validated.reload_files);
+            self.recovery.complete(&trigger);
             let mut retired = std::mem::replace(prepared, candidate);
             retired.certificates.shutdown().await;
             report_ready(io::stdout().lock());
@@ -380,8 +443,10 @@ impl Supervisor<'_> {
             api_requests,
             control,
             network,
+            recovery,
             ..
         } = self;
+        let reconnect = network.reconnect_events();
         let change = wait_with_reconciliation(
             reload_work(
                 async {
@@ -391,6 +456,7 @@ impl Supervisor<'_> {
                         Some(_request) = api_requests.recv() => ReloadTrigger::Api(_request),
                         _ = remote_rule_change(prepared) => ReloadTrigger::Signal,
                         _ = watches.changed(changes) => ReloadTrigger::Watch,
+                        _epoch = recovery.pending(reconnect) => ReloadTrigger::NetworkRecovery(_epoch),
                     }
                 },
                 shutdown.recv(),
@@ -431,25 +497,20 @@ impl Supervisor<'_> {
         &mut self,
         running: &mut RunningServers,
         prepared: &PreparedServers,
+        trigger: &ReloadTrigger,
     ) -> io::Result<Option<io::Result<PreparedServers>>> {
-        // Reading a FIFO can outlive network changes. Validate against the session after reading.
-        let read = wait_with_reconciliation(
-            reload_work(
-                config::load_config_files(&self.paths),
-                self.shutdown.recv(),
-                running.tun_failure(),
-            ),
-            self.network,
-        )
-        .await;
-        let configs =
-            match finish_reload_wait(read, running, prepared, self.network, self.control.as_ref())
-                .await?
-            {
-                Some(Ok(configs)) => configs,
-                Some(Err(error)) => return Ok(Some(Err(error))),
-                None => return Ok(None),
+        let configs = if matches!(trigger, ReloadTrigger::NetworkRecovery(_)) {
+            // Recovery restores the last accepted configuration, even if a pending edit is invalid.
+            prepared.accepted_configs.clone()
+        } else {
+            let Some(input) = self.read_reload_configs(running, prepared).await? else {
+                return Ok(None);
             };
+            match input {
+                Ok(configs) => configs,
+                Err(error) => return Ok(Some(Err(error))),
+            }
+        };
         let candidate = reload_work(
             Box::pin(prepare_reload(
                 &self.paths,
@@ -490,16 +551,36 @@ impl Supervisor<'_> {
         Ok(candidate)
     }
 
+    async fn read_reload_configs(
+        &mut self,
+        running: &mut RunningServers,
+        prepared: &PreparedServers,
+    ) -> io::Result<Option<io::Result<Vec<config::Config>>>> {
+        // Reading a FIFO can outlive network changes. Keep reconciling without losing the read.
+        let read = wait_with_reconciliation(
+            reload_work(
+                config::load_config_files(&self.paths),
+                self.shutdown.recv(),
+                running.tun_failure(),
+            ),
+            self.network,
+        )
+        .await;
+        finish_reload_wait(read, running, prepared, self.network, self.control.as_ref()).await
+    }
+
     async fn activate_reload(
         &mut self,
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
         candidate: &mut PreparedServers,
+        recovery_epoch: Option<u64>,
     ) -> io::Result<ReloadActivation> {
         let replacement = blazecore_application::runtime::replace(
             &mut super::CancellableReplacement {
                 effects: super::ReloadEffects {
                     control: self.control.as_ref(),
+                    recovery_epoch,
                     #[cfg(any(target_os = "linux", windows))]
                     network: Some(self.network),
                 },
@@ -627,8 +708,7 @@ async fn reserve_reload(
     blazecore_application::runtime::reserve(
         &mut super::ReloadEffects {
             control,
-            #[cfg(any(target_os = "linux", windows))]
-            network: None,
+            ..Default::default()
         },
         prepared,
         candidate,
@@ -657,6 +737,31 @@ mod output_tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_waits_for_a_live_underlay_and_retries_with_backoff() {
+        use std::time::Duration;
+
+        let mut recovery = Recovery::default();
+        let (network, events) = tokio::sync::watch::channel((false, 1));
+        let mut pending = Box::pin(recovery.pending(Some(events.clone())));
+        assert!(futures::poll!(&mut pending).is_pending());
+        network.send_replace((true, 2));
+        assert_eq!(pending.await, 2);
+
+        let trigger = ReloadTrigger::NetworkRecovery(2);
+        recovery.attempting(&trigger);
+        let mut retry = Box::pin(recovery.pending(Some(events.clone())));
+        assert!(futures::poll!(&mut retry).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(retry.await, 2);
+
+        recovery.complete(&trigger);
+        let mut pending = Box::pin(recovery.pending(Some(events)));
+        assert!(futures::poll!(&mut pending).is_pending());
+        network.send_replace((true, 3));
+        assert_eq!(pending.await, 3);
     }
 
     #[test]

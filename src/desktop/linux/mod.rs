@@ -9,6 +9,8 @@ mod routes;
 pub(crate) mod spec;
 #[cfg(all(test, feature = "flow-stack"))]
 mod tests;
+#[cfg(feature = "flow-stack")]
+mod underlay;
 pub(super) mod wireguard;
 
 use std::io;
@@ -45,6 +47,8 @@ pub(crate) struct Session {
     egress: crate::socket_util::EgressSockets,
     _bootstrap: Arc<dyn crate::resolver::Resolver>,
     events: NetworkEvents,
+    underlay: Arc<underlay::Monitor>,
+    reconnect: tokio::sync::watch::Sender<(bool, u64)>,
     reconcile_after: tokio::time::Instant,
 }
 
@@ -71,7 +75,14 @@ impl Session {
     ) -> io::Result<Self> {
         let journal = Journal::lock()?;
         let nft = command::executable("nft")?;
-        let events = NetworkEvents::new(factory.resources().network_revision().clone())?;
+        let underlay = Arc::new(underlay::Monitor::default());
+        let monitor = underlay.clone();
+        let events = NetworkEvents::with_listener(
+            factory.resources().network_revision().clone(),
+            move |event| {
+                monitor.event(event);
+            },
+        )?;
         let handle = events.handle().clone();
         if let Some(record) = journal.load()? {
             recover(&handle, &nft, &journal, &record).await?;
@@ -134,6 +145,8 @@ impl Session {
             egress,
             _bootstrap: bootstrap,
             events,
+            underlay,
+            reconnect: tokio::sync::watch::Sender::new((false, 0)),
             reconcile_after: tokio::time::Instant::now(),
         })
     }
@@ -249,8 +262,23 @@ impl Session {
                 );
             }
         }
+        self.underlay.initialize(self.underlay_snapshot().await?);
+        self.reconnect.send_replace((self.underlay.available(), 0));
         self.active = true;
         Ok(())
+    }
+
+    pub(super) fn reconnect_events(&self) -> tokio::sync::watch::Receiver<(bool, u64)> {
+        self.reconnect.subscribe()
+    }
+
+    async fn underlay_snapshot(&self) -> io::Result<underlay::Snapshot> {
+        underlay::snapshot(
+            &self.handle,
+            self.record.ifindex.expect("prepared managed interface"),
+            self.record.spec.linux.bypass_mark,
+        )
+        .await
     }
 
     pub(crate) async fn changed(&mut self) {
@@ -286,6 +314,12 @@ impl Session {
             )
             .await?;
             self.on_link = networks;
+        }
+        if self.underlay.update(self.underlay_snapshot().await?) {
+            self.reconnect.send_modify(|(online, epoch)| {
+                *online = self.underlay.available();
+                *epoch = epoch.wrapping_add(1);
+            });
         }
         self.reconcile_after = tokio::time::Instant::now() + Duration::from_secs(1);
         Ok(())

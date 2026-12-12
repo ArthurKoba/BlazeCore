@@ -366,6 +366,11 @@ fn run_direct_stack_thread(
         )?;
     }
 
+    // The managed device outlives the stack. Notify established clients before releasing it.
+    for handle in flows.sockets.keys() {
+        flows.set.get_mut::<TcpSocket>(*handle).abort();
+    }
+    let _ = flush_stack_egress(&mut iface, &mut device, &mut flows.set);
     info!("smoltcp direct stack thread stopped");
     Ok(())
 }

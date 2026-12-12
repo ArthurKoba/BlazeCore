@@ -250,11 +250,14 @@ async fn refresh_source(
             options.browser,
         )
         .await?;
-        memory.insert(source.path.clone(), loaded.clone());
     }
     if crate::rule_set::cache_directory(configs)?.is_some() {
         // Identical downloads also retry persistence after a previous cache failure.
         save_cache(source, bytes, loaded.digest, options.cache_lease).await;
+    }
+    // Recovery may cancel this poll. Publish the in-memory rules together with the reload signal.
+    if changed {
+        memory.insert(source.path.clone(), loaded);
     }
     Ok(changed)
 }

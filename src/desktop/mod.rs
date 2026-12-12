@@ -424,6 +424,29 @@ impl NetworkSession {
         Ok(())
     }
 
+    pub(crate) fn reconnect_events(&self) -> Option<tokio::sync::watch::Receiver<(bool, u64)>> {
+        #[cfg(all(target_os = "linux", feature = "flow-stack"))]
+        if let Some(LinuxSession::Managed(session)) = &self.session {
+            return Some(session.reconnect_events());
+        }
+        None
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) async fn check_reconnect_epoch(&mut self, epoch: u64) -> io::Result<()> {
+        self.reconcile().await?;
+        if self
+            .reconnect_events()
+            .is_some_and(|events| *events.borrow() == (true, epoch))
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "managed TUN underlay changed during recovery",
+        ))
+    }
+
     pub(crate) async fn changed(&mut self) {
         #[cfg(test)]
         if let Some((changes, _)) = &mut self.test_events {

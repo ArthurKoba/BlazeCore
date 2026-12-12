@@ -19,6 +19,7 @@ use crate::dns::proxy_runtime::ProxyRuntimeProvider;
 use crate::resolver::Resolver as BlazeCoreResolver;
 #[cfg(test)]
 use crate::resources::ResourceScope;
+use crate::resources::{NetworkCheckpoint, NetworkRevision};
 
 /// Tuning options for hickory-backed resolvers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +58,46 @@ impl HickoryResolverOptions {
 /// Resolver implementation using hickory-dns.
 /// Uses ProxyRuntimeProvider for all connections (both direct and proxied).
 pub struct HickoryResolver {
-    inner: Resolver<ProxyRuntimeProvider>,
-    exchange: Arc<super::exchange::RawDnsExchange>,
+    plan: ResolverPlan,
+    network: NetworkRevision,
+    transports: parking_lot::Mutex<(NetworkCheckpoint, Arc<DnsTransports>)>,
     description: String,
+}
+
+struct ResolverPlan {
+    servers: Vec<NameServerConfig>,
+    options: HickoryResolverOptions,
+    provider: ProxyRuntimeProvider,
+    tls: rustls::ClientConfig,
+}
+
+struct DnsTransports {
+    inner: Resolver<ProxyRuntimeProvider>,
+    exchange: super::exchange::RawDnsExchange,
+}
+
+impl ResolverPlan {
+    fn build(&self) -> std::io::Result<DnsTransports> {
+        let config = ResolverConfig::from_parts(None, vec![], self.servers.clone());
+        let mut builder = Resolver::builder_with_config(config, self.provider.clone());
+        let resolver_opts = builder.options_mut();
+        resolver_opts.ip_strategy = self.options.ip_strategy.to_hickory();
+        if let Some(timeout) = self.options.request_timeout {
+            resolver_opts.timeout = timeout;
+        }
+        resolver_opts.attempts = self.options.attempts;
+        let exchange = super::exchange::RawDnsExchange::with_tls(
+            self.servers.clone(),
+            self.provider.clone(),
+            resolver_opts.clone(),
+            self.tls.clone(),
+        );
+        let inner = builder
+            .with_tls_config(self.tls.clone())
+            .build()
+            .map_err(|error| std::io::Error::other(format!("failed to build resolver: {error}")))?;
+        Ok(DnsTransports { inner, exchange })
+    }
 }
 
 impl Debug for HickoryResolver {
@@ -213,7 +251,6 @@ impl HickoryResolver {
                 runtime.egress.check_dns_endpoint(server.ip)?;
             }
         }
-        let config = ResolverConfig::from_parts(None, vec![], ns_configs.clone());
         let provider = ProxyRuntimeProvider::with_egress(
             chain_group,
             bootstrap,
@@ -224,38 +261,39 @@ impl HickoryResolver {
         .with_quic_memory(options.quic_memory_bytes)
         .with_quic_socket_buffer(options.quic_socket_buffer);
 
-        let mut builder = Resolver::builder_with_config(config, provider.clone());
-        let resolver_opts = builder.options_mut();
-        resolver_opts.ip_strategy = options.ip_strategy.to_hickory();
-        if let Some(timeout) = options.request_timeout {
-            resolver_opts.timeout = timeout;
-        }
-        resolver_opts.attempts = options.attempts;
-        let tls =
-            crate::rustls_config_util::create_dns_client_config_at(runtime.clock.time_provider());
-        let exchange = Arc::new(super::exchange::RawDnsExchange::with_tls(
-            ns_configs,
+        let plan = ResolverPlan {
+            servers: ns_configs,
+            options,
             provider,
-            resolver_opts.clone(),
-            crate::rustls_config_util::create_dns_client_config_at(runtime.clock.time_provider()),
-        ));
-        let builder = builder.with_tls_config(tls);
-        let resolver = builder
-            .build()
-            .map_err(|e| std::io::Error::other(format!("failed to build resolver: {e}")))?;
-
+            tls: crate::rustls_config_util::create_dns_client_config_at(
+                runtime.clock.time_provider(),
+            ),
+        };
+        let network = runtime.resources.network_revision().clone();
+        let checkpoint = network.checkpoint();
+        let transports = Arc::new(plan.build()?);
         Ok(Self {
-            inner: resolver,
-            exchange,
+            plan,
+            network,
+            transports: parking_lot::Mutex::new((checkpoint, transports)),
             description,
         })
+    }
+
+    fn current_transports(&self) -> std::io::Result<Arc<DnsTransports>> {
+        let mut current = self.transports.lock();
+        let checkpoint = self.network.checkpoint();
+        if current.0 != checkpoint {
+            *current = (checkpoint, Arc::new(self.plan.build()?));
+        }
+        Ok(current.1.clone())
     }
 }
 
 impl BlazeCoreResolver for HickoryResolver {
     fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
-        let exchange = self.exchange.clone();
-        Box::pin(async move { exchange.exchange(request).await })
+        let current = self.current_transports();
+        Box::pin(async move { current?.exchange.exchange(request).await })
     }
 
     fn exchange_with_deadline(
@@ -263,8 +301,13 @@ impl BlazeCoreResolver for HickoryResolver {
         request: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> crate::resolver::DnsExchangeFuture {
-        let exchange = self.exchange.clone();
-        Box::pin(async move { exchange.exchange_with_deadline(request, deadline).await })
+        let current = self.current_transports();
+        Box::pin(async move {
+            current?
+                .exchange
+                .exchange_with_deadline(request, deadline)
+                .await
+        })
     }
 
     fn resolve_location(
@@ -280,12 +323,12 @@ impl BlazeCoreResolver for HickoryResolver {
         let name = location.address().to_string();
         let port = location.port();
         let description = self.description.clone();
-        let resolver = self.inner.clone();
+        let current = self.current_transports();
 
         Box::pin(async move {
             let started = std::time::Instant::now();
 
-            let response = resolver.lookup_ip(&name).await.map_err(|e| {
+            let response = current?.inner.lookup_ip(&name).await.map_err(|e| {
                 let elapsed = started.elapsed();
                 log::warn!(
                     "DNS lookup failed via {}: {}:{} in {:?}: {}",
@@ -339,6 +382,38 @@ impl BlazeCoreResolver for HickoryResolver {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn network_change_replaces_dns_transport_and_cache_once() {
+        let resources = crate::resources::test_support::new_scope(Default::default());
+        let bootstrap = Arc::new(crate::resolver::NativeResolver::new());
+        let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            bootstrap.clone(),
+            &resources,
+        ));
+        let resolver = HickoryResolver::tcp(
+            "127.0.0.1:53".parse().unwrap(),
+            chain,
+            bootstrap,
+            HickoryResolverOptions::default(),
+            &resources,
+        )
+        .unwrap();
+        let initial = resolver.current_transports().unwrap();
+        assert!(Arc::ptr_eq(
+            &initial,
+            &resolver.current_transports().unwrap()
+        ));
+
+        resources.network_revision().monitor_started();
+        resources.network_revision().advance();
+        let refreshed = resolver.current_transports().unwrap();
+        assert!(!Arc::ptr_eq(&initial, &refreshed));
+        assert!(Arc::ptr_eq(
+            &refreshed,
+            &resolver.current_transports().unwrap()
+        ));
+    }
+
     async fn dot_response_after_unsolicited_burst(raw: bool) {
         let resources = crate::resources::test_support::new_scope(Default::default());
         use hickory_resolver::proto::{
@@ -386,7 +461,15 @@ mod tests {
                 )
                 .unwrap()
             });
-            assert_eq!(resolver.inner.options().max_active_requests, 32);
+            assert_eq!(
+                resolver
+                    .current_transports()
+                    .unwrap()
+                    .inner
+                    .options()
+                    .max_active_requests,
+                32
+            );
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();

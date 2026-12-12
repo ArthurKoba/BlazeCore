@@ -286,20 +286,72 @@ async fn h2_upload_failures_and_truncated_responses_are_not_eof() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn h2_no_error_goaway_does_not_complete_a_truncated_response() {
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Bytes {
     use bytes::{BufMut, BytesMut};
 
-    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Bytes {
-        let mut frame = BytesMut::new();
-        frame.put_uint(payload.len() as u64, 3);
-        frame.put_u8(kind);
-        frame.put_u8(flags);
-        frame.put_u32(stream);
-        frame.extend_from_slice(payload);
-        frame.freeze()
-    }
+    let mut frame = BytesMut::new();
+    frame.put_uint(payload.len() as u64, 3);
+    frame.put_u8(kind);
+    frame.put_u8(flags);
+    frame.put_u32(stream);
+    frame.extend_from_slice(payload);
+    frame.freeze()
+}
 
+#[tokio::test(start_paused = true)]
+async fn h2_receive_idle_retires_unresponsive_carrier() {
+    let (client, mut peer) = tokio::io::duplex(4096);
+    let server = Tasks::new();
+    let (stalled, waiting) = tokio::sync::oneshot::channel();
+    server.spawn(async move {
+        let mut preface = [0; 24];
+        peer.read_exact(&mut preface).await.unwrap();
+        peer.write_all(&frame(4, 0, 0, &[])).await.unwrap();
+        let mut readiness_acknowledged = false;
+        loop {
+            let mut header = [0; 9];
+            peer.read_exact(&mut header).await.unwrap();
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut payload = vec![0; len];
+            peer.read_exact(&mut payload).await.unwrap();
+            match (header[3], header[4] & 1) {
+                (4, 0) => peer.write_all(&frame(4, 1, 0, &[])).await.unwrap(),
+                (6, 0) if readiness_acknowledged => {
+                    let _ = stalled.send(());
+                    peer.read_to_end(&mut Vec::new()).await.unwrap();
+                    return;
+                }
+                (6, 0) => {
+                    peer.write_all(&frame(6, 1, 0, &payload)).await.unwrap();
+                    readiness_acknowledged = true;
+                }
+                _ => {}
+            }
+        }
+    });
+    let carrier = Carrier::tcp_with_keep_alive(
+        Box::new(client),
+        XhttpVersion::H2,
+        8192,
+        crate::config::xhttp::XhttpLimits::default().h2_windows(),
+        Some(Duration::from_secs(1)),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(20), carrier.failed())
+        .await
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(carrier.closed());
+    server.wait().await;
+}
+
+#[tokio::test]
+async fn h2_no_error_goaway_does_not_complete_a_truncated_response() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client, mut peer) = tokio::io::duplex(4096);
         let server = Tasks::new();

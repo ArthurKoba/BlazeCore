@@ -77,7 +77,10 @@ impl IdlePing {
                 continue;
             }
             tokio::time::timeout(schedule.timeout, ping.ping(h2::Ping::opaque()))
-                .await?
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "XHTTP H2 PONG deadline exceeded")
+                })?
                 .map_err(io::Error::other)?;
         }
     }
